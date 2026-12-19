@@ -265,7 +265,11 @@ impl Market {
         waits.truncate(WAITING);
         lines.extend(buys.into_iter().chain(waits));
 
-        for gap in document.gaps(5, 1).missing {
+        // (what nobody likes may only be slandered, and then it can be bought)
+        let is_missing = |gap: &needs::Missing| {
+            gap.needs.iter().all(|need| open_offers(document, deals, need, &Known::default()).is_err())
+        };
+        for gap in document.gaps(5, 1).missing.into_iter().filter(is_missing) {
             let (thing, people) = (gap.thing, gap.people);
             lines.push(format!(
                 "# a product that gives {thing} would help {people} people; diff STATEMENTS tells what one would change"

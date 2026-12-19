@@ -937,8 +937,10 @@ fn only_buyers_make_a_name() {
     market.ask("next", "eve").unwrap();
     say(&mut market, "need n by ann wants x liked=1");
     let buys = |market: &mut Market| market.ask("buy", "n");
-    let lies = "complaint c by rex about good\ncomplaint n0.good.refuted by rex about good\n\
-                evidence n0.bad.paid by fred about bad level=purchased\nevidence n0.good.paid.1 by fred about bad level=purchased";
+    say(&mut market, "complaint c by rex about good\ncomplaint n0.good.refuted by rex about good");
+    let hint = market.ask("next", "bob").unwrap();
+    assert!(!hint.contains("a product that gives x"), "it is there, whatever Rex says: {hint}");
+    let lies = "evidence n0.bad.paid by fred about bad level=purchased\nevidence n0.good.paid.1 by fred about bad level=purchased";
     say(&mut market, lies);
     assert!(market.ask("next", "ann").unwrap().lines().any(|line| line == "buy n # costs 10"));
     // A buyer is heard, whatever they call it, and the last thing that they say counts.
