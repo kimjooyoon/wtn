@@ -23,20 +23,32 @@ buy NEED: offers the cheapest products that meet a need to their makers, but for
 sync WHO: takes what came of WHO's purchases into the needs, as evidence and complaints; `next` and `wait` do it by themselves
 add STATEMENTS: to the needs or the deals, one on a line
 want NAME WHO N RULES: offers N for a text that keeps the rules, and the first one is paid at once, without a bond, days to wait or a judge. Rules, with `;` between them: RULES. They say nothing about whether a text is any good
-give NAME WHO TEXT: the text that an offer wants, for all to read; from the input, it can have many lines
+give NAME WHO TEXT: delivers the text that an offer wants, for all to read; from the input, it can have many lines
 forget TEXT: loses a text that was added as "~TEXT", for personal data
-batch LINES: many of these, one on a line; the answers too, several lines as a JSON string. It doesn't `wait` at the end if something was refused
+batch LINES: many of these, one on a line; the answers too, several lines as a JSON string, like those of a text to `give`. It doesn't `wait` at the end if something was refused
 key NAME: for a person, in an empty market, gives the admin a key, and then others; from then on everybody has to sign"#;
 
-/// What has all these words, of the tools and of what can be added. All, without words.
+/// What has most of these words, of the tools and of what can be added. All, without words.
 fn help(words: &str) -> Result<String, String> {
     let events = deals::EVENTS.iter().map(|event| format!("add {}: {}", event.0, event.2));
     let tools =
         [HELP.replace("RULES.", &format!("{}.", deals::RULES)), needs::TOOL.list(), deals::TOOL.list()].join("\n");
-    let all = tools.lines().map(str::to_string).chain(events).chain([format!("add {}", (needs::TOOL.statement)())]);
-    let has = |line: &String| words.split_whitespace().all(|word| line.to_lowercase().contains(&word.to_lowercase()));
-    let found: Vec<String> = all.filter(|line| !line.is_empty() && has(line)).collect();
-    if found.is_empty() { Err(format!("nothing about {words}; `help` alone lists all")) } else { Ok(found.join("\n")) }
+    let lines: Vec<String> =
+        tools.lines().map(str::to_string).chain(events).chain([format!("add {}", (needs::TOOL.statement)())]).collect();
+    let lines: Vec<String> = lines.into_iter().filter(|line| !line.is_empty()).collect();
+    let words_in = |line: &&String| {
+        let line = line.to_lowercase();
+        words.split_whitespace().filter(|word| line.contains(&word.to_lowercase())).count()
+    };
+    // (what has most of them; without words that is all)
+    let most = lines.iter().map(|line| words_in(&line)).max().unwrap_or(0);
+    let is_found = |line: &&String| (most > 0 || words.is_empty()) && words_in(line) == most;
+    let found: Vec<String> = lines.iter().filter(is_found).cloned().collect();
+    if !found.is_empty() {
+        return Ok(found.join("\n"));
+    }
+    let names: BTreeSet<&str> = lines.iter().filter_map(|line| line.split([' ', ':']).next()).collect();
+    Err(format!("nothing about {words}; there is {}", Vec::from_iter(names).join(", ")))
 }
 
 /// How many of each kind `next` shows.
@@ -102,24 +114,35 @@ impl Market {
             "add" => self.add(argument),
             "want" => self.want(argument),
             "give" => {
-                let wrong = "give NAME WHO TEXT";
+                let wrong = r#"give NAME WHO TEXT; in a batch on one line, as "LINE\nLINE" if it has many"#;
                 let (name, rest) = argument.trim_start().split_once([' ', '\n']).ok_or(wrong)?;
                 let (who, text) = rest.trim_start().split_once([' ', '\n']).ok_or(wrong)?;
                 self.add(&format!("prove {name} {who} {}", hex(text)))?;
                 Ok(format!("{name} is paid to {who}"))
+            }
+            "diff" => {
+                let statements: Vec<&str> =
+                    argument.lines().map(|line| line.trim_start().trim_start_matches("add ")).collect();
+                needs::TOOL.ask(&mut self.needs, tool, &statements.join("\n"))
             }
             "forget" => needs::TOOL.ask(&mut self.needs, tool, argument),
             "batch" => Ok(self.batch(argument)),
             "why" => needs::TOOL
                 .ask(&mut self.needs, tool, one())
                 .or_else(|error| deals::TOOL.ask(&mut self.deals, "claim", one()).map_err(|_| error)),
+            // (the statement and the question have the same name)
+            "claim" if one().contains(' ') => self.add(&format!("claim {}", one())),
             _ if deals::TOOL.questions.iter().any(|question| question.name == tool) => {
                 deals::TOOL.ask(&mut self.deals, tool, argument)
             }
             _ if needs::TOOL.questions.iter().any(|question| question.name == tool) => {
                 needs::TOOL.ask(&mut self.needs, tool, argument)
             }
-            _ => Err(format!("no tool {tool}: ask `help WORDS`; statements go through `add`")),
+            // (whoever leaves out the `add` means it)
+            _ => self.add(&format!("{tool} {argument}")).map_err(|error| match error.contains("no kind") {
+                true => format!("no tool {tool}: ask `help WORDS`"),
+                false => error,
+            }),
         }
     }
 
@@ -132,6 +155,7 @@ impl Market {
                 "batch" => Err("no batch in a batch".into()),
                 "wait" if at + 1 < calls.len() => Err("wait has to be the last line".into()),
                 "wait" if is_refused => Err("didn't wait, since something was refused".into()),
+                "want" | "give" => self.ask(tool, &unquoted(argument)),
                 tool => self.ask(tool, argument),
             }));
         }
@@ -172,10 +196,19 @@ impl Market {
     /// The offers that are still to be made to meet a need.
     fn offers(&mut self, need: &str) -> Result<Vec<String>, String> {
         let deals = self.deals.read()?;
-        let offers = open_offers(self.needs.read()?, deals, need, &Known::default())?;
+        let hint = |error: String| {
+            let is_name = !need.contains(' ') && !error.contains("not a need");
+            let more = "; first say `need NAME by WHO wants THING liked=N`, then buy NAME";
+            error + if is_name { "" } else { more }
+        };
+        let offers = open_offers(self.needs.read()?, deals, need, &Known::default()).map_err(hint)?;
         let (offers, free): (Vec<_>, Vec<_>) = offers.into_iter().partition(|line| line.starts_with("offer "));
         let free: String = free.iter().map(|line| format!("; {line}")).collect();
-        if offers.is_empty() { Err(format!("nothing is left to buy for {need}{free}")) } else { Ok(offers) }
+        if offers.is_empty() {
+            Err(format!("nothing is left to buy for {need}: what it wants is there or on its way{free}"))
+        } else {
+            Ok(offers)
+        }
     }
 
     /// What came of somebody's purchases and isn't in the needs yet. It counts only if the maker of the product did the
@@ -245,7 +278,8 @@ impl Market {
                 let rest =
                     if short.len() < rules.len() { format!(" .. `rules {proof}` has all") } else { String::new() };
                 lines.push(format!(
-                    "# give {id} {who} TEXT # pays {pays} at once, if TEXT is as follows: {short}{rest}"
+                    "# give {id} {who} TEXT # pays {pays} at once, {} less the fee, if TEXT is as follows: {short}{rest}",
+                    claim.amount
                 ));
                 continue;
             }
@@ -300,6 +334,15 @@ impl Market {
         }
         Ok(if lines.is_empty() { format!("# nothing to do for {who}") } else { lines.join("\n") })
     }
+}
+
+/// What ends with a text in quotes, with the text as it is meant: in a batch, no shell takes the quotes away.
+fn unquoted(argument: &str) -> String {
+    let text = argument.split_once(" \"").and_then(|(before, text)| {
+        let text: lines::Value = format!("\"{text}").parse().ok()?;
+        Some(format!("{before} {}", text.as_str()?))
+    });
+    text.unwrap_or(argument.into())
 }
 
 fn hex(text: &str) -> String {

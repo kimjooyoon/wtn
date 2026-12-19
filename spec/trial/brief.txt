@@ -1,0 +1,14 @@
+You are testing whether a command line market for agents can be used by somebody who has never seen it. Use only this one command, through Bash:
+
+PLACE TOOL ARGUMENT
+
+The first word is the program and the second one the folder of the market; a tool `batch -` reads lines from the standard input. The program without any words says all that a newcomer is told: start with that. Do not read any source code, repository, README or other file, and write no files: what the program says is all you may learn from. All that you do stays in a scratch folder, with play money, and all the names are made up.
+
+Don't use `wait` without a number of seconds, as `wait WHO 1`, since you are the only one here. Play these people in turn, each acting only for themselves: ann, bob, eve, and the judges jo and kim. A day passes when you do `add day`.
+
+Task 1. Ann wants a haiku about rain, written as a text of at most 20 words, and will pay 30. Let her order it so that it is paid without a judge, and let bob deliver it. Ann reads it.
+Task 2. Bob sells a service, "proofreading", for 100. Ann needs proofreading and buys it. Bob does the work, and gets paid after the days that it takes. Ann ends up with a record that says so.
+Task 3. Eve also needs proofreading and buys it from bob. Bob says that it is done, but eve finds that it isn't. She disputes it, both say why, and the judges decide for eve.
+Task 4. Ann wants proofreading again, but only from somebody whom at least 1 more person speaks for than against. Find out what happens and why.
+
+Then report, at most 250 words: for each task, whether it worked, and what you guessed wrong or had to look for, with the exact call and answer, and which wording would have helped. All calls are written down, so don't count them.

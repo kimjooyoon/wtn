@@ -1026,7 +1026,43 @@ fn a_newcomer_is_told_what_happened() {
     assert!(market.ask("why", "nothing").unwrap_err().contains("find"));
     assert!(market.ask("why", "fix").unwrap().contains("A judge found"), "also before ann comes back");
     let error = market.ask("buy", "m").unwrap_err();
-    assert_eq!(error, "nobody whom enough buyers praise, less those who complain, makes fixed");
+    assert_eq!(
+        error,
+        "nobody with enough praise (1 for each buyer who paid, less 1 for each who complains or won a dispute) makes fixed"
+    );
     market.ask("want", "poem ann 5 words<=3").unwrap();
     assert_eq!(market.ask("give", "poem bob rain again").unwrap(), "poem is paid to bob");
+}
+
+#[test]
+fn what_newcomers_try_is_understood() {
+    let folder = Folder::new("tries");
+    let mut market = folder.market("product fix by bob gives fixed cost=10\n", "deposit ann 100\ndeposit bob 100\n");
+    let mut ask = |tool: &str, argument: &str| market.ask(tool, argument);
+    assert_eq!(ask("need", "n by ann wants fixed").unwrap(), "added 1", "without `add`");
+    assert_eq!(ask("pay", "ann bob 5").unwrap(), "added 1");
+    assert!(ask("need", "fix by ann wants fixed").unwrap_err().contains("take another name"));
+    assert_eq!(ask("sell", "fix").unwrap_err(), "no tool sell: ask `help WORDS`");
+    for wrong in ["n liked=1", "fix"] {
+        assert!(ask("buy", wrong).unwrap_err().ends_with("liked=N`, then buy NAME"), "{wrong}");
+    }
+    for wrong in ["\"give poem bob Rain\"", "add product q by bob has fixed"] {
+        assert!(ask("batch", wrong).unwrap().starts_with("error: "), "{wrong}");
+    }
+    assert!(ask("buy", "nothing").unwrap_err().ends_with("try `find`"));
+    ask("buy", "n").unwrap();
+    assert!(ask("buy", "n").unwrap_err().ends_with("there or on its way"));
+    assert_eq!(ask("claim", "n.fix bob").unwrap(), "added 1", "what bob says, and no question");
+    let new = "need o by bob wants fixed";
+    assert_eq!(ask("diff", &format!("add {new}\nadd {new}2")), ask("diff", &format!("{new}\n{new}2")));
+    assert_eq!(ask("help", "forget haiku"), ask("help", "forget"), "what has most of the words");
+    ask("batch", r#"want poem ann 5 "lines = 2; starts Rain""#).unwrap();
+    assert!(ask("give", "poem bob Snow").unwrap_err().contains("lines = 2; starts Rain"), "it says what is wanted");
+    assert_eq!(ask("batch", r#"give poem bob "Rain\nagain""#).unwrap(), "poem is paid to bob");
+    assert_eq!(ask("read", "poem").unwrap(), "Rain\nagain");
+    let names = ask("help", "haiku").unwrap_err();
+    assert!(
+        names.contains("there is add, ") && names.contains("want") && names.contains("buy") && names.len() < 400,
+        "{names}"
+    );
 }
