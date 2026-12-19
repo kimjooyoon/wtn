@@ -61,6 +61,7 @@ impl Market {
                 sleep(pause);
             }
             pause = (pause * 2).min(PAUSES[1]);
+            // (with a million deals it would take 31 MB and not 6, and ten times the work, to go on without this)
             self.needs.reopen();
             self.deals.reopen();
         }

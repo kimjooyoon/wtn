@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use deals::{Phase, Place};
+use lines::dice::{Dice, rounds};
 
 use crate::market::Market;
 
@@ -15,15 +16,6 @@ fn every_finding_has_a_recommendation() {
         let why = needs::ask("plan.needs", "why", &name).unwrap();
         let recommendation = format!("R{}", &name[1..]);
         assert!(why.split(|c: char| !c.is_alphanumeric()).any(|word| word == recommendation), "{why}");
-    }
-}
-
-struct Dice(u64);
-
-impl Dice {
-    fn roll(&mut self, sides: u64) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        (self.0 >> 33) % sides
     }
 }
 
@@ -110,11 +102,10 @@ fn nobody_can_stop_an_order_by_taking_its_names() {
 /// vanish, only who was paid is praised, and in the end nothing hangs.
 #[test]
 fn whatever_next_says_can_be_done() {
-    let mut dice = Dice(5);
     let people = ["ann", "bob", "eve", "mal", "judy"];
-    let (mut done, mut paid, mut praised) = (0, 0, 0);
-    for round in 0..60 {
-        let folder = Folder::new("random");
+    let [done, paid, praised] = rounds(60, |round, dice| {
+        let (mut done, mut praised) = (0, 0);
+        let folder = Folder::new(&format!("random-{round}"));
         let deposits = people.map(|who| format!("deposit {who} {}\n", 50 + dice.roll(400))).concat();
         let mut market = folder.market("", &format!("{deposits}judge judy\njudge eve\n"));
         for step in 0..120 {
@@ -122,11 +113,11 @@ fn whatever_next_says_can_be_done() {
             let thing = |dice: &mut Dice| format!("t{}", dice.roll(5));
             match dice.roll(12) {
                 0 => {
-                    let (has, wants) = (thing(&mut dice), thing(&mut dice));
+                    let (has, wants) = (thing(dice), thing(dice));
                     _ = market.ask("add", &format!("need n{step} by {who} has {has} wants {wants}"));
                 }
                 1 | 2 => {
-                    let (takes, gives, cost) = (thing(&mut dice), thing(&mut dice), dice.roll(30));
+                    let (takes, gives, cost) = (thing(dice), thing(dice), dice.roll(30));
                     _ = market.ask("add", &format!("product p{step} by {who} takes {takes} gives {gives} cost={cost}"));
                 }
                 3 | 4 => _ = market.ask("add", "day").unwrap(),
@@ -157,7 +148,7 @@ fn whatever_next_says_can_be_done() {
         let hanging = |phase: &Phase| matches!(phase, Phase::Open | Phase::Disputed);
         let claims = market.ledger().claims();
         assert!(!claims.values().any(|claim| hanging(&claim.phase)));
-        paid += claims.values().filter(|claim| claim.phase == Phase::Paid).count();
+        let paid = claims.values().filter(|claim| claim.phase == Phase::Paid).count() as u64;
         let held = |place: &&Place| matches!(place, Place::Bond(_) | Place::Stake(_));
         assert_eq!(market.ledger().places().filter(|(place, _)| held(&place)).count(), 0);
         let praise = market.document().search(&[".paid".into()], |all: &mut Vec<_>, s| {
@@ -169,7 +160,8 @@ fn whatever_next_says_can_be_done() {
             assert!(claims[&id].phase == Phase::Paid && claims[&id].by == maker && seen.insert(id));
             praised += 1;
         }
-    }
+        [done, paid, praised]
+    });
     assert!(done > 1000 && paid > 50 && praised > 20, "{done} {paid} {praised}");
 }
 
@@ -821,11 +813,10 @@ fn the_answers_of_a_market() {
 /// that isn't true, as he doesn't say anything.
 #[test]
 fn who_does_all_without_a_thought_loses_nothing() {
-    let mut dice = Dice(3);
     let people = ["ann", "bob", "judy", "hal"];
-    let (mut bought, mut told) = (0, 0);
-    for _ in 0..20 {
-        let folder = Folder::new("hal");
+    let [bought, told] = rounds(20, |round, dice| {
+        let mut told = 0;
+        let folder = Folder::new(&format!("hal-{round}"));
         let mut market = folder
             .market("", "deposit ann 900\ndeposit bob 900\ndeposit judy 900\ndeposit hal 60\njudge judy\njudge hal\n");
         for step in 0..150 {
@@ -847,7 +838,7 @@ fn who_does_all_without_a_thought_loses_nothing() {
                 },
             );
             let next = market.ask("next", "hal").unwrap();
-            told += next.lines().filter(|line| line.starts_with("# add ")).count();
+            told += next.lines().filter(|line| line.starts_with("# add ")).count() as u64;
             let said = market.ask("batch", &next).unwrap();
             assert!(!said.contains("error: "), "{next}\n{said}");
         }
@@ -860,7 +851,7 @@ fn who_does_all_without_a_thought_loses_nothing() {
         }
         // (what a lost claim costs the one who lost it can only add to it)
         assert!(has + paid + market.ledger().purse(&Place::Person("hal".into())).sum() >= 60);
-        bought += paid;
-    }
+        [paid, told]
+    });
     assert!(bought > 100 && told > 100, "{bought} {told}");
 }
