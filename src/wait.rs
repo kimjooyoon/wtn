@@ -47,7 +47,8 @@ impl Market {
             .map(|seconds| Instant::now().checked_add(Duration::from_secs(seconds)).ok_or("too many seconds"))
             .transpose()?;
         let parent = parent_id();
-        let mut told: BTreeSet<String> = self.deals.remembered(who).lines().map(str::to_string).collect();
+        let remembered = self.deals.remembered(who);
+        let mut told: BTreeSet<&str> = remembered.lines().collect();
         let mut rested = Instant::now().checked_sub(SAVED).unwrap_or_else(Instant::now);
         loop {
             // (from before the documents are read, so that what is written meanwhile isn't missed)
@@ -57,26 +58,33 @@ impl Market {
             rested = rested.max(start.checked_sub(SAVED).unwrap_or(start)) + (start.elapsed() * REST).min(LONGEST);
             // (what isn't there any more is forgotten, and new if it comes back)
             let there: BTreeSet<&str> = answer.lines().filter_map(deed).collect();
-            told.retain(|deed| there.contains(deed.as_str()));
+            told.retain(|deed| there.contains(deed));
             let is_new = |line: &&str| deed(line).is_some_and(|deed| !told.contains(deed));
             let new: Vec<&str> = answer.lines().filter(is_new).take(SHOWN).collect();
             if !new.is_empty() {
-                self.tell(who, told.iter().map(String::as_str).chain(new.iter().copied()));
+                self.tell(who, told.into_iter().chain(new.iter().copied()));
                 return Ok(new.join("\n"));
             }
-            while Instant::now() < rested || (self.needs.stamp()?, self.deals.stamp()?) == stamps {
-                if end.is_some_and(|end| Instant::now() >= end) {
-                    self.tell(who, told.iter().map(String::as_str));
+            // A sleeping agent needs only the stamps and the deeds it has seen.
+            drop(there);
+            drop(answer);
+            self.needs.reopen();
+            self.deals.reopen();
+            loop {
+                let now = Instant::now();
+                if end.is_some_and(|end| now >= end) {
+                    self.tell(who, told.into_iter());
                     return Ok(format!("# nothing new for {who}"));
                 }
                 if parent_id() != parent {
                     return Err("who asked is gone".into());
                 }
-                sleep(PAUSE);
+                if now >= rested && (self.needs.stamp()?, self.deals.stamp()?) != stamps {
+                    break;
+                }
+                let pause = rested.saturating_duration_since(now).max(PAUSE);
+                sleep(end.map_or(pause, |end| pause.min(end - now)));
             }
-            // (with a million deals it would take 31 MB and not 6, and ten times the work, to go on without this)
-            self.needs.reopen();
-            self.deals.reopen();
         }
     }
 }

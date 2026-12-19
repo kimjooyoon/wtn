@@ -1037,21 +1037,31 @@ fn the_speed_of_a_large_market() {
     fastest("large.after.ms", "next", &|i| format!("u{i}"));
     // Who waits is woken by what somebody else writes, after some things that were none of their business. (They look from
     // time to time, so one try says little.)
-    let mut times: Vec<f64> = (0..9).map(|i| woken(&path, &format!("offer new{i}.p1 u1 5 m1"))).collect();
-    times.sort_by(f64::total_cmp);
-    measured("large.wake.ms", times[4], "ms");
+    for (name, keep_open) in [("large.wake.ms", true), ("large.wake.cli.ms", false)] {
+        let mut times: Vec<f64> =
+            (0..9).map(|i| woken(&path, &format!("offer new{keep_open}{i}.p1 u1 5 m1"), keep_open)).collect();
+        times.sort_by(f64::total_cmp);
+        measured(name, times[4], "ms");
+    }
 }
 
 /// How long it takes until m1, who waits, hears of a line, in milliseconds.
-fn woken(path: &str, line: &str) -> f64 {
+fn woken(path: &str, line: &str, keep_open: bool) -> f64 {
     let mut waiting = Market::open(path).unwrap();
     waiting.ask("wait", "m1 0").unwrap();
     let woken = std::thread::spawn(move || {
-        waiting.ask("wait", "m1 60").unwrap();
-        std::time::Instant::now()
+        let answer = waiting.ask("wait", "m1 60").unwrap();
+        (std::time::Instant::now(), answer)
     });
-    // (as programs that end after it, and say then that the rest is as it was)
-    let add = |line: &str| _ = Market::open(path).unwrap().ask("add", line).unwrap();
+    // A CLI writer publishes its snapshot hint when it closes. A long-lived writer may not have closed yet.
+    let mut writer = Market::open(path).unwrap();
+    let mut add = |line: &str| {
+        if keep_open {
+            writer.ask("add", line).unwrap();
+        } else {
+            Market::open(path).unwrap().ask("add", line).unwrap();
+        }
+    };
     for _ in 0..8 {
         std::thread::sleep(std::time::Duration::from_millis(137));
         add("pay u5 u6 100");
@@ -1059,7 +1069,10 @@ fn woken(path: &str, line: &str) -> f64 {
     std::thread::sleep(std::time::Duration::from_millis(137));
     add(line);
     let written = std::time::Instant::now();
-    woken.join().unwrap().saturating_duration_since(written).as_secs_f64() * 1000.0
+    let (at, answer) = woken.join().unwrap();
+    let id = line.split_whitespace().nth(1).unwrap();
+    assert!(answer.contains(&format!("give {id} m1 ")), "{answer}");
+    at.saturating_duration_since(written).as_secs_f64() * 1000.0
 }
 
 #[test]
