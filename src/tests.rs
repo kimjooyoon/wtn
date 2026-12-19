@@ -1166,3 +1166,18 @@ fn a_seller_who_looks_like_another_is_told_apart() {
     assert_eq!(next, "buy m # costs 5\nbuy n # costs 10; b0b isn't bob");
     assert_eq!(market.ask("buy", "n").unwrap(), "offered n.x ann 5 cy\noffered n.pro0f ann 5 b0b # b0b isn't bob");
 }
+
+/// A new name for the same thing doesn't make a loss forgotten.
+#[test]
+fn who_lost_a_dispute_is_told_about() {
+    let folder = Folder::new("lost");
+    let needs = "product good by mal gives a cost=10\nneed w by eve wants a\nneed n by ann wants a\n";
+    let mut market = folder.market(needs, "deposit ann 100\ndeposit mal 100\ndeposit eve 100\njudge jo\njudge kim\n");
+    assert_eq!(market.ask("next", "ann").unwrap().lines().next(), Some("buy n # costs 10"));
+    market.ask("buy", "w").unwrap();
+    let judged = "claim w.good mal\ndispute w.good eve\nrefute w.good jo\nrefute w.good kim";
+    market.ask("add", judged).unwrap();
+    market.ask("add", "retract good by mal\nproduct better by mal gives a cost=10").unwrap();
+    assert_eq!(market.ask("next", "ann").unwrap().lines().next(), Some("buy n # costs 10; mal lost 1 disputes"));
+    assert_eq!(market.ask("buy", "n").unwrap(), "offered n.better ann 10 mal # mal lost 1 disputes");
+}

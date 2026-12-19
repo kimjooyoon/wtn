@@ -120,7 +120,8 @@ impl Market {
                 let offers = self.offers(one())?;
                 deals::TOOL.ask(&mut self.deals, "add", &offers.join("\n"))?;
                 let deals = self.deals.read()?;
-                let said = |offer: &String| format!("{}{}", offer.replacen("offer", "offered", 1), alike(deals, offer));
+                let said =
+                    |offer: &String| format!("{}{}", offer.replacen("offer", "offered", 1), warnings(deals, offer));
                 Ok(offers.iter().map(said).collect::<Vec<_>>().join("\n"))
             }
             "add" => self.add(argument),
@@ -352,8 +353,8 @@ impl Market {
                 None => {
                     // (all of these can be bought, and not only each of them)
                     has -= cost;
-                    let alike: String = offers.iter().map(|offer| alike(deals, offer)).collect();
-                    buys.push(format!("buy {need} # costs {cost}{}", alike.replace(" #", ";")));
+                    let warnings: String = offers.iter().map(|offer| warnings(deals, offer)).collect();
+                    buys.push(format!("buy {need} # costs {cost}{}", warnings.replace(" #", ";")));
                 }
             }
         }
@@ -472,10 +473,14 @@ fn bought(deals: &Ledger, product: &Statement, said: &Statement) -> Option<bool>
     }
 }
 
-/// Who sells can have a name like that of somebody better known.
-fn alike(deals: &Ledger, offer: &str) -> String {
+/// Who sells can have a name like that of somebody better known, or a new name for what was found wrong.
+fn warnings(deals: &Ledger, offer: &str) -> String {
     let maker = offer.split(' ').nth(4).unwrap_or_default();
-    deals.like(maker).map_or(String::new(), |other| format!(" # {maker} isn't {other}"))
+    let alike = deals.like(maker).map_or(String::new(), |other| format!(" # {maker} isn't {other}"));
+    match deals.lost(maker) {
+        0 => alike,
+        n => format!("{alike} # {maker} lost {n} disputes"),
+    }
 }
 
 /// The offers that are still to be made to meet a need, and what to say if something free isn't what it seems.
