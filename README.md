@@ -18,3 +18,5 @@ Without keys, everybody can write in any name, which is enough to try it. `cargo
 The plan: proofs and models in [spec](spec), and what they say as statements in [plan.needs](plan.needs), which the tool [needs](https://github.com/kimjooyoon/needs) answers questions about.
 
 For consistent ledger reads, pipe questions into `cargo market FOLDER snapshot -`. Each answer is one JSON value. See [BENCHMARKS.md](BENCHMARKS.md) for usage and measurements.
+
+`cargo market FOLDER quote NEED` previews an order without spending. The JSON shows the payer, offers, cost, extra stake for disputes, balance and shortfall. If the order is feasible, copy its `buy NEED if=...` command to require the same offer lines when buying. It checks again without reserving funds. Signing permissions still apply. For many independent quotes, send one name per line to `cargo market FOLDER quote -`. It reads each document once. Start a new stream for fresh data.

@@ -493,7 +493,7 @@ fn no_answer_is_long() {
         let said = market.ask(tool, argument).unwrap_or_else(|error| error);
         assert!(said.len() < 80_000, "{call}: {}", said.len());
     }
-    assert!(market.offers("m").unwrap_err().len() < 1000);
+    assert!(market.ask("quote", "m").unwrap_err().len() < 1000);
     let long = "a".repeat(101);
     for line in
         [format!("product {long} by mal gives x"), format!("need z by mal wants {long}"), format!("deposit {long} 5")]
@@ -583,6 +583,62 @@ fn an_answer_is_judged_by_a_program() {
 }
 
 #[test]
+fn a_quote_never_spends_and_a_changed_order_is_refused() {
+    let folder = Folder::new("quote");
+    let mut market = folder.market(NEEDS, DEALS);
+    let log = || std::fs::read(folder.0.join("market.deals")).unwrap();
+    let before = log();
+    let quoted: lines::Value = market.ask("quote", "n").unwrap().parse().unwrap();
+    assert_eq!(quoted["cost"], 30);
+    assert_eq!(quoted["stake"], 30);
+    assert_eq!(quoted["offers"].as_array().unwrap().len(), 2);
+    assert_eq!(quoted["shortfall"], 0);
+    let buy = quoted["buy"].as_str().unwrap().strip_prefix("buy ").unwrap();
+    market.ask("add", "product cheaper by eve gives c cost=4").unwrap();
+    assert!(market.ask("buy", buy).unwrap_err().contains("offers changed"));
+    assert!(market.ask("buy", "n if=").is_err());
+    assert_eq!(log(), before);
+    let new: lines::Value = market.ask("quote", "n").unwrap().parse().unwrap();
+    let command = new["buy"].as_str().unwrap();
+    assert_eq!(market.ask("batch", command).unwrap(), "offered n.cheaper ann 4 eve");
+    assert!(market.ask("batch", command).unwrap().starts_with("error: "));
+}
+
+#[test]
+fn a_maker_name_never_becomes_a_proof() {
+    let folder = Folder::new("maker-name");
+    let maker = format!("sha256-{}", deals::hash(b"abc"));
+    let needs = format!("product p by {maker} gives x cost=5\nneed n by ann wants x");
+    let mut market = folder.market(&needs, &format!("deposit ann 10\ndeposit {maker} 100"));
+    let quote: lines::Value = market.ask("quote", "n").unwrap().parse().unwrap();
+    assert!(quote["buy"].is_null());
+    assert!(market.ask("buy", "n").unwrap_err().contains("as a proof"));
+    assert!(!market.ask("next", "ann").unwrap().contains("buy n"));
+    assert!(market.ledger().find("n.p").is_none());
+}
+
+#[test]
+fn quotes_handle_shortfalls_proofs_and_bad_lines_independently() {
+    let folder = Folder::new("stream-quotes");
+    let proof = format!("sha256-{}", deals::hash(b"abc"));
+    let needs = format!("product download by bob gives {proof} cost=5\nneed file by ann wants {proof}\n{NEEDS}");
+    let mut market = folder.market(&needs, "deposit ann 59\ndeposit bob 100\ndeposit eve 100\n");
+    let input = "# skip\nfile\nadd day\nmissing\nn # second\nfile";
+    let mut out = Vec::new();
+    crate::stream(market.deals.read().unwrap(), Some(market.needs.read().unwrap()), input.as_bytes(), &mut out)
+        .unwrap();
+    let answers: Vec<lines::Value> = std::str::from_utf8(&out).unwrap().lines().map(|s| s.parse().unwrap()).collect();
+    assert_eq!(answers.len(), 5);
+    assert_eq!(answers[0]["stake"], 0);
+    assert_eq!(answers[0], answers[4]);
+    assert!(answers[1]["error"].is_string() && answers[2]["error"].is_string());
+    assert_eq!(answers[3]["shortfall"], 1);
+    assert!(answers[3]["buy"].is_null());
+    assert_eq!(answers[3]["refused"], market.ask("buy", "n").unwrap_err());
+    assert_eq!(market.ledger().day, 0);
+}
+
+#[test]
 fn snapshot_keeps_one_ledger_and_never_runs_events() {
     let folder = Folder::new("snapshot");
     let mut market = folder.market(NEEDS, DEALS);
@@ -592,7 +648,7 @@ fn snapshot_keeps_one_ledger_and_never_runs_events() {
     market.ask("add", "deposit ann 10").unwrap();
     let calls = "# skip\r\n\nbalance ann\nclaim n.p\nclaim n.p bob\nadd day\nbalance\noffers\naudit\nbalance ann";
     let mut out = Vec::new();
-    crate::snapshot(ledger, calls.as_bytes(), &mut out).unwrap();
+    crate::stream(ledger, None, calls.as_bytes(), &mut out).unwrap();
     let answers: Vec<lines::Value> = std::str::from_utf8(&out).unwrap().lines().map(|s| s.parse().unwrap()).collect();
     assert_eq!(answers.len(), 8);
     assert_eq!(answers[0]["has"], 70);

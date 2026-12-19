@@ -116,3 +116,6 @@ pub mod Upstream
 -- ## Wake latency
 --
 -- At 9d39d77 the test distinguishes a writer kept open across all events (`large.wake.ms`) from one closed after each event (`large.wake.cli.ms`). Closing the store lets other processes reuse a hint about the saved prefix. A long-lived writer can leave readers with more work. Each measurement checks for the specific new order, so a timeout cannot count as a delivery.
+
+--@doc README.md 30
+-- `cargo market FOLDER quote NEED` previews an order without spending. The JSON shows the payer, offers, cost, extra stake for disputes, balance and shortfall. If the order is feasible, copy its `buy NEED if=...` command to require the same offer lines when buying. It checks again without reserving funds. Signing permissions still apply. For many independent quotes, send one name per line to `cargo market FOLDER quote -`. It reads each document once. Start a new stream for fresh data.
