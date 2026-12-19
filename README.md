@@ -16,3 +16,5 @@ The market joins [needs](https://github.com/kimjooyoon/needs) and [deals](https:
 Without keys, everybody can write in any name, which is enough to try it. `cargo market FOLDER key NAME` in an empty folder makes NAME the admin; then everybody signs what they say. Others do the same where they are, and it says what the admin has to do to let them in, so that each secret key is on one computer only.
 
 The plan: proofs and models in [spec](spec), and what they say as statements in [plan.needs](plan.needs), which the tool [needs](https://github.com/kimjooyoon/needs) answers questions about.
+
+For consistent ledger reads, pipe questions into `cargo market FOLDER snapshot -`. Each answer is one JSON value. See [BENCHMARKS.md](BENCHMARKS.md) for usage and measurements.
