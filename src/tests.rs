@@ -818,6 +818,23 @@ fn work_that_builds_on_other_work_waits_for_it() {
     assert!(market.ask("next", "ann").unwrap().contains("cancel o.s"));
 }
 
+/// Ann had said already what is wrong when Cy disputed it. Then no judge came, and she could not give a reason again.
+#[test]
+fn who_pays_has_the_last_word_when_no_judge_comes() {
+    let folder = Folder::new("last-word");
+    let needs = "need n by ann wants x\nproduct p by bob gives x cost=10\n";
+    let mut market = folder.market(needs, DEALS);
+    let mut ask = |tool: &str, argument: &str| market.ask(tool, argument).unwrap();
+    ask("batch", "buy n\ngive n.p bob Nothing\nadd dispute n.p eve \"It is empty\"");
+    ask("add", "context n.p.ann by ann \"Eve is right\"");
+    assert!(ask("next", "ann").contains("# add accept n.p ann # if it is right, whatever eve says: bob is paid now"));
+    ask("add", &"day\n".repeat(14));
+    assert!(ask("next", "ann").contains("no judge answered eve, and now only ann can dispute it"));
+    assert_eq!(ask("add", "dispute n.p ann \"It says nothing\""), "added 2");
+    let judge = ask("next", "judy");
+    assert!(judge.contains("why n.p.ann #") && judge.contains("why n.p.ann.1 #"), "{judge}");
+}
+
 /// Who makes a part was told what is wanted in the end, and gave in to a dispute as if that had been asked of them.
 #[test]
 fn who_makes_a_part_is_told_which_and_a_dispute_says_why() {
@@ -828,6 +845,7 @@ fn who_makes_a_part_is_told_which_and_a_dispute_says_why() {
     market.ask("buy", "n").unwrap();
     let next = market.ask("next", "bob").unwrap();
     assert!(next.starts_with("why n # what is wanted in the end; bob gives table for it\n"), "{next}");
+    assert!(next.contains("TEXT # if TEXT is the table, and no more: pays "), "{next}");
     market.ask("batch", "give n.t bob 2, 3").unwrap();
     assert!(market.ask("next", "eve").unwrap().contains("why n # what is wanted\n"));
     let said = market.ask("batch", "add dispute n.t ann \"5 is missing\"").unwrap();
@@ -939,7 +957,7 @@ fn trade() -> (usize, usize) {
 #[test]
 fn a_trade_takes_few_calls() {
     let (calls, bytes) = trade();
-    assert!(calls <= 10 && bytes <= 950, "{calls} calls, {bytes} bytes");
+    assert!(calls <= 10 && bytes <= 970, "{calls} calls, {bytes} bytes");
 }
 
 #[test]
@@ -1151,12 +1169,13 @@ fn both_sides_of_a_dispute_are_heard() {
     let wanted = "# add context n.good.eve by eve from n good \"TEXT: why you are right, for the judge of n.good, before day 14\"";
     assert_eq!(ask("next", "eve"), wanted);
     let judge = ask("wait", "jo 0");
-    let silent = |sides: &str| format!("# {sides} said nothing of n.good yet; it is day 0, and disputed since day 0");
+    let silent = |sides: &str| format!("# {sides} said nothing of n.good yet");
     let next = ask("next", "jo");
     assert!(next.ends_with(&silent("bob and eve")), "{next}");
     assert!(!ask("next", "bob").contains("said nothing"));
     assert!(
         judge.contains("if bob is right: pays 5, before day 14")
+            && judge.contains("if eve, who disputes it, is right: pays 5, before day 14, and it is day 0")
             && judge.starts_with("why n # what is wanted\n")
             && !judge.contains("why n."),
         "{judge}"
@@ -1173,6 +1192,13 @@ fn both_sides_of_a_dispute_are_heard() {
     let all = ask("batch", said);
     assert!(["One page", "Three pages", "On bees"].iter().all(|text| all.contains(text)), "{all}");
     assert_eq!(ask("next", "eve"), "# nothing to do for eve; `help trade` shows how to start");
+    // What was taken back isn't said any more, and more can be said.
+    ask("add", "retract n.good.eve by eve");
+    assert_eq!(ask("next", "eve"), wanted.replace("n.good.eve", "n.good.eve.1"));
+    assert!(ask("next", "jo").contains(&silent("bob and eve")));
+    (0..5).for_each(|i| _ = ask("add", &format!("context n.good.eve.{} by eve \"Page {i}\"", i + 1)));
+    let next = ask("next", "jo");
+    assert!(next.matches("why n.good.eve").count() == 3 && next.contains("why n.good.eve.5"), "{next}");
     // Nobody answers, and the next one who works for her can know.
     let late = "; 1 of 1 disputes got no answer from a judge; 1 disputes of eve undecided";
     ask("add", &format!("{}offer o eve 100 bob", "day\n".repeat(14)));

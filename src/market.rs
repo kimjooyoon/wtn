@@ -20,7 +20,7 @@ wtn FOLDER help WORDS: the tools and statements that have these words";
 
 /// A whole trade, so that nobody has to ask for each word of it. A test does what it says.
 pub const TRADE: &str = "\
-trade: one from start to end. Bob sells, and needs 4 times the price as a bond: `add deposit bob 100`, `add product p by bob gives x cost=5`. Ann buys: `add deposit ann 100`, `add need n by ann wants x`, `buy n`. Bob delivers it: `give n.p bob The work`, and all can `read n.p`; if he never does, `next ann` tells in a few days how to take it back. He is paid 7 times `add day` later, unless Ann objects: `add dispute n.p ann \"It is empty\"`. Then a judge, whom `add judge jo` made one, says `add clear n.p jo` or `add refute n.p jo`. What Ann says of it counts for others who buy: `add complaint c by ann about p`, until `add retract c by ann`. A text that keeps rules is paid at once: `want t ann 5 words <= 9; has blue`, `give t bob The blue sky`. If all have to sign, each starts with `key NAME`";
+trade: one from start to end. Bob sells, and needs 4 times the price as a bond: `add deposit bob 100`, `add product p by bob gives x cost=5`. Ann buys: `add deposit ann 100`, `add need n by ann wants x`, `buy n`. Bob delivers it: `give n.p bob The work`, and all can `read n.p`; if he never does, `next ann` tells in a few days how to take it back. He is paid 7 times `add day` later, unless Ann objects: `add dispute n.p ann \"It is empty\"`. Then a judge, whom `add judge jo` made one, says `add clear n.p jo` or `add refute n.p jo`. What Ann says of it counts for others who buy: `add complaint c by ann about p`, until `add retract c by ann`. A text that keeps rules is paid at once: `want t ann 5 words <= 9; has blue`, `give t bob The blue sky`. If all have to sign, each starts with `key NAME`, and the admin gives the tokens";
 
 const HELP: &str = r#"next WHO: all that somebody can do now, also what `wait` has told already
 wait WHO: what is new to do for WHO, as soon as there is something; run it in the background, and its end wakes you. `wait WHO SECONDS` gives up then
@@ -76,6 +76,8 @@ fn help(words: &str) -> Result<String, String> {
 pub const SHOWN: usize = 20;
 /// For so many days it says that content came.
 const ARRIVED: u64 = 2;
+/// How many of the last things that one side says of an order a judge is shown.
+const SAID: usize = 3;
 /// How many makers without the bond it names, if nobody else makes what is wanted.
 const POOR: usize = 3;
 /// How much it shows of the rules for an offer. Anybody can write them, and long ones would cost all who read them.
@@ -217,7 +219,7 @@ impl Market {
             && let ["dispute", id, who] = event.split_whitespace().collect::<Vec<_>>()[..]
         {
             let needs = self.needs.read()?;
-            let (name, _) = own_name(needs, &format!("{id}.{who}"), who).ok_or("no name is free for the reason")?;
+            let (_, name) = said(needs, id, who);
             let context = format!("context {name} by {who}{} \"{why}", sources(needs, id));
             needs::TOOL.ask(&mut self.needs, "diff", &context)?;
             self.add(event)?;
@@ -328,8 +330,10 @@ impl Market {
             // (who wrote what is wanted knows it)
             let says = needs.get(need, |s, _| s.by != who && !s.text.is_empty()).unwrap_or_default();
             let claim = deals.find(id).unwrap_or_default();
-            let wanted = (says && !event.starts_with("refute "))
-                .then(|| format!("why {need} # what is wanted{}", part(needs, id, &claim.by)));
+            let wanted = (says && !event.starts_with("refute ")).then(|| match part(needs, id, &claim.by) {
+                Some(part) => format!("why {need} # what is wanted in the end; {} gives {part} for it", claim.by),
+                None => format!("why {need} # what is wanted"),
+            });
             let inputs = if claim.phase == Phase::Offered { inputs(needs, deals, id, &claim) } else { Vec::new() };
             if let Some(done) = event.strip_prefix("claim ") {
                 let inputs: Vec<_> =
@@ -339,6 +343,10 @@ impl Market {
                 {
                     return vec![format!("# {id} has to wait: {} hasn't given {thing} yet, as {from}", input.by)];
                 }
+                let asked = |why: String| match part(needs, id, &claim.by) {
+                    Some(part) => why.replacen("it is done", &format!("TEXT is the {part}, and no more"), 1),
+                    None => why,
+                };
                 // (who works with it sees first what is wrong with it)
                 let wrong = |from: &str, input: &Claim| {
                     if input.phase == Phase::Open {
@@ -351,7 +359,11 @@ impl Market {
                     Some(_) => format!("read {from} # the {thing} from {}, for {id}{}", input.by, wrong(from, input)),
                     None => format!("# {} says that {thing} is there, without a text: {from}", input.by),
                 });
-                return wanted.into_iter().chain(inputs).chain([format!("# give {done} TEXT # {why}")]).collect();
+                return wanted
+                    .into_iter()
+                    .chain(inputs)
+                    .chain([format!("# give {done} TEXT # {}", asked(why))])
+                    .collect();
             }
             // (who waits for another isn't late, nor on the day when it comes)
             let is_late = |(_, input): &(_, Option<(String, Claim)>)| {
@@ -373,22 +385,25 @@ impl Market {
             let sides = BTreeSet::from([&claim.payer, &claim.by, &claim.disputed_by]);
             let mut silent = Vec::new();
             for side in sides {
-                let Some((name, is_there)) = own_name(needs, &format!("{id}.{side}"), side) else { continue };
-                if is_there && side != who {
-                    lines.push(format!("why {name} # what {side} says of {id}, in their own words"));
-                } else if !is_there && side == who {
+                let (said, name) = said(needs, &id, side);
+                if side != who {
+                    // (who says more and more can't hide what others say)
+                    lines.extend(
+                        said.iter()
+                            .rev()
+                            .take(SAID)
+                            .map(|name| format!("why {name} # what {side} says of {id}, in their own words")),
+                    );
+                }
+                if said.is_empty() && side == who {
                     let due = Ledger::due(&claim);
                     lines.push(format!("# add context {name} by {who}{} \"TEXT: why you are right, for the judge of {id}, before day {due}\"", sources(needs, &id)));
-                } else if !is_there {
+                } else if said.is_empty() {
                     silent.push(side.as_str());
                 }
             }
             if !silent.is_empty() && deals.judges.contains(who) {
-                let (today, since) = (deals.day, claim.since);
-                lines.push(format!(
-                    "# {} said nothing of {id} yet; it is day {today}, and disputed since day {since}",
-                    silent.join(" and ")
-                ));
+                lines.push(format!("# {} said nothing of {id} yet", silent.join(" and ")));
             }
         }
         for (id, claim) in deals.offers(who, true, u64::MAX).take(shown) {
@@ -566,14 +581,14 @@ fn inputs(document: &Document, deals: &Ledger, id: &str, claim: &Claim) -> Vec<(
 }
 
 /// What a maker gives for a need, if it isn't what is wanted in the end.
-fn part(document: &Document, id: &str, maker: &str) -> String {
+fn part(document: &Document, id: &str, maker: &str) -> Option<String> {
     let (need, product) = parts(id);
     let wants = document.get(need, |need, _| owned(&need.wants)).unwrap_or_default();
     let part = |product: &Statement, _| {
         let is_part = product.by == maker && !wants.iter().any(|thing| product.gives.contains(&thing.as_str()));
-        is_part.then(|| format!(" in the end; {maker} gives {} for it", product.gives.join(" ")))
+        is_part.then(|| product.gives.join(" "))
     };
-    document.get(product, part).flatten().unwrap_or_default()
+    document.get(product, part).flatten()
 }
 
 /// What somebody says of an order is from its need and its product, as far as they are there.
@@ -634,12 +649,16 @@ fn proof(deals: &Ledger, product: &Statement) -> Option<String> {
     }
 }
 
-/// The first name like this one that is free, or theirs already.
-fn own_name(needs: &Document, name: &str, who: &str) -> Option<(String, bool)> {
-    let by = |name: &str| needs.get(name, |s, _| s.by == who);
-    let free = needs::names(name).find(|name| by(name) != Some(false))?;
-    let is_there = by(&free).is_some();
-    Some((free, is_there))
+/// What somebody says of an order, and a name that is free for more. What they took back they don't say.
+fn said(needs: &Document, id: &str, who: &str) -> (Vec<String>, String) {
+    let mut said = Vec::new();
+    for name in needs::names(&format!("{id}.{who}")) {
+        match needs.get(&name, |s, _| s.by == who && !s.retracted) {
+            None => return (said, name),
+            Some(is_theirs) => said.extend(is_theirs.then_some(name)),
+        }
+    }
+    unreachable!("there is always another name")
 }
 
 /// How many more of its buyers speak for a product than against it, or at least `enough`. Also how many were asked. Only who paid its price to its
