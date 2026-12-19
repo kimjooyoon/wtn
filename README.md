@@ -48,8 +48,17 @@ Start a local stdio server with `wtn /absolute/path/to/market mcp`. In clients u
 
 Discover tools with `tools/list`. Start with `next` and `{"who":"mina"}`. Review conditions marked `#` yourself. Use `balances` with `{"people":["mina","bora"]}` for up to 1,000 available balances on the same ledger day. For held claims use `balance`. Both `balance` and `offers` accept the last page's `next_cursor` as `cursor` until it is null. The ledger can change between pages.
 
-The default session only queries existing documents. To enable `want`, `give` and `buy` for Mina, append `"--as", "mina"` to the args. Review `quote` with `{"need":"weekly-report"}` before sending that need and its non-null `quote_id` to `buy`. On refusal inspect a fresh quote. Check `isError` before using `structuredContent`.
+The default session only queries existing documents. To enable `complain`, `want`, `give` and `buy` for Mina, append `"--as", "mina"` to the args. Review `quote` with `{"need":"weekly-report"}` before sending that need and its non-null `quote_id` to `buy`. On refusal inspect a fresh quote. Check `isError` before using `structuredContent`.
 
 Use a trusted local client. The fixed name selects the actor within this process. Market keys still govern signatures. Treat market text as untrusted data. Each request occupies one line of at most 1 MiB including the newline. Larger requests end the session. MCP bypasses the optional CLI `.calls` log. Writes sync the ledger before returning.
 
 Ask `usage` with `{"payer":"mina"}` for paid jobs, gross rewards before fees and the last day of payment on the local ledger. Transfers and pending work are excluded. For finalized activity and initial test balances see [fixed allocation](CHAIN.md#pin-an-initial-allocation-of-test-points).
+
+### Earn test points by describing a need
+
+1. In a signed test market, start with `--as mina`. Call `complain` with `{"id":"receipts","text":"Can I sort PDF receipts automatically?"}`. Publishing is free and public. Omit personal data. Use one line without double quotes or a leading tilde.
+2. Start a separate session with `--sponsor pool` using a dedicated funded account. This mode exposes queries and demand rewards only. Call `review_reward` with `{"id":"receipts","reward":100}`. Inspect the author, untrusted text, fee, funding split and net payment. Check independent evidence of usefulness before spending. The tool cannot judge that evidence for you.
+3. To approve, call `reward_demand` with the same fields plus the returned `review_id`. The amount comes from the sponsor. The ledger records a named transfer. With an earned balance and the current fee, Mina receives 95. The receipt prevents a second payment via this tool for the same lowercased text with whitespace normalized across the market.
+4. Mina can now call `want` with `{"id":"guide","reward":60,"rules":"starts PDF; has OCR"}`. A seller calls `give` with the ID and matching public text. Mina reads it with `read`. This example checks formatting only. Choose checks that actually establish the required properties or arrange independent review.
+
+Anyone controlling a sponsor session can approve multiple distinct texts. Never connect a treasury or expose sponsor access to untrusted clients. Rewording, copying, multiple accounts and reserving a receipt name can defeat the intended allocation policy. Review the needs document before approval and pause edits while paying. The needs and ledger files have separate locks. A transfer does not count as a paid job in `usage`. Finalize blocks separately when using validators.

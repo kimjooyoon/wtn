@@ -1,5 +1,6 @@
 //! A local MCP tools server. Each connection has one fixed market and at most one acting identity.
 use crate::market::{self, Market};
+use lines::Document as _;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 
@@ -68,6 +69,24 @@ const TOOLS: &[Tool] = &[
         false,
     ),
     Tool(
+        "complain",
+        "Publish one public line describing a need. No secrets, quotes or leading tilde. No automatic payout.",
+        &[("id", Name), ("text", Text)],
+        true,
+    ),
+    Tool(
+        "review_reward",
+        "Review untrusted demand text, author, fee and funding before approving a reward.",
+        &[("id", Name), ("reward", Amount)],
+        false,
+    ),
+    Tool(
+        "reward_demand",
+        "Pay the reviewed author once from this sponsor. Verify independent value first.",
+        &[("id", Name), ("reward", Amount), ("review_id", Name)],
+        true,
+    ),
+    Tool(
         "buy",
         "Spend only after reviewing the quote for this need. If refused, obtain a fresh quote.",
         &[("need", Name), ("quote_id", Name)],
@@ -130,6 +149,23 @@ impl Tool {
         let arg = |key: &str| args[key].as_str().unwrap_or_default();
         let first = self.2.first().map_or("", |p| arg(p.0));
         match self.0 {
+            "complain" => {
+                let who = actor.ok_or("read-only session")?;
+                let text = arg("text").trim();
+                if text.is_empty() || text.starts_with('~') || text.contains('"') || text.chars().any(char::is_control)
+                {
+                    return Err("Use a single public line without double quotes or leading tilde".into());
+                }
+                m.needs.add(&format!(r#"complaint {first} by {who} "{text}""#))?;
+                Ok(json!({"id":first,"author":who,"status":"published"}))
+            }
+            "review_reward" | "reward_demand" => reward(
+                m,
+                actor.ok_or("sponsor required")?,
+                first,
+                args["reward"].as_u64().unwrap(),
+                args["review_id"].as_str(),
+            ),
             "usage" => Ok(wtn::usage(m.deals.read()?, first)),
             "balances" => {
                 let ledger = m.deals.read()?;
@@ -185,11 +221,53 @@ impl Tool {
     }
 }
 
+fn reward(m: &mut Market, sponsor: &str, id: &str, amount: u64, review: Option<&str>) -> Result<Value, String> {
+    let (author, text) = m
+        .needs
+        .read()?
+        .get(id, |s, _| {
+            (matches!(s.kind, "complaint" | "need")
+                && !s.retracted
+                && !s.text.trim().is_empty()
+                && !s.text.starts_with('~'))
+            .then(|| (s.by.to_string(), s.text.to_string()))
+        })
+        .flatten()
+        .ok_or("expected an active public complaint or need with text")?;
+    if sponsor == author {
+        return Err("self reward refused".into());
+    }
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let receipt = format!("demand-{}", deals::hash(normalized.as_bytes()));
+    let pay = format!("pay {sponsor} {author} {amount} {receipt}");
+    let fee = deals::fee(amount);
+    let funding = |ledger: &deals::Ledger| ledger.purse(&deals::Place::Person(sponsor.into())).free.min(amount);
+    let ledger = m.deals.read()?;
+    ledger.check(&pay)?;
+    let free = funding(ledger);
+    let token = deals::hash(&serde_json::to_vec(&(id, &text, &pay, fee, free)).map_err(|e| e.to_string())?);
+    let mut result = json!({"id":id,"author":author,"sponsor":sponsor,"gross":amount,"fee":fee,"net":amount-fee,
+        "spend":{"free":free,"earned":amount-free},"receipt":receipt});
+    if let Some(expected) = review {
+        if expected != token {
+            return Err("reward changed, review again".into());
+        }
+        m.deals.add_if(&pay, |current| {
+            if funding(current) == free { Ok(()) } else { Err("funding changed, review again".into()) }
+        })?;
+        result["status"] = json!("paid");
+    } else {
+        result["review_id"] = json!(token);
+        result["text"] = json!(text);
+    }
+    Ok(result)
+}
+
 fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-fn reply(m: &mut Market, actor: Option<&str>, ready: &mut bool, request: Value) -> Option<Value> {
+fn reply(m: &mut Market, actor: Option<&str>, sponsor: bool, ready: &mut bool, request: Value) -> Option<Value> {
     let id = &request["id"];
     let method = request["method"].as_str();
     if request["jsonrpc"] != "2.0"
@@ -200,7 +278,10 @@ fn reply(m: &mut Market, actor: Option<&str>, ready: &mut bool, request: Value) 
     }
     request.get("id")?;
     let params = &request["params"];
-    let tools = TOOLS.iter().filter(|t| !t.3 || actor.is_some());
+    let tools = TOOLS.iter().filter(|t| match t.0 {
+        "review_reward" | "reward_demand" => sponsor,
+        _ => !t.3 || (actor.is_some() && !sponsor),
+    });
     let result = match method.unwrap() {
         "initialize" => {
             *ready = true;
@@ -233,13 +314,15 @@ fn reply(m: &mut Market, actor: Option<&str>, ready: &mut bool, request: Value) 
 }
 
 pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
+    let sponsor = options.first().is_some_and(|s| s == "--sponsor");
     let actor = match options {
         [] => None,
-        [flag, who] if flag == "--as" && name(who) => Some(who.as_str()),
-        _ => return Err("wtn FOLDER mcp [--as WHO]".into()),
+        [flag, who] if (flag == "--as" || sponsor) && name(who) => Some(who.as_str()),
+        _ => return Err("wtn FOLDER mcp [--as WHO | --sponsor WHO]".into()),
     };
     let mut m = if actor.is_some() { Market::open(folder)? } else { Market::connect(folder) };
     m.deals = m.deals.with_sync();
+    m.needs = m.needs.with_sync();
     let (mut input, mut output) = (io::stdin().lock(), io::stdout().lock());
     let mut ready = false;
     let mut line = Vec::new();
@@ -254,7 +337,7 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
             return Err("MCP request exceeds 1 MiB".into());
         }
         let response = match serde_json::from_slice(&line) {
-            Ok(request) => reply(&mut m, actor, &mut ready, request),
+            Ok(request) => reply(&mut m, actor, sponsor, &mut ready, request),
             Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
         };
         if let Some(response) = response {

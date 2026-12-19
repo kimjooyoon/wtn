@@ -16,7 +16,7 @@ pub const START: &str = "\
 wtn FOLDER wait WHO: what WHO can do now, as lines to ask here; if that is nothing new, waits until there is something
 wtn FOLDER batch -: does the lines in the input, but for those with a #: take it away if it is true; if the last is `wait WHO`, the same call then waits for what is next
 wtn FOLDER next WHO: all that WHO can do, also what was told before; for a start after a break
-wtn FOLDER mcp: local MCP tools over stdio. Read-only unless started with --as WHO
+wtn FOLDER mcp: local MCP tools over stdio. Read-only unless started with --as WHO or --sponsor WHO
 wtn FOLDER help WORDS: the tools and statements that have these words";
 
 /// A whole trade, so that nobody has to ask for each word of it. A test does what it says.
