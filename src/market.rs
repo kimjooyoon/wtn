@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use deals::{Claim, Ledger, Phase};
+use deals::{Ledger, Phase};
 use lines::{Document as _, Store};
 use needs::{Document, Held, Statement};
 
@@ -128,15 +128,8 @@ impl Market {
         let records = self.records(who)?.len();
         let deals = self.deals.read()?;
         let todo = deals::todo(deals, who);
-        let mut lines: Vec<String> =
-            todo.iter().take(SHOWN).map(|(event, why)| format!("add {event} # {why}")).collect();
-        let provable = |claim: &Claim| {
-            let is_for = claim.by == who || claim.by.is_empty() && claim.payer != who;
-            claim.phase == Phase::Offered && !claim.proof.is_empty() && is_for
-        };
-        let mut wanted: Vec<_> = deals.open.iter().filter(|(_, claim)| provable(claim)).collect();
-        wanted.sort_by_key(|(_, claim)| std::cmp::Reverse(claim.amount));
-        for (id, claim) in wanted.into_iter().take(SHOWN) {
+        let mut lines: Vec<String> = todo.take(SHOWN).map(|(event, why)| format!("add {event} # {why}")).collect();
+        for (id, claim) in deals.offers(who, true, u64::MAX).take(SHOWN) {
             let (proof, pays) = (&claim.proof, claim.amount - deals::fee(claim.amount));
             lines.push(format!(
                 "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content that {proof} wants; `try {id} HEX` tells"

@@ -167,7 +167,7 @@ fn whatever_next_says_can_be_done() {
         assert!(!claims.values().any(|claim| hanging(&claim.phase)));
         paid += claims.values().filter(|claim| claim.phase == Phase::Paid).count();
         let held = |place: &&Place| matches!(place, Place::Bond(_) | Place::Stake(_));
-        assert_eq!(market.ledger().places.keys().filter(held).count(), 0);
+        assert_eq!(market.ledger().places().filter(|(place, _)| held(&place)).count(), 0);
         let praise = market.document().search(&[".paid".into()], |all: &mut Vec<_>, s| {
             all.push((s.name.trim_end_matches(".paid").to_string(), s.about[0].to_string()));
         });
