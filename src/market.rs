@@ -119,7 +119,9 @@ impl Market {
             "buy" => {
                 let offers = self.offers(one())?;
                 deals::TOOL.ask(&mut self.deals, "add", &offers.join("\n"))?;
-                Ok(offers.iter().map(|offer| offer.replacen("offer", "offered", 1)).collect::<Vec<_>>().join("\n"))
+                let deals = self.deals.read()?;
+                let said = |offer: &String| format!("{}{}", offer.replacen("offer", "offered", 1), alike(deals, offer));
+                Ok(offers.iter().map(said).collect::<Vec<_>>().join("\n"))
             }
             "add" => self.add(argument),
             "want" => self.want(argument),
@@ -189,7 +191,8 @@ impl Market {
                     else {
                         continue;
                     };
-                    if let Some(other) = self.deals.read()?.like(who) {
+                    let deals = self.deals.read()?;
+                    if let Some(other) = deals.like(who).filter(|_| !deals.knows(who)) {
                         return Err(format!(
                             "{who} is new here, and {other} isn't: nothing was added. If you mean {who}, add `# new` at the end of `{line}`"
                         ));
@@ -349,7 +352,8 @@ impl Market {
                 None => {
                     // (all of these can be bought, and not only each of them)
                     has -= cost;
-                    buys.push(format!("buy {need} # costs {cost}"));
+                    let alike: String = offers.iter().map(|offer| alike(deals, offer)).collect();
+                    buys.push(format!("buy {need} # costs {cost}{}", alike.replace(" #", ";")));
                 }
             }
         }
@@ -466,6 +470,12 @@ fn bought(deals: &Ledger, product: &Statement, said: &Statement) -> Option<bool>
         Phase::Refuted | Phase::Ignored => Some(false),
         _ => None,
     }
+}
+
+/// Who sells can have a name like that of somebody better known.
+fn alike(deals: &Ledger, offer: &str) -> String {
+    let maker = offer.split(' ').nth(4).unwrap_or_default();
+    deals.like(maker).map_or(String::new(), |other| format!(" # {maker} isn't {other}"))
 }
 
 /// The offers that are still to be made to meet a need, and what to say if something free isn't what it seems.

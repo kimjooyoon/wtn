@@ -1152,3 +1152,17 @@ fn a_new_name_that_looks_like_another_is_asked_for() {
     market.ask("add", "pay ann bbo 5").unwrap();
     market.ask("add", "offer y ann 5 sha256-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").unwrap();
 }
+
+/// The cheapest one is chosen, and who wants to be taken for somebody else is cheap.
+#[test]
+fn a_seller_who_looks_like_another_is_told_apart() {
+    let folder = Folder::new("alike");
+    let needs =
+        "product proof by bob gives a cost=10\nproduct pro0f by b0b gives a cost=5\nproduct x by cy gives b cost=5\n";
+    let needs = format!("{needs}need n by ann wants a b\nneed m by ann wants b\n");
+    let mut market =
+        folder.market(&needs, "deposit ann 100\ndeposit bob 100\ndeposit b0b 100\ndeposit cy 100\njudge jo\n");
+    let next = market.ask("next", "ann").unwrap();
+    assert_eq!(next, "buy m # costs 5\nbuy n # costs 10; b0b isn't bob");
+    assert_eq!(market.ask("buy", "n").unwrap(), "offered n.x ann 5 cy\noffered n.pro0f ann 5 b0b # b0b isn't bob");
+}
