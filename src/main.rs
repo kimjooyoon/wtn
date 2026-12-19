@@ -1,19 +1,51 @@
-//! `cargo plan TOOL ARGUMENT`: asks questions of the plan.
+//! `wtn FOLDER TOOL ARGUMENT` asks a market; `cargo plan TOOL ARGUMENT` asks the plan.
 
-fn main() -> std::process::ExitCode {
-    needs::main()
-}
+mod market;
+#[cfg(test)]
+mod tests;
 
-/// The plan can be read, and no problem in it is without a recommendation.
-#[test]
-fn every_finding_has_a_recommendation() {
-    let found = needs::ask("plan.needs", "find", "problem").unwrap();
-    let findings = (1..).map(|i| format!("F{i}")).take_while(|name| found.contains(&format!(" {name} ")));
-    let findings: Vec<String> = findings.collect();
-    assert!(findings.len() >= 7, "{found}");
-    for name in findings {
-        let why = needs::ask("plan.needs", "why", &name).unwrap();
-        let recommendation = format!("R{}", &name[1..]);
-        assert!(why.split(|c: char| !c.is_alphanumeric()).any(|word| word == recommendation), "{why}");
+use std::process::ExitCode;
+
+use market::{HELP, Market};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let answer = match args[..] {
+        [document, ..] if document.ends_with(".needs") => return needs::main(),
+        [folder, tool, "-"] => std::io::read_to_string(std::io::stdin())
+            .map_err(|e| e.to_string())
+            .and_then(|argument| Market::open(folder)?.ask(tool, &argument)),
+        [folder, tool, ref argument @ ..] => {
+            Market::open(folder).and_then(|mut market| market.ask(tool, &argument.join(" ")))
+        }
+        _ => {
+            let questions = |lines: Vec<(&str, Option<&str>, &str)>| {
+                let one = |(name, argument, help): (&str, Option<&str>, &str)| {
+                    format!(
+                        "{name}{}: {help}\n",
+                        argument.map(|a| format!(" {}", a.to_uppercase())).unwrap_or_default()
+                    )
+                };
+                lines.into_iter().map(one).collect::<String>()
+            };
+            let of_needs = needs::TOOL.questions.iter().map(|q| (q.name, q.argument, q.help)).collect();
+            let of_deals = deals::TOOL.questions.iter().map(|q| (q.name, q.argument, q.help)).collect();
+            Ok(format!(
+                "wtn FOLDER TOOL ARGUMENT; `-` reads the argument from the input\n{HELP}\n{}{}",
+                questions(of_needs),
+                questions(of_deals)
+            ))
+        }
+    };
+    match answer {
+        Ok(answer) => {
+            println!("{}", answer.trim_end());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            println!("error: {error}");
+            ExitCode::FAILURE
+        }
     }
 }

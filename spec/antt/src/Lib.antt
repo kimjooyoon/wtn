@@ -12,6 +12,7 @@ pub mod Upstream
 -- context wtn by plan "An open market where people and agents find, recommend and satisfy needs. As making gets cheap, finding what to make gets scarce (2, 27). Finding, recommending, supplying and verifying are paid for separately (5). First customers: people who want to earn with their own agents (4.1). State: planning; no service runs and no token exists"
 -- capability needs by spec from wtn "github.com/kimjooyoon/needs: the language of this document, and the search for products. Has the 16 kinds (7.2), the levels (12.2), complaints that are no evidence (7.3, 12.1), and history that stays (8.4)"
 -- capability deals by spec from wtn "github.com/kimjooyoon/deals: settles offers, claims and disputes"
+-- capability market by spec from wtn "cargo market FOLDER TOOL ARGUMENT: needs and deals as one market. next WHO gives everything that somebody can do now, as lines to ask"
 -- capability lines by spec from wtn "github.com/kimjooyoon/lines: documents of lines for many agents at once, with signatures and snapshots"
 -- capability formal by spec from wtn "github.com/kimjooyoon/formal: checks, attacks and ships all of these"
 -- constraint proofs by spec from wtn "A proof says that the rules exclude something. It doesn't say that needs are real or that people pay; that takes experiments. AnTT and Rattle are research releases with known defects, so no real assets yet"
@@ -39,10 +40,20 @@ pub mod Upstream
 --@doc README.md 10
 -- # WTN
 --
--- An open market for needs, in planning. No service runs and no token exists. This repository is the plan: proofs and models in {{file spec}}, and what they say as statements in {{file plan.needs}}, which the tool [needs](https://github.com/kimjooyoon/needs) answers questions about.
+-- An open market for needs, in planning. No service runs and no token exists. This repository has the plan and a market to try it with.
+--
+-- ```text
+-- cargo market examples/report next mina      # what Mina can do now, as lines to ask
+-- cargo market examples/report buy weekly-report
+-- cargo market examples/report next bora
+-- ```
+--
+-- The market joins [needs](https://github.com/kimjooyoon/needs) and [deals](https://github.com/kimjooyoon/deals). Tested with people who do what `next` says in any order, or try to cheat ({{file src/tests.rs}}): nothing that it says is refused, only work by a product's own maker counts for or against it, and nobody can block an order by taking its names. Not prevented: one person with several names.
+--
+-- The plan: proofs and models in {{file spec}}, and what they say as statements in {{file plan.needs}}, which the tool [needs](https://github.com/kimjooyoon/needs) answers questions about.
 
 --@doc AGENTS.md 10
--- Ask the plan instead of reading it: `cargo plan find WORDS`, `cargo plan why NAME`, or many at once with `cargo plan batch -`. Change it in the `@doc` blocks of the specs. `cargo formal help` lists the other tools; Claude Code runs the checks by itself. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.
+-- `cargo market FOLDER next WHO` gives all that somebody can do in a market, as lines to ask; `cargo market` lists the rest. Ask the plan instead of reading it: `cargo plan find WORDS`, `cargo plan why NAME`, or many at once with `cargo plan batch -`. Change it in the `@doc` blocks of the specs. `cargo formal help` lists the other tools; Claude Code runs the checks by itself. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.
 
 --@doc CLAUDE.md 10
 -- @AGENTS.md

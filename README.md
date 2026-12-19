@@ -2,4 +2,14 @@
 
 # WTN
 
-An open market for needs, in planning. No service runs and no token exists. This repository is the plan: proofs and models in [spec](spec), and what they say as statements in [plan.needs](plan.needs), which the tool [needs](https://github.com/kimjooyoon/needs) answers questions about.
+An open market for needs, in planning. No service runs and no token exists. This repository has the plan and a market to try it with.
+
+```text
+cargo market examples/report next mina      # what Mina can do now, as lines to ask
+cargo market examples/report buy weekly-report
+cargo market examples/report next bora
+```
+
+The market joins [needs](https://github.com/kimjooyoon/needs) and [deals](https://github.com/kimjooyoon/deals). Tested with people who do what `next` says in any order, or try to cheat ([src/tests.rs](src/tests.rs)): nothing that it says is refused, only work by a product's own maker counts for or against it, and nobody can block an order by taking its names. Not prevented: one person with several names.
+
+The plan: proofs and models in [spec](spec), and what they say as statements in [plan.needs](plan.needs), which the tool [needs](https://github.com/kimjooyoon/needs) answers questions about.

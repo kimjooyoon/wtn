@@ -8,4 +8,6 @@ publish = false
 members = ["tools"]
 
 [dependencies]
+deals = { git = "https://github.com/kimjooyoon/deals" }
+lines = { git = "https://github.com/kimjooyoon/lines" }
 needs = { git = "https://github.com/kimjooyoon/needs" }

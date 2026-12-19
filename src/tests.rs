@@ -1,0 +1,175 @@
+use std::collections::BTreeSet;
+
+use deals::{Phase, Place};
+
+use crate::market::Market;
+
+/// The plan can be read, and no problem in it is without a recommendation.
+#[test]
+fn every_finding_has_a_recommendation() {
+    let found = needs::ask("plan.needs", "find", "problem").unwrap();
+    let findings = (1..).map(|i| format!("F{i}")).take_while(|name| found.contains(&format!(" {name} ")));
+    let findings: Vec<String> = findings.collect();
+    assert!(findings.len() >= 7, "{found}");
+    for name in findings {
+        let why = needs::ask("plan.needs", "why", &name).unwrap();
+        let recommendation = format!("R{}", &name[1..]);
+        assert!(why.split(|c: char| !c.is_alphanumeric()).any(|word| word == recommendation), "{why}");
+    }
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) % sides
+    }
+}
+
+struct Folder(std::path::PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Folder {
+        let folder = std::env::temp_dir().join(format!("wtn-{name}-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        Folder(folder)
+    }
+
+    fn market(&self, needs: &str, deals: &str) -> Market {
+        std::fs::write(self.0.join("market.needs"), needs).unwrap();
+        std::fs::write(self.0.join("market.deals"), deals).unwrap();
+        Market::open(self.0.to_str().unwrap()).unwrap()
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const NEEDS: &str =
+    "need n by ann has a wants c\nproduct p by bob takes a gives b cost=10\nproduct q by eve takes b gives c cost=20\n";
+const DEALS: &str = "deposit ann 100\ndeposit bob 100\ndeposit eve 100\ndeposit mal 500\ndeposit pal 500\njudge judy\n";
+
+#[test]
+fn a_need_is_met_by_following_next() {
+    let folder = Folder::new("follow");
+    let mut market = folder.market(NEEDS, DEALS);
+    assert_eq!(market.ask("next", "ann").unwrap(), "buy n # costs 30");
+    market.ask("buy", "n # costs 30").unwrap();
+    assert!(market.ask("buy", "n").is_err(), "it is bought once");
+    for (who, claim) in [("bob", "claim n.p bob"), ("eve", "claim n.q eve")] {
+        let next = market.ask("next", who).unwrap();
+        assert!(next.starts_with(&format!("add {claim} #")), "{next}");
+        market.ask("batch", &next).unwrap();
+    }
+    market.ask("add", &"day\n".repeat(7)).unwrap();
+    let next = market.ask("next", "bob").unwrap();
+    market.ask("batch", &next).unwrap();
+    market.ask("add", "day").unwrap();
+    assert!(market.ask("next", "ann").unwrap().contains("sync ann # 1 purchases"));
+    assert_eq!(market.ask("sync", "ann").unwrap(), "added 1");
+    assert!(market.ask("sync", "ann").is_err(), "it is taken in once");
+    assert!(market.ask("rating", "p").unwrap().contains("score 1"));
+}
+
+/// Mal tries to spoil the name of Bob's product, by a claim that a friend loses on purpose.
+#[test]
+fn deals_between_friends_say_nothing_about_another_ones_product() {
+    let folder = Folder::new("friends");
+    let mut market = folder.market(NEEDS, DEALS);
+    market.ask("add", "offer x.p mal 10 pal\nclaim x.p pal\ndispute x.p mal\nrefute x.p judy\nday").unwrap();
+    assert!(market.ask("records", "mal").unwrap().contains("complaint"), "the deal alone can't tell");
+    assert!(market.ask("sync", "mal").is_err());
+    assert!(market.ask("rating", "p").unwrap().contains("score 0"));
+}
+
+/// Mal takes the names of Ann's offers before she orders.
+#[test]
+fn nobody_can_stop_an_order_by_taking_its_names() {
+    let folder = Folder::new("names");
+    let mut market = folder.market(NEEDS, DEALS);
+    market.ask("add", "offer n.p mal 2\ncancel n.p mal\noffer n.1.p mal 2").unwrap();
+    let offers = market.ask("buy", "n").unwrap();
+    assert_eq!(offers, "offer n.2.p ann 10 bob\noffer n.q ann 20 eve");
+    assert!(market.ask("buy", "n").is_err());
+}
+
+/// People do what `next` says, in any order, or something wild. Nothing that it says is refused, no tokens appear or
+/// vanish, only who was paid is praised, and in the end nothing hangs.
+#[test]
+fn whatever_next_says_can_be_done() {
+    let mut dice = Dice(5);
+    let people = ["ann", "bob", "eve", "mal", "judy"];
+    let (mut done, mut paid, mut praised) = (0, 0, 0);
+    for round in 0..60 {
+        let folder = Folder::new("random");
+        let deposits = people.map(|who| format!("deposit {who} {}\n", 50 + dice.roll(400))).concat();
+        let mut market = folder.market("", &format!("{deposits}judge judy\njudge eve\n"));
+        for step in 0..120 {
+            let who = people[dice.roll(5) as usize];
+            let thing = |dice: &mut Dice| format!("t{}", dice.roll(5));
+            match dice.roll(12) {
+                0 => {
+                    let (has, wants) = (thing(&mut dice), thing(&mut dice));
+                    _ = market.ask("add", &format!("need n{step} by {who} has {has} wants {wants}"));
+                }
+                1 | 2 => {
+                    let (takes, gives, cost) = (thing(&mut dice), thing(&mut dice), dice.roll(30));
+                    _ = market.ask("add", &format!("product p{step} by {who} takes {takes} gives {gives} cost={cost}"));
+                }
+                3 | 4 => _ = market.ask("add", "day").unwrap(),
+                5 => {
+                    let name = format!("n{}.p{}", dice.roll(step + 1), dice.roll(step + 1));
+                    _ = market.ask("add", &format!("offer {name} {who} {}", 2 + dice.roll(9)));
+                }
+                _ => {
+                    let next = market.ask("next", who).unwrap();
+                    let calls: Vec<&str> = next.lines().filter(|line| !line.starts_with('#')).collect();
+                    if calls.is_empty() {
+                        continue;
+                    }
+                    let call = calls[dice.roll(calls.len() as u64) as usize];
+                    let (tool, argument) = call.split_once(' ').unwrap();
+                    market.ask(tool, argument).unwrap_or_else(|e| panic!("round {round}: {who}: {call}: {e}"));
+                    done += 1;
+                }
+            }
+            assert!(market.ask("audit", "").unwrap().starts_with("adds_up"));
+        }
+
+        // All deadlines pass, and everybody ends what is theirs.
+        market.ask("add", &"day\n".repeat(30)).unwrap();
+        for who in people {
+            loop {
+                let next = market.ask("next", who).unwrap();
+                let ends = |line: &&str| line.starts_with("add settle") || line.starts_with("add lapse");
+                let Some((tool, argument)) = next.lines().find(ends).and_then(|line| line.split_once(' ')) else {
+                    break;
+                };
+                market.ask(tool, argument).unwrap();
+            }
+            market.ask("add", "day").unwrap();
+            _ = market.ask("sync", who);
+        }
+        let hanging = |phase: &Phase| matches!(phase, Phase::Open | Phase::Disputed);
+        let claims = market.ledger().claims.clone();
+        assert!(!claims.values().any(|claim| hanging(&claim.phase)));
+        paid += claims.values().filter(|claim| claim.phase == Phase::Paid).count();
+        let held = |place: &&Place| matches!(place, Place::Bond(_) | Place::Stake(_));
+        assert_eq!(market.ledger().places.keys().filter(held).count(), 0);
+        let praise = market.document().search(&[".paid".into()], |all: &mut Vec<_>, s| {
+            all.push((s.name.trim_end_matches(".paid").to_string(), s.about[0].to_string()));
+        });
+        let mut seen = BTreeSet::new();
+        for (id, product) in praise.unwrap().concat() {
+            let maker = market.document().get(&product, |s, _| s.by.to_string()).unwrap();
+            assert!(claims[&id].phase == Phase::Paid && claims[&id].by == maker && seen.insert(id));
+            praised += 1;
+        }
+    }
+    assert!(done > 1000 && paid > 50 && praised > 20, "{done} {paid} {praised}");
+}

@@ -3,6 +3,7 @@
 context wtn by plan "An open market where people and agents find, recommend and satisfy needs. As making gets cheap, finding what to make gets scarce (2, 27). Finding, recommending, supplying and verifying are paid for separately (5). First customers: people who want to earn with their own agents (4.1). State: planning; no service runs and no token exists"
 capability needs by spec from wtn "github.com/kimjooyoon/needs: the language of this document, and the search for products. Has the 16 kinds (7.2), the levels (12.2), complaints that are no evidence (7.3, 12.1), and history that stays (8.4)"
 capability deals by spec from wtn "github.com/kimjooyoon/deals: settles offers, claims and disputes"
+capability market by spec from wtn "cargo market FOLDER TOOL ARGUMENT: needs and deals as one market. next WHO gives everything that somebody can do now, as lines to ask"
 capability lines by spec from wtn "github.com/kimjooyoon/lines: documents of lines for many agents at once, with signatures and snapshots"
 capability formal by spec from wtn "github.com/kimjooyoon/formal: checks, attacks and ships all of these"
 constraint proofs by spec from wtn "A proof says that the rules exclude something. It doesn't say that needs are real or that people pay; that takes experiments. AnTT and Rattle are research releases with known defects, so no real assets yet"
