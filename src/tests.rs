@@ -376,3 +376,32 @@ fn the_smallest_price_can_be_ordered() {
     market.ask("add", &format!("claim n.p bob\n{}settle n.p", "day\n".repeat(7))).unwrap();
     assert_eq!(market.ledger().purse(&Place::Person("bob".into())).sum(), 10, "Bob gets what he asked for");
 }
+
+/// What has a hash for its name is paid without people: no judge, no bond, no days. A maker without a token can sell.
+#[test]
+fn content_is_paid_for_at_once_by_its_hash() {
+    let folder = Folder::new("proof");
+    let abc = "sha256-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let products = format!(
+        "product bait by mal gives {abc} cost=2\nproduct file by bob gives {abc} cost=5\nproduct both by kim gives {abc} y cost=1\n"
+    );
+    let mut market = folder.market(&format!("{products}need n by ann wants {abc}\n"), "deposit ann 100\n");
+    // Kim gives two things, so a hash can't show that both came, and has no bond. Mal has nothing to prove.
+    assert_eq!(market.ask("buy", "n").unwrap(), format!("offer n.bait ann 2 mal {abc}"));
+    assert!(market.ask("add", "prove n.bait mal 616264").is_err());
+    market.ask("add", "day").unwrap();
+    for _ in 0..3 {
+        let next = market.ask("next", "ann").unwrap();
+        market.ask("batch", next.lines().next().unwrap()).unwrap();
+    }
+    let next = market.ask("next", "bob").unwrap();
+    let line = next.lines().find(|line| line.contains("prove n.file bob HEX")).expect(&next);
+    assert!(line.contains(&abc[7..]) && line.contains("pays 4 at once"), "{line}");
+    assert!(!market.ask("next", "eve").unwrap().contains("prove"), "it is Bob's");
+    let call = line.trim_start_matches("# ").split(" #").next().unwrap().replace("HEX", "616263");
+    market.ask("batch", &call).unwrap();
+    assert_eq!(market.ledger().purse(&Place::Person("bob".into())).sum(), 4);
+    assert_eq!(market.ask("sync", "ann").unwrap(), "added 1");
+    let (good, bad) = market.document().rating("file").unwrap();
+    assert_eq!((good.len(), bad.len()), (1, 0), "proved work speaks for its product");
+}

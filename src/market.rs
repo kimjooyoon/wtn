@@ -105,8 +105,11 @@ impl Market {
     /// The offers that are still to be made to meet a need.
     fn offers(&mut self, need: &str) -> Result<Vec<String>, String> {
         let deals = self.deals.read()?;
-        let order = needs::offers(self.needs.read()?, need, can_take(deals, need))?;
-        let offers = open_offers(deals, need, &order);
+        let order = {
+            let document = self.needs.read()?;
+            needs::offers(document, need, can_take(document, deals, need))?
+        };
+        let offers = open_offers(self.needs.read()?, deals, need, &order);
         if offers.is_empty() { Err(format!("nothing is left to buy for {need}")) } else { Ok(offers) }
     }
 
@@ -134,6 +137,16 @@ impl Market {
         let todo = deals::todo(deals, who);
         let mut lines: Vec<String> =
             todo.iter().take(SHOWN).map(|(event, why)| format!("add {event} # {why}")).collect();
+        let provable = |claim: &Claim| {
+            let is_for = claim.by == who || claim.by.is_empty() && claim.payer != who;
+            claim.phase == Phase::Offered && !claim.proof.is_empty() && is_for
+        };
+        for (id, claim) in deals.claims.iter().filter(|(_, claim)| provable(claim)).take(SHOWN) {
+            let (hash, pays) = (&claim.proof, claim.amount - deals::fee(claim.amount));
+            lines.push(format!(
+                "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content with sha256 {hash}"
+            ));
+        }
         if records > 0 {
             lines.push(format!("sync {who} # {records} purchases have ended"));
         }
@@ -145,14 +158,14 @@ impl Market {
             if buys.len() == SHOWN {
                 break;
             }
-            let order = match needs::offers(document, &need, can_take(deals, &need)) {
+            let order = match needs::offers(document, &need, can_take(document, deals, &need)) {
                 Ok(order) => order,
                 Err(why) => {
                     waits.push(format!("# {need} has to wait: {why}"));
                     continue;
                 }
             };
-            let offers = open_offers(deals, &need, &order);
+            let offers = open_offers(document, deals, &need, &order);
             let cost: u64 = offers.iter().filter_map(|offer| offer.split(' ').nth(3)?.parse::<u64>().ok()).sum();
             let refused = offers.iter().find_map(|offer| deals.check(offer).err());
             match refused.or((cost > has).then(|| format!("it costs {cost}, and {who} has {has}"))) {
@@ -190,11 +203,22 @@ fn holds(claim: &Claim) -> bool {
     matches!(claim.phase, Phase::Offered | Phase::Open | Phase::Disputed | Phase::Paid)
 }
 
-/// Whether a maker has the bond for their product, or took the work for this need already. Who can't take an offer
+/// The hash of what a product gives, if that is one thing with a name like `sha256-HASH`. Then the ledger can see whether
+/// it came.
+fn hash(document: &Document, product: &str) -> Option<String> {
+    let only = |s: &Statement, _| match s.gives[..] {
+        [thing] if deals::proof(thing).is_some() => Some(thing.to_string()),
+        _ => None,
+    };
+    document.get(product, only)?
+}
+
+/// Whether a maker can prove what they sell, has the bond for it, or took the work for this need already. Who can't take an offer
 /// would keep the buyer waiting for nothing.
-fn can_take(deals: &Ledger, need: &str) -> impl Fn(&str, &str, u64) -> bool {
+fn can_take(document: &Document, deals: &Ledger, need: &str) -> impl Fn(&str, &str, u64) -> bool {
     move |product, maker, cost| {
         deals.purse(&deals::Place::Person(maker.into())).sum() >= deals::bond(cost.max(deals::least()))
+            || hash(document, product).is_some()
             || rounds(deals, need, product).any(|claim| claim.by == maker && holds(claim))
     }
 }
@@ -202,7 +226,7 @@ fn can_take(deals: &Ledger, need: &str) -> impl Fn(&str, &str, u64) -> bool {
 /// The offers of an order that their payer hasn't made yet, or whose work wasn't done.
 ///
 /// A name can be used once, by anybody. So that nobody can stop an order by taking its names, it gets a number then.
-fn open_offers(deals: &Ledger, need: &str, order: &[String]) -> Vec<String> {
+fn open_offers(document: &Document, deals: &Ledger, need: &str, order: &[String]) -> Vec<String> {
     let offers: Vec<Vec<&str>> =
         order.iter().filter(|line| line.starts_with("offer ")).map(|line| line.split(' ').collect()).collect();
     let open = offers.iter().filter_map(|words| {
@@ -213,7 +237,9 @@ fn open_offers(deals: &Ledger, need: &str, order: &[String]) -> Vec<String> {
             return None;
         }
         let cost = cost.parse::<u64>().ok()?.max(deals::least());
-        Some(format!("offer {} {payer} {cost} {maker}", name(need, rounds(deals, need, product).count(), product)))
+        let name = name(need, rounds(deals, need, product).count(), product);
+        let hash = hash(document, product).map(|hash| format!(" {hash}")).unwrap_or_default();
+        Some(format!("offer {name} {payer} {cost} {maker}{hash}"))
     });
     open.collect()
 }

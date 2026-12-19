@@ -54,6 +54,9 @@ pub lying_pays_with_a_smaller_bond : (reward bond : ℕ)
     → suc (caught_percent * bond) ≤ (100 - caught_percent) * reward
 lying_pays_with_a_smaller_bond reward bond small = omega small
 
+pub a_lie_that_is_always_caught_needs_no_bond : (reward : ℕ) → (100 - 100) * reward ≤ 100 * 0
+a_lie_that_is_always_caught_needs_no_bond reward = omega
+
 --@doc plan.needs 40
 -- constraint rule.12.3.window by plan from wtn "Nobody is paid before the window for disputes has passed: {{def Claim.paid_after_window}}"
 -- constraint rule.12.3.dispute by plan from wtn "A claim in dispute is not paid: {{def Claim.disputed_is_not_paid}}"
@@ -66,3 +69,5 @@ lying_pays_with_a_smaller_bond reward bond small = omega small
 -- recommendation R8 by spec about F8 "Only tokens that can still be lost count as a bond: {{def Claim.lying_pays_with_a_smaller_bond}}. Newcomers start with granted tokens as theirs. To lock less, catch more: if a third of false claims is caught, twice the reward is enough. A shorter window helps too"
 -- problem F9 by spec about rule.12.3.window "A product that costs next to nothing, and whose maker never takes the work, stops everybody who wants the same thing, and costs its maker nothing"
 -- recommendation R9 by spec about F9 "Pass over makers who don't have the bond. An offer that nobody took for a day can be cancelled, and is a complaint then, so that this buyer isn't sent to the product again. Done in deals and the market. Not prevented: many makers with money can cost a buyer a day each"
+-- problem F10 by spec about rule.12.3.window "Where people judge, honest makers lock a bond for days, newcomers have none, and the judge has to be trusted"
+-- recommendation R10 by spec about F10 "Let the ledger judge what it can: an offer of a hash is paid at once for the content that has it, without bond, days or judge. A lie is always caught then, so no bond is needed: {{def Claim.a_lie_that_is_always_caught_needs_no_bond}}. Done in deals and the market, for things named sha256-HASH. Not for work whose result nobody knows before, such as a good text: that still takes judges"
