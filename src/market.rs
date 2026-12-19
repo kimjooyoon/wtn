@@ -20,7 +20,7 @@ wtn FOLDER help WORDS: the tools and statements that have these words";
 
 /// A whole trade, so that nobody has to ask for each word of it. A test does what it says.
 pub const TRADE: &str = "\
-trade: one from start to end. Bob sells, and needs 4 times the price as a bond: `add deposit bob 100`, `add product p by bob gives x cost=5`. Ann buys: `add deposit ann 100`, `add need n by ann wants x`, `buy n`. Bob delivers it: `give n.p bob The work`, and all can `read n.p`; if he never does, `next ann` tells in a few days how to take it back. He is paid 7 times `add day` later, unless Ann objects: `add dispute n.p ann`. Then a judge, whom `add judge jo` made one, says `add clear n.p jo` or `add refute n.p jo`. What Ann says of it counts for others who buy: `add complaint c by ann about p`, until `add retract c by ann`. A text that keeps rules is paid at once: `want t ann 5 words <= 9; has blue`, `give t bob The blue sky`. If all have to sign, each starts with `key NAME`";
+trade: one from start to end. Bob sells, and needs 4 times the price as a bond: `add deposit bob 100`, `add product p by bob gives x cost=5`. Ann buys: `add deposit ann 100`, `add need n by ann wants x`, `buy n`. Bob delivers it: `give n.p bob The work`, and all can `read n.p`; if he never does, `next ann` tells in a few days how to take it back. He is paid 7 times `add day` later, unless Ann objects: `add dispute n.p ann \"It is empty\"`. Then a judge, whom `add judge jo` made one, says `add clear n.p jo` or `add refute n.p jo`. What Ann says of it counts for others who buy: `add complaint c by ann about p`, until `add retract c by ann`. A text that keeps rules is paid at once: `want t ann 5 words <= 9; has blue`, `give t bob The blue sky`. If all have to sign, each starts with `key NAME`";
 
 const HELP: &str = r#"next WHO: all that somebody can do now, also what `wait` has told already
 wait WHO: what is new to do for WHO, as soon as there is something; run it in the background, and its end wakes you. `wait WHO SECONDS` gives up then
@@ -214,6 +214,18 @@ impl Market {
 
     /// The first word says which document it is. Lines for both at once could be added by halves.
     fn add(&mut self, statements: &str) -> Result<String, String> {
+        // (who objects says why in the same line)
+        if let Some((event, why)) = statements.trim().split_once(" \"")
+            && let ["dispute", id, who] = event.split_whitespace().collect::<Vec<_>>()[..]
+        {
+            let needs = self.needs.read()?;
+            let (name, _) = own_name(needs, &format!("{id}.{who}"), who).ok_or("no name is free for the reason")?;
+            let context = format!("context {name} by {who}{} \"{why}", sources(needs, id));
+            needs::TOOL.ask(&mut self.needs, "diff", &context)?;
+            self.add(event)?;
+            self.add(&context)?;
+            return Ok("added 2".into());
+        }
         let first = |line: &str| line.split_whitespace().next().unwrap_or_default().to_string();
         let words: BTreeSet<String> = statements.lines().map(first).filter(|word| !word.is_empty()).collect();
         let event = |word: &String| deals::EVENTS.iter().any(|event| event.is_called(word));
@@ -319,8 +331,9 @@ impl Market {
             let need = first(id);
             // (who wrote what is wanted knows it)
             let says = needs.get(need, |s, _| s.by != who && !s.text.is_empty()).unwrap_or_default();
-            let wanted = (says && !event.starts_with("refute ")).then(|| format!("why {need} # what is wanted"));
             let claim = deals.find(id).unwrap_or_default();
+            let wanted = (says && !event.starts_with("refute "))
+                .then(|| format!("why {need} # what is wanted{}", part(needs, need, id, &claim.by)));
             let inputs = if claim.phase == Phase::Offered { inputs(needs, deals, id, &claim) } else { Vec::new() };
             let missing = |(thing, input): &(String, Option<(String, Claim)>)| match input {
                 Some((from, input)) if input.phase == Phase::Offered => {
@@ -332,9 +345,14 @@ impl Market {
                 if let Some(missing) = inputs.iter().find_map(missing) {
                     return vec![missing];
                 }
+                // (who works with it sees first what is wrong with it)
+                let wrong = |from: &str, input: &Claim| match input.phase {
+                    Phase::Open => format!("; if it is wrong: add dispute {from} {who} \"WHY\""),
+                    _ => String::new(),
+                };
                 let inputs = inputs.iter().filter_map(|(thing, input)| input.as_ref().map(|input| (thing, input)));
                 let inputs = inputs.map(|(thing, (from, input))| match input.content {
-                    Some(_) => format!("read {from} # the {thing} from {}, for {id}", input.by),
+                    Some(_) => format!("read {from} # the {thing} from {}, for {id}{}", input.by, wrong(from, input)),
                     None => format!("# {} says that {thing} is there, without a text: {from}", input.by),
                 });
                 return wanted.into_iter().chain(inputs).chain([format!("# give {done} TEXT # {why}")]).collect();
@@ -362,14 +380,8 @@ impl Market {
                 if is_there && side != who {
                     lines.push(format!("why {name} # what {side} says of {id}, in their own words"));
                 } else if !is_there && side == who {
-                    let about = [id.split('.').next(), id.rsplit('.').next()].into_iter().flatten();
-                    let about: String = about
-                        .filter(|name| needs.get(name, |_, _| ()).is_some())
-                        .map(|name| format!(" {name}"))
-                        .collect();
-                    let from = if about.is_empty() { "" } else { " from" };
                     let due = Ledger::due(&claim);
-                    lines.push(format!("# add context {name} by {who}{from}{about} \"TEXT: why you are right, for the judge of {id}, before day {due}\""));
+                    lines.push(format!("# add context {name} by {who}{} \"TEXT: why you are right, for the judge of {id}, before day {due}\"", sources(needs, &id)));
                 }
             }
         }
@@ -535,6 +547,25 @@ fn inputs(document: &Document, deals: &Ledger, id: &str, claim: &Claim) -> Vec<(
     };
     let takes = takes.unwrap_or_default().into_iter().filter(|thing| !has.contains(thing));
     takes.map(|thing| (deals.called(need).find(|order| brings(&thing, order)), thing)).map(|(a, b)| (b, a)).collect()
+}
+
+/// What a maker gives for a need, if it isn't what is wanted in the end.
+fn part(document: &Document, need: &str, id: &str, maker: &str) -> String {
+    let wants = document.get(need, |need, _| need.wants.iter().map(|thing| thing.to_string()).collect::<Vec<_>>());
+    let part = |product: &Statement, _| {
+        let is_part =
+            product.by == maker && !product.gives.iter().any(|thing| wants.iter().flatten().any(|w| w == thing));
+        is_part.then(|| format!(" in the end; {maker} gives {} for it", product.gives.join(" ")))
+    };
+    document.get(id.rsplit('.').next().unwrap_or_default(), part).flatten().unwrap_or_default()
+}
+
+/// What somebody says of an order is from its need and its product, as far as they are there.
+fn sources(needs: &Document, id: &str) -> String {
+    let names = [id.split('.').next(), id.rsplit('.').next()].into_iter().flatten();
+    let names: String =
+        names.filter(|name| needs.get(name, |_, _| ()).is_some()).map(|name| format!(" {name}")).collect();
+    if names.is_empty() { names } else { format!(" from{names}") }
 }
 
 /// What was bought for a need, and is under way or done. If the need comes back, only what was offered since then counts,

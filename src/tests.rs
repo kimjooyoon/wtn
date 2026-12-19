@@ -798,7 +798,12 @@ fn work_that_builds_on_other_work_waits_for_it() {
     assert!(next.contains("cancel n.t ann") && !next.contains("cancel n.s"), "bob is late, not eve: {next}");
     market.ask("give", "n.t bob 2, 3, 5").unwrap();
     let told = market.ask("wait", "eve 0").unwrap();
-    assert!(told.starts_with("read n.t # the table from bob, for n.s\n# give n.s eve TEXT #"), "{told}");
+    assert!(
+        told.starts_with(
+            "read n.t # the table from bob, for n.s; if it is wrong: add dispute n.t eve \"WHY\"\n# give n.s eve TEXT #"
+        ),
+        "{told}"
+    );
     assert!(!market.ask("next", "ann").unwrap().contains("cancel"), "eve has a day from then on");
     market.ask("add", "day\nday").unwrap();
     assert!(market.ask("next", "ann").unwrap().contains("cancel n.s ann"), "now eve is late");
@@ -811,6 +816,31 @@ fn work_that_builds_on_other_work_waits_for_it() {
     assert!(!market.ask("next", "ann").unwrap().contains("cancel o.s"));
     market.ask("add", &"day\n".repeat(9)).unwrap();
     assert!(market.ask("next", "ann").unwrap().contains("cancel o.s"));
+}
+
+/// Who makes a part was told what is wanted in the end, and gave in to a dispute as if that had been asked of them.
+#[test]
+fn who_makes_a_part_is_told_which_and_a_dispute_says_why() {
+    let folder = Folder::new("part");
+    let needs = "need n by ann wants summary \"One sentence\"\nproduct t by bob gives table cost=10\n\
+        product s by eve takes table gives summary cost=10\n";
+    let mut market = folder.market(needs, DEALS);
+    market.ask("buy", "n").unwrap();
+    let next = market.ask("next", "bob").unwrap();
+    assert!(next.starts_with("why n # what is wanted in the end; bob gives table for it\n"), "{next}");
+    market.ask("batch", "give n.t bob 2, 3").unwrap();
+    assert!(market.ask("next", "eve").unwrap().contains("why n # what is wanted\n"));
+    let said = market.ask("batch", "add dispute n.t ann \"5 is missing\"").unwrap();
+    assert_eq!(said, "added 2");
+    let judge = market.ask("next", "judy").unwrap();
+    assert!(judge.contains("bob gives table for it") && judge.contains("why n.t.ann # what ann says"), "{judge}");
+    assert!(market.ask("why", "n.t.ann").unwrap().contains("5 is missing"));
+    // What is wrong with the reason comes before the dispute.
+    market.ask("give", "n.s eve Two").unwrap();
+    for wrong in [r#"dispute n.s ann "a "b" c""#, r#"dispute n.s ann "open"#, r#"dispute n.s "why""#] {
+        market.ask("add", wrong).unwrap_err();
+        assert!(market.ledger().claims()["n.s"].phase == Phase::Open, "{wrong}");
+    }
 }
 
 /// Four agents with a market of their own each found no way to hand over a translation, and it was paid unseen.
@@ -904,7 +934,7 @@ fn trade() -> (usize, usize) {
 #[test]
 fn a_trade_takes_few_calls() {
     let (calls, bytes) = trade();
-    assert!(calls <= 10 && bytes <= 900, "{calls} calls, {bytes} bytes");
+    assert!(calls <= 10 && bytes <= 950, "{calls} calls, {bytes} bytes");
 }
 
 #[test]
