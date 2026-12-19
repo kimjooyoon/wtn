@@ -21,7 +21,8 @@ pub mod Upstream
 -- goal open.diff by plan from wtn "Not specified yet: infrastructure rewards (14.3)"
 -- recommendation diff by spec from wtn "Needs Diff (9.1): all kinds of it are one question, what some statements would change for the needs: which can be met, cost less or more, are lost, too dear or closer. `diff STATEMENTS` answers it. It also values a contribution (9.3), before it is made. Not in it: causes of problems and needs that nobody has said"
 -- recommendation finder by spec from wtn "How recommendations are traded (6.1): who finds a way that the search can't see sells it as a product of their own, at their own price, and buys its parts. So they earn only if a need couldn't be met as cheaply without them, and no rule is added. Tested in {{file src/tests.rs}}: a_finder_is_paid_for_what_they_found"
--- problem open.deletion by plan from wtn "Deleting personal data (8.4, 12.4) conflicts with history that is never deleted. Personal data has to stay out of the log; not designed yet"
+-- problem open.deletion by plan from wtn "Deleting personal data (8.4, 12.4) conflicts with history that is never deleted."
+-- recommendation forget by spec about open.deletion "Write personal data as '~TEXT' in the quotes: the log keeps a salted hash, and forget loses the text for good, while history and signatures hold. Done in lines, for all languages. Names of people stay in the log, so use pseudonyms. Copies that others made can't be recalled, and no lawyer has looked at it"
 
 --@doc plan.needs 150
 -- problem F5 by spec from rule.10.4 "A fee that is rounded down is free up to 19 tokens, so large payments can be split: Deals.rounding_down_is_free"

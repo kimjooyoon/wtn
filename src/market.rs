@@ -8,11 +8,12 @@ use deals::{Claim, Ledger, Phase};
 use lines::{Document as _, Store};
 use needs::{Document, Statement};
 
-pub const HELP: &str = "next WHO: what somebody can do now, as lines to ask here, with the reason after `#`
+pub const HELP: &str = r#"next WHO: what somebody can do now, as lines to ask here, with the reason after `#`
 buy NEED: offers the cheapest products that meet a need to their makers, but for those that are paid or on their way
 sync WHO: takes what came of WHO's purchases into the needs, as evidence and complaints
 add STATEMENTS: to the needs or the deals, one on a line
-batch LINES: many of these, one on a line";
+forget TEXT: loses a text that was added as "~TEXT", for personal data
+batch LINES: many of these, one on a line"#;
 
 /// How many of each kind `next` shows.
 const SHOWN: usize = 20;
@@ -49,6 +50,7 @@ impl Market {
                 records => needs::TOOL.ask(&mut self.needs, "add", &records.join("\n")),
             },
             "add" => self.add(argument),
+            "forget" => needs::TOOL.ask(&mut self.needs, tool, argument),
             "batch" => Ok(self.batch(argument)),
             _ if deals::TOOL.questions.iter().any(|question| question.name == tool) => {
                 deals::TOOL.ask(&mut self.deals, tool, argument)

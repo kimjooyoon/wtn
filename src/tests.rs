@@ -216,3 +216,19 @@ fn a_product_can_be_tried_before_it_is_made() {
     assert!(diff(7).starts_with("too_dear") && diff(6).starts_with("meets"), "{} {}", diff(7), diff(6));
     assert!(market.ask("buy", "n").is_err(), "nothing was added");
 }
+
+#[test]
+fn personal_data_can_be_forgotten() {
+    let folder = Folder::new("forget");
+    let mut market = folder.market("", "");
+    market
+        .ask("add", "complaint slow by m7 \"~Reports for Dr. Kay take a day\"\nneed n by m7 from slow wants b")
+        .unwrap();
+    let log = || std::fs::read_to_string(folder.0.join("market.needs")).unwrap();
+    let before = log();
+    assert!(!before.contains("Kay") && market.ask("why", "n").unwrap().contains("Dr. Kay"));
+    market.ask("forget", "Reports for Dr. Kay take a day").unwrap();
+    assert!(!market.ask("why", "n").unwrap().contains("Kay") && log() == before);
+    market.ask("add", "product p by bob gives b").unwrap();
+    assert!(market.ask("solve", "n").unwrap().contains("solved"), "everything else goes on");
+}
