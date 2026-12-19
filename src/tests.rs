@@ -70,7 +70,7 @@ fn a_need_is_met_by_following_next() {
     assert!(market.ask("buy", "n").is_err(), "it is bought once");
     for (who, done) in [("bob", "n.p bob"), ("eve", "n.q eve")] {
         let next = yes(&market.ask("next", who).unwrap());
-        assert!(next.starts_with(&format!("give {done} done #")), "{next}");
+        assert!(next.contains(&format!("give {done} done #")), "{next}");
         market.ask("batch", &yes(&next)).unwrap();
     }
     market.ask("add", &"day\n".repeat(7)).unwrap();
@@ -782,6 +782,37 @@ fn who_calls_a_thing_by_another_name_is_told() {
     }
 }
 
+/// Who builds on the work of another hears where it is, and isn't blamed while it isn't there.
+#[test]
+fn work_that_builds_on_other_work_waits_for_it() {
+    let folder = Folder::new("chain");
+    let needs = "need n by ann wants summary has paper\nproduct t by bob gives table cost=10\n\
+        product s by eve takes table paper gives summary cost=10\n";
+    let mut market = folder.market(needs, DEALS);
+    market.ask("buy", "n").unwrap();
+    assert_eq!(market.ask("wait", "eve 0").unwrap(), "# nothing new for eve");
+    let next = market.ask("next", "eve").unwrap();
+    assert_eq!(next, "# n.s has to wait: bob hasn't given table yet, as n.t");
+    market.ask("add", "day\nday").unwrap();
+    let next = market.ask("next", "ann").unwrap();
+    assert!(next.contains("cancel n.t ann") && !next.contains("cancel n.s"), "bob is late, not eve: {next}");
+    market.ask("give", "n.t bob 2, 3, 5").unwrap();
+    let told = market.ask("wait", "eve 0").unwrap();
+    assert!(told.starts_with("read n.t # the table from bob, for n.s\n# give n.s eve TEXT #"), "{told}");
+    assert!(!market.ask("next", "ann").unwrap().contains("cancel"), "eve has a day from then on");
+    market.ask("add", "day\nday").unwrap();
+    assert!(market.ask("next", "ann").unwrap().contains("cancel n.s ann"), "now eve is late");
+    // What is done without a text says so, and who takes a thing that was never ordered isn't waited for for ever.
+    market.ask("add", "need m by ann wants summary has paper\noffer m.s ann 10 eve").unwrap_err();
+    market.ask("add", "need m by ann wants summary has paper").unwrap();
+    market.ask("add", "offer m.s ann 10 eve\noffer m.1.t ann 10 bob\nclaim m.1.t bob").unwrap();
+    assert!(market.ask("next", "eve").unwrap().contains("# bob says that table is there, without a text: m.1.t\n"));
+    market.ask("add", "offer o.s ann 10 eve\nday\nday").unwrap();
+    assert!(!market.ask("next", "ann").unwrap().contains("cancel o.s"));
+    market.ask("add", &"day\n".repeat(9)).unwrap();
+    assert!(market.ask("next", "ann").unwrap().contains("cancel o.s"));
+}
+
 /// Four agents with a market of their own each found no way to hand over a translation, and it was paid unseen.
 #[test]
 fn work_that_people_judge_can_be_read_before_it_is_paid() {
@@ -873,7 +904,7 @@ fn trade() -> (usize, usize) {
 #[test]
 fn a_trade_takes_few_calls() {
     let (calls, bytes) = trade();
-    assert!(calls <= 9 && bytes <= 870, "{calls} calls, {bytes} bytes");
+    assert!(calls <= 10 && bytes <= 900, "{calls} calls, {bytes} bytes");
 }
 
 #[test]

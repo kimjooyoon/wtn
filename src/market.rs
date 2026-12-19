@@ -320,11 +320,33 @@ impl Market {
             // (who wrote what is wanted knows it)
             let says = needs.get(need, |s, _| s.by != who && !s.text.is_empty()).unwrap_or_default();
             let wanted = (says && !event.starts_with("refute ")).then(|| format!("why {need} # what is wanted"));
+            let claim = deals.find(id).unwrap_or_default();
+            let inputs = if claim.phase == Phase::Offered { inputs(needs, deals, id, &claim) } else { Vec::new() };
+            let missing = |(thing, input): &(String, Option<(String, Claim)>)| match input {
+                Some((from, input)) if input.phase == Phase::Offered => {
+                    Some(format!("# {id} has to wait: {} hasn't given {thing} yet, as {from}", input.by))
+                }
+                _ => None,
+            };
             if let Some(done) = event.strip_prefix("claim ") {
-                let give = format!("# give {done} TEXT # {why}");
-                return wanted.into_iter().chain([give]).collect();
+                if let Some(missing) = inputs.iter().find_map(missing) {
+                    return vec![missing];
+                }
+                let inputs = inputs.iter().filter_map(|(thing, input)| input.as_ref().map(|input| (thing, input)));
+                let inputs = inputs.map(|(thing, (from, input))| match input.content {
+                    Some(_) => format!("read {from} # the {thing} from {}, for {id}", input.by),
+                    None => format!("# {} says that {thing} is there, without a text: {from}", input.by),
+                });
+                return wanted.into_iter().chain(inputs).chain([format!("# give {done} TEXT # {why}")]).collect();
             }
-            let given = deals.find(id).filter(|claim| claim.content.is_some() && !event.starts_with("refute "));
+            // (who waits for another isn't late, nor on the day when it comes)
+            let is_late = |(_, input): &(_, Option<(String, Claim)>)| {
+                input.as_ref().is_some_and(|(_, input)| input.phase != Phase::Offered && deals.day > input.since)
+            };
+            if who == claim.payer && deals.day < Ledger::due(&claim) && !inputs.iter().all(is_late) {
+                return Vec::new();
+            }
+            let given = Some(&claim).filter(|claim| claim.content.is_some() && !event.starts_with("refute "));
             let given = given.map(|claim| format!("read {id} # what {} gave", claim.by));
             let line = format!("{}add {event} # {why}", if is_safe(&event) { "" } else { "# " });
             wanted.into_iter().chain(given).chain([line]).collect()
@@ -493,6 +515,26 @@ fn free_name(deals: &Ledger, need: &str, product: &str) -> String {
     let again = (1..).map(|round| format!("{need}.{round}.{product}"));
     let mut names = std::iter::once(format!("{need}.{product}")).chain(again);
     names.find(|name| !deals.has(name)).unwrap_or_default()
+}
+
+/// What an order builds on: each thing that its product takes and the need doesn't have, and the last order for the same
+/// need that brings it, if there is one.
+fn inputs(document: &Document, deals: &Ledger, id: &str, claim: &Claim) -> Vec<(String, Option<(String, Claim)>)> {
+    let (rest, name) = id.rsplit_once('.').unwrap_or_default();
+    let need = rest.rsplit_once('.').filter(|(_, round)| round.parse::<usize>().is_ok()).map_or(rest, |(need, _)| need);
+    let names = |things: &[&str]| things.iter().map(|thing| thing.to_string()).collect::<Vec<_>>();
+    let takes =
+        document.get(name, |product, _| if product.by == claim.by { names(&product.takes) } else { Vec::new() });
+    let has = document.get(need, |need, _| names(&need.has)).unwrap_or_default();
+    let brings = |thing: &str, (id, other): &(String, Claim)| {
+        let product = id.rsplit('.').next().unwrap_or_default();
+        other.payer == claim.payer
+            && matches!(other.phase, Phase::Offered | Phase::Open | Phase::Disputed | Phase::Paid)
+            && document.get(product, |product, _| product.by == other.by && product.gives.contains(&thing))
+                == Some(true)
+    };
+    let takes = takes.unwrap_or_default().into_iter().filter(|thing| !has.contains(thing));
+    takes.map(|thing| (deals.called(need).find(|order| brings(&thing, order)), thing)).map(|(a, b)| (b, a)).collect()
 }
 
 /// What was bought for a need, and is under way or done. If the need comes back, only what was offered since then counts,

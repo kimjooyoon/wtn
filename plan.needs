@@ -79,6 +79,8 @@ problem F30 by spec about rule.12.3.window "Four agents with a market of their o
 recommendation R30 by spec about F30 "Give hands it over with the claim, and next tells who pays and the judge where to read it, or that no text came. In a second market four new agents got one translation, and refuted an empty one. Done in deals and the market"
 problem F31 by spec about rule.12.3.window "One sold german-translation and another wanted german, so they never met, and nobody told them"
 recommendation R31 by spec about F31 "Who adds a new word for a thing is told what others call it, if one name has all the words of the other. Synonyms are not found. Done in needs and the market"
+problem F32 by spec about rule.12.3.window "Who builds on the work of another was asked for it before that work was there, not told where it is, and blamed when the other was late"
+recommendation R32 by spec about F32 "Next tells them what they wait for and from whom, and then where to read it, and doesn't suggest to take such an order back before a window has passed. Not prevented: who takes it back by hand can still give them a bad mark. Done in the market"
 problem F5 by spec from rule.10.4 "A fee that is rounded down is free up to 19 tokens, so large payments can be split: Deals.rounding_down_is_free"
 recommendation R5 by spec about F5 "Round up: Deals.splitting_saves_nothing. Charge claims like payments, or trade is dressed up as claims. Side effect: goods for 2, 3 and 5 tokens cost 30% instead of 5%, so make the token unit 100 times smaller. Done in deals, but for the unit"
 problem F6 by spec from rule.10.5 "Free tokens set aside for a reward: if they outlive the season, an offer that is cancelled later avoids the end; if not, somebody who did the work loses the reward"
