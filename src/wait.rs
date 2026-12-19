@@ -37,7 +37,9 @@ impl Market {
         let (who, seconds) = argument.split_once(' ').unwrap_or((argument, ""));
         let seconds = Some(seconds.trim()).filter(|seconds| !seconds.is_empty());
         let seconds = seconds.map(|s| s.parse().map_err(|_| format!("{s} isn't a number of seconds"))).transpose()?;
-        let end = seconds.map(|seconds| Instant::now() + Duration::from_secs(seconds));
+        let end = seconds
+            .map(|seconds| Instant::now().checked_add(Duration::from_secs(seconds)).ok_or("too many seconds"))
+            .transpose()?;
         let parent = parent_id();
         let mut told: BTreeSet<String> = self.deals.remembered(who).lines().map(str::to_string).collect();
         loop {

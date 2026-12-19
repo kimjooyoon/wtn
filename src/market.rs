@@ -197,19 +197,22 @@ impl Market {
 
     fn batch(&mut self, calls: &str) -> String {
         let calls = whole(calls);
-        let calls: Vec<_> = lines::calls(&calls).filter(|(tool, _)| !tool.starts_with('#')).collect();
-        let mut answers: Vec<String> = Vec::new();
-        for (at, (tool, argument)) in calls.iter().enumerate() {
-            let is_refused = answers.iter().any(|answer| answer.starts_with("error: "));
-            answers.push(lines::say(lines::line(match *tool {
+        let mut calls = lines::calls(&calls).filter(|(tool, _)| !tool.starts_with('#')).peekable();
+        let (mut answers, mut is_refused) = (String::new(), false);
+        while let Some((tool, argument)) = calls.next() {
+            let answer = lines::say(lines::line(match tool {
                 "batch" => Err("no batch in a batch".into()),
-                "wait" if at + 1 < calls.len() => Err("wait has to be the last line".into()),
+                "wait" if calls.peek().is_some() => Err("wait has to be the last line".into()),
                 "wait" if is_refused => Err("didn't wait, since something was refused".into()),
                 "want" | "give" => unquoted(argument).and_then(|argument| self.ask(tool, &argument)),
                 tool => self.ask(tool, argument),
-            })));
+            }));
+            is_refused |= answer.starts_with("error: ");
+            answers.push_str(&answer);
+            answers.push('\n');
         }
-        answers.join("\n")
+        answers.pop();
+        answers
     }
 
     /// The first word says which document it is. Lines for both at once could be added by halves.
@@ -497,16 +500,19 @@ fn let_in<D: lines::Document>(store: &mut lines::Store<D>, about: &str) -> Resul
 
 /// The calls of a batch, with each text to `give` on one line, also if its quotes go over many. Else its first line alone
 /// could be what an offer wants, and is paid.
-fn whole(calls: &str) -> String {
+fn whole(calls: &str) -> std::borrow::Cow<'_, str> {
+    if !calls.contains('"') {
+        return calls.into();
+    }
     let (mut whole, mut is_open) = (String::new(), false);
     for line in calls.lines() {
         whole += if is_open { "\\n" } else { "\n" };
         whole += line;
         // (a text in quotes starts with one: `5" of rain` is as it is)
-        let is_odd = line.replace(r#"\""#, "").matches('"').count() % 2 == 1;
+        let is_odd = line.replace(r#"\\"#, "").replace(r#"\""#, "").matches('"').count() % 2 == 1;
         is_open ^= is_odd && (is_open || line.trim_start().starts_with("give ") && line.contains(" \""));
     }
-    whole
+    whole.into()
 }
 
 /// What ends with a text in quotes, with the text as it is meant: in a batch, no shell takes the quotes away.

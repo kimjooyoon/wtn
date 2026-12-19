@@ -593,6 +593,9 @@ fn a_batch_gives_one_line_for_each_call() {
     assert_eq!(answers.len(), 5, "{answers:?}");
     assert!(answers[1].starts_with("\"# n has to wait") && answers[1].contains("\\n"), "{}", answers[1]);
     assert!(answers[2].starts_with("error: no tool") && answers[3].starts_with("error: no batch"));
+    let calls = "nosuch\nbalance ann\nwait ann 0\n# done";
+    assert!(market.ask("batch", calls).unwrap().ends_with("error: didn't wait, since something was refused"));
+    assert_eq!(market.wait("ann 18446744073709551615").unwrap_err(), "too many seconds");
 }
 
 /// Bob sold Ann what she needs. Eve wants to sell it to her again.
@@ -1387,6 +1390,10 @@ fn what_newcomers_try_is_understood() {
     let inch = "give elegy bob 5\" of Rain\nread elegy\ngive psalm bob \"Rain \\\" \nagain\"\nread psalm";
     let said = "elegy is paid to bob\n5\" of Rain\npsalm is paid to bob\n\"Rain \\\" \\nagain\"";
     assert_eq!(ask("batch", inch).unwrap(), said, "no line is lost in a text");
+    ask("want", "path ann 5 has Rain").unwrap();
+    let path = r#"give path bob "Rain\\"
+read path"#;
+    assert_eq!(ask("batch", path).unwrap(), "path is paid to bob\nRain\\");
     let names = ask("help", "haiku").unwrap_err();
     assert!(
         names.contains("there is add, ") && names.contains("want") && names.contains("buy") && names.len() < 400,
