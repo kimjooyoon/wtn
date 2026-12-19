@@ -40,8 +40,8 @@ impl Folder {
     }
 
     fn market(&self, needs: &str, deals: &str) -> Market {
-        std::fs::write(self.0.join("market.needs"), needs).unwrap();
-        std::fs::write(self.0.join("market.deals"), deals).unwrap();
+        std::fs::write(self.0.join("market.needs"), format!("{needs}\n")).unwrap();
+        std::fs::write(self.0.join("market.deals"), format!("{deals}\n")).unwrap();
         Market::open(self.0.to_str().unwrap()).unwrap()
     }
 }
