@@ -1,0 +1,59 @@
+-- Plan 16: an upgrade keeps every old behavior, gets no metric worse, and
+-- makes at least one better.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+
+-- Costs, so lower is better: latency, and the cost of compute, storage and
+-- network per unit of work. `time_per_request` is the inverse of throughput.
+pub record Cost : Type 0 where
+  pub time_per_request : ℕ
+  pub latency : ℕ
+  pub compute : ℕ
+  pub storage : ℕ
+  pub network : ℕ
+
+abbrev pub NoWorse : Cost → Cost → Type 0
+NoWorse new old =
+    (new.time_per_request ≤ old.time_per_request)
+    × (new.latency ≤ old.latency)
+    × (new.compute ≤ old.compute)
+    × (new.storage ≤ old.storage)
+    × (new.network ≤ old.network)
+
+abbrev pub total : Cost → ℕ
+total c = c.time_per_request + c.latency + c.compute + c.storage + c.network
+
+-- If no metric is worse, then "at least one is better" is "the sum is smaller".
+pub record Upgrade (new old : Cost) : Type 0 where
+  pub no_worse : NoWorse new old
+  pub better : total new < total old
+
+-- Two upgrades in a row are an upgrade: quality can't erode step by step.
+pub compose : {a b c : Cost} → Upgrade c b → Upgrade b a → Upgrade c a
+compose q p = record {
+  no_worse = (omega (q.no_worse.0, p.no_worse.0), omega (q.no_worse.1, p.no_worse.1),
+      omega (q.no_worse.2, p.no_worse.2), omega (q.no_worse.3, p.no_worse.3),
+      omega (q.no_worse.4, p.no_worse.4));
+  better = omega (q.better, p.better);
+}
+
+-- No release goes back to an earlier state, so there are no upgrade cycles.
+pub no_cycles : {a : Cost} → Upgrade a a → ⊥
+no_cycles u = omega u.better
+
+-- FINDING F3. The rule rejects every change that only costs something, such
+-- as a security patch that adds one unit of latency. Plan 16.4 calls the
+-- exception something to look into; this shows that it is required.
+pub costly_patch_is_rejected : (c : Cost) → Upgrade (record c { latency = suc c.latency }) c → ⊥
+costly_patch_is_rejected c u = omega u.no_worse.1
+
+--@doc docs/PLAN.ko.md 60
+-- | 16.2 | 업그레이드는 어떤 비용 지표도 나빠지지 않고 하나 이상 좋아진다 | {{def Upgrade.Upgrade}} |
+-- | 16.2 | 업그레이드를 여러 번 거쳐도 이 성질이 유지되고, 이전 상태로 돌아가지 않는다 | {{def Upgrade.compose}}, {{def Upgrade.no_cycles}} |
+
+--@doc docs/FINDINGS.ko.md 40
+-- ## F3. 업그레이드 규칙이 보안 패치를 막는다
+--
+-- "모든 비용 지표가 기존 이하"(16.2)를 그대로 적용하면 지연을 조금이라도 늘리는 보안 패치는 배포할 수 없습니다({{def Upgrade.costly_patch_is_rejected}}). 계획서는 예외 절차를 검토 사항으로 두었지만(16.4), 실제로는 필수입니다.
+--
+-- **제안:** 보안 패치는 예외로 배포하되, 늘어난 비용을 새 기준으로 기록합니다.

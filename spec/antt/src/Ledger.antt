@@ -1,0 +1,80 @@
+-- Plan 10: tokens. Amounts are whole WTN.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use refl, ◌≡◌
+
+-- Granted tokens were free. Earned tokens were paid by another participant.
+-- Keeping them apart is what makes plan 10.5 and 10.6 expressible.
+pub record Account : Type 0 where
+  pub granted : ℕ
+  pub earned : ℕ
+
+abbrev pub balance : Account → ℕ
+balance a = a.granted + a.earned
+
+-- Spending uses granted tokens first. What the seller gets counts as earned.
+abbrev pub pay_granted : ℕ → Account → Account
+pay_granted n a = record a { granted = a.granted - n }
+
+abbrev pub pay_earned : ℕ → Account → Account
+pay_earned n a = record a { earned = a.earned - n }
+
+abbrev pub receive : ℕ → Account → Account
+receive n a = record a { earned = a.earned + n }
+
+pub earned_payment_conserves : (n : ℕ) (a b : Account)
+    → n ≤ a.earned
+    → balance (pay_earned n a) + balance (receive n b) ≡ balance a + balance b
+earned_payment_conserves n a b enough = omega enough
+
+pub granted_payment_conserves : (n : ℕ) (a b : Account)
+    → n ≤ a.granted
+    → balance (pay_granted n a) + balance (receive n b) ≡ balance a + balance b
+granted_payment_conserves n a b enough = omega enough
+
+-- Plan 10.5, the variant in which only free tokens expire.
+abbrev pub end_season : Account → Account
+end_season a = record a { granted = 0 }
+
+pub season_keeps_earnings : (a : Account) → (end_season a).earned ≡ a.earned
+season_keeps_earnings a = refl
+
+pub season_never_mints : (a : Account) → balance (end_season a) ≤ balance a
+season_never_mints a = omega
+
+-- Plan 10.6. Suppose that only earned tokens can be exchanged for USDC.
+abbrev pub withdrawable : Account → ℕ
+withdrawable a = a.earned
+
+-- FINDING F2. That rule alone doesn't stop free tokens from leaving: two
+-- accounts of one owner turn a whole grant into withdrawable tokens by one
+-- payment to themselves.
+pub self_trade_launders_grants : (grant : ℕ)
+    → let a : Account = record { granted = grant; earned = 0 } in
+      let b : Account = record { granted = 0; earned = 0 } in withdrawable (receive grant b) ≡ grant
+self_trade_launders_grants grant = omega
+
+-- A fix for F2: a granted token stays granted when it changes hands. Then no
+-- payment of granted tokens creates anything that can be withdrawn. The price
+-- is that a seller who accepts them can spend them here, but not cash them out.
+abbrev pub receive_granted : ℕ → Account → Account
+receive_granted n a = record a { granted = a.granted + n }
+
+pub marked_grants_never_leave : (n : ℕ) (a b : Account)
+    → withdrawable (pay_granted n a) + withdrawable (receive_granted n b)
+      ≡ withdrawable a + withdrawable b
+marked_grants_never_leave n a b = refl
+
+--@doc docs/PLAN.ko.md 50
+-- | 10.4 | 거래는 토큰의 합을 바꾸지 않는다 | {{def Ledger.earned_payment_conserves}}, {{def Ledger.granted_payment_conserves}} |
+-- | 10.5 | 시즌이 끝나도 번 토큰은 남고, 토큰이 새로 생기지 않는다 | {{def Ledger.season_keeps_earnings}}, {{def Ledger.season_never_mints}} |
+
+--@doc docs/PLAN.ko.md 80
+-- 시즌 종료 때 무엇이 만료되는지는 계획서에서 아직 정하지 않았습니다. 명세는 네 후보 중 "무료 지급분만 만료"를 가정합니다({{def Ledger.end_season}}).
+
+--@doc docs/FINDINGS.ko.md 30
+-- ## F2. 무료 토큰을 자기 거래로 현금화할 수 있다
+--
+-- 번 토큰만 USDC로 바꿀 수 있게 해도(10.6), 한 사람이 계정 두 개로 자기에게 지불하면 무료 토큰이 번 토큰이 됩니다({{def Ledger.self_trade_launders_grants}}). 거래 수수료를 떼도 막지 못합니다({{file spec/smt/self_trade_fee.smt2}}).
+--
+-- **제안:** 무료 토큰은 주인이 바뀌어도 무료 토큰으로 남게 합니다. 그러면 무료 토큰 거래로는 교환 가능한 양이 늘지 않습니다({{def Ledger.marked_grants_never_leave}}). 대신 무료 토큰을 받은 판매자는 그 토큰을 WTN 안에서만 쓸 수 있습니다.

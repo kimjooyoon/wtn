@@ -1,0 +1,9 @@
+[package]
+name = "wtn"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "wtn"
+path = "tools/main.rs"

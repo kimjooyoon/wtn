@@ -1,0 +1,63 @@
+-- Plan 12.3: a reward is delayed, can be disputed, and is lost if refuted.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌-◌, ◌/◌, ◌≤◌
+
+pub data Phase : Type 0 where
+  open_ : Phase
+  disputed : Phase
+  paid : Phase
+  slashed : Phase
+
+-- `Step window age p age' p'`: a claim of this age may go from p to p'.
+pub data Step (window : ℕ) : ℕ → Phase → ℕ → Phase → Type 0 where
+  wait : {age : ℕ} → Step window age open_ (suc age) open_
+  dispute : {age : ℕ} → Step window age open_ age disputed
+  -- The dispute fails: the window starts again.
+  clear : {age : ℕ} → Step window age disputed zero open_
+  -- The dispute succeeds: the bond is lost.
+  refute : {age : ℕ} → Step window age disputed age slashed
+  pay : {age : ℕ} → window ≤ age → Step window age open_ age paid
+
+-- Nobody is paid before the dispute window has passed.
+pub paid_after_window :
+    {window age age' : ℕ} {p : Phase} → Step window age p age' paid → window ≤ age
+paid_after_window (pay late) = late
+
+-- A claim that is in dispute can't be paid.
+pub disputed_is_not_paid : {window age age' : ℕ} → Step window age disputed age' paid → ⊥
+disputed_is_not_paid s = elim s [ ]
+
+-- Paid and slashed are final, so no claim is paid twice or paid after it was refuted.
+pub paid_is_final : {window age age' : ℕ} {p : Phase} → Step window age paid age' p → ⊥
+paid_is_final s = elim s [ ]
+
+pub slashed_is_final : {window age age' : ℕ} {p : Phase} → Step window age slashed age' p → ⊥
+slashed_is_final s = elim s [ ]
+
+-- A false claim earns its reward if it is missed, and loses its bond if it is
+-- caught. We take it that one in five is caught; the plan gives no number.
+abbrev pub caught_percent : ℕ
+caught_percent = 20
+
+abbrev pub bond_multiple : ℕ
+bond_multiple = (100 - caught_percent) / caught_percent
+
+-- FINDING F4. With this bond, lying doesn't pay on average.
+pub lying_does_not_pay : (reward bond : ℕ)
+    → bond_multiple * reward ≤ bond
+    → (100 - caught_percent) * reward ≤ caught_percent * bond
+lying_does_not_pay reward bond enough = omega enough
+
+--@doc docs/PLAN.ko.md 40
+-- | 12.3 | 이의 제기 기간이 지나기 전에는 보상하지 않는다 | {{def Claim.paid_after_window}} |
+-- | 12.3 | 분쟁 중인 건은 지급하지 않는다 | {{def Claim.disputed_is_not_paid}} |
+-- | 12.3 | 지급이나 몰수가 끝난 건은 다시 바뀌지 않는다 | {{def Claim.paid_is_final}}, {{def Claim.slashed_is_final}} |
+
+--@doc docs/FINDINGS.ko.md 50
+-- ## F4. 담보가 보상과 같은 금액이면 부족하다
+--
+-- 허위 주장이 {{value Claim.caught_percent}}% 확률로 적발된다고 가정하면, 담보가 보상과 같을 때는 거짓말이 평균적으로 이득입니다({{file spec/smt/fraud_bond_equal.smt2}}). 이득이 없으려면 담보가 보상의 **{{value Claim.bond_multiple}}배** 이상이어야 합니다({{def Claim.lying_does_not_pay}}). 적발 확률은 계획서에 없는 값이라 실제로 측정해야 합니다.
+--
+-- 그런데 담보가 크면 초기 자본 없이 참여한다는 원칙(3.3)과 충돌합니다.
+--
+-- **제안:** 새 참여자는 담보 대신 보상 한도를 낮게 두고, 기여 이력이 쌓이면 한도를 올립니다. 이 방식은 아직 명세로 옮기지 않았습니다.

@@ -1,0 +1,90 @@
+-- WTN: the business plan as definitions and theorems.
+-- Comments cite the sections of the business plan, v0.1.
+
+pub mod Language
+pub mod Graph
+pub mod Claim
+pub mod Ledger
+pub mod Upgrade
+pub mod Numbers
+pub mod Tooling
+pub mod Upstream
+
+--@doc README.md 10
+-- # What the Needs (WTN)
+--
+-- **Needs are assets.** An open market where people and AI agents find, recommend and satisfy needs.
+--
+-- WTN은 수요를 발견하고, 추천하고, 해결하는 일을 거래하는 개방형 시장입니다. 지금은 **계획 단계**이며, 동작하는 서비스나 발행된 토큰은 없습니다.
+--
+-- 이 레포는 사업 계획을 형식 언어로 적어, 규칙끼리 모순이 없는지 기계로 검사합니다. 이 글을 포함한 모든 문서는 그 명세에서 생성됩니다. 증명 언어와 구현 언어는 [Rattle](https://github.com/anthropics/rattle) 프로젝트의 것을 씁니다.
+--
+-- | 위치 | 언어 | 내용 | 상태 |
+-- |---|---|---|---|
+-- | {{file spec/antt/src}} | AnTT | 개념의 정의와 규칙의 증명 | 자동 검사 |
+-- | {{file spec/smt}} | SMT-LIB | 정책의 반례 탐색 (Z3) | 자동 검사 |
+-- | {{file crates/settle}} | Rattle | 정산 코드와 계약 | 초안, 검증 전 |
+-- | {{file tools}} | Rust | 검사, 생성, 작업 환경 관리 | 자동 검사 |
+-- | {{file docs/PLAN.ko.md}} | 생성됨 | 계획 요약과 단계 | 자동 검사 |
+-- | {{file docs/FINDINGS.ko.md}} | 생성됨 | 명세를 쓰면서 찾은 계획의 문제 | 자동 검사 |
+-- | {{file docs/UPSTREAM.ko.md}} | 생성됨 | Rattle 기여 방침 | 자동 검사 |
+--
+-- ## 검사하기
+--
+-- git, [rustup](https://rustup.rs), C 컴파일러, [Z3](https://github.com/Z3Prover/z3)가 필요합니다. `setup`은 Rattle을 고정된 커밋으로 받아 증명 검사기 AnTT를 빌드하며, 처음 한 번 10~15분 걸립니다.
+--
+-- ```sh
+-- cargo wtn setup   # 처음 한 번
+-- cargo wtn gen     # 명세에서 문서와 규칙 생성
+-- cargo wtn check   # 명세와 생성물 검사
+-- cargo wtn help    # 나머지 명령
+-- ```
+--
+-- ## 문서 고치기
+--
+-- `.md` 파일을 직접 고치지 않습니다. 명세 파일의 `@doc` 주석을 고치고 `gen`을 실행합니다. 형식은 {{file tools/docs.rs}} 첫머리에 있습니다. 문서가 명세와 어긋나거나, 명세와 연결되지 않은 `.md` 파일이 있으면 `check`가 실패합니다.
+--
+-- 문서의 계산된 숫자와 정리 이름은 명세에서 가져옵니다. 설명 문장은 사람이 쓴 주석이므로, 문장의 뜻이 정리와 같은지는 읽어서 확인해야 합니다.
+--
+-- ## 작업 규칙
+--
+-- 동시에 여는 worktree 수나 디스크 한도 같은 규칙은 {{file spec/antt/src/Tooling.antt}}에 정의합니다. 여기서 {{file tools/rules.rs}}가 생성되고, `cargo wtn` 명령이 규칙을 지킵니다.
+--
+-- ## 증명이 뜻하는 것
+--
+-- 증명은 "이 규칙을 따르면 이런 일은 생기지 않는다"까지만 보장합니다. 수요가 실제로 있는지, 사람들이 돈을 낼지는 증명할 수 없고 실험으로 확인해야 합니다. Rattle과 AnTT는 연구용 공개판이며 알려진 결함이 있으므로, 실제 자산을 다루는 코드에는 아직 쓰지 않습니다.
+
+--@doc docs/PLAN.ko.md 10
+-- # WTN 계획
+--
+-- 사업계획서 v0.1(2026-12-19)의 요약입니다. 괄호 안의 번호는 계획서의 절이며, 명세의 주석도 같은 번호를 씁니다.
+--
+-- ## 무엇을 만드는가
+--
+-- AI로 만드는 비용이 줄면 무엇을 만들지 찾는 일이 더 귀해진다는 것이 출발점입니다(2, 27). WTN은 수요 발견, 추천, 상품 공급, 검증을 각각 보상받는 경제 활동으로 다룹니다(5). 첫 고객은 자신의 에이전트로 돈을 벌고 싶은 개인과 개발자입니다(4.1).
+--
+-- ## 명세로 옮긴 규칙
+--
+-- | 절 | 규칙 | 근거 |
+-- |---|---|---|
+
+--@doc docs/PLAN.ko.md 90
+-- 아직 옮기지 않은 것은 Needs Diff(9), 개인정보 삭제(8.4, 12.4), 인프라 보상(14.3), 추천 시장의 거래 절차(6.1)입니다. 개인정보 삭제는 "기록은 지우지 않는다"와 충돌하므로, 개인정보를 로그 밖에 두는 설계가 먼저 필요합니다.
+--
+-- ## 단계
+--
+-- | 단계 | 끝났다고 보는 기준 |
+-- |---|---|
+-- | 0. 명세 | 위 규칙이 자동 검사를 통과하고, {{file docs/FINDINGS.ko.md}}의 문제에 대한 결정이 명세에 반영됨 |
+-- | 1. 최소 제품 | 수요와 불평 등록, 검색, 추천 제출을 웹과 API로 쓸 수 있음. 토큰은 내부 점수로만 둠 |
+-- | 2. 첫 거래 | 서로 모르는 참여자 사이에서 실제 문제가 해결되고 대가가 오감 |
+-- | 3. 운영비 자립 | 외부 수입이 운영비를 넘음 |
+-- | 4. 외부 자산 | USDC 연계. 법률 검토와 보안 감사를 마친 뒤에만 시작 |
+-- | 5. 분산 인프라, 데이터 사업 | 외부 공급자가 인프라를 맡고 기업용 데이터를 판매 |
+--
+-- 단계 1의 서비스는 Rattle을 기다리지 않습니다. Rattle은 정산처럼 작고 틀리면 안 되는 부분부터 씁니다.
+
+--@doc docs/FINDINGS.ko.md 10
+-- # 명세를 쓰면서 찾은 문제
+--
+-- 계획을 형식 언어로 옮기면서 드러난 문제와 제안입니다. 제안은 아직 결정되지 않았습니다.

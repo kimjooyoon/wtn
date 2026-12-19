@@ -1,0 +1,65 @@
+-- Plan 7 (Needs Language) and 12.2 (verification levels).
+
+from Prim.Native.Nat use ℕ
+from native.Bool use leb
+from std.Bool use Bool, false
+from std.Path use refl, ◌≡◌
+
+-- Plan 7.2. The sixteen things that the language can talk about.
+pub data Kind : Type 0 where
+  context : Kind
+  resource : Kind
+  state : Kind
+  complaint : Kind
+  problem : Kind
+  hypothesis : Kind
+  need : Kind
+  goal : Kind
+  capability : Kind
+  constraint : Kind
+  recommendation : Kind
+  product : Kind
+  evidence : Kind
+  price : Kind
+  provenance : Kind
+  diff : Kind
+
+-- Plan 12.2. How much is known about a statement.
+pub data Level : Type 0 where
+  claimed : Level
+  observed : Level
+  hypothesized : Level
+  confirmed : Level
+  executed : Level
+  purchased : Level
+
+abbrev pub rank : Level → ℕ
+rank claimed = 0
+rank observed = 1
+rank hypothesized = 2
+rank confirmed = 3
+rank executed = 4
+rank purchased = 5
+
+-- Every statement carries its level, so a guess can be written down
+-- (plan 7.3) but can't pass for evidence (plan 12.1).
+pub record Statement : Type 0 where
+  pub kind : Kind
+  pub subject : ℕ
+  pub level : Level
+
+abbrev pub is_evidence : Statement → Bool
+is_evidence s = leb 4 (rank s.level)
+
+-- A complaint needs no goal, solution or proof to be well formed.
+unfoldable pub complain : ℕ → Statement
+complain who = record { kind = complaint; subject = who; level = claimed }
+
+pub complaint_is_not_evidence : (who : ℕ) → is_evidence (complain who) ≡ false
+unfolding complain
+complaint_is_not_evidence who = refl
+
+--@doc docs/PLAN.ko.md 20
+-- | 7.2 | 수요를 표현하는 16가지 개념 | {{def Language.Kind}} |
+-- | 12.2 | 검증 수준 L0~L5 | {{def Language.Level}} |
+-- | 7.3, 12.1 | 불평은 그대로 등록할 수 있지만 증거로 취급되지 않는다 | {{def Language.complaint_is_not_evidence}} |

@@ -1,0 +1,121 @@
+-- Plan 20 and 24: the monthly scenarios, in units of 10,000 won.
+-- These are the plan's assumptions. The theorems only show what follows.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from std.Path use refl, ◌≡◌
+
+pub record Month : Type 0 where
+  pub people : ℕ
+  pub ads : ℕ
+  pub sponsors : ℕ
+  pub volume : ℕ
+  pub data_sales : ℕ
+  pub costs : ℕ
+
+-- The fee is 5% of the volume.
+abbrev pub revenue : Month → ℕ
+revenue m = m.ads + m.sponsors + m.volume / 20 + m.data_sales
+
+abbrev pub early : Month
+early = record { people = 1000; ads = 4; sponsors = 0; volume = 100; data_sales = 0; costs = 90 }
+
+abbrev pub growth : Month
+growth = record {
+  people = 10000;
+  ads = 40;
+  sponsors = 50;
+  volume = 2000;
+  data_sales = 0;
+  costs = 150;
+}
+
+abbrev pub scale : Month
+scale = record {
+  people = 100000;
+  ads = 400;
+  sponsors = 500;
+  volume = 50000;
+  data_sales = 1000;
+  costs = 1000;
+}
+
+-- The table of plan 20 adds up.
+pub early_adds_up : (revenue early ≡ 9) × (revenue early + 81 ≡ early.costs)
+early_adds_up = (refl, refl)
+
+pub growth_adds_up : (revenue growth ≡ 190) × (revenue growth ≡ growth.costs + 40)
+growth_adds_up = (refl, refl)
+
+pub scale_adds_up : (revenue scale ≡ 4400) × (revenue scale ≡ scale.costs + 3400)
+scale_adds_up = (refl, refl)
+
+abbrev pub percent_covered : Month → ℕ
+percent_covered m = revenue m * 100 / m.costs
+
+-- Plan 24: the goal for the first 90 days, with as many people as in `early`.
+abbrev pub target_percent : ℕ
+target_percent = 50
+
+abbrev pub early_people : ℕ
+early_people = early.people
+
+abbrev pub early_revenue : ℕ
+early_revenue = revenue early
+
+abbrev pub early_costs : ℕ
+early_costs = early.costs
+
+abbrev pub early_volume : ℕ
+early_volume = early.volume
+
+abbrev pub early_percent : ℕ
+early_percent = percent_covered early
+
+-- FINDING F1. The scenario misses the goal.
+pub early_misses_the_target : early_percent < target_percent
+early_misses_the_target = omega
+
+-- What closes the gap, all else equal. One less isn't enough.
+abbrev pub sponsors_needed : ℕ
+sponsors_needed = 36
+
+pub sponsors_suffice :
+    (percent_covered (record early { sponsors = sponsors_needed }) ≡ target_percent)
+    × (percent_covered (record early { sponsors = sponsors_needed - 1 }) < target_percent)
+sponsors_suffice = (refl, omega)
+
+abbrev pub volume_needed : ℕ
+volume_needed = 820
+
+pub volume_suffices :
+    (percent_covered (record early { volume = volume_needed }) ≡ target_percent)
+    × (percent_covered (record early { volume = volume_needed - 1 }) < target_percent)
+volume_suffices = (refl, omega)
+
+-- Ads and volume grow with the number of people: 90 won of revenue for each.
+abbrev pub people_needed : ℕ
+people_needed = 5000
+
+pub people_suffice : 100 * (90 * people_needed) ≡ target_percent * (early.costs * 10000)
+people_suffice = refl
+
+pub fewer_people_miss : (people : ℕ)
+    → people < people_needed
+    → 100 * (90 * people) < target_percent * (early.costs * 10000)
+fewer_people_miss people few = omega few
+
+--@doc docs/PLAN.ko.md 70
+-- | 20 | 세 가지 손익 시나리오의 합계가 맞다 | {{def Numbers.early_adds_up}}, {{def Numbers.growth_adds_up}}, {{def Numbers.scale_adds_up}} |
+
+--@doc docs/FINDINGS.ko.md 20
+-- ## F1. 90일 목표와 초기 손익 시나리오가 맞지 않는다
+--
+-- 90일 목표(24)는 사용자 {{value Numbers.early_people}}명에서 운영비의 {{value Numbers.target_percent}}% 회수입니다. 같은 규모의 초기 시나리오(20)는 월 매출 {{value Numbers.early_revenue}}만원, 비용 {{value Numbers.early_costs}}만원이라 회수율이 **{{value Numbers.early_percent}}%**입니다({{def Numbers.early_misses_the_target}}).
+--
+-- 다른 조건이 같을 때 목표를 채우려면 다음 중 하나가 필요합니다.
+--
+-- - 월 스폰서 매출 {{value Numbers.sponsors_needed}}만원({{def Numbers.sponsors_suffice}})
+-- - 월 거래액 {{value Numbers.volume_needed}}만원. 시나리오는 {{value Numbers.early_volume}}만원입니다({{def Numbers.volume_suffices}})
+-- - 활성 사용자 {{value Numbers.people_needed}}명. 1인당 광고와 거래 수입이 그대로이고 비용이 늘지 않을 때입니다({{def Numbers.fewer_people_miss}})
+--
+-- **제안:** "스폰서 1곳 이상"이라는 목표에 "월 {{value Numbers.sponsors_needed}}만원 이상"을 붙입니다. 가장 적은 변화로 두 표가 맞습니다.

@@ -1,0 +1,6 @@
+from Prim.Native.Nat use ℕ
+from native.Bool use leb
+from std.Bool use Bool, cond, false
+
+abbrev pub may_pay : ℕ → ℕ → Bool → Bool
+may_pay age window disputed = cond disputed false (leb window age)
