@@ -30,6 +30,7 @@ add STATEMENTS: to the needs or the deals, one on a line
 want NAME WHO N RULES: WHO offers N for a text that keeps the rules, and the first one who comes to `give` it is paid at once, without a bond, days to wait or a judge. Rules, with `;` between them: RULES. Nothing to see is never paid, but the rules don't say whether a text is any good
 give NAME WHO TEXT: delivers the text that an offer wants, for all to read. If people judge it, that also says that it is done, and sets the bond aside; `add claim NAME WHO` does that without a text. In quotes it can have many lines, also in a batch
 forget TEXT: loses a private text, such as personal data, that was added as "~TEXT" in a statement
+then COMMAND: in a batch only, run COMMAND if the previous call succeeded. For a decision based on its content, read the answer first in a separate call. No rollback
 batch LINES: many of these, one on a line; the answers too, several lines as a JSON string, like those of a text to `give`. It doesn't `wait` at the end if something was refused
 snapshot -: CLI only. Ask balance, claim, offers, audit, rules or read on one fixed ledger. One question per input line, one JSON value or {"error":"..."} per answer. Start again to see changes
 key NAME [KEY]: makes a key on this computer. In an empty market NAME is the admin then, and from then on everybody has to sign. Others do it where they are, and are told what the admin has to do to let them in"#;
@@ -176,6 +177,7 @@ impl Market {
             }
             "forget" => needs::TOOL.ask(&mut self.needs, tool, argument),
             "batch" => Ok(self.batch(argument)),
+            "then" => Err("then needs a previous call in a batch".into()),
             "why" => needs::TOOL
                 .ask(&mut self.needs, tool, one())
                 .and_then(|answer| {
@@ -209,15 +211,22 @@ impl Market {
         let calls = whole(calls);
         let mut calls = lines::calls(&calls).filter(|(tool, _)| !tool.starts_with('#')).peekable();
         let mut is_refused = false;
+        let mut succeeded = false;
         lines::answers(std::iter::from_fn(|| {
             let (tool, argument) = calls.next()?;
-            let answer = lines::line(match tool {
+            let conditional = tool == "then";
+            let (tool, argument) = if conditional { command(argument) } else { (tool, argument) };
+            let result = match tool {
+                _ if conditional && !succeeded => Err("then needs a successful previous call".into()),
+                "" | "then" if conditional => Err("then needs one command".into()),
                 "batch" => Err("no batch in a batch".into()),
                 "wait" if calls.peek().is_some() => Err("wait has to be the last line".into()),
                 "wait" if is_refused => Err("didn't wait, since something was refused".into()),
                 "want" | "give" => unquoted(argument).and_then(|argument| self.ask(tool, &argument)),
                 tool => self.ask(tool, argument),
-            });
+            };
+            succeeded = result.is_ok();
+            let answer = lines::line(result);
             is_refused |= answer.starts_with("error: ");
             Some(answer)
         }))
@@ -492,6 +501,11 @@ fn let_in<D: lines::Document>(store: &mut lines::Store<D>, about: &str) -> Resul
     store.add(&statement).map(|_| ()).map_err(why)
 }
 
+fn command(line: &str) -> (&str, &str) {
+    let line = line.trim_start();
+    line.split_once(' ').unwrap_or((line, ""))
+}
+
 /// The calls of a batch, with each text to `give` on one line, also if its quotes go over many. Else its first line alone
 /// could be what an offer wants, and is paid.
 fn whole(calls: &str) -> std::borrow::Cow<'_, str> {
@@ -504,7 +518,9 @@ fn whole(calls: &str) -> std::borrow::Cow<'_, str> {
         whole += line;
         // (a text in quotes starts with one: `5" of rain` is as it is)
         let is_odd = line.replace(r#"\\"#, "").replace(r#"\""#, "").matches('"').count() % 2 == 1;
-        is_open ^= is_odd && (is_open || line.trim_start().starts_with("give ") && line.contains(" \""));
+        let (tool, argument) = command(line);
+        let gives = tool == "give" || tool == "then" && command(argument).0 == "give";
+        is_open ^= is_odd && (is_open || gives && line.contains(" \""));
     }
     whole.into()
 }

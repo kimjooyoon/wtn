@@ -1704,3 +1704,32 @@ fn praise_is_what_the_last_orders_say() {
     });
     assert!(liked > 50 && disliked > 50, "{liked} {disliked}");
 }
+
+#[test]
+fn then_needs_success_but_independent_calls_can_continue() {
+    let folder = Folder::new("then");
+    let mut market = folder.market("", "deposit ann 100\n");
+    let replies = market
+        .ask(
+            "batch",
+            "then add day\nnosuch\n# add day\nthen add day\nthen add day\nbalance ann\nthen add day\nwait ann 0",
+        )
+        .unwrap();
+    assert_eq!(replies.matches("then needs a successful").count(), 3, "{replies}");
+    assert!(replies.ends_with("error: didn't wait, since something was refused"));
+    assert_eq!(market.ledger().day, 1);
+    let replies = market
+        .ask(
+            "batch",
+            "want doc ann 10 starts error\nthen give doc bob \"error: text\nadd day\"\nread doc\nthen batch add day",
+        )
+        .unwrap();
+    assert!(replies.contains(r#""error: text\nadd day""#), "{replies}");
+    assert!(replies.ends_with("error: no batch in a batch"));
+    assert_eq!(market.ledger().day, 1);
+    let replies = market
+        .ask("batch", "want msg ann 10 starts error\nthen give msg bob error: ok\nread msg\nthen add day")
+        .unwrap();
+    assert!(replies.contains("\nerror: ok\n"), "{replies}");
+    assert_eq!(market.ledger().day, 2);
+}
