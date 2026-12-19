@@ -14,7 +14,7 @@ buy NEED: offers the cheapest products that meet a need to their makers, but for
 sync WHO: takes what came of WHO's purchases into the needs, as evidence and complaints
 add STATEMENTS: to the needs or the deals, one on a line
 forget TEXT: loses a text that was added as "~TEXT", for personal data
-batch LINES: many of these, one on a line; the answers too, several lines as a JSON string"#;
+batch LINES: many of these, one on a line; the answers too, several lines as a JSON string. If the last is `wait WHO`, one call does all and then waits; it doesn't wait if something was refused"#;
 
 /// How many of each kind `next` shows.
 pub const SHOWN: usize = 20;
@@ -84,11 +84,18 @@ impl Market {
     }
 
     fn batch(&mut self, calls: &str) -> String {
-        let answers = lines::calls(calls).filter(|(tool, _)| !tool.starts_with('#')).map(|(tool, argument)| {
-            let is_alone = ["batch", "wait"].contains(&tool);
-            lines::line(if is_alone { Err(format!("no {tool} in a batch")) } else { self.ask(tool, argument) })
-        });
-        answers.collect::<Vec<_>>().join("\n")
+        let calls: Vec<_> = lines::calls(calls).filter(|(tool, _)| !tool.starts_with('#')).collect();
+        let mut answers: Vec<String> = Vec::new();
+        for (at, (tool, argument)) in calls.iter().enumerate() {
+            let is_refused = answers.iter().any(|answer| answer.starts_with("error: "));
+            answers.push(lines::line(match *tool {
+                "batch" => Err("no batch in a batch".into()),
+                "wait" if at + 1 < calls.len() => Err("wait has to be the last line".into()),
+                "wait" if is_refused => Err("didn't wait, since something was refused".into()),
+                tool => self.ask(tool, argument),
+            }));
+        }
+        answers.join("\n")
     }
 
     /// The first word says which document it is. Lines for both at once could be added by halves.
@@ -143,6 +150,10 @@ impl Market {
                 "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content that {proof} wants; `try {id} HEX` tells"
             ));
         }
+        // (an offer for them alone, or they would never know why nothing happens)
+        let theirs = deals.list(&format!("for {who}"), "").filter(|(.., claim)| claim.proof.is_empty());
+        let refused = theirs.filter_map(|(_, id, _)| Some((deals.check(&format!("claim {id} {who}")).err()?, id)));
+        lines.extend(refused.take(WAITING).map(|(why, id)| format!("# claim {id} has to wait: {why}")));
         if records > 0 {
             lines.push(format!("sync {who} # {records} purchases have ended"));
         }

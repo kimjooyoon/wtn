@@ -539,7 +539,10 @@ fn who_waits_is_woken_once_for_each_thing() {
     // (what `next` said is known, and everybody is told apart)
     assert!(ask("next", "ann").contains("buy n # costs 10"));
     assert_eq!(ask("wait", "ann 0"), "# nothing new for ann");
-    assert!(ask("batch", "wait bob").contains("no wait in a batch"));
+    // Doing something and then waiting is one call, unless something went wrong or comes after.
+    assert_eq!(ask("batch", "balance bob\nwait bob 0").lines().last(), Some("# nothing new for bob"));
+    assert!(ask("batch", "claim none\nwait bob").ends_with("error: didn't wait, since something was refused"));
+    assert!(ask("batch", "wait bob\nbalance bob").starts_with("error: wait has to be the last line"));
 
     // What concerns only others wakes nobody; an offer does, at once, and says only what is new.
     std::thread::scope(|scope| {
@@ -588,4 +591,14 @@ fn who_has_much_to_do_still_hears_of_more() {
     assert_eq!(ask("wait", "bob 0"), "# nothing new for bob");
     ask("add", "offer z ann 2 bob");
     assert!(ask("wait", "bob 0").starts_with("add claim z bob #"));
+}
+
+#[test]
+fn who_cant_take_an_offer_is_told_why() {
+    let folder = Folder::new("no-bond");
+    let mut market = folder.market("", "deposit ann 100\ndeposit bob 10\noffer o ann 10 bob");
+    let said = market.ask("next", "bob").unwrap();
+    assert!(said.contains("# claim o has to wait: bob has only 10, and the bond is 40"), "{said}");
+    market.ask("add", "deposit bob 30").unwrap();
+    assert!(market.ask("next", "bob").unwrap().starts_with("add claim o bob #"));
 }
