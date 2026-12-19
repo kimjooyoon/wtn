@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use deals::{Claim, Ledger, Phase};
 use lines::{Document as _, Store};
-use needs::{Document, Statement};
+use needs::{Document, Held, Statement};
 
 pub const HELP: &str = r#"next WHO: what somebody can do now, as lines to ask here, with the reason after `#`
 buy NEED: offers the cheapest products that meet a need to their makers, but for those that are paid or on their way
@@ -100,11 +100,7 @@ impl Market {
     /// The offers that are still to be made to meet a need.
     fn offers(&mut self, need: &str) -> Result<Vec<String>, String> {
         let deals = self.deals.read()?;
-        let order = {
-            let document = self.needs.read()?;
-            needs::offers(document, need, can_take(document, deals, need))?
-        };
-        let offers = open_offers(self.needs.read()?, deals, need, &order);
+        let offers = open_offers(self.needs.read()?, deals, need)?;
         if offers.is_empty() { Err(format!("nothing is left to buy for {need}")) } else { Ok(offers) }
     }
 
@@ -153,14 +149,13 @@ impl Market {
             if buys.len() == SHOWN {
                 break;
             }
-            let order = match needs::offers(document, &need, can_take(document, deals, &need)) {
-                Ok(order) => order,
+            let offers = match open_offers(document, deals, &need) {
+                Ok(offers) => offers,
                 Err(why) => {
                     waits.push(format!("# {need} has to wait: {why}"));
                     continue;
                 }
             };
-            let offers = open_offers(document, deals, &need, &order);
             let cost: u64 = offers.iter().filter_map(|offer| offer.split(' ').nth(3)?.parse::<u64>().ok()).sum();
             let refused = offers.iter().find_map(|offer| deals.check(offer).err());
             match refused.or((cost > has).then(|| format!("it costs {cost}, and {who} has {has}"))) {
@@ -182,10 +177,6 @@ impl Market {
     }
 }
 
-fn rounds<'a>(deals: &'a Ledger, need: &'a str, product: &'a str) -> impl Iterator<Item = &'a Claim> {
-    (0..).map_while(move |round| deals.claims.get(&name(need, round, product)))
-}
-
 fn name(need: &str, round: usize, product: &str) -> String {
     match round {
         0 => format!("{need}.{product}"),
@@ -193,9 +184,37 @@ fn name(need: &str, round: usize, product: &str) -> String {
     }
 }
 
-/// Is the work offered, under way or done?
-fn holds(claim: &Claim) -> bool {
-    matches!(claim.phase, Phase::Offered | Phase::Open | Phase::Disputed | Phase::Paid)
+/// What was bought for a need, and is under way or done. If the need comes back, only what was offered since then counts,
+/// and what still has to be taken or judged: no one buys more from a maker who doesn't deliver.
+fn held(document: &Document, deals: &Ledger, need: &str) -> Held {
+    let mut held = Held::default();
+    let Some((payer, every)) = document.get(need, |need, _| (need.by.to_string(), need.every)) else { return held };
+    let start = format!("{need}.");
+    for (id, claim) in deals.claims.range(start.clone()..).take_while(|(id, _)| id.starts_with(&start)) {
+        let is_new = every.is_none_or(|days| deals.day < claim.offered + days);
+        let counts = match claim.phase {
+            Phase::Offered | Phase::Disputed => true,
+            Phase::Open | Phase::Paid => is_new,
+            _ => false,
+        };
+        // (`a.b.product` is for the need `a.b`, and not for `a`)
+        let (round, product) = id[start.len()..].rsplit_once('.').unwrap_or(("0", &id[start.len()..]));
+        if !counts || claim.payer != payer || round.parse::<usize>().is_err() {
+            continue;
+        }
+        // (also if its maker has retracted it)
+        document.get(product, |product, _| {
+            if product.kind == "product" && product.by == claim.by {
+                let names = |things: &[&str]| things.iter().map(|thing| thing.to_string()).collect::<Vec<_>>();
+                held.gives.extend(names(&product.gives));
+                held.cost += product.cost.unwrap_or(0).max(deals::least());
+                if claim.phase != Phase::Paid {
+                    held.takes.extend(names(&product.takes));
+                }
+            }
+        });
+    }
+    held
 }
 
 /// What a product gives, if that is one thing with a name like `sha256-HASH` or `check-HASH`. Then the ledger can see
@@ -208,35 +227,31 @@ fn proof(document: &Document, deals: &Ledger, product: &str) -> Option<String> {
     document.get(product, only)?
 }
 
-/// Whether a maker can prove what they sell, has the bond for it, or took the work for this need already. Who can't take an offer
-/// would keep the buyer waiting for nothing.
-fn can_take(document: &Document, deals: &Ledger, need: &str) -> impl Fn(&str, &str, u64) -> bool {
-    move |product, maker, cost| {
-        deals.purse(&deals::Place::Person(maker.into())).sum() >= deals::bond(cost.max(deals::least()))
-            || proof(document, deals, product).is_some()
-            || rounds(deals, need, product).any(|claim| claim.by == maker && holds(claim))
-    }
-}
-
-/// The offers of an order that their payer hasn't made yet, or whose work wasn't done.
+/// The offers that are still to be made to meet a need.
 ///
 /// A name can be used once, by anybody. So that nobody can stop an order by taking its names, it gets a number then.
-fn open_offers(document: &Document, deals: &Ledger, need: &str, order: &[String]) -> Vec<String> {
-    let offers: Vec<Vec<&str>> =
-        order.iter().filter(|line| line.starts_with("offer ")).map(|line| line.split(' ').collect()).collect();
-    let open = offers.iter().filter_map(|words| {
-        let [_, id, payer, cost, maker] = words[..] else { return None };
+fn open_offers(document: &Document, deals: &Ledger, need: &str) -> Result<Vec<String>, String> {
+    // Who can neither prove what they sell nor has the bond for it would keep the buyer waiting for nothing.
+    let can_take = |product: &str, maker: &str, cost: u64| {
+        deals.purse(&deals::Place::Person(maker.into())).sum() >= deals::bond(cost.max(deals::least()))
+            || proof(document, deals, product).is_some()
+    };
+    let order = needs::offers(document, need, &held(document, deals, need), can_take)?;
+    let comes_back = document.get(need, |need, _| need.every.is_some()) == Some(true);
+    let open = order.iter().filter(|line| line.starts_with("offer ")).filter_map(|line| {
+        let [_, id, payer, cost, maker] = line.split(' ').collect::<Vec<_>>()[..] else { return None };
         let product = id.rsplit('.').next()?;
-        let has = |claim: &Claim| claim.payer == payer && claim.by == maker && holds(claim);
-        if rounds(deals, need, product).any(has) {
-            return None;
-        }
         let cost = cost.parse::<u64>().ok()?.max(deals::least());
-        let name = name(need, rounds(deals, need, product).count(), product);
+        let name = (0..).map(|round| name(need, round, product)).find(|name| !deals.claims.contains_key(name))?;
         let proof = proof(document, deals, product).map(|proof| format!(" {proof}")).unwrap_or_default();
         Some(format!("offer {name} {payer} {cost} {maker}{proof}"))
     });
-    open.collect()
+    let open: Vec<String> = open.collect();
+    if comes_back && let Some(offer) = open.iter().find(|offer| offer.split(' ').count() > 5) {
+        let thing = offer.rsplit(' ').next().unwrap_or_default();
+        return Err(format!("what meets {thing} once does so for ever, and everybody can read it then"));
+    }
+    Ok(open)
 }
 
 /// For tests: where all tokens are.

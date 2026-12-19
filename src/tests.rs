@@ -440,3 +440,84 @@ fn a_batch_gives_one_line_for_each_call() {
     assert!(answers[1].starts_with("\"# n has to wait") && answers[1].contains("\\n"), "{}", answers[1]);
     assert!(answers[2].starts_with("error: no tool") && answers[3].starts_with("error: no batch"));
 }
+
+/// Bob sold Ann what she needs. Eve wants to sell it to her again.
+#[test]
+fn nobody_buys_twice_what_they_have() {
+    let needs =
+        "need n by ann wants a cost<=9\nproduct p by bob takes b gives a cost=4\nproduct q by cy gives b cost=3\n";
+    let money = "deposit ann 100\ndeposit bob 100\ndeposit cy 100\ndeposit eve 100\n";
+    let nothing = |market: &mut Market, when: &str| {
+        assert!(market.ask("buy", "n").is_err_and(|e| e.contains("nothing is left")), "{when}");
+        assert!(!market.ask("next", "ann").unwrap().contains("buy n"), "{when}");
+    };
+    let folder = Folder::new("twice");
+    let mut market = folder.market(needs, money);
+    assert_eq!(market.ask("buy", "n").unwrap().lines().count(), 2);
+    market.ask("add", "product cheap by eve gives a cost=2").unwrap();
+    nothing(&mut market, "offered");
+    market.ask("add", "claim n.p bob\nclaim n.q cy").unwrap();
+    market.ask("add", "retract p by bob\nretract q by cy").unwrap();
+    nothing(&mut market, "under way, and retracted");
+    // What a product takes is bought again if it didn't come, but not for more than the need may cost.
+    market.ask("add", "judge judy\ndispute n.q ann\nrefute n.q judy").unwrap();
+    market.ask("add", "product dear by eve gives b cost=6").unwrap();
+    assert!(market.ask("buy", "n").is_err_and(|e| e.contains("costs 10")));
+    market.ask("add", "product fair by eve gives b cost=5").unwrap();
+    assert_eq!(market.ask("buy", "n").unwrap(), "offer n.fair ann 5 eve");
+    (0..8).for_each(|_| _ = market.ask("add", "day").unwrap());
+    market.ask("add", "settle n.p").unwrap();
+    nothing(&mut market, "paid");
+}
+
+#[test]
+fn a_need_comes_back() {
+    let needs = "need n by ann wants a every=2\nneed n.b by ann wants a\nproduct p by bob gives a cost=5\n";
+    let folder = Folder::new("every");
+    let mut market = folder.market(needs, "deposit ann 100\ndeposit bob 45\ndeposit eve 50\n");
+    let buys = |market: &mut Market| market.ask("next", "ann").unwrap().contains("buy n #");
+    market.ask("buy", "n.b").unwrap();
+    assert!(buys(&mut market), "n.b is another need");
+    assert_eq!(market.ask("buy", "n").unwrap(), "offer n.p ann 5 bob");
+    for _ in 0..5 {
+        market.ask("add", "day").unwrap();
+        assert!(!buys(&mut market), "nobody took it");
+    }
+    market.ask("add", "claim n.p bob").unwrap();
+    assert_eq!(market.ask("buy", "n").unwrap(), "offer n.1.p ann 5 bob", "before the first one is paid");
+    market.ask("add", "claim n.1.p bob\nday").unwrap();
+    assert!(!buys(&mut market), "one day later");
+    market.ask("add", "day").unwrap();
+    // Bob has bonds for two at a time. That he did this before is no reason to wait for him.
+    assert!(!buys(&mut market), "Bob has {:?}", market.ledger().purse(&Place::Person("bob".into())));
+    market.ask("add", "product e by eve gives a cost=6").unwrap();
+    assert_eq!(market.ask("buy", "n").unwrap(), "offer n.e ann 6 eve");
+    for wrong in ["need m by ann wants a every=0", "need m by ann wants a every=x", "product m by ann gives a every=2"]
+    {
+        assert!(market.ask("add", wrong).is_err(), "{wrong}");
+    }
+}
+
+/// An answer is public once it is paid, so whoever sells it every day would be paid for yesterday's.
+#[test]
+fn an_old_answer_is_sold_once() {
+    let folder = Folder::new("old");
+    let needs = format!(
+        "product s by bob gives check-{CHECK_HASH} cost=5\nneed n by ann wants check-{CHECK_HASH} every=1\nneed o by ann wants check-{CHECK_HASH}\n"
+    );
+    let mut market = folder.market(&needs, &format!("deposit ann 100\ndeposit bob 100\ncheck {CHECK}\n"));
+    assert!(market.ask("buy", "n").is_err_and(|e| e.contains("for ever")));
+    assert!(market.ask("buy", "o").is_ok());
+}
+
+/// Others can take the names of Ann's orders, and Ann can deal with Cy in the name of Bob's product. Neither is what she
+/// needs from Bob.
+#[test]
+fn only_what_she_bought_from_its_maker_counts() {
+    let folder = Folder::new("counts");
+    let money = "deposit ann 100\ndeposit bob 100\ndeposit cy 100\ndeposit eve 100\n";
+    let mut market = folder.market("need n by ann wants a\nproduct p by bob gives a cost=5\n", money);
+    market.ask("add", "offer n.p eve 5 bob\noffer n.1.p ann 5 cy").unwrap();
+    assert_eq!(market.ask("buy", "n").unwrap(), "offer n.2.p ann 5 bob");
+    assert!(market.ask("buy", "n").is_err());
+}
