@@ -345,6 +345,26 @@ fn baits_dont_keep_a_buyer_waiting() {
     assert!(market.ask("buy", "m").unwrap_err().contains("nobody who could take an offer now"));
 }
 
+/// A maker can't keep a buyer from speaking by taking the name of what they would say.
+#[test]
+fn nobody_silences_a_complaint() {
+    let folder = Folder::new("silence");
+    let needs = "product p by mal gives x cost=5\nproduct q by bob gives x cost=9\nneed n by ann wants x\n\
+                 goal n.p.refuted by mal\ngoal n.p.refuted.1 by mal\n";
+    let mut market = folder.market(needs, "deposit ann 100\ndeposit mal 100\ndeposit bob 100\njudge judy\n");
+    market.ask("buy", "n").unwrap();
+    market.ask("add", "claim n.p mal\ndispute n.p ann\nrefute n.p judy").unwrap();
+    assert!(market.ask("next", "ann").unwrap().starts_with("buy n # costs 9"));
+    assert_eq!(market.ask("rating", "p").unwrap(), "against [ann], product p, score -1");
+    // It is said once, and what ends later is said too.
+    assert!(market.ask("sync", "ann").is_err());
+    market.ask("batch", "buy n\nadd claim n.q bob").unwrap();
+    market.ask("add", &"day\n".repeat(9)).unwrap();
+    market.ask("next", "ann").unwrap();
+    assert!(market.ask("rating", "q").unwrap().contains("for [ann]"));
+    assert_eq!(market.document().about("p", |s| s.name.to_string()), ["n.p.refuted.2"]);
+}
+
 /// Something free that is a lie doesn't stop a need for ever: its buyer is told what to say.
 #[test]
 fn a_free_lie_is_told_apart() {

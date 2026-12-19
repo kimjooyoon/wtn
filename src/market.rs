@@ -168,17 +168,22 @@ impl Market {
     /// work: whoever deals with a friend in the name of somebody else's product says nothing about that product.
     fn records(&mut self, who: &str) -> Result<Vec<String>, String> {
         let deals = self.deals.read()?;
-        let records = deals::ended(deals, who, 0..deals.day + 1);
         let needs = self.needs.read()?;
-        let is_new = |(id, record): &(String, String)| {
-            let name = record.split_whitespace().nth(1).unwrap_or_default();
+        let is_made = |(id, _): &(String, String)| {
             let product = id.rsplit('.').next().unwrap_or_default();
             let made = |s: &Statement, _| {
                 s.kind == "product" && !s.retracted && deals.find(id).is_some_and(|claim| claim.by == s.by)
             };
-            needs.get(name, |_, _| ()).is_none() && needs.get(product, made) == Some(true)
+            needs.get(product, made) == Some(true)
         };
-        Ok(records.into_iter().filter(is_new).map(|(_, record)| record).collect())
+        // (they are written down all at once, so before one that is there no other is missing)
+        let new = |(_, record): (String, String)| {
+            let name = record.split(' ').nth(1)?;
+            let by = |name: &str| needs.get(name, |s, _| s.by == who);
+            let free = needs::names(name).find(|name| by(name) != Some(false))?;
+            by(&free).is_none().then(|| record.replacen(name, &free, 1))
+        };
+        Ok(deals::ended(deals, who, 0..deals.day + 1).filter(is_made).map_while(new).collect())
     }
 
     /// As many of each kind as `shown`.
