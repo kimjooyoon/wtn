@@ -72,7 +72,10 @@ fn a_need_is_met_by_following_next() {
     }
     market.ask("add", &"day\n".repeat(7)).unwrap();
     assert!(!market.ask("next", "ann").unwrap().contains("sync"), "what came of it is a fact, and is written down");
-    assert!(market.ask("sync", "ann").unwrap().starts_with("nothing new"), "it is taken in once");
+    let written = |market: &mut Market| market.ask("find", "Paid").unwrap();
+    let once = written(&mut market);
+    market.sync("ann").unwrap();
+    assert_eq!(written(&mut market), once, "it is taken in once");
     assert_eq!(market.document().about("p", |s| s.name.to_string()), ["n.p.paid"]);
 }
 
@@ -82,7 +85,7 @@ fn deals_between_friends_say_nothing_about_another_ones_product() {
     let folder = Folder::new("friends");
     let mut market = folder.market(NEEDS, DEALS);
     market.ask("add", "offer x.p mal 10 pal\nclaim x.p pal\ndispute x.p mal\nrefute x.p judy\nday").unwrap();
-    assert!(market.ask("sync", "mal").unwrap().starts_with("nothing new"));
+    assert!(market.records("mal").unwrap().is_empty());
     assert!(market.document().about("p", |_| ()).is_empty());
 }
 
@@ -142,7 +145,7 @@ fn whatever_next_says_can_be_done() {
         // All deadlines pass, and nobody has to do anything for it.
         market.ask("add", &"day\n".repeat(30)).unwrap();
         for who in people {
-            _ = market.ask("sync", who);
+            _ = market.sync(who);
         }
         let hanging = |phase: &Phase| matches!(phase, Phase::Open | Phase::Disputed);
         let claims = market.ledger().claims();
@@ -355,7 +358,7 @@ fn nobody_silences_a_complaint() {
     market.ask("add", "claim n.p mal\ndispute n.p ann\nrefute n.p judy").unwrap();
     assert!(market.ask("next", "ann").unwrap().starts_with("buy n # costs 9"));
     // It is said once, and what ends later is said too.
-    assert!(market.ask("sync", "ann").unwrap().starts_with("nothing new"));
+    assert!(market.records("ann").unwrap().is_empty());
     market.ask("batch", "buy n\nadd claim n.q bob").unwrap();
     market.ask("add", &"day\n".repeat(9)).unwrap();
     market.ask("next", "ann").unwrap();
@@ -381,7 +384,7 @@ fn no_answer_is_long() {
         let said = market.ask(tool, argument).unwrap_or_else(|error| error);
         assert!(said.len() < 80_000, "{call}: {}", said.len());
     }
-    assert!(market.ask("order", "m").unwrap_err().len() < 1000);
+    assert!(market.offers("m").unwrap_err().len() < 1000);
     let long = "a".repeat(101);
     for line in
         [format!("product {long} by mal gives x"), format!("need z by mal wants {long}"), format!("deposit {long} 5")]
@@ -446,7 +449,7 @@ fn content_is_paid_for_at_once_by_its_hash() {
     let call = line.trim_start_matches("# ").split(" #").next().unwrap().replace("HEX", "616263");
     market.ask("batch", &call).unwrap();
     assert_eq!(market.ledger().purse(&Place::Person("bob".into())).sum(), 4);
-    assert_eq!(market.ask("sync", "ann").unwrap(), "added 1");
+    assert_eq!(market.sync("ann"), Ok(()));
     assert!(market.document().praises("ann", "file"), "proved work speaks for its product");
 }
 
@@ -1060,9 +1063,31 @@ fn what_newcomers_try_is_understood() {
     assert!(ask("give", "poem bob Snow").unwrap_err().contains("lines = 2; starts Rain"), "it says what is wanted");
     assert_eq!(ask("batch", r#"give poem bob "Rain\nagain""#).unwrap(), "poem is paid to bob");
     assert_eq!(ask("read", "poem").unwrap(), "Rain\nagain");
+    ask("want", "ode ann 5 has Rain").unwrap();
+    for half in ["give ode bob \"Rain", "give ode bob \"Rain\" again"] {
+        assert!(ask("batch", half).unwrap().starts_with("error: a text in quotes"), "nobody pays for {half}");
+    }
+    let two = "give ode bob \"Rain\nagain\"\nread ode\nfind \"";
+    assert_eq!(ask("batch", two).unwrap(), "ode is paid to bob\n\"Rain\\nagain\"\ncount 0");
     let names = ask("help", "haiku").unwrap_err();
     assert!(
         names.contains("there is add, ") && names.contains("want") && names.contains("buy") && names.len() < 400,
         "{names}"
     );
+}
+
+#[test]
+fn who_lacks_the_key_is_told_what_stays_unwritten() {
+    let folder = Folder::new("unwritten");
+    folder.market("", "");
+    let mut all = folder.with_keys("all");
+    for who in ["root", "ann", "ann", "bob", "bob"] {
+        all.key(who).unwrap();
+    }
+    all.ask("add", "product fix by bob gives fixed cost=10\nneed n by ann wants fixed").unwrap();
+    all.ask("add", "deposit ann 100\ndeposit bob 100").unwrap();
+    all.ask("buy", "n").unwrap();
+    all.ask("add", &format!("claim n.fix bob\n{}", "day\n".repeat(7))).unwrap();
+    assert!(folder.with_keys("none").ask("next", "ann").unwrap().contains("# what came of your purchases can't be"));
+    assert!(!all.ask("next", "ann").unwrap().contains("purchases"));
 }

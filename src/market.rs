@@ -15,12 +15,14 @@ pub const START: &str = "\
 wtn FOLDER wait WHO: what WHO can do now, as lines to ask here; if that is nothing new, waits until there is something
 wtn FOLDER batch -: does the lines in the input, but for those with a #: take it away if it is true; if the last is `wait WHO`, the same call then waits for what is next
 wtn FOLDER next WHO: all that WHO can do, also what was told before; for a start after a break
-wtn FOLDER help WORDS: the tools and statements that have these words, such as `help want` to order a text";
+wtn FOLDER product NAME by WHO gives THING cost=N: sells something; then `next WHO` tells who wants it
+wtn FOLDER need NAME by WHO wants THING: says what WHO needs, with `liked=N` only from makers with so much praise; then `buy NAME` orders the cheapest, and `why NAME.PRODUCT` tells how it goes
+wtn FOLDER want NAME WHO N 'words <= 20; has rain': orders a text that keeps such rules for N, paid at once; then `read NAME`
+wtn FOLDER help WORDS: all else that has to do with these words";
 
 const HELP: &str = r#"next WHO: all that somebody can do now, also what `wait` has told already
 wait WHO: what is new to do for WHO, as soon as there is something; run it in the background, and its end wakes you. `wait WHO SECONDS` gives up then
 buy NEED: offers the cheapest products that meet a need to their makers, but for those that are paid or on their way. If the need says `liked=N`, at least N more of the people who bought a product have to praise it than complain
-sync WHO: takes what came of WHO's purchases into the needs, as evidence and complaints; `next` and `wait` do it by themselves
 add STATEMENTS: to the needs or the deals, one on a line
 want NAME WHO N RULES: offers N for a text that keeps the rules, and the first one is paid at once, without a bond, days to wait or a judge. Rules, with `;` between them: RULES. They say nothing about whether a text is any good
 give NAME WHO TEXT: delivers the text that an offer wants, for all to read; from the input, it can have many lines
@@ -106,11 +108,6 @@ impl Market {
                 deals::TOOL.ask(&mut self.deals, "add", &offers.join("\n"))?;
                 Ok(offers.iter().map(|offer| offer.replacen("offer", "offered", 1)).collect::<Vec<_>>().join("\n"))
             }
-            "order" => Ok(self.offers(one())?.join("\n")),
-            "sync" => match self.records(one())? {
-                none if none.is_empty() => Ok(format!("nothing new came of what {} bought", one())),
-                records => needs::TOOL.ask(&mut self.needs, "add", &records.join("\n")),
-            },
             "add" => self.add(argument),
             "want" => self.want(argument),
             "give" => {
@@ -147,7 +144,8 @@ impl Market {
     }
 
     fn batch(&mut self, calls: &str) -> String {
-        let calls: Vec<_> = lines::calls(calls).filter(|(tool, _)| !tool.starts_with('#')).collect();
+        let calls = whole(calls);
+        let calls: Vec<_> = lines::calls(&calls).filter(|(tool, _)| !tool.starts_with('#')).collect();
         let mut answers: Vec<String> = Vec::new();
         for (at, (tool, argument)) in calls.iter().enumerate() {
             let is_refused = answers.iter().any(|answer| answer.starts_with("error: "));
@@ -155,7 +153,7 @@ impl Market {
                 "batch" => Err("no batch in a batch".into()),
                 "wait" if at + 1 < calls.len() => Err("wait has to be the last line".into()),
                 "wait" if is_refused => Err("didn't wait, since something was refused".into()),
-                "want" | "give" => self.ask(tool, &unquoted(argument)),
+                "want" | "give" => unquoted(argument).and_then(|argument| self.ask(tool, &argument)),
                 tool => self.ask(tool, argument),
             }));
         }
@@ -176,7 +174,7 @@ impl Market {
                 // payer's key can write it down, it waits for them.)
                 for line in statements.lines().filter(|line| line.starts_with("refute ")) {
                     let claim = self.deals.read()?.find(line.split_whitespace().nth(1).unwrap_or_default());
-                    _ = claim.map(|claim| self.ask("sync", &claim.payer));
+                    _ = claim.map(|claim| self.sync(&claim.payer));
                 }
                 Ok(added)
             }
@@ -194,7 +192,7 @@ impl Market {
     }
 
     /// The offers that are still to be made to meet a need.
-    fn offers(&mut self, need: &str) -> Result<Vec<String>, String> {
+    pub fn offers(&mut self, need: &str) -> Result<Vec<String>, String> {
         let deals = self.deals.read()?;
         let hint = |error: String| {
             let is_name = !need.contains(' ') && !error.contains("not a need");
@@ -213,7 +211,7 @@ impl Market {
 
     /// What came of somebody's purchases and isn't in the needs yet. It counts only if the maker of the product did the
     /// work: whoever deals with a friend in the name of somebody else's product says nothing about that product.
-    fn records(&mut self, who: &str) -> Result<Vec<String>, String> {
+    pub fn records(&mut self, who: &str) -> Result<Vec<String>, String> {
         let deals = self.deals.read()?;
         let needs = self.needs.read()?;
         let is_made = |(id, _): &(String, String)| {
@@ -232,6 +230,14 @@ impl Market {
         Ok(deals::ended(deals, who, 0..deals.day + 1).filter(is_made).map_while(new).collect())
     }
 
+    /// Writes down what came of somebody's purchases.
+    pub fn sync(&mut self, who: &str) -> Result<(), String> {
+        match self.records(who)? {
+            none if none.is_empty() => Ok(()),
+            records => needs::TOOL.ask(&mut self.needs, "add", &records.join("\n")).map(|_| ()),
+        }
+    }
+
     /// As many of each kind as `shown`.
     pub fn next(&mut self, who: &str, shown: usize) -> Result<String, String> {
         if who.is_empty() {
@@ -239,10 +245,7 @@ impl Market {
         }
         // What came of their purchases is a fact, and nobody has to be asked to write it down. (If it can't be done here,
         // they are told.)
-        if !self.records(who)?.is_empty() {
-            _ = self.ask("sync", who);
-        }
-        let records = self.records(who)?.len();
+        let unwritten = self.sync(who).err();
         let deals = self.deals.read()?;
         let todo = deals::todo(deals, who);
         let is_safe = |event: &str| event.starts_with("cancel ");
@@ -284,16 +287,14 @@ impl Market {
                 continue;
             }
             lines.push(format!(
-                "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content that {proof} wants; `try {id} HEX` tells"
+                "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content that {proof} wants"
             ));
         }
         let is_new = |claim: &deals::Claim| deals.day < claim.since + ARRIVED;
         let came =
             deals.bought(who).take_while(|(_, claim)| is_new(claim)).filter(|(_, claim)| claim.content.is_some());
         lines.extend(came.take(shown).map(|(id, claim)| format!("read {id} # it came from {}", claim.by)));
-        if records > 0 {
-            lines.push(format!("sync {who} # {records} purchases have ended"));
-        }
+        lines.extend(unwritten.map(|why| format!("# what came of your purchases can't be written down: {why}")));
 
         let mut has = deals.purse(&deals::Place::Person(who.into())).sum();
         let (mut buys, mut waits) = (Vec::new(), Vec::new());
@@ -336,13 +337,25 @@ impl Market {
     }
 }
 
+/// The calls of a batch, with each text to `give` on one line, also if its quotes go over many. Else its first line alone
+/// could be what an offer wants, and is paid.
+fn whole(calls: &str) -> String {
+    let (mut whole, mut is_open) = (String::new(), false);
+    for line in calls.lines() {
+        whole += if is_open { "\\n" } else { "\n" };
+        whole += line;
+        is_open ^= (is_open || line.trim_start().starts_with("give ")) && line.matches('"').count() % 2 == 1;
+    }
+    whole
+}
+
 /// What ends with a text in quotes, with the text as it is meant: in a batch, no shell takes the quotes away.
-fn unquoted(argument: &str) -> String {
-    let text = argument.split_once(" \"").and_then(|(before, text)| {
-        let text: lines::Value = format!("\"{text}").parse().ok()?;
-        Some(format!("{before} {}", text.as_str()?))
-    });
-    text.unwrap_or(argument.into())
+fn unquoted(argument: &str) -> Result<String, String> {
+    let Some((before, text)) = argument.split_once(" \"") else { return Ok(argument.into()) };
+    match format!("\"{text}").parse::<lines::Value>().ok().as_ref().and_then(|text| text.as_str()) {
+        Some(text) => Ok(format!("{before} {text}")),
+        None => Err(r#"a text in quotes is all that follows, as "LINE\nLINE""#.into()),
+    }
 }
 
 fn hex(text: &str) -> String {
