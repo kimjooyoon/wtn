@@ -583,6 +583,28 @@ fn an_answer_is_judged_by_a_program() {
 }
 
 #[test]
+fn snapshot_keeps_one_ledger_and_never_runs_events() {
+    let folder = Folder::new("snapshot");
+    let mut market = folder.market(NEEDS, DEALS);
+    market.ask("buy", "n").unwrap();
+    let mut reader = folder.with_keys("reader");
+    let ledger = reader.deals.read().unwrap();
+    market.ask("add", "deposit ann 10").unwrap();
+    let calls = "# skip\r\n\nbalance ann\nclaim n.p\nclaim n.p bob\nadd day\nbalance\noffers\naudit\nbalance ann";
+    let mut out = Vec::new();
+    crate::snapshot(ledger, calls.as_bytes(), &mut out).unwrap();
+    let answers: Vec<lines::Value> = std::str::from_utf8(&out).unwrap().lines().map(|s| s.parse().unwrap()).collect();
+    assert_eq!(answers.len(), 8);
+    assert_eq!(answers[0]["has"], 70);
+    assert_eq!(answers[1]["phase"], "offered");
+    assert!(answers[2..5].iter().all(|a| a["error"].is_string()));
+    assert_eq!(answers[5].as_array().unwrap().len(), 2);
+    assert!(answers[6]["error"].is_null());
+    assert_eq!(answers[0], answers[7]);
+    assert_eq!(reader.deals.read().unwrap().purse(&Place::Person("ann".into())).sum(), 80);
+}
+
+#[test]
 fn a_batch_gives_one_line_for_each_call() {
     let folder = Folder::new("batch");
     let mut market = folder.market("", "deposit ann 100\n");
@@ -1053,7 +1075,7 @@ fn help_finds_what_is_asked_for() {
     let lines: Vec<&str> = claim.lines().map(|line| line.split(" NAME").next().unwrap()).collect();
     assert_eq!(
         lines,
-        ["claim", "add claim", "also in: give, balance, offers, add offer, add cancel, add dispute, add day"]
+        ["claim", "add claim", "also in: give, snapshot, balance, offers, add offer, add cancel, add dispute, add day"]
     );
     assert!(
         help("add").unwrap().starts_with("add STATEMENTS: ") && help("add").unwrap().contains("\nadd KIND NAME by WHO")

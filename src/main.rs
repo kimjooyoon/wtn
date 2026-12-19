@@ -5,6 +5,7 @@ mod market;
 mod tests;
 mod wait;
 
+use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 
 use market::{Market, START, TRADE};
@@ -13,6 +14,21 @@ fn main() -> ExitCode {
     if std::env::args().nth(1).is_some_and(|document| document.ends_with(".needs")) {
         return needs::main();
     }
+    if let Some(folder) = std::env::args().nth(1)
+        && std::env::args().skip(2).eq(["snapshot", "-"])
+    {
+        let mut store = lines::Store::new(&format!("{folder}/market.deals"));
+        let result = store.read().and_then(|ledger| {
+            snapshot(ledger, io::stdin().lock(), io::stdout().lock()).map_err(|error| error.to_string())
+        });
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     lines::main(
         || format!("{START}\n{TRADE}"),
         |folder, tool, argument| {
@@ -20,4 +36,31 @@ fn main() -> ExitCode {
             if tool == "key" { market.key(argument) } else { market.ask(tool, argument) }
         },
     )
+}
+
+/// One ledger version for the whole input. Never dispatch events, even when a question shares their name.
+fn snapshot(ledger: &deals::Ledger, input: impl io::Read, output: impl Write) -> io::Result<()> {
+    let mut input = io::BufReader::new(input);
+    let mut output = io::BufWriter::new(output);
+    let mut line = String::new();
+    while input.read_line(&mut line)? != 0 {
+        for (name, argument) in lines::calls(&line).filter(|(name, _)| !name.starts_with('#')) {
+            let question = deals::TOOL.questions.iter().find(|q| q.name == name);
+            let answer = match question {
+                None => Err(format!("{name} is not a ledger question")),
+                Some(_) if argument.is_empty() && !matches!(name, "offers" | "audit") => {
+                    Err(format!("{name} needs an argument"))
+                }
+                Some(q) => (q.answer)(ledger, argument.trim()),
+            };
+            let value = answer.unwrap_or_else(|error| lines::json!({"error": error}));
+            writeln!(output, "{value}")?;
+        }
+        line.clear();
+        // A client can wait for the answer before sending another question.
+        if !input.buffer().contains(&b'\n') {
+            output.flush()?;
+        }
+    }
+    output.flush()
 }

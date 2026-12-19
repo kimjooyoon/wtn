@@ -30,6 +30,7 @@ want NAME WHO N RULES: WHO offers N for a text that keeps the rules, and the fir
 give NAME WHO TEXT: delivers the text that an offer wants, for all to read. If people judge it, that also says that it is done, and sets the bond aside; `add claim NAME WHO` does that without a text. In quotes it can have many lines, also in a batch
 forget TEXT: loses a private text, such as personal data, that was added as "~TEXT" in a statement
 batch LINES: many of these, one on a line; the answers too, several lines as a JSON string, like those of a text to `give`. It doesn't `wait` at the end if something was refused
+snapshot -: CLI only. Ask balance, claim, offers, audit, rules or read on one fixed ledger. One question per input line, one JSON value or {"error":"..."} per answer. Start again to see changes
 key NAME [KEY]: makes a key on this computer. In an empty market NAME is the admin then, and from then on everybody has to sign. Others do it where they are, and are told what the admin has to do to let them in"#;
 
 /// The tools and what can be added by these names, and the names of those that only mention them; or else what has most of
@@ -130,6 +131,7 @@ impl Market {
             }
             "wait" => self.wait(one()),
             "help" => help(one()),
+            "snapshot" => Err("run wtn FOLDER snapshot - with ledger questions on stdin".into()),
             "buy" => {
                 let offers = self.offers(one())?;
                 let payer = offers.iter().find_map(|offer| offer.strip_prefix("offer ")?.split(' ').nth(1));
