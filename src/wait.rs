@@ -38,6 +38,9 @@ impl Market {
         let (parent, mut pause) = (parent_id(), PAUSES[0]);
         let mut told: BTreeSet<String> = self.deals.remembered(who).lines().map(str::to_string).collect();
         loop {
+            // What came of their purchases is a fact, and nobody has to be woken to write it down. (If it can't be done
+            // here, they are told.)
+            _ = self.ask("sync", who);
             // (from before the documents are read, so that what is written meanwhile isn't missed)
             let stamps = (self.needs.stamp()?, self.deals.stamp()?);
             let answer = self.next(who, LOOKED_AT)?;

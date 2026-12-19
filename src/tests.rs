@@ -74,11 +74,9 @@ fn a_need_is_met_by_following_next() {
         market.ask("batch", &next).unwrap();
     }
     market.ask("add", &"day\n".repeat(7)).unwrap();
-    let next = market.ask("next", "bob").unwrap();
-    market.ask("batch", &next).unwrap();
-    market.ask("add", "day").unwrap();
-    assert!(market.ask("next", "ann").unwrap().contains("sync ann # 1 purchases"));
-    assert_eq!(market.ask("sync", "ann").unwrap(), "added 1");
+    assert!(market.ask("next", "ann").unwrap().contains("sync ann # 2 purchases"));
+    // (who waits needn't do it: what came of it is a fact)
+    assert!(!market.ask("wait", "ann 0").unwrap().contains("sync"));
     assert!(market.ask("sync", "ann").is_err(), "it is taken in once");
     assert!(market.ask("rating", "p").unwrap().contains("score 1"));
 }
@@ -148,18 +146,9 @@ fn whatever_next_says_can_be_done() {
             assert!(market.ask("audit", "").unwrap().starts_with("adds_up"));
         }
 
-        // All deadlines pass, and everybody ends what is theirs.
+        // All deadlines pass, and nobody has to do anything for it.
         market.ask("add", &"day\n".repeat(30)).unwrap();
         for who in people {
-            loop {
-                let next = market.ask("next", who).unwrap();
-                let ends = |line: &&str| line.starts_with("add settle") || line.starts_with("add lapse");
-                let Some((tool, argument)) = next.lines().find(ends).and_then(|line| line.split_once(' ')) else {
-                    break;
-                };
-                market.ask(tool, argument).unwrap();
-            }
-            market.ask("add", "day").unwrap();
             _ = market.ask("sync", who);
         }
         let hanging = |phase: &Phase| matches!(phase, Phase::Open | Phase::Disputed);
@@ -205,7 +194,6 @@ fn a_finder_is_paid_for_what_they_found() {
     assert_eq!(market.ask("buy", "n.way").unwrap(), "offer n.way.p mal 10 bob");
     market.ask("add", "claim n.way mal\nclaim n.way.p bob").unwrap();
     market.ask("add", &"day\n".repeat(7)).unwrap();
-    market.ask("add", "settle n.way\nsettle n.way.p").unwrap();
     let has = |market: &mut Market, who: &str| market.ledger().purse(&Place::Person(who.into())).sum();
     assert_eq!((has(&mut market, "ann"), has(&mut market, "mal"), has(&mut market, "bob")), (85, 504, 109));
     // Bob does it alone for less, so nobody pays for the finding any more.
@@ -334,9 +322,6 @@ fn a_provider_who_fails_is_replaced() {
     let has = |market: &mut Market, who: &str| market.ledger().purse(&Place::Person(who.into())).sum();
     assert!(has(&mut market, "carl") < 60 - 10, "{}", has(&mut market, "carl"));
     market.ask("add", &"day\n".repeat(8)).unwrap();
-    for settle in ["settle day1.cheap", "settle day3.solid", "settle day4.solid"] {
-        market.ask("add", settle).unwrap();
-    }
     assert!(has(&mut market, "sam") > 100 && has(&mut market, "carl") < 60, "paid for what was delivered");
 }
 
@@ -373,7 +358,7 @@ fn the_smallest_price_can_be_ordered() {
     let mut market =
         folder.market("product p by bob gives x cost=1\nneed n by ann wants x\n", "deposit ann 9\ndeposit bob 9\n");
     assert_eq!(market.ask("buy", "n").unwrap(), "offer n.p ann 2 bob");
-    market.ask("add", &format!("claim n.p bob\n{}settle n.p", "day\n".repeat(7))).unwrap();
+    market.ask("add", &format!("claim n.p bob\n{}", "day\n".repeat(7))).unwrap();
     assert_eq!(market.ledger().purse(&Place::Person("bob".into())).sum(), 10, "Bob gets what he asked for");
 }
 
@@ -466,7 +451,6 @@ fn nobody_buys_twice_what_they_have() {
     market.ask("add", "product fair by eve gives b cost=5").unwrap();
     assert_eq!(market.ask("buy", "n").unwrap(), "offer n.fair ann 5 eve");
     (0..8).for_each(|_| _ = market.ask("add", "day").unwrap());
-    market.ask("add", "settle n.p").unwrap();
     nothing(&mut market, "paid");
 }
 
@@ -601,4 +585,118 @@ fn who_cant_take_an_offer_is_told_why() {
     assert!(said.contains("# claim o has to wait: bob has only 10, and the bond is 40"), "{said}");
     market.ask("add", "deposit bob 30").unwrap();
     assert!(market.ask("next", "bob").unwrap().starts_with("add claim o bob #"));
+}
+
+/// The numbers for `cargo formal measure`.
+fn measured(name: &str, value: f64, unit: &str) {
+    println!("measured {name} {value:.1} {unit}");
+}
+
+/// Four agents do each line that they are told, all in one call that ends with waiting. Gives their calls and the
+/// bytes they read, from an order for three products until it is paid.
+fn trade() -> (usize, usize) {
+    let (folder, people) = (Folder::new("trade"), ["ann", "bob", "cy", "eve"]);
+    let needs = "product p by bob takes b gives a cost=10\nproduct q by cy gives b cost=10\n\
+        product r by eve gives c cost=10\nneed n by ann wants a c\n";
+    let mut market = folder.market(needs, &people.map(|who| format!("deposit {who} 1000\n")).concat());
+    // What Ann could dispute is done, so she doesn't.
+    let deeds = |told: &str| -> Vec<String> {
+        let lines = told.lines().filter_map(|line| line.split(" #").next());
+        lines.filter(|line| !line.is_empty() && !line.starts_with("add dispute")).map(String::from).collect()
+    };
+    let does = |line: &String| ["add ", "buy ", "sync "].iter().any(|tool| line.starts_with(tool));
+    let (mut calls, mut bytes) = (0, 0);
+    let mut told = people.map(|who| {
+        let said = market.ask("next", who).unwrap();
+        (calls, bytes) = (calls + 1, bytes + said.len() + 1);
+        said
+    });
+    for _ in 0..9 {
+        for _ in 0..5 {
+            for (who, told) in people.iter().zip(&mut told) {
+                let mut todo: Vec<String> = deeds(told).into_iter().filter(does).collect();
+                if todo.is_empty() {
+                    *told = market.ask("wait", &format!("{who} 0")).unwrap();
+                    if told.contains("nothing new") {
+                        continue;
+                    }
+                    bytes += told.len() + 1;
+                    todo = deeds(told).into_iter().filter(does).collect();
+                }
+                calls += 1;
+                if !todo.is_empty() {
+                    let said = market.ask("batch", &format!("{}\nwait {who} 0", todo.join("\n"))).unwrap();
+                    bytes += said.len() + 1;
+                    *told = said.replace("\\n", "\n").replace('"', "");
+                }
+            }
+        }
+        market.ask("add", "day").unwrap();
+    }
+    assert!(people[1..].iter().all(|who| market.ledger().purse(&Place::Person(who.to_string())).sum() == 1009));
+    (calls, bytes)
+}
+
+#[test]
+fn a_trade_takes_few_calls() {
+    let (calls, bytes) = trade();
+    assert!(calls <= 9 && bytes <= 700, "{calls} calls, {bytes} bytes");
+}
+
+#[test]
+#[ignore = "a measurement"]
+fn the_costs_of_a_trade() {
+    let (calls, bytes) = trade();
+    measured("trade.calls", calls as f64, "calls");
+    measured("trade.bytes", bytes as f64, "bytes");
+}
+
+/// A market with a million deals, of which 10,000 are made and as many paid each day.
+#[test]
+#[ignore = "a measurement"]
+fn the_speed_of_a_large_market() {
+    let (folder, mut dice) = (Folder::new("large"), Dice(7));
+    let mut needs: String =
+        (0..2000).map(|p| format!("product p{p} by m{} gives t{} cost={}\n", p % 500, p % 1000, 2 + p % 9)).collect();
+    (0..5000).for_each(|n| needs += &format!("need n{n} by u{} wants t{}\n", n % 2000, dice.roll(1000)));
+    let mut deals: String = (0..2000).map(|u| format!("deposit u{u} 10000000\n")).collect();
+    (0..500).for_each(|m| deals += &format!("deposit m{m} 100000000\n"));
+    for deal in 0..1_000_000 {
+        let p = dice.roll(2000);
+        let (id, maker) = (format!("x{deal}.p{p}"), p % 500);
+        deals += &format!("offer {id} u{} {} m{maker}\nclaim {id} m{maker}\n", deal % 2000, 2 + p % 9);
+        if deal % 10_000 == 9_999 {
+            deals += "day\n";
+        }
+    }
+    let path = folder.0.to_str().unwrap().to_string();
+    let time = |work: &mut dyn FnMut()| {
+        let start = std::time::Instant::now();
+        work();
+        start.elapsed().as_secs_f64() * 1000.0
+    };
+    let mut market = folder.market(&needs, &deals);
+    measured("large.first.s", time(&mut || _ = market.ask("audit", "").unwrap()) / 1000.0, "s");
+    // As a program that starts anew for each call.
+    let median = |name: &str, tool: &str, argument: &dyn Fn(u64) -> String| {
+        let mut times: Vec<f64> =
+            (0..9).map(|i| time(&mut || _ = Market::open(&path).unwrap().ask(tool, &argument(i)).unwrap())).collect();
+        times.sort_by(f64::total_cmp);
+        measured(name, times[4], "ms");
+    };
+    median("large.next.ms", "next", &|i| format!("u{i}"));
+    median("large.add.ms", "add", &|i| format!("pay u{i} u{} 100", i + 1));
+    median("large.day.ms", "add", &|_| "day".into());
+    median("large.after.ms", "next", &|i| format!("u{i}"));
+    // Who waits is woken by what somebody else writes.
+    let mut waiting = Market::open(&path).unwrap();
+    waiting.ask("wait", "m1 0").unwrap();
+    let woken = std::thread::spawn(move || {
+        waiting.ask("wait", "m1 60").unwrap();
+        std::time::Instant::now()
+    });
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    Market::open(&path).unwrap().ask("add", "offer new.p1 u1 5 m1").unwrap();
+    let written = std::time::Instant::now();
+    measured("large.wake.ms", woken.join().unwrap().saturating_duration_since(written).as_secs_f64() * 1000.0, "ms");
 }
