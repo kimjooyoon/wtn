@@ -54,7 +54,7 @@ impl Drop for Folder {
 
 /// What `next` says, and all that it only suggests is true.
 fn yes(next: &str) -> String {
-    next.replace("# add ", "add ")
+    next.replace("# add ", "add ").replace("# give ", "give ").replace(" TEXT #", " done #")
 }
 
 const NEEDS: &str =
@@ -68,9 +68,9 @@ fn a_need_is_met_by_following_next() {
     assert_eq!(market.ask("next", "ann").unwrap(), "buy n # costs 30");
     market.ask("buy", "n # costs 30").unwrap();
     assert!(market.ask("buy", "n").is_err(), "it is bought once");
-    for (who, claim) in [("bob", "claim n.p bob"), ("eve", "claim n.q eve")] {
+    for (who, done) in [("bob", "n.p bob"), ("eve", "n.q eve")] {
         let next = yes(&market.ask("next", who).unwrap());
-        assert!(next.starts_with(&format!("add {claim} #")), "{next}");
+        assert!(next.starts_with(&format!("give {done} done #")), "{next}");
         market.ask("batch", &yes(&next)).unwrap();
     }
     market.ask("add", &"day\n".repeat(7)).unwrap();
@@ -708,7 +708,7 @@ fn who_waits_is_woken_once_for_each_thing() {
         ask("buy", "n");
         let offered = std::time::Instant::now();
         let (said, woken) = bob.join().unwrap();
-        assert!(said.starts_with("# add claim n.p bob #") && said.lines().count() == 1, "{said}");
+        assert!(said.starts_with("# give n.p bob TEXT #") && said.lines().count() == 1, "{said}");
         assert!(woken - offered < std::time::Duration::from_secs(3));
     });
     assert_eq!(ask("wait", "bob 0"), "# nothing new for bob");
@@ -740,12 +740,12 @@ fn who_has_much_to_do_still_hears_of_more() {
         Market { needs, deals: lines::Store::with_keys(&deals, keys).with_cache(cache) }
     };
     let ask = |tool: &str, argument: &str| open().ask(tool, argument).unwrap();
-    let claims = |answer: &str| answer.lines().filter(|line| line.starts_with("# add claim")).count();
+    let claims = |answer: &str| answer.lines().filter(|line| line.starts_with("# give")).count();
     let seen = ["next bob", "wait bob 0", "wait bob 0"].map(|call| claims(&ask(&call[..4], &call[5..])));
     assert_eq!(seen, [20, 20, 20]);
     assert_eq!(ask("wait", "bob 0"), "# nothing new for bob");
     ask("add", "offer z ann 2 bob");
-    assert!(ask("wait", "bob 0").starts_with("# add claim z bob #"));
+    assert!(ask("wait", "bob 0").starts_with("# give z bob TEXT #"));
 }
 
 #[test]
@@ -755,12 +755,65 @@ fn who_cant_take_an_offer_sends_it_back() {
     let said = market.ask("next", "bob").unwrap();
     assert!(said.contains("add cancel o bob # bob lacks the bond of 40 for it now"), "{said}");
     market.ask("add", "deposit bob 30").unwrap();
-    assert!(market.ask("next", "bob").unwrap().starts_with("# add claim o bob #"));
+    assert!(market.ask("next", "bob").unwrap().starts_with("# give o bob TEXT #"));
 }
 
 /// The numbers for `cargo formal measure`.
 fn measured(name: &str, value: f64, unit: &str) {
     println!("measured {name} {value:.1} {unit}");
+}
+
+/// One sold `german-translation` and waited, as the other wanted `german`, and nobody told them.
+#[test]
+fn who_calls_a_thing_by_another_name_is_told() {
+    let folder = Folder::new("misnamed");
+    let mut market = folder.market("need n by ann wants german\n", "");
+    let told = market.ask("add", "product p by mal gives german-translation").unwrap();
+    let said = "added 1; others say german, not german-translation, and only the same word meets a need";
+    assert_eq!(told, said);
+    for other in [
+        "product q by mal gives german-translation",
+        "product r by bob takes german gives french",
+        "need m by ann wants german-text-2",
+        "need o by ann wants translation-german",
+    ] {
+        let told = market.ask("add", other).unwrap();
+        assert_eq!(told.contains("others say german"), other.contains("wants"), "{other}: {told}");
+    }
+}
+
+/// Four agents with a market of their own each found no way to hand over a translation, and it was paid unseen.
+#[test]
+fn work_that_people_judge_can_be_read_before_it_is_paid() {
+    let folder = Folder::new("given");
+    let needs = "need n by ann wants german \"Translate: The lamp is out.\"\nproduct p by bob gives german cost=10\n\
+        product q by mal gives french cost=10\nneed m by ann wants french\n";
+    let mut market = folder.market(needs, DEALS);
+    market.ask("batch", "buy n\nbuy m").unwrap();
+    assert!(market.ask("next", "bob").unwrap().contains("`why n` says what is wanted"));
+    assert!(market.ask("why", "n").unwrap().contains("The lamp is out."));
+    let said = market.ask("batch", "give n.p bob \"Die Lampe\\nist aus.\"").unwrap();
+    assert_eq!(said, "given; paid on day 7, unless disputed");
+    market.ask("add", "claim m.q mal").unwrap();
+    let next = market.ask("next", "ann").unwrap();
+    assert!(next.contains("read n.p # what bob gave") && !next.contains("read m.q"), "{next}");
+    let lines = |id: &str| next.lines().find(|line| line.contains(&format!("dispute {id}"))).unwrap().to_string();
+    assert!(lines("m.q").ends_with("; mal gave no text") && !lines("n.p").contains("no text"), "{next}");
+    assert_eq!(market.ask("read", "n.p # what bob gave").unwrap(), "Die Lampe\nist aus.");
+    // The judge reads it too, and it stays when it is over.
+    market.ask("add", "dispute n.p ann").unwrap();
+    let judged = market.ask("next", "judy").unwrap();
+    assert_eq!(judged.matches("read n.p # what bob gave").count(), 1, "{judged}");
+    market.ask("add", "clear n.p judy").unwrap();
+    assert_eq!(market.ask("read", "n.p").unwrap(), "Die Lampe\nist aus.");
+    market.ask("add", &"day\n".repeat(7)).unwrap();
+    let next = market.ask("next", "ann").unwrap();
+    assert!(!next.contains("read n.p"), "that was told before: {next}");
+    // Complaints are about products, not orders.
+    let error = market.ask("add", "complaint c by ann about n.p").unwrap_err();
+    assert!(error.ends_with("; of an order, say the product: p"), "{error}");
+    let error = market.ask("add", "complaint c by ann about nobody").unwrap_err();
+    assert!(!error.contains("of an order"), "{error}");
 }
 
 /// Four agents do each line that they are told, all in one call that ends with waiting. Gives their calls and the
@@ -776,7 +829,7 @@ fn trade() -> (usize, usize) {
         let lines = told.lines().filter_map(|line| line.split(" #").next());
         lines.filter(|line| !line.is_empty() && !line.starts_with("add dispute")).map(String::from).collect()
     };
-    let does = |line: &String| ["add ", "buy ", "sync "].iter().any(|tool| line.starts_with(tool));
+    let does = |line: &String| ["add ", "buy ", "give "].iter().any(|tool| line.starts_with(tool));
     let (mut calls, mut bytes) = (0, 0);
     let mut told = people.map(|who| {
         let said = market.ask("wait", &format!("{who} 0")).unwrap();
@@ -812,7 +865,7 @@ fn trade() -> (usize, usize) {
 #[test]
 fn a_trade_takes_few_calls() {
     let (calls, bytes) = trade();
-    assert!(calls <= 9 && bytes <= 700, "{calls} calls, {bytes} bytes");
+    assert!(calls <= 9 && bytes <= 870, "{calls} calls, {bytes} bytes");
 }
 
 #[test]
@@ -905,7 +958,7 @@ fn help_finds_what_is_asked_for() {
     let lines: Vec<&str> = claim.lines().map(|line| line.split(" NAME").next().unwrap()).collect();
     assert_eq!(
         lines,
-        ["claim", "add claim", "also in: trade, balance, offers, add offer, add cancel, add dispute, add day"]
+        ["claim", "add claim", "also in: give, balance, offers, add offer, add cancel, add dispute, add day"]
     );
     assert!(
         help("add").unwrap().starts_with("add STATEMENTS: ") && help("add").unwrap().contains("\nadd KIND NAME by WHO")
@@ -1300,9 +1353,15 @@ fn who_lost_a_dispute_is_told_about() {
     let needs = "product good by mal gives a cost=10\nneed w by eve wants a\nneed n by ann wants a\n";
     let mut market = folder.market(needs, "deposit ann 100\ndeposit mal 100\ndeposit eve 100\njudge jo\njudge kim\n");
     assert_eq!(market.ask("next", "ann").unwrap().lines().next(), Some("buy n # costs 10"));
+    market.ask("add", "product other by cy gives a cost=11\nneed v by eve wants a").unwrap();
     market.ask("buy", "w").unwrap();
     let judged = "claim w.good mal\ndispute w.good eve\nrefute w.good jo\nrefute w.good kim";
     market.ask("add", judged).unwrap();
+    let next = market.ask("next", "eve").unwrap();
+    assert!(next.contains("v has to wait") && next.contains("good: eve won the last dispute about it"), "{next}");
+    market.ask("add", "deposit cy 100").unwrap();
+    let next = market.ask("next", "eve").unwrap();
+    assert!(next.contains("buy v # costs 11") && !next.contains("good"), "{next}");
     market.ask("add", "retract good by mal\nproduct better by mal gives a cost=10").unwrap();
     assert_eq!(market.ask("next", "ann").unwrap().lines().next(), Some("buy n # costs 10; mal lost 1 disputes"));
     assert_eq!(market.ask("buy", "n").unwrap(), "offered n.better ann 10 mal # mal lost 1 disputes");
