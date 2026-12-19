@@ -1,5 +1,6 @@
 //! The one tool of this repository. `help` lists its commands.
 
+mod attack;
 mod check;
 mod docs;
 mod rules;
@@ -16,7 +17,8 @@ const HELP: &str = "\
 cargo wtn COMMAND
 
   status                what is installed and open, and what to do next
-  check                 prove the specs, run Z3, compare the generated files (about 1 s)
+  check [--fresh]       prove the specs, run Z3, compare the generated files; --fresh ignores the last result
+  attack                break copies of the specs in many ways, and see that check notices
   gen                   write the documents and tools/rules.rs from the formal sources
   setup                 get the proof checker (10 to 15 min once, then nothing)
   clean                 delete build leftovers; keeps the proof checker
@@ -44,10 +46,15 @@ fn dispatch(args: &[&str]) -> Result<()> {
         return Ok(());
     }
     // Every path below is relative to the root of this worktree.
-    std::env::set_current_dir(output(Command::new("git").args(["rev-parse", "--show-toplevel"]))?)?;
+    std::env::set_current_dir(match std::env::var("WTN_ROOT") {
+        Ok(root) => root,
+        Err(_) => output(Command::new("git").args(["rev-parse", "--show-toplevel"]))?,
+    })?;
     match args {
         ["status"] => status(),
-        ["check"] => check::check(),
+        ["check"] => check::check(false),
+        ["check", "--fresh"] => check::check(true),
+        ["attack"] => attack::attack(),
         ["gen"] => docs::generate(),
         ["setup"] => setup::setup(),
         ["clean"] => setup::clean(),

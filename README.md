@@ -26,6 +26,7 @@ git, [rustup](https://rustup.rs), C 컴파일러, [Z3](https://github.com/Z3Prov
 cargo wtn setup   # 처음 한 번
 cargo wtn gen     # 명세에서 문서와 규칙 생성
 cargo wtn check   # 명세와 생성물 검사
+cargo wtn attack  # 명세를 일부러 망가뜨려 검사가 잡는지 확인
 cargo wtn help    # 나머지 명령
 ```
 
