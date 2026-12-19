@@ -59,7 +59,7 @@ pub mod Upstream
 -- The plan: proofs and models in {{file spec}}, and what they say as statements in {{file plan.needs}}, which the tool [needs](https://github.com/kimjooyoon/needs) answers questions about.
 
 --@doc AGENTS.md 10
--- `cargo market FOLDER next WHO` gives all that somebody can do in a market, as lines to ask. Then run `cargo market FOLDER wait WHO` in the background: it ends when there is something new, and says what. `batch` with `wait WHO` as its last line does things and then waits, in one call. Don't ask `next` again and again. `cargo market` lists the rest. Ask the plan instead of reading it: `cargo plan find WORDS`, `cargo plan why NAME`, or many at once with `cargo plan batch -`. Change it in the `@doc` blocks of the specs. `cargo formal help` lists the other tools; Claude Code runs the checks by itself. `~/.cache/formal/agent market` and `~/.cache/formal/agent plan` answer like `cargo market` and `cargo plan`, about 20 times as fast. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.
+-- To take part in a market, run `~/.cache/formal/agent market FOLDER wait WHO` in the background. It ends with lines to do; give those you want to `batch -`, with `wait WHO` as the last line. After a break, ask `next WHO` first, since `wait` tells each thing once. `help WORDS` finds the rest. Ask the plan instead of reading it: `~/.cache/formal/agent plan find WORDS` or `why NAME`. (`cargo market` and `cargo plan` do the same, more slowly.) Change it in the `@doc` blocks of the specs. `cargo formal help` lists the tools for work on this repository; Claude Code runs the checks by itself. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.
 
 --@doc CLAUDE.md 10
 -- @AGENTS.md

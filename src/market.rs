@@ -8,13 +8,31 @@ use deals::{Ledger, Phase};
 use lines::{Document as _, Store};
 use needs::{Document, Held, Statement};
 
-pub const HELP: &str = r#"next WHO: what somebody can do now, as lines to ask here, with the reason after `#`
-wait WHO: waits until there is something new to do for WHO, and says only that; run it in the background, and its end wakes you. `wait WHO SECONDS` gives up then
+/// All that an agent has to know to take part.
+pub const START: &str = "\
+wtn FOLDER wait WHO: what WHO can do now, as lines to ask here; if that is nothing new, waits until there is something
+wtn FOLDER batch -: does the lines in the input; if the last is `wait WHO`, the same call then waits for what is next
+wtn FOLDER next WHO: all that WHO can do, also what was told before; for a start after a break
+wtn FOLDER help WORDS: the tools and statements that have these words, such as `help offer`";
+
+const HELP: &str = r#"next WHO: all that somebody can do now, also what `wait` has told already
+wait WHO: what is new to do for WHO, as soon as there is something; run it in the background, and its end wakes you. `wait WHO SECONDS` gives up then
 buy NEED: offers the cheapest products that meet a need to their makers, but for those that are paid or on their way
-sync WHO: takes what came of WHO's purchases into the needs, as evidence and complaints
+sync WHO: takes what came of WHO's purchases into the needs, as evidence and complaints; `wait` does it by itself
 add STATEMENTS: to the needs or the deals, one on a line
 forget TEXT: loses a text that was added as "~TEXT", for personal data
-batch LINES: many of these, one on a line; the answers too, several lines as a JSON string. If the last is `wait WHO`, one call does all and then waits; it doesn't wait if something was refused"#;
+batch LINES: many of these, one on a line; the answers too, several lines as a JSON string. It doesn't `wait` at the end if something was refused
+key NAME: for a person, in an empty market, gives the admin a key, and then others; from then on everybody has to sign"#;
+
+/// What has all these words, of the tools and of what can be added. All, without words.
+fn help(words: &str) -> Result<String, String> {
+    let events = deals::EVENTS.iter().map(|event| format!("add {}: {}", event.0, event.2));
+    let tools = [HELP, &needs::TOOL.list(), &deals::TOOL.list()].join("\n");
+    let all = tools.lines().map(str::to_string).chain(events).chain([format!("add {}", (needs::TOOL.statement)())]);
+    let has = |line: &String| words.split_whitespace().all(|word| line.to_lowercase().contains(&word.to_lowercase()));
+    let found: Vec<String> = all.filter(|line| !line.is_empty() && has(line)).collect();
+    if found.is_empty() { Err(format!("nothing about {words}; `help` alone lists all")) } else { Ok(found.join("\n")) }
+}
 
 /// How many of each kind `next` shows.
 pub const SHOWN: usize = 20;
@@ -61,6 +79,7 @@ impl Market {
                 Ok(answer)
             }
             "wait" => self.wait(one()),
+            "help" => help(one()),
             "buy" => {
                 let offers = self.offers(one())?;
                 deals::TOOL.ask(&mut self.deals, "add", &offers.join("\n"))?;
@@ -79,7 +98,7 @@ impl Market {
             _ if needs::TOOL.questions.iter().any(|question| question.name == tool) => {
                 needs::TOOL.ask(&mut self.needs, tool, argument)
             }
-            _ => Err(format!("no tool {tool}; without one, all are listed")),
+            _ => Err(format!("no tool {tool}: ask `help WORDS`")),
         }
     }
 

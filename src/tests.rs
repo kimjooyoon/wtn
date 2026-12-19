@@ -593,7 +593,7 @@ fn measured(name: &str, value: f64, unit: &str) {
 }
 
 /// Four agents do each line that they are told, all in one call that ends with waiting. Gives their calls and the
-/// bytes they read, from an order for three products until it is paid.
+/// bytes they read, from an order for three products until it is paid. (A call that waits ends when it wakes them.)
 fn trade() -> (usize, usize) {
     let (folder, people) = (Folder::new("trade"), ["ann", "bob", "cy", "eve"]);
     let needs = "product p by bob takes b gives a cost=10\nproduct q by cy gives b cost=10\n\
@@ -607,7 +607,7 @@ fn trade() -> (usize, usize) {
     let does = |line: &String| ["add ", "buy ", "sync "].iter().any(|tool| line.starts_with(tool));
     let (mut calls, mut bytes) = (0, 0);
     let mut told = people.map(|who| {
-        let said = market.ask("next", who).unwrap();
+        let said = market.ask("wait", &format!("{who} 0")).unwrap();
         (calls, bytes) = (calls + 1, bytes + said.len() + 1);
         said
     });
@@ -647,6 +647,8 @@ fn a_trade_takes_few_calls() {
 #[ignore = "a measurement"]
 fn the_costs_of_a_trade() {
     let (calls, bytes) = trade();
+    let start = crate::market::START.len() + include_str!("../AGENTS.md").len();
+    measured("start.bytes", start as f64, "bytes");
     measured("trade.calls", calls as f64, "calls");
     measured("trade.bytes", bytes as f64, "bytes");
 }
@@ -699,4 +701,24 @@ fn the_speed_of_a_large_market() {
     Market::open(&path).unwrap().ask("add", "offer new.p1 u1 5 m1").unwrap();
     let written = std::time::Instant::now();
     measured("large.wake.ms", woken.join().unwrap().saturating_duration_since(written).as_secs_f64() * 1000.0, "ms");
+}
+
+#[test]
+fn help_finds_what_is_asked_for() {
+    let folder = Folder::new("help");
+    let mut market = folder.market("", "");
+    let mut help = |words: &str| market.ask("help", words);
+    let all = help("").unwrap();
+    for name in ["wait WHO", "solve NEED", "balance WHO", "add offer NAME WHO N", "add KIND NAME by WHO", "key NAME"] {
+        assert_eq!(all.lines().filter(|line| line.starts_with(name)).count(), 1, "{name}: {all}");
+    }
+    let offer = help("OFFER reward").unwrap();
+    assert!(offer.contains("add offer NAME WHO N") && offer.len() < 1000, "{offer}");
+    assert!(offer.lines().all(|line| line.to_lowercase().contains("offer") && line.contains("reward")), "{offer}");
+    assert!(help("xyzzy").is_err());
+    // Each tool that `help` names is there, and says what it wants if it gets nothing.
+    let named: Vec<String> = all.lines().map(|line| line.split([' ', ':']).next().unwrap().to_string()).collect();
+    for tool in named.iter().filter(|tool| !["wait", "key"].contains(&tool.as_str())) {
+        assert!(!market.ask(tool, "").is_err_and(|e| e.contains("no tool")), "{tool}");
+    }
 }
