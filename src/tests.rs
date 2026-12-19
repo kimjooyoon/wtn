@@ -744,19 +744,19 @@ fn the_speed_of_a_large_market() {
     let mut market = folder.market(&needs, &deals);
     measured("large.first.s", time(&mut || _ = market.ask("audit", "").unwrap()) / 1000.0, "s");
     // As a program that starts anew for each call.
-    let median = |name: &str, tool: &str, argument: &dyn Fn(u64) -> String| {
-        let mut times: Vec<f64> =
-            (0..9).map(|i| time(&mut || _ = Market::open(&path).unwrap().ask(tool, &argument(i)).unwrap())).collect();
-        times.sort_by(f64::total_cmp);
-        measured(name, times[4], "ms");
+    // (the fastest of a few, since other programs and the disk can only make it slower)
+    let fastest = |name: &str, tool: &str, argument: &dyn Fn(u64) -> String| {
+        let times: Vec<f64> =
+            (0..5).map(|i| time(&mut || _ = Market::open(&path).unwrap().ask(tool, &argument(i)).unwrap())).collect();
+        measured(name, times.into_iter().fold(f64::MAX, f64::min), "ms");
     };
-    median("large.next.ms", "next", &|i| format!("u{i}"));
+    fastest("large.next.ms", "next", &|i| format!("u{i}"));
     // (after many others came, who all had something to write down)
     (100..140).for_each(|i| _ = Market::open(&path).unwrap().ask("next", &format!("u{i}")).unwrap());
-    median("large.crowd.ms", "next", &|i| format!("u{}", 200 + i));
-    median("large.add.ms", "add", &|i| format!("pay u{i} u{} 100", i + 1));
-    median("large.day.ms", "add", &|_| "day".into());
-    median("large.after.ms", "next", &|i| format!("u{i}"));
+    fastest("large.crowd.ms", "next", &|i| format!("u{}", 200 + i));
+    fastest("large.add.ms", "add", &|i| format!("pay u{i} u{} 100", i + 1));
+    fastest("large.day.ms", "add", &|_| "day".into());
+    fastest("large.after.ms", "next", &|i| format!("u{i}"));
     // Who waits is woken by what somebody else writes.
     let mut waiting = Market::open(&path).unwrap();
     waiting.ask("wait", "m1 0").unwrap();
