@@ -609,6 +609,7 @@ fn who_waits_is_woken_once_for_each_thing() {
     ask("add", "claim n.p bob");
     assert!(ask("wait", "ann 0").starts_with("# add dispute n.p ann #"));
     ask("add", "dispute n.p ann");
+    assert!(ask("wait", "ann 0").starts_with("# add context n.p.ann by ann from n p"));
     assert_eq!(ask("wait", "ann 0"), "# nothing new for ann");
     ask("add", "judge eve");
     assert!(ask("wait", "eve 0").contains("# add clear n.p eve"));
@@ -876,6 +877,37 @@ fn the_answers_of_a_market() {
             }
         }
     }
+}
+
+/// Somebody else may take the name of what they would say, and changes nothing.
+#[test]
+fn both_sides_of_a_dispute_are_heard() {
+    let folder = Folder::new("heard");
+    let mut market = folder.market(
+        "product good by bob gives x cost=100 \"Three pages\"\nneed n by eve wants x \"On bees\"\n",
+        "judge jo\ndeposit bob 900\ndeposit eve 900\noffer n.good eve 100 bob\nclaim n.good bob\ndispute n.good eve",
+    );
+    let mut ask = |tool: &str, argument: &str| market.ask(tool, argument).unwrap();
+    let wanted = "# add context n.good.eve by eve from n good \"TEXT: why you are right, for the judge of n.good, before day 14\"";
+    assert_eq!(ask("next", "eve"), wanted);
+    let judge = ask("wait", "jo 0");
+    assert!(judge.contains("if bob is right: pays 5, before day 14") && !judge.contains("why "), "{judge}");
+    ask("add", "context n.good.eve by eve from n good \"One page\"\ncontext n.good.bob by mal \"I lied\"");
+    let said = "why n.good.eve # what eve says of n.good, in their own words";
+    assert_eq!(ask("wait", "jo 0"), said);
+    assert_eq!(
+        ask("next", "bob"),
+        format!("{}\n{said}", wanted.replace("eve", "bob").replace("good.bob", "good.bob.1"))
+    );
+    let all = ask("batch", said);
+    assert!(["One page", "Three pages", "On bees"].iter().all(|text| all.contains(text)), "{all}");
+    assert_eq!(ask("next", "eve"), "# nothing to do for eve");
+    // Nobody answers, and the next one who works for her can know.
+    let late = "; 1 of 1 disputes got no answer from a judge; 1 disputes of eve undecided";
+    ask("add", &format!("{}offer o eve 100 bob", "day\n".repeat(14)));
+    assert!(ask("next", "bob").contains(late));
+    ask("add", "claim o bob\ndispute o eve\nclear o jo\noffer q eve 9 bob");
+    assert!(ask("next", "bob").contains("; 1 of 2 disputes got no answer"));
 }
 
 /// Hal does all that he is told at once, and never looks. He buys what he needs, and loses nothing else: he says nothing

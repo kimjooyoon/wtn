@@ -108,6 +108,7 @@ impl Market {
             }
             "forget" => needs::TOOL.ask(&mut self.needs, tool, argument),
             "batch" => Ok(self.batch(argument)),
+            "why" => needs::TOOL.ask(&mut self.needs, tool, one()),
             _ if deals::TOOL.questions.iter().any(|question| question.name == tool) => {
                 deals::TOOL.ask(&mut self.deals, tool, argument)
             }
@@ -179,9 +180,8 @@ impl Market {
         // (they are written down all at once, so before one that is there no other is missing)
         let new = |(_, record): (String, String)| {
             let name = record.split(' ').nth(1)?;
-            let by = |name: &str| needs.get(name, |s, _| s.by == who);
-            let free = needs::names(name).find(|name| by(name) != Some(false))?;
-            by(&free).is_none().then(|| record.replacen(name, &free, 1))
+            let (free, is_there) = own_name(needs, name, who)?;
+            (!is_there).then(|| record.replacen(name, &free, 1))
         };
         Ok(deals::ended(deals, who, 0..deals.day + 1).filter(is_made).map_while(new).collect())
     }
@@ -203,6 +203,28 @@ impl Market {
         let line =
             |(event, why): (String, String)| format!("{}add {event} # {why}", if is_safe(&event) { "" } else { "# " });
         let mut lines: Vec<String> = todo.take(shown).map(line).collect();
+        // Who has a part in a dispute says what they know, and a judge reads it with the need and the product.
+        let needs = self.needs.read()?;
+        let list = if deals.judges.contains(who) { "disputes".to_string() } else { format!("of {who}") };
+        let disputes = deals.list(&list, "").filter(|(.., claim)| claim.phase == Phase::Disputed);
+        for (_, id, claim) in disputes.take(shown) {
+            let sides = BTreeSet::from([&claim.payer, &claim.by, &claim.disputed_by]);
+            for side in sides {
+                let Some((name, is_there)) = own_name(needs, &format!("{id}.{side}"), side) else { continue };
+                if is_there && side != who {
+                    lines.push(format!("why {name} # what {side} says of {id}, in their own words"));
+                } else if !is_there && side == who {
+                    let about = [id.split('.').next(), id.rsplit('.').next()].into_iter().flatten();
+                    let about: String = about
+                        .filter(|name| needs.get(name, |_, _| ()).is_some())
+                        .map(|name| format!(" {name}"))
+                        .collect();
+                    let from = if about.is_empty() { "" } else { " from" };
+                    let due = Ledger::due(&claim);
+                    lines.push(format!("# add context {name} by {who}{from}{about} \"TEXT: why you are right, for the judge of {id}, before day {due}\""));
+                }
+            }
+        }
         for (id, claim) in deals.offers(who, true, u64::MAX).take(shown) {
             let (proof, pays) = (&claim.proof, claim.amount - deals::fee(claim.amount));
             if let Some(rules) = deals.rules(proof) {
@@ -318,6 +340,14 @@ fn proof(deals: &Ledger, product: &Statement) -> Option<String> {
         [thing] if deals.proof(thing).is_ok() => Some(thing.to_string()),
         _ => None,
     }
+}
+
+/// The first name like this one that is free, or theirs already.
+fn own_name(needs: &Document, name: &str, who: &str) -> Option<(String, bool)> {
+    let by = |name: &str| needs.get(name, |s, _| s.by == who);
+    let free = needs::names(name).find(|name| by(name) != Some(false))?;
+    let is_there = by(&free).is_some();
+    Some((free, is_there))
 }
 
 /// Is this the record of a purchase of this product at its price? Else a rival could ruin a name, and a friend make one,
