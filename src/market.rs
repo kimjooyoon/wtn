@@ -94,6 +94,7 @@ impl Market {
                 deals::TOOL.ask(&mut self.deals, "add", &offers.join("\n"))?;
                 Ok(offers.join("\n"))
             }
+            "order" => Ok(self.offers(one())?.join("\n")),
             "sync" => match self.records(one())? {
                 none if none.is_empty() => Err(format!("nothing new came of what {} bought", one())),
                 records => needs::TOOL.ask(&mut self.needs, "add", &records.join("\n")),

@@ -73,7 +73,7 @@ fn a_need_is_met_by_following_next() {
     market.ask("add", &"day\n".repeat(7)).unwrap();
     assert!(!market.ask("next", "ann").unwrap().contains("sync"), "what came of it is a fact, and is written down");
     assert!(market.ask("sync", "ann").is_err(), "it is taken in once");
-    assert!(market.ask("rating", "p").unwrap().contains("score 1"));
+    assert_eq!(market.document().about("p", |s| s.name.to_string()), ["n.p.paid"]);
 }
 
 /// Mal tries to spoil the name of Bob's product, by a claim that a friend loses on purpose.
@@ -82,9 +82,8 @@ fn deals_between_friends_say_nothing_about_another_ones_product() {
     let folder = Folder::new("friends");
     let mut market = folder.market(NEEDS, DEALS);
     market.ask("add", "offer x.p mal 10 pal\nclaim x.p pal\ndispute x.p mal\nrefute x.p judy\nday").unwrap();
-    assert!(market.ask("records", "mal").unwrap().contains("complaint"), "the deal alone can't tell");
     assert!(market.ask("sync", "mal").is_err());
-    assert!(market.ask("rating", "p").unwrap().contains("score 0"));
+    assert!(market.document().about("p", |_| ()).is_empty());
 }
 
 /// Mal takes the names of Ann's offers before she orders.
@@ -220,7 +219,7 @@ fn personal_data_can_be_forgotten() {
     market.ask("forget", "Reports for Dr. Kay take a day").unwrap();
     assert!(!market.ask("why", "n").unwrap().contains("Kay") && log() == before);
     market.ask("add", "product p by bob gives b").unwrap();
-    assert!(market.ask("solve", "n").unwrap().contains("solved"), "everything else goes on");
+    assert!(market.ask("gaps", "").unwrap().contains("missing_count 0"), "everything else goes on");
 }
 
 /// In a market with keys, everybody takes part as before, and Mal, who has only his own key, tries everything in the
@@ -355,13 +354,12 @@ fn nobody_silences_a_complaint() {
     market.ask("buy", "n").unwrap();
     market.ask("add", "claim n.p mal\ndispute n.p ann\nrefute n.p judy").unwrap();
     assert!(market.ask("next", "ann").unwrap().starts_with("buy n # costs 9"));
-    assert_eq!(market.ask("rating", "p").unwrap(), "against [ann], product p, score -1");
     // It is said once, and what ends later is said too.
     assert!(market.ask("sync", "ann").is_err());
     market.ask("batch", "buy n\nadd claim n.q bob").unwrap();
     market.ask("add", &"day\n".repeat(9)).unwrap();
     market.ask("next", "ann").unwrap();
-    assert!(market.ask("rating", "q").unwrap().contains("for [ann]"));
+    assert_eq!(market.document().about("q", |s| s.name.to_string()), ["n.q.paid"]);
     assert_eq!(market.document().about("p", |s| s.name.to_string()), ["n.p.refuted.2"]);
 }
 
@@ -397,7 +395,7 @@ fn no_answer_is_long() {
     market.ask("add", "day\nday").unwrap();
     market.ask("add", &format!("cancel {need}.{product} ann")).unwrap();
     market.ask("next", "ann").unwrap();
-    assert!(market.ask("rating", &product).unwrap().contains("against [ann]"));
+    assert_eq!(market.document().about(&product, |s| s.kind.to_string()), ["complaint"]);
 }
 
 /// Something free that is a lie doesn't stop a need for ever: its buyer is told what to say.
@@ -449,8 +447,7 @@ fn content_is_paid_for_at_once_by_its_hash() {
     market.ask("batch", &call).unwrap();
     assert_eq!(market.ledger().purse(&Place::Person("bob".into())).sum(), 4);
     assert_eq!(market.ask("sync", "ann").unwrap(), "added 1");
-    let (good, bad) = market.document().rating("file").unwrap();
-    assert_eq!((good.len(), bad.len()), (1, 0), "proved work speaks for its product");
+    assert!(market.document().praises("ann", "file"), "proved work speaks for its product");
 }
 
 const CHECK: &str = "0061736d0100000001070160027f7f017f030201000503010001071202066d656d6f7279020005636865636b00000a22012000200141024620002d000041014b20002d000020002d00016c41dd014671710b";
@@ -773,7 +770,7 @@ fn help_finds_what_is_asked_for() {
     let mut market = folder.market("", "");
     let mut help = |words: &str| market.ask("help", words);
     let all = help("").unwrap();
-    for name in ["wait WHO", "solve NEED", "balance WHO", "add offer NAME WHO N", "add KIND NAME by WHO", "key NAME"] {
+    for name in ["wait WHO", "balance WHO", "add offer NAME WHO N", "add KIND NAME by WHO", "key NAME"] {
         assert_eq!(all.lines().filter(|line| line.starts_with(name)).count(), 1, "{name}: {all}");
     }
     let offer = help("OFFER reward").unwrap();

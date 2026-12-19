@@ -129,7 +129,7 @@ dependencies = [
 [[package]]
 name = "deals"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/deals#392651d4a8b415e7ae45f7971595ebb1bab8a3cd"
+source = "git+https://github.com/kimjooyoon/deals#76768ab8f4d71a111ccf7f0f68f2c0ac7b17c535"
 dependencies = [
  "lines",
  "serde",
@@ -294,7 +294,7 @@ dependencies = [
 [[package]]
 name = "needs"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/needs#302ef9a3bf0900e39eb00807d2febe051d722c56"
+source = "git+https://github.com/kimjooyoon/needs#d67aa0529e721101dbbd91d9ab4c02107a0f773b"
 dependencies = [
  "bytemuck",
  "lines",
