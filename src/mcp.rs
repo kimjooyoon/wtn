@@ -295,16 +295,10 @@ impl Tool {
 
 fn work(ledger: &deals::Ledger, who: &str, limit: usize) -> Result<Value, String> {
     let funds = ledger.purse(&deals::Place::Person(who.into()));
-    let most = funds.sum() / deals::bond(1);
-    // Assigned offers share an index across both kinds and bypass the price cutoff.
-    let judged = ledger.offers(who, false, most).filter(|(_, c)| c.amount <= most);
-    let checked = ledger.offers(who, true, u64::MAX);
-    let mut jobs = checked.take(limit + 1).chain(judged.take(limit + 1)).collect::<Vec<_>>();
-    jobs.sort_by_key(|(_, c)| std::cmp::Reverse(c.amount));
-    let more = jobs.len() > limit;
+    let mut jobs = ledger.work(who);
     let mut rules = json!({});
     let mut items = Vec::new();
-    for (id, c) in jobs.into_iter().take(limit) {
+    for (id, c) in jobs.by_ref().take(limit) {
         let fee = deals::fee(c.amount);
         let checked = !c.proof.is_empty();
         if c.proof.starts_with("check-") && rules.get(&*c.proof).is_none() {
@@ -316,6 +310,7 @@ fn work(ledger: &deals::Ledger, who: &str, limit: usize) -> Result<Value, String
             "settlement":if checked {"proof"} else {"judged"},"proof":checked.then_some(&*c.proof),
             "payer_undecided":ledger.undecided(&c.payer)}));
     }
+    let more = jobs.next().is_some();
     let result = json!({"who":who,"day":ledger.day,"available":funds.sum(),"more":more,"items":items,"rules":rules});
     if result.to_string().len() > LIMIT / 2 {
         return Err("Work response too large. Reduce limit or use offers.".into());
