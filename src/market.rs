@@ -439,17 +439,13 @@ fn own_name(needs: &Document, name: &str, who: &str) -> Option<(String, bool)> {
 pub(crate) fn praise(document: &Document, deals: &Ledger, product: &Statement, enough: i64) -> Option<i64> {
     let cost = product.cost.filter(|cost| *cost > 0)?;
     // (that many can still speak against it)
-    let mut against = deals.failed(product.by, product.name) as i64 + document.against(product.name) as i64;
+    let mut against = deals.failed(product.by, product.name) as i64 + i64::from(document.against(product.name));
     let (mut heard, mut score) = (HashSet::new(), 0);
     let mut orders = deals.ordered(product.by, product.name).filter(|(_, claim)| claim.amount >= cost);
     while score - against < enough
         && let Some((_, claim)) = orders.next()
     {
-        let is_good = match claim.phase {
-            Phase::Paid => document.says(&claim.payer, product.name) >= 0,
-            Phase::Refuted | Phase::Ignored => false,
-            _ => continue,
-        };
+        let is_good = claim.phase == Phase::Paid && document.says(&claim.payer, product.name) != Some(false);
         if heard.insert(claim.payer) {
             score += if is_good { 1 } else { -1 };
             against -= i64::from(!is_good);
@@ -466,7 +462,7 @@ fn has_failed(document: &Document, deals: &Ledger, product: &Statement, buyer: &
             && matches!(claim.phase, Phase::Paid | Phase::Refuted | Phase::Ignored)
     };
     deals.failed(product.by, product.name) > 0
-        && document.says(buyer, product.name) <= 0
+        && document.says(buyer, product.name) != Some(true)
         && deals.bought(buyer).find(is_it).is_some_and(|(_, claim)| claim.phase != Phase::Paid)
 }
 
