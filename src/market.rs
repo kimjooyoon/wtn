@@ -1,6 +1,8 @@
 //! A market: the document `market.needs` says what is wanted and made, and `market.deals` who pays whom for it.
 //!
-//! Every answer of `next` is a line that can be asked as it is, so an agent needs no other question to take part.
+//! Every answer of `next` is a line that can be asked as it is, so an agent needs no other question to take part. What
+//! says something that only they can know, such as that some work is done, has a `#` before it: so whoever does all that
+//! they are told, without a thought, loses nothing.
 
 use std::collections::BTreeSet;
 
@@ -11,14 +13,14 @@ use needs::{Document, Held, Statement};
 /// All that an agent has to know to take part.
 pub const START: &str = "\
 wtn FOLDER wait WHO: what WHO can do now, as lines to ask here; if that is nothing new, waits until there is something
-wtn FOLDER batch -: does the lines in the input; if the last is `wait WHO`, the same call then waits for what is next
+wtn FOLDER batch -: does the lines in the input, but for those with a #: take it away if it is true; if the last is `wait WHO`, the same call then waits for what is next
 wtn FOLDER next WHO: all that WHO can do, also what was told before; for a start after a break
 wtn FOLDER help WORDS: the tools and statements that have these words, such as `help want` to order a text";
 
 const HELP: &str = r#"next WHO: all that somebody can do now, also what `wait` has told already
 wait WHO: what is new to do for WHO, as soon as there is something; run it in the background, and its end wakes you. `wait WHO SECONDS` gives up then
 buy NEED: offers the cheapest products that meet a need to their makers, but for those that are paid or on their way
-sync WHO: takes what came of WHO's purchases into the needs, as evidence and complaints; `wait` does it by itself
+sync WHO: takes what came of WHO's purchases into the needs, as evidence and complaints; `next` and `wait` do it by themselves
 add STATEMENTS: to the needs or the deals, one on a line
 want NAME WHO N RULES: offers N for a text that keeps the rules, and the first one is paid at once, without a bond, days to wait or a judge. Rules, with `;` between them: RULES. They say nothing about whether a text is any good
 give NAME WHO TEXT: the text that an offer wants, for all to read; from the input, it can have many lines
@@ -182,10 +184,18 @@ impl Market {
         if who.is_empty() {
             return Err("next needs a name".into());
         }
+        // What came of their purchases is a fact, and nobody has to be asked to write it down. (If it can't be done here,
+        // they are told.)
+        if !self.records(who)?.is_empty() {
+            _ = self.ask("sync", who);
+        }
         let records = self.records(who)?.len();
         let deals = self.deals.read()?;
         let todo = deals::todo(deals, who);
-        let mut lines: Vec<String> = todo.take(shown).map(|(event, why)| format!("add {event} # {why}")).collect();
+        let is_safe = |event: &str| event.starts_with("cancel ");
+        let line =
+            |(event, why): (String, String)| format!("{}add {event} # {why}", if is_safe(&event) { "" } else { "# " });
+        let mut lines: Vec<String> = todo.take(shown).map(line).collect();
         for (id, claim) in deals.offers(who, true, u64::MAX).take(shown) {
             let (proof, pays) = (&claim.proof, claim.amount - deals::fee(claim.amount));
             if let Some(rules) = deals.rules(proof) {
@@ -213,7 +223,7 @@ impl Market {
             lines.push(format!("sync {who} # {records} purchases have ended"));
         }
 
-        let has = deals.purse(&deals::Place::Person(who.into())).sum();
+        let mut has = deals.purse(&deals::Place::Person(who.into())).sum();
         let (mut buys, mut waits) = (Vec::new(), Vec::new());
         let document = self.needs.ready(["gaps"])?;
         for need in document.needs_of(who, true, usize::MAX).chain(document.needs_of(who, false, WAITING)) {
@@ -232,7 +242,11 @@ impl Market {
             match refused.or((cost > has).then(|| format!("it costs {cost}, and {who} has {has}"))) {
                 Some(why) => waits.push(format!("# {need} has to wait: {why}")),
                 None if offers.is_empty() => {}
-                None => buys.push(format!("buy {need} # costs {cost}")),
+                None => {
+                    // (all of these can be bought, and not only each of them)
+                    has -= cost;
+                    buys.push(format!("buy {need} # costs {cost}"));
+                }
             }
         }
         waits.truncate(WAITING);

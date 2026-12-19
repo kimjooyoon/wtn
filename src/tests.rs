@@ -57,6 +57,11 @@ impl Drop for Folder {
     }
 }
 
+/// What `next` says, and all that it only suggests is true.
+fn yes(next: &str) -> String {
+    next.replace("# add ", "add ")
+}
+
 const NEEDS: &str =
     "need n by ann has a wants c\nproduct p by bob takes a gives b cost=10\nproduct q by eve takes b gives c cost=20\n";
 const DEALS: &str = "deposit ann 100\ndeposit bob 100\ndeposit eve 100\ndeposit mal 500\ndeposit pal 500\njudge judy\n";
@@ -69,14 +74,12 @@ fn a_need_is_met_by_following_next() {
     market.ask("buy", "n # costs 30").unwrap();
     assert!(market.ask("buy", "n").is_err(), "it is bought once");
     for (who, claim) in [("bob", "claim n.p bob"), ("eve", "claim n.q eve")] {
-        let next = market.ask("next", who).unwrap();
+        let next = yes(&market.ask("next", who).unwrap());
         assert!(next.starts_with(&format!("add {claim} #")), "{next}");
-        market.ask("batch", &next).unwrap();
+        market.ask("batch", &yes(&next)).unwrap();
     }
     market.ask("add", &"day\n".repeat(7)).unwrap();
-    assert!(market.ask("next", "ann").unwrap().contains("sync ann # 2 purchases"));
-    // (who waits needn't do it: what came of it is a fact)
-    assert!(!market.ask("wait", "ann 0").unwrap().contains("sync"));
+    assert!(!market.ask("next", "ann").unwrap().contains("sync"), "what came of it is a fact, and is written down");
     assert!(market.ask("sync", "ann").is_err(), "it is taken in once");
     assert!(market.ask("rating", "p").unwrap().contains("score 1"));
 }
@@ -132,7 +135,7 @@ fn whatever_next_says_can_be_done() {
                     _ = market.ask("add", &format!("offer {name} {who} {}", 2 + dice.roll(9)));
                 }
                 _ => {
-                    let next = market.ask("next", who).unwrap();
+                    let next = yes(&market.ask("next", who).unwrap());
                     let calls: Vec<&str> = next.lines().filter(|line| !line.starts_with('#')).collect();
                     if calls.is_empty() {
                         continue;
@@ -276,7 +279,7 @@ fn nobody_acts_for_another_in_a_market_with_keys() {
     for _ in 0..60 {
         attack(&mut all, &mut dice);
         let who = ["ann", "bob", "eve"][dice.roll(3) as usize];
-        let next = all.ask("next", who).unwrap();
+        let next = yes(&all.ask("next", who).unwrap());
         let calls: Vec<&str> = next.lines().filter(|line| !line.starts_with('#')).collect();
         match calls.first() {
             Some(call) => {
@@ -310,9 +313,7 @@ fn a_provider_who_fails_is_replaced() {
         if day == 2 {
             market.ask("add", &format!("dispute {id} ann\nrefute {id} judy")).unwrap();
             let next = market.ask("next", "ann").unwrap();
-            assert!(next.contains("\nsync ann #"), "the same day: {next}");
-            assert_eq!(market.ask("sync", "ann").unwrap(), "added 1");
-            assert!(market.ask("next", "ann").unwrap().contains("buy day2 # costs 8"), "the other one can still do it");
+            assert!(next.contains("buy day2 # costs 8"), "the other one can still do it the same day: {next}");
         }
         market.ask("add", "day").unwrap();
     }
@@ -338,7 +339,7 @@ fn baits_dont_keep_a_buyer_waiting() {
     assert_eq!(market.ask("buy", "n").unwrap(), "offer n.rich ann 2 max");
     assert!(!market.ask("next", "ann").unwrap().contains("cancel"), "Max has the day to take it");
     market.ask("add", "day").unwrap();
-    for wanted in ["add cancel n.rich ann #", "sync ann #", "buy n # costs 8"] {
+    for wanted in ["add cancel n.rich ann #", "buy n # costs 8"] {
         let next = market.ask("next", "ann").unwrap();
         let first = next.lines().next().unwrap();
         assert!(first.starts_with(wanted), "{wanted}: {next}");
@@ -538,20 +539,20 @@ fn who_waits_is_woken_once_for_each_thing() {
         ask("buy", "n");
         let offered = std::time::Instant::now();
         let (said, woken) = bob.join().unwrap();
-        assert!(said.starts_with("add claim n.p bob #") && said.lines().count() == 1, "{said}");
+        assert!(said.starts_with("# add claim n.p bob #") && said.lines().count() == 1, "{said}");
         assert!(woken - offered < std::time::Duration::from_secs(3));
     });
     assert_eq!(ask("wait", "bob 0"), "# nothing new for bob");
 
     // What happened while nobody waited isn't lost, and what comes back is new.
     ask("add", "claim n.p bob");
-    assert!(ask("wait", "ann 0").starts_with("add dispute n.p ann #"));
+    assert!(ask("wait", "ann 0").starts_with("# add dispute n.p ann #"));
     ask("add", "dispute n.p ann");
     assert_eq!(ask("wait", "ann 0"), "# nothing new for ann");
     ask("add", "judge eve");
-    assert!(ask("wait", "eve 0").contains("add clear n.p eve"));
+    assert!(ask("wait", "eve 0").contains("# add clear n.p eve"));
     ask("add", "clear n.p eve");
-    assert!(ask("wait", "ann 0").starts_with("add dispute n.p ann #"));
+    assert!(ask("wait", "ann 0").starts_with("# add dispute n.p ann #"));
     assert!(open().ask("wait", "ann soon").is_err() && open().ask("wait", "").is_err());
 }
 
@@ -569,12 +570,12 @@ fn who_has_much_to_do_still_hears_of_more() {
         Market { needs, deals: lines::Store::with_keys(&deals, keys).with_cache(cache) }
     };
     let ask = |tool: &str, argument: &str| open().ask(tool, argument).unwrap();
-    let claims = |answer: &str| answer.lines().filter(|line| line.starts_with("add claim")).count();
+    let claims = |answer: &str| answer.lines().filter(|line| line.starts_with("# add claim")).count();
     let seen = ["next bob", "wait bob 0", "wait bob 0"].map(|call| claims(&ask(&call[..4], &call[5..])));
     assert_eq!(seen, [20, 20, 20]);
     assert_eq!(ask("wait", "bob 0"), "# nothing new for bob");
     ask("add", "offer z ann 2 bob");
-    assert!(ask("wait", "bob 0").starts_with("add claim z bob #"));
+    assert!(ask("wait", "bob 0").starts_with("# add claim z bob #"));
 }
 
 #[test]
@@ -584,7 +585,7 @@ fn who_cant_take_an_offer_is_told_why() {
     let said = market.ask("next", "bob").unwrap();
     assert!(said.contains("# claim o has to wait: bob has only 10, and the bond is 40"), "{said}");
     market.ask("add", "deposit bob 30").unwrap();
-    assert!(market.ask("next", "bob").unwrap().starts_with("add claim o bob #"));
+    assert!(market.ask("next", "bob").unwrap().starts_with("# add claim o bob #"));
 }
 
 /// The numbers for `cargo formal measure`.
@@ -601,6 +602,7 @@ fn trade() -> (usize, usize) {
     let mut market = folder.market(needs, &people.map(|who| format!("deposit {who} 1000\n")).concat());
     // What Ann could dispute is done, so she doesn't.
     let deeds = |told: &str| -> Vec<String> {
+        let told = yes(told);
         let lines = told.lines().filter_map(|line| line.split(" #").next());
         lines.filter(|line| !line.is_empty() && !line.starts_with("add dispute")).map(String::from).collect()
     };
@@ -795,7 +797,7 @@ fn the_answers_of_a_market() {
             19 if number == 2 => ("add", "season".into()),
             20 | 21 => ("add", "day".into()),
             _ => {
-                next = ask(&name, "next", who);
+                next = yes(&ask(&name, "next", who));
                 let mut calls =
                     next.lines().filter(|line| !line.starts_with('#')).filter_map(|line| line.split_once(' '));
                 let Some((tool, argument)) = calls.nth(dice.roll(3) as usize) else { continue };
@@ -813,4 +815,52 @@ fn the_answers_of_a_market() {
             }
         }
     }
+}
+
+/// Hal does all that he is told at once, and never looks. He buys what he needs, and loses nothing else: he says nothing
+/// that isn't true, as he doesn't say anything.
+#[test]
+fn who_does_all_without_a_thought_loses_nothing() {
+    let mut dice = Dice(3);
+    let people = ["ann", "bob", "judy", "hal"];
+    let (mut bought, mut told) = (0, 0);
+    for _ in 0..20 {
+        let folder = Folder::new("hal");
+        let mut market = folder
+            .market("", "deposit ann 900\ndeposit bob 900\ndeposit judy 900\ndeposit hal 60\njudge judy\njudge hal\n");
+        for step in 0..150 {
+            let who = people[dice.roll(3) as usize];
+            let (some, number) = (dice.roll(step / 8 + 1), 2 + dice.roll(30));
+            _ = market.ask(
+                "add",
+                &match dice.roll(8) {
+                    0 => format!("product p{step} by {who} gives t{} cost={number}", dice.roll(5)),
+                    1 => format!("need n{step} by {} wants t{}", people[2 + dice.roll(2) as usize], dice.roll(5)),
+                    2 => format!("offer x{step} {who} {number}"),
+                    3 => format!("dispute x{some} {who}"),
+                    4 | 5 => "day".into(),
+                    _ => {
+                        let next = yes(&market.ask("next", who).unwrap());
+                        _ = market.ask("batch", &next);
+                        continue;
+                    }
+                },
+            );
+            let next = market.ask("next", "hal").unwrap();
+            told += next.lines().filter(|line| line.starts_with("# add ")).count();
+            let said = market.ask("batch", &next).unwrap();
+            assert!(!said.contains("error: "), "{next}\n{said}");
+        }
+        let claims = market.ledger().claims();
+        assert!(claims.values().all(|claim| claim.by != "hal" && claim.disputed_by != "hal"));
+        let (mut has, mut paid) = (0, 0);
+        for claim in claims.values().filter(|claim| claim.payer == "hal") {
+            has += claim.reward.sum();
+            paid += if claim.phase == Phase::Paid { claim.amount } else { 0 };
+        }
+        // (what a lost claim costs the one who lost it can only add to it)
+        assert!(has + paid + market.ledger().purse(&Place::Person("hal".into())).sum() >= 60);
+        bought += paid;
+    }
+    assert!(bought > 100 && told > 100, "{bought} {told}");
 }
