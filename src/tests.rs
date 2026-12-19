@@ -74,7 +74,7 @@ fn a_need_is_met_by_following_next() {
         market.ask("batch", &yes(&next)).unwrap();
     }
     market.ask("add", &"day\n".repeat(7)).unwrap();
-    assert!(market.ask("why", "p").unwrap().ends_with(", praise 1"));
+    assert!(market.ask("why", "p").unwrap().contains(", praise 1 from "));
     let size =
         |market: &mut Market| market.document().search(&[], |n: &mut usize, _| *n += 1).unwrap().iter().sum::<usize>();
     let before = size(&mut market);
@@ -88,7 +88,7 @@ fn deals_between_friends_say_nothing_about_another_ones_product() {
     let folder = Folder::new("friends");
     let mut market = folder.market(NEEDS, DEALS);
     market.ask("add", "offer x.p mal 10 pal\nclaim x.p pal\ndispute x.p mal\nrefute x.p judy\nday").unwrap();
-    assert!(market.ask("why", "p").unwrap().ends_with(", praise 0"));
+    assert!(market.ask("why", "p").unwrap().contains(", praise 0 from "));
 }
 
 /// Mal takes the names of Ann's offers before she orders.
@@ -163,7 +163,8 @@ fn whatever_next_says_can_be_done() {
             let payers: BTreeSet<_> =
                 paid.map(|(_, claim)| claim).filter(is_one).map(|claim| claim.payer.clone()).collect();
             let why = market.ask("why", product).unwrap();
-            let praise: i64 = why.rsplit_once(", praise ").map_or(0, |(_, n)| n.parse().unwrap());
+            let praise: i64 =
+                why.rsplit_once(", praise ").map_or(0, |(_, n)| n.split(' ').next().unwrap().parse().unwrap());
             assert!(praise <= payers.len() as i64, "{product}: {why}");
             praised += praise.max(0) as u64;
         }
@@ -306,7 +307,8 @@ fn a_provider_who_fails_is_replaced() {
     for day in 1..=4 {
         market.ask("add", &format!("need day{day} by ann wants stored-day")).unwrap();
         let offer = market.ask("buy", &format!("day{day}")).unwrap();
-        let (id, maker) = (offer.split(' ').nth(1).unwrap(), offer.split(' ').nth(4).unwrap());
+        let offer: Vec<&str> = offer.split_whitespace().collect();
+        let (id, maker) = (offer[1], offer[4]);
         market.ask("add", &format!("claim {id} {maker}")).unwrap();
         served.push(maker.to_string());
         if day == 2 {
@@ -366,7 +368,7 @@ fn nobody_silences_a_complaint() {
     market.ask("add", &"day\n".repeat(9)).unwrap();
     let mut praise =
         |product: &str| market.ask("why", product).unwrap().rsplit_once(", praise ").unwrap().1.to_string();
-    assert_eq!((praise("q"), praise("p")), ("1".into(), "-1".into()));
+    assert_eq!((praise("q"), praise("p")), ("1 from 1 buyers".into(), "-1 from 1 buyers".into()));
 }
 
 /// Whoever asks pays for each word. So nobody can make the answers that others get long.
@@ -400,7 +402,7 @@ fn no_answer_is_long() {
     assert!(market.ask("buy", &need).unwrap().starts_with(&format!("offered {need}.{product} ann 2 bob")));
     market.ask("add", "day\nday").unwrap();
     market.ask("add", &format!("cancel {need}.{product} ann")).unwrap();
-    assert!(market.ask("why", &product).unwrap().ends_with(", praise -1"));
+    assert!(market.ask("why", &product).unwrap().contains(", praise -1 from "));
 }
 
 /// Something free that is a lie doesn't stop a need for ever: its buyer is told what to say.
@@ -451,7 +453,7 @@ fn content_is_paid_for_at_once_by_its_hash() {
     let call = line.trim_start_matches("# ").split(" #").next().unwrap().replace("HEX", "616263");
     market.ask("batch", &call).unwrap();
     assert_eq!(market.ledger().purse(&Place::Person("bob".into())).sum(), 4);
-    assert!(market.ask("why", "file").unwrap().ends_with(", praise 1"), "proved work speaks for its product");
+    assert!(market.ask("why", "file").unwrap().contains(", praise 1 from "), "proved work speaks for its product");
 }
 
 const CHECK: &str = "0061736d0100000001070160027f7f017f030201000503010001071202066d656d6f7279020005636865636b00000a22012000200141024620002d000041014b20002d000020002d00016c41dd014671710b";
@@ -1054,7 +1056,7 @@ fn a_newcomer_is_told_what_happened() {
     market.ask("add", "refute n.fix kim").unwrap();
     assert!(market.ask("claim", "n.fix").unwrap().contains("phase refuted"), "it is decided");
     assert!(market.ask("why", "nothing").unwrap_err().contains("find"));
-    assert!(market.ask("why", "fix").unwrap().ends_with(", praise -1"), "also before ann comes back");
+    assert!(market.ask("why", "fix").unwrap().contains(", praise -1 from "), "also before ann comes back");
     let error = market.ask("buy", "m").unwrap_err();
     assert_eq!(
         error,
@@ -1073,13 +1075,12 @@ fn what_newcomers_try_is_understood() {
     assert_eq!(ask("pay", "ann bob 5").unwrap(), "added 1");
     assert!(ask("need", "fix by ann wants fixed").unwrap_err().contains("take another name"));
     assert_eq!(ask("sell", "fix").unwrap_err(), "no tool sell: ask `help WORDS`");
-    for wrong in ["n liked=1", "fix"] {
+    for wrong in ["n liked=1", "fix", "nothing"] {
         assert!(ask("buy", wrong).unwrap_err().ends_with("liked=N`, then buy NAME"), "{wrong}");
     }
     for wrong in ["\"give poem bob Rain\"", "add product q by bob has fixed"] {
         assert!(ask("batch", wrong).unwrap().starts_with("error: "), "{wrong}");
     }
-    assert!(ask("buy", "nothing").unwrap_err().ends_with("try `find`"));
     ask("buy", "n").unwrap();
     assert!(ask("buy", "n").unwrap_err().ends_with("there or on its way"));
     assert_eq!(ask("claim", "n.fix bob").unwrap(), "added 1", "what bob says, and no question");
@@ -1133,7 +1134,7 @@ fn praise_needs_nobodys_key() {
     all.ask("add", "deposit ann 100\ndeposit bob 100").unwrap();
     all.ask("buy", "n").unwrap();
     all.ask("add", &format!("claim n.fix bob\n{}", "day\n".repeat(7))).unwrap();
-    assert!(folder.with_keys("none").ask("why", "fix").unwrap().ends_with(", praise 1"), "ann never came back");
+    assert!(folder.with_keys("none").ask("why", "fix").unwrap().contains(", praise 1 from "), "ann never came back");
 }
 
 /// Praise has to cost days in which the buyer could have complained, so a payment isn't a purchase, whatever its name is.
@@ -1221,10 +1222,29 @@ fn who_was_ignored_goes_elsewhere_until_they_say_otherwise() {
     market.ask("add", "offer o.r ann 5 bob\nclaim o.r bob").unwrap();
     market.ask("add", &"day\n".repeat(8)).unwrap();
     assert!(market.ask("next", "ann").unwrap().contains("buy n # costs 9"));
-    market.ask("add", "evidence again by ann about p level=claimed").unwrap();
-    assert!(market.ask("next", "ann").unwrap().contains("buy n # costs 9"), "that is no evidence");
-    market.ask("add", "evidence again.2 by ann about p level=purchased").unwrap();
+    // Whoever wants to try Bob again is told how, and it counts.
+    let said = market.ask("buy", "m").unwrap();
+    let (bought, why) = said.split_once('\n').unwrap();
+    assert_eq!(bought, "offered m.q ann 9 rex");
+    assert_eq!(why, "# p: the last order of ann came to nothing; to try again: add offer m.p ann 5 bob");
+    market.ask("add", "cancel m.q ann").unwrap();
+    market.ask("batch", why.rsplit_once(": ").unwrap().1).unwrap();
+    market.ask("add", "claim m.p bob").unwrap();
+    market.ask("add", &"day\n".repeat(8)).unwrap();
     assert!(market.ask("next", "ann").unwrap().contains("buy n # costs 5"));
+    assert!(market.ask("why", "p").unwrap().ends_with(", praise 1 from 1 buyers"));
+    // What nobody else sells says it too.
+    market.ask("add", "product r by bob gives y cost=5\nneed k by ann wants y").unwrap();
+    market.ask("buy", "k").unwrap();
+    market.ask("add", "day\nday\ncancel k.r ann").unwrap();
+    let error = market.ask("buy", "k").unwrap_err();
+    assert!(
+        error.ends_with("# r: the last order of ann came to nothing; to try again: add offer k.1.r ann 5 bob"),
+        "{error}"
+    );
+    let next = market.ask("next", "ann").unwrap();
+    assert!(next.contains("# k has to wait: nobody who could take an offer now makes y # r: the last order"), "{next}");
+    assert!(market.ask("buy", "x").unwrap_err().contains("first say `need NAME by WHO wants THING"));
 }
 
 /// What `praise` says is what somebody finds who looks at all orders, and who stops early says the same.
@@ -1274,7 +1294,9 @@ fn praise_is_what_the_last_orders_say() {
         let deals = market.deals.read().unwrap();
         let document = market.needs.read().unwrap();
         for enough in -6..7 {
-            let said = document.get("p", |p, _| crate::market::praise(document, deals, p, enough).unwrap()).unwrap();
+            let (said, asked) =
+                document.get("p", |p, _| crate::market::praise(document, deals, p, enough).unwrap()).unwrap();
+            assert!(asked == last.len() || asked < last.len() && said >= enough, "{asked}");
             assert!(
                 if wanted < enough { said == wanted } else { said >= enough },
                 "{enough}: {said}, {wanted}\n{needs}"
