@@ -12,4 +12,6 @@ cargo market examples/report next bora
 
 The market joins [needs](https://github.com/kimjooyoon/needs) and [deals](https://github.com/kimjooyoon/deals). Tested with people who do what `next` says in any order, or try to cheat ([src/tests.rs](src/tests.rs)): nothing that it says is refused, only work by a product's own maker counts for or against it, and nobody can block an order by taking its names. Not prevented: one person with several names.
 
+Without keys, everybody can write in any name, which is enough to try it. `cargo market FOLDER key NAME` in an empty folder makes NAME the admin; then everybody signs what they say.
+
 The plan: proofs and models in [spec](spec), and what they say as statements in [plan.needs](plan.needs), which the tool [needs](https://github.com/kimjooyoon/needs) answers questions about.

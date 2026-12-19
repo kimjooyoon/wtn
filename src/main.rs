@@ -13,6 +13,7 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let answer = match args[..] {
         [document, ..] if document.ends_with(".needs") => return needs::main(),
+        [folder, "key", name] => Market::open(folder).and_then(|mut market| market.key(name)),
         [folder, tool, "-"] => std::io::read_to_string(std::io::stdin())
             .map_err(|e| e.to_string())
             .and_then(|argument| Market::open(folder)?.ask(tool, &argument)),
@@ -32,7 +33,7 @@ fn main() -> ExitCode {
             let of_needs = needs::TOOL.questions.iter().map(|q| (q.name, q.argument, q.help)).collect();
             let of_deals = deals::TOOL.questions.iter().map(|q| (q.name, q.argument, q.help)).collect();
             Ok(format!(
-                "wtn FOLDER TOOL ARGUMENT; `-` reads the argument from the input\n{HELP}\n{}{}",
+                "wtn FOLDER TOOL ARGUMENT; `-` reads the argument from the input\nwtn FOLDER key NAME: for a person, in an empty market, gives the admin a key, and then others; from then on everybody has to sign\n{HELP}\n{}{}",
                 questions(of_needs),
                 questions(of_deals)
             ))

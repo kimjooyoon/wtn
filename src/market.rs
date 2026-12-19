@@ -21,8 +21,8 @@ const SHOWN: usize = 20;
 const WAITING: usize = 5;
 
 pub struct Market {
-    needs: Store<Document>,
-    deals: Store<Ledger>,
+    pub needs: Store<Document>,
+    pub deals: Store<Ledger>,
 }
 
 impl Market {
@@ -34,6 +34,21 @@ impl Market {
             file.map_err(|e| format!("{}: {e}", path(name)))?;
         }
         Ok(Market { needs: Store::new(&path("needs")), deals: Store::new(&path("deals")) })
+    }
+
+    /// Gives somebody a key for both documents. The first one that gets one, in an empty market, is the admin, and from
+    /// then on everybody signs what they say.
+    pub fn key(&mut self, name: &str) -> Result<String, String> {
+        let (needs, is_first) = self.needs.key(name)?;
+        if !is_first {
+            self.needs.add(&needs)?;
+        }
+        // (if this fails, the same call again does what is missing: a key can be given twice)
+        let (deals, is_first) = self.deals.key(name)?;
+        if !is_first {
+            self.deals.add(&deals)?;
+        }
+        Ok(format!("{name} has a key here"))
     }
 
     pub fn ask(&mut self, tool: &str, argument: &str) -> Result<String, String> {
@@ -98,7 +113,7 @@ impl Market {
     /// work: whoever deals with a friend in the name of somebody else's product says nothing about that product.
     fn records(&mut self, who: &str) -> Result<Vec<String>, String> {
         let deals = self.deals.read()?;
-        let records = deals::ended(deals, who, 0);
+        let records = deals::ended(deals, who, 0..deals.day + 1);
         let needs = self.needs.read()?;
         let is_new = |(id, record): &(String, String)| {
             let name = record.split_whitespace().nth(1).unwrap_or_default();

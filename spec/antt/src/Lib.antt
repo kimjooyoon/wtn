@@ -18,7 +18,7 @@ pub mod Upstream
 -- constraint proofs by spec from wtn "A proof says that the rules exclude something. It doesn't say that needs are real or that people pay; that takes experiments. AnTT and Rattle are research releases with known defects, so no real assets yet"
 
 --@doc plan.needs 80
--- goal open.diff by plan from wtn "Not specified yet: infrastructure rewards (14.3)"
+-- recommendation infrastructure by spec from wtn "Infrastructure rewards (14.3) need no rule of their own: a provider sells a day of storage, or a thousand answers, as a product. Each is a deal with a bond, so what is paid is what was delivered; what a buyer wants of it, like answers in 100 ms, is the name of the thing; the cheapest is bought; and who fails loses the bond and that buyer. No token is made for it. Not solved: a judge has to find out whether it was delivered, and a need is written for each day. Bonds of 4 times the price are held for 7 days, so who delivers each day has the income of 28 days locked. Tested in src/tests.rs: a_provider_who_fails_is_replaced"
 -- recommendation diff by spec from wtn "Needs Diff (9.1): all kinds of it are one question, what some statements would change for the needs: which can be met, cost less or more, are lost, too dear or closer. `diff STATEMENTS` answers it. It also values a contribution (9.3), before it is made. Not in it: causes of problems and needs that nobody has said"
 -- recommendation finder by spec from wtn "How recommendations are traded (6.1): who finds a way that the search can't see sells it as a product of their own, at their own price, and buys its parts. So they earn only if a need couldn't be met as cheaply without them, and no rule is added. Tested in {{file src/tests.rs}}: a_finder_is_paid_for_what_they_found"
 -- problem open.deletion by plan from wtn "Deleting personal data (8.4, 12.4) conflicts with history that is never deleted."
@@ -52,6 +52,8 @@ pub mod Upstream
 -- ```
 --
 -- The market joins [needs](https://github.com/kimjooyoon/needs) and [deals](https://github.com/kimjooyoon/deals). Tested with people who do what `next` says in any order, or try to cheat ({{file src/tests.rs}}): nothing that it says is refused, only work by a product's own maker counts for or against it, and nobody can block an order by taking its names. Not prevented: one person with several names.
+--
+-- Without keys, everybody can write in any name, which is enough to try it. `cargo market FOLDER key NAME` in an empty folder makes NAME the admin; then everybody signs what they say.
 --
 -- The plan: proofs and models in {{file spec}}, and what they say as statements in {{file plan.needs}}, which the tool [needs](https://github.com/kimjooyoon/needs) answers questions about.
 

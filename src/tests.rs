@@ -37,6 +37,13 @@ impl Folder {
         Folder(folder)
     }
 
+    /// The market as somebody sees it who has the keys in this folder.
+    fn with_keys(&self, keys: &str) -> Market {
+        let store = |name: &str| (self.0.join(name).to_str().unwrap().to_string(), self.0.join(keys));
+        let ((needs, keys), (deals, _)) = (store("market.needs"), store("market.deals"));
+        Market { needs: lines::Store::with_keys(&needs, keys.clone()), deals: lines::Store::with_keys(&deals, keys) }
+    }
+
     fn market(&self, needs: &str, deals: &str) -> Market {
         std::fs::write(self.0.join("market.needs"), needs).unwrap();
         std::fs::write(self.0.join("market.deals"), deals).unwrap();
@@ -231,4 +238,104 @@ fn personal_data_can_be_forgotten() {
     assert!(!market.ask("why", "n").unwrap().contains("Kay") && log() == before);
     market.ask("add", "product p by bob gives b").unwrap();
     assert!(market.ask("solve", "n").unwrap().contains("solved"), "everything else goes on");
+}
+
+/// In a market with keys, everybody takes part as before, and Mal, who has only his own key, tries everything in the
+/// name of others.
+#[test]
+fn nobody_acts_for_another_in_a_market_with_keys() {
+    let folder = Folder::new("keys");
+    folder.market("", "");
+    let mut all = folder.with_keys("all");
+    for who in ["root", "ann", "bob", "eve", "mal", "judy"] {
+        all.key(who).unwrap();
+        all.key(who).unwrap();
+    }
+    std::fs::create_dir(folder.0.join("mal")).unwrap();
+    std::fs::copy(folder.0.join("all/mal"), folder.0.join("mal/mal")).unwrap();
+    all.ask("add", NEEDS).unwrap();
+    all.ask("add", &DEALS.replace("deposit pal 500\n", "")).unwrap();
+    let mut mal = folder.with_keys("mal");
+    let mut dice = Dice(3);
+    let (mut refused, mut done) = (0, 0);
+    let mut attack = |all: &mut Market, dice: &mut Dice| {
+        let before = ["market.needs", "market.deals"].map(|name| std::fs::read(folder.0.join(name)).unwrap());
+        let id = all.ledger().claims.keys().nth(dice.roll(3) as usize).cloned().unwrap_or("n.p".into());
+        let who = ["ann", "bob", "eve", "judy"][dice.roll(4) as usize];
+        let event = ["claim", "cancel", "dispute", "clear", "refute"][dice.roll(5) as usize];
+        let forged = [
+            format!("add pay {who} mal 1"),
+            format!("add withdraw {who} 1"),
+            format!("add {event} {id} {who}"),
+            format!("add offer f{} {who} 2 mal", dice.roll(99)),
+            "add grant mal 100\njudge mal\nday".into(),
+            "add judge mal".into(),
+            "add day".into(),
+            "buy n".into(),
+            "add retract p by bob".into(),
+            "add evidence good by ann about p level=executed".into(),
+            "add key ann 00 00".into(),
+        ];
+        for call in forged {
+            let (tool, argument) = call.split_once(' ').unwrap();
+            assert!(mal.ask(tool, argument).is_err(), "{call}");
+            refused += 1;
+        }
+        assert!(mal.key("ann").is_err() && mal.key("new").is_err());
+        let after = ["market.needs", "market.deals"].map(|name| std::fs::read(folder.0.join(name)).unwrap());
+        assert!(before == after, "what is refused leaves nothing");
+    };
+    for _ in 0..60 {
+        attack(&mut all, &mut dice);
+        let who = ["ann", "bob", "eve"][dice.roll(3) as usize];
+        let next = all.ask("next", who).unwrap();
+        let calls: Vec<&str> = next.lines().filter(|line| !line.starts_with('#')).collect();
+        match calls.first() {
+            Some(call) => {
+                let (tool, argument) = call.split_once(' ').unwrap();
+                all.ask(tool, argument).unwrap();
+                done += 1;
+            }
+            None => _ = all.ask("add", "day").unwrap(),
+        }
+    }
+    let has = |all: &mut Market, who: &str| all.ledger().purse(&Place::Person(who.into())).sum();
+    assert_eq!(has(&mut all, "mal"), 500);
+    assert!(done >= 5 && refused > 600, "{done} {refused}");
+}
+
+/// Infrastructure is bought like anything else. The cheapest provider fails on the second day, loses the bond, and isn't
+/// bought from again by the one who was let down.
+#[test]
+fn a_provider_who_fails_is_replaced() {
+    let folder = Folder::new("provider");
+    let products = "product cheap by carl gives stored-day cost=5\nproduct solid by sam gives stored-day cost=8\n";
+    let mut market =
+        folder.market(products, "deposit ann 100\ndeposit carl 60\ndeposit sam 100\ndeposit kim 50\njudge judy\n");
+    let mut served = Vec::new();
+    for day in 1..=4 {
+        market.ask("add", &format!("need day{day} by ann wants stored-day")).unwrap();
+        let offer = market.ask("buy", &format!("day{day}")).unwrap();
+        let (id, maker) = (offer.split(' ').nth(1).unwrap(), offer.split(' ').nth(4).unwrap());
+        market.ask("add", &format!("claim {id} {maker}")).unwrap();
+        served.push(maker.to_string());
+        if day == 2 {
+            market.ask("add", &format!("dispute {id} ann\nrefute {id} judy")).unwrap();
+            let next = market.ask("next", "ann").unwrap();
+            assert!(next.contains("\nsync ann #"), "the same day: {next}");
+            assert_eq!(market.ask("sync", "ann").unwrap(), "added 1");
+            assert!(market.ask("next", "ann").unwrap().contains("buy day2 # costs 8"), "the other one can still do it");
+        }
+        market.ask("add", "day").unwrap();
+    }
+    assert_eq!(served, ["carl", "carl", "sam", "sam"]);
+    market.ask("add", "need other by kim wants stored-day").unwrap();
+    assert!(market.ask("next", "kim").unwrap().contains("buy other # costs 5"), "Ann's word doesn't bind Kim");
+    let has = |market: &mut Market, who: &str| market.ledger().purse(&Place::Person(who.into())).sum();
+    assert!(has(&mut market, "carl") < 60 - 10, "{}", has(&mut market, "carl"));
+    market.ask("add", &"day\n".repeat(8)).unwrap();
+    for settle in ["settle day1.cheap", "settle day3.solid", "settle day4.solid"] {
+        market.ask("add", settle).unwrap();
+    }
+    assert!(has(&mut market, "sam") > 100 && has(&mut market, "carl") < 60, "paid for what was delivered");
 }

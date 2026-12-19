@@ -1,6 +1,6 @@
 -- Plan 12.3: a reward is delayed, can be disputed, and is lost if refuted.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌-◌, ◌/◌, ◌≤◌
 
 pub data Phase : Type 0 where
   open_ : Phase
@@ -48,11 +48,11 @@ pub lying_does_not_pay : (reward bond : ℕ)
     → (100 - caught_percent) * reward ≤ caught_percent * bond
 lying_does_not_pay reward bond enough = omega enough
 
--- FINDING F8. Fees that a claimant paid before can stand for a part of the bond: they cost as much.
-pub paid_fees_can_stand_for_a_bond : (reward bond fees : ℕ)
-    → bond_multiple * reward ≤ bond + fees
-    → (100 - caught_percent) * reward ≤ caught_percent * (bond + fees)
-paid_fees_can_stand_for_a_bond reward bond fees enough = omega enough
+-- FINDING F8. A smaller bond lets lying pay, whatever the claimant has paid before: what is gone can't be lost.
+pub lying_pays_with_a_smaller_bond : (reward bond : ℕ)
+    → suc bond ≤ bond_multiple * reward
+    → suc (caught_percent * bond) ≤ (100 - caught_percent) * reward
+lying_pays_with_a_smaller_bond reward bond small = omega small
 
 --@doc plan.needs 40
 -- constraint rule.12.3.window by plan from wtn "Nobody is paid before the window for disputes has passed: {{def Claim.paid_after_window}}"
@@ -61,6 +61,6 @@ paid_fees_can_stand_for_a_bond reward bond fees enough = omega enough
 
 --@doc plan.needs 140
 -- problem F4 by spec from rule.12.3.window "A bond as large as the reward is too small. If {{value Claim.caught_percent}}% of false claims are caught (assumed; the plan has no number), lying pays on average: {{file spec/smt/fraud_bond_equal.smt2}}. A large bond conflicts with plan 3.3, taking part without capital"
--- recommendation R4 by spec about F4 "A bond of {{value Claim.bond_multiple}} times the reward: {{def Claim.lying_does_not_pay}}. For newcomers a low limit on rewards instead, see R8. Measure how many are caught"
--- problem F8 by spec about R4 "A limit that grows with what somebody earned can be bought: friends pay each other back and forth for the fee alone, and then lie without a bond"
--- recommendation R8 by spec about F8 "Let it grow with the fees that somebody paid, which count as a bond until a claim is refuted: {{def Claim.paid_fees_can_stand_for_a_bond}}. That is slow: with a fee of 5% and a bond of {{value Claim.bond_multiple}} times the reward, 1000 tokens earned stand for the bond of a reward of 12. Newcomers start with granted tokens as their bond. Not done in deals yet"
+-- recommendation R4 by spec about F4 "A bond of {{value Claim.bond_multiple}} times the reward: {{def Claim.lying_does_not_pay}}. Nothing can stand in for it, see R8. Measure how many are caught"
+-- problem F8 by spec about R4 "A limit on rewards without a bond that grows with what somebody earned can be bought: friends pay each other back and forth for the fee alone. Letting it grow with the fees that somebody paid is wrong too, though it was proposed here: those are gone whether they lie or not, so who earned honestly gains by lying in the end. Measured for a reward of 100: +76 on average, where the full bond makes it -4"
+-- recommendation R8 by spec about F8 "Only tokens that can still be lost count as a bond: {{def Claim.lying_pays_with_a_smaller_bond}}. Newcomers start with granted tokens as theirs. To lock less, catch more: if a third of false claims is caught, twice the reward is enough. A shorter window helps too"
