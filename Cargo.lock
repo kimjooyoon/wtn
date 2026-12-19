@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "formal"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/formal#29eb3bc2921207fc84d2e1a5da785d4cfcbed9b4"
+source = "git+https://github.com/kimjooyoon/formal#90597eb1a2d3ad0b8af06ead9f67ef8d949314e5"
 dependencies = [
  "serde_json",
 ]
@@ -94,17 +94,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "unicode-ident"
-version = "1.0.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
-
-[[package]]
-name = "wtn"
+name = "tools"
 version = "0.1.0"
 dependencies = [
  "formal",
 ]
+
+[[package]]
+name = "unicode-ident"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "zmij"

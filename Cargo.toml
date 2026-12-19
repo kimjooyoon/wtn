@@ -1,12 +1,3 @@
-[package]
-name = "wtn"
-version = "0.1.0"
-edition = "2024"
-publish = false
-
-[[bin]]
-name = "formal"
-path = "tools/formal.rs"
-
-[dependencies]
-formal = { git = "https://github.com/kimjooyoon/formal" }
+[workspace]
+resolver = "3"
+members = ["tools"]
