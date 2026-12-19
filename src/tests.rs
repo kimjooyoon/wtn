@@ -427,3 +427,16 @@ fn an_answer_is_judged_by_a_program() {
     market.ask("add", "prove n.search bob 0d11").unwrap();
     assert_eq!(market.ledger().purse(&Place::Person("bob".into())).sum(), 4);
 }
+
+#[test]
+fn a_batch_gives_one_line_for_each_call() {
+    let folder = Folder::new("batch");
+    let mut market = folder.market("", "deposit ann 100\n");
+    let answers = market
+        .ask("batch", "add need n by ann wants a b\n# not a call\nnext ann\nnosuch\nbatch count\nbalance ann")
+        .unwrap();
+    let answers: Vec<&str> = answers.lines().collect();
+    assert_eq!(answers.len(), 5, "{answers:?}");
+    assert!(answers[1].starts_with("\"# n has to wait") && answers[1].contains("\\n"), "{}", answers[1]);
+    assert!(answers[2].starts_with("error: no tool") && answers[3].starts_with("error: no batch"));
+}
