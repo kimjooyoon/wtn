@@ -751,6 +751,9 @@ fn the_speed_of_a_large_market() {
         measured(name, times[4], "ms");
     };
     median("large.next.ms", "next", &|i| format!("u{i}"));
+    // (after many others came, who all had something to write down)
+    (100..140).for_each(|i| _ = Market::open(&path).unwrap().ask("next", &format!("u{i}")).unwrap());
+    median("large.crowd.ms", "next", &|i| format!("u{}", 200 + i));
     median("large.add.ms", "add", &|i| format!("pay u{i} u{} 100", i + 1));
     median("large.day.ms", "add", &|_| "day".into());
     median("large.after.ms", "next", &|i| format!("u{i}"));
