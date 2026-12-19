@@ -555,8 +555,11 @@ name = "wtn"
 version = "0.1.0"
 dependencies = [
  "deals",
+ "ed25519-dalek",
  "lines",
  "needs",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

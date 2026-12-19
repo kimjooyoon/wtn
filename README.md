@@ -20,3 +20,5 @@ The plan: proofs and models in [spec](spec), and what they say as statements in 
 For consistent ledger reads, pipe questions into `cargo market FOLDER snapshot -`. Each answer is one JSON value. See [BENCHMARKS.md](BENCHMARKS.md) for usage and measurements.
 
 `cargo market FOLDER quote NEED` previews an order without spending. The JSON shows the payer, offers, cost, extra stake for disputes, balance and shortfall. If the order is feasible, copy its `buy NEED if=...` command to require the same offer lines when buying. It checks again without reserving funds. Signing permissions still apply. For many independent quotes, send one name per line to `cargo market FOLDER quote -`. It reads each document once. Start a new stream for fresh data.
+
+[Replicate a signed market](CHAIN.md) with the experimental `wtn-chain` command. A block contains new lines from the two public documents. More than two thirds of the configured validators must sign before another node can commit it. Ordinary local market commands still work without a chain.

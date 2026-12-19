@@ -119,3 +119,49 @@ pub mod Upstream
 
 --@doc README.md 30
 -- `cargo market FOLDER quote NEED` previews an order without spending. The JSON shows the payer, offers, cost, extra stake for disputes, balance and shortfall. If the order is feasible, copy its `buy NEED if=...` command to require the same offer lines when buying. It checks again without reserving funds. Signing permissions still apply. For many independent quotes, send one name per line to `cargo market FOLDER quote -`. It reads each document once. Start a new stream for fresh data.
+
+--@doc README.md 40
+-- [Replicate a signed market](CHAIN.md) with the experimental `wtn-chain` command. A block contains new lines from the two public documents. More than two thirds of the configured validators must sign before another node can commit it. Ordinary local market commands still work without a chain.
+
+--@doc CHAIN.md 10
+-- # Signed market replication
+--
+-- This is an experimental permissioned blockchain for simulated markets. It has no mining, external assets, network daemon or automatic leader election. Transfer JSON blocks through files or pipes. A market write stays local until validators certify it and a node commits it. A successful local purchase alone does not imply finality.
+--
+-- ## Try four validators on one computer
+--
+-- Run in Bash from this repository. The demo creates disposable keys in a new private directory. Each validator signs at most one proposal per height. The example uses three votes out of four.
+--
+-- ```bash
+-- set -euo pipefail
+-- cargo build --locked --release -p wtn
+-- export PATH="$PWD/target/release:$PATH"
+-- cd "$(mktemp -d)"
+-- export LINES_KEYS="$PWD/keys" LINES_CACHE="$PWD/cache"
+-- mkdir market
+-- wtn market key ann
+-- wtn market add deposit ann 100
+-- keys=()
+-- for node in a b c d; do keys+=("$(wtn-chain "$node" key)"); done
+-- for node in a b c d; do wtn-chain "$node" init market "${keys[@]}"; done
+-- wtn-chain a propose market | wtn-chain a vote | wtn-chain b vote | wtn-chain c vote > first
+-- for node in a b c d; do wtn-chain "$node" commit < first; done
+-- wtn market add deposit ann 8
+-- wtn-chain a propose market | wtn-chain a vote | wtn-chain b vote | wtn-chain c vote > second
+-- for node in a b c; do wtn-chain "$node" commit < second; done
+-- head=$(wtn-chain a export 2 | wtn-chain d commit)
+-- wtn-chain a status "$head"
+-- wtn-chain d restore replica "$head"
+-- wtn replica balance ann
+-- cmp market/market.deals replica/market.deals
+-- cmp market/market.needs replica/market.needs
+-- ```
+--
+-- The four genesis IDs should match. The restored balance is 108. `export HEIGHT` sends one certified block to a peer at the preceding height. `status` returns a JSON height and head. Pass a trusted head to `status` or `restore` to detect a stale or truncated copy. Restore requires a new folder and copies only the two public documents. A failure during copying may leave a partial folder. Use it only after success.
+--
+-- ## Trust and limits
+--
+-- - Pin the same signed first line of each document and the same 3 to 64 distinct validator public keys on every node. Compare genesis IDs independently. Use separate machines and private node directories outside version control. Never distribute validator.private, vote records, user keys, private sidecars or caches.
+-- - Block IDs cover a version tag, height, parent and ordered additions to both documents. The first parent commits to genesis. Each validator verifies the chain and replays WTN rules and document signatures before voting. The signed data excludes the list of votes so peers may collect different valid quorums for the same block.
+-- - Keep each validator's vote records durable and unique. Copying or rolling back its state can let it vote twice. Coordinate one proposal per height. Split votes or unavailable validators can halt progress. This protocol has no view change or automatic recovery from a split. Treat the local node directory and validator roster as trusted. The implementation has not been independently audited.
+-- - Use matching WTN versions and pause writes while proposing. The two source files are read separately. A block carries at most 4 MiB of JSON, including a reserved margin for votes. Finalize frequently. Each operation rechecks history using temporary disk space and application state proportional to the market. A node does not serve peers or discover them. Transfer only public events you intend every replica to retain.
