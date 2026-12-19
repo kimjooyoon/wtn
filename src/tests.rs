@@ -205,3 +205,14 @@ fn a_finder_is_paid_for_what_they_found() {
     market.ask("add", "product whole by bob takes a gives z cost=12\nneed m by ann has a wants z").unwrap();
     assert_eq!(market.ask("buy", "m").unwrap(), "offer m.whole ann 12 bob");
 }
+
+/// Before somebody makes a product, they can see whom it would help, and at what price.
+#[test]
+fn a_product_can_be_tried_before_it_is_made() {
+    let folder = Folder::new("diff");
+    let mut market =
+        folder.market("need n by ann has a wants z cost<=10\nproduct p by bob takes a gives b cost=4\n", "");
+    let mut diff = |cost: u64| market.ask("diff", &format!("product q by eve takes b gives z cost={cost}")).unwrap();
+    assert!(diff(7).starts_with("too_dear") && diff(6).starts_with("meets"), "{} {}", diff(7), diff(6));
+    assert!(market.ask("buy", "n").is_err(), "nothing was added");
+}

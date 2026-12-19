@@ -18,7 +18,8 @@ pub mod Upstream
 -- constraint proofs by spec from wtn "A proof says that the rules exclude something. It doesn't say that needs are real or that people pay; that takes experiments. AnTT and Rattle are research releases with known defects, so no real assets yet"
 
 --@doc plan.needs 80
--- goal open.diff by plan from wtn "Not specified yet: Needs Diff (9), infrastructure rewards (14.3)"
+-- goal open.diff by plan from wtn "Not specified yet: infrastructure rewards (14.3)"
+-- recommendation diff by spec from wtn "Needs Diff (9.1): all kinds of it are one question, what some statements would change for the needs: which can be met, cost less or more, are lost, too dear or closer. `diff STATEMENTS` answers it. It also values a contribution (9.3), before it is made. Not in it: causes of problems and needs that nobody has said"
 -- recommendation finder by spec from wtn "How recommendations are traded (6.1): who finds a way that the search can't see sells it as a product of their own, at their own price, and buys its parts. So they earn only if a need couldn't be met as cheaply without them, and no rule is added. Tested in {{file src/tests.rs}}: a_finder_is_paid_for_what_they_found"
 -- problem open.deletion by plan from wtn "Deleting personal data (8.4, 12.4) conflicts with history that is never deleted. Personal data has to stay out of the log; not designed yet"
 

@@ -148,7 +148,9 @@ impl Market {
 
         for gap in document.gaps(5, 1).missing {
             let (thing, waiting) = (gap.thing, gap.waiting);
-            lines.push(format!("# a product that gives {thing} would help {waiting} needs"));
+            lines.push(format!(
+                "# a product that gives {thing} would help {waiting} needs; diff STATEMENTS tells what one would change"
+            ));
         }
         Ok(if lines.is_empty() { format!("# nothing to do for {who}") } else { lines.join("\n") })
     }
