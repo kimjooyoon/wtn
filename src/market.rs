@@ -48,8 +48,7 @@ const RULES: usize = 300;
 /// How many of the needs that can't be met now it shows.
 const WAITING: usize = 5;
 
-/// How many offers for somebody are looked at to find these, the best paid ones first, and how many of their needs that
-/// seem to be out of reach: that also comes from what anybody says, and only what buyers say counts.
+/// How many offers for somebody are looked at to find these, the best paid ones first.
 const LOOKED_AT: usize = 100;
 
 pub struct Market {
@@ -237,7 +236,7 @@ impl Market {
         let mut has = deals.purse(&deals::Place::Person(who.into())).sum();
         let (mut buys, mut waits) = (Vec::new(), Vec::new());
         let (document, known) = (self.needs.ready(["gaps"])?, Known::default());
-        for need in document.needs_of(who, true, usize::MAX).chain(document.needs_of(who, false, LOOKED_AT)) {
+        for need in document.needs_of(who, true, usize::MAX).chain(document.needs_of(who, false, WAITING)) {
             if buys.len() == shown {
                 break;
             }
@@ -265,11 +264,7 @@ impl Market {
         waits.truncate(WAITING);
         lines.extend(buys.into_iter().chain(waits));
 
-        // (what nobody likes may only be slandered, and then it can be bought)
-        let is_missing = |gap: &needs::Missing| {
-            gap.needs.iter().all(|need| open_offers(document, deals, need, &Known::default()).is_err())
-        };
-        for gap in document.gaps(5, 1).missing.into_iter().filter(is_missing) {
+        for gap in document.gaps(5, 1).missing {
             let (thing, people) = (gap.thing, gap.people);
             lines.push(format!(
                 "# a product that gives {thing} would help {people} people; diff STATEMENTS tells what one would change"
