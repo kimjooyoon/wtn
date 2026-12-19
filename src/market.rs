@@ -182,6 +182,19 @@ impl Market {
         match events {
             0 => needs::TOOL.ask(&mut self.needs, "add", statements),
             all if all == words.len() => {
+                // (what is paid is gone, so this is asked before)
+                for line in statements.lines().filter(|line| !line.contains('#')) {
+                    let (["pay", _, who, ..] | ["deposit" | "grant", who, ..] | ["offer", _, _, _, who, ..]) =
+                        line.split_whitespace().collect::<Vec<_>>()[..]
+                    else {
+                        continue;
+                    };
+                    if let Some(other) = self.deals.read()?.like(who) {
+                        return Err(format!(
+                            "{who} is new here, and {other} isn't: nothing was added. If you mean {who}, add `# new` at the end of `{line}`"
+                        ));
+                    }
+                }
                 let added = deals::TOOL.ask(&mut self.deals, "add", statements)?;
                 // What a judge found wrong concerns all who may buy it, also before the payer comes back. (If only the
                 // payer's key can write it down, it waits for them.)

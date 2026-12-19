@@ -1135,3 +1135,20 @@ fn a_payment_is_no_praise() {
     market.ask("add", "pay eve bob 10 m.p").unwrap();
     assert_eq!(market.ask("buy", "m").unwrap(), "offered m.1.p eve 10 bob");
 }
+
+/// What is paid to a wrong name is gone.
+#[test]
+fn a_new_name_that_looks_like_another_is_asked_for() {
+    let folder = Folder::new("like");
+    let mut market = folder.market("", "deposit bob 100\ndeposit u1 100\ndeposit ann 100\n");
+    for line in
+        ["pay ann bbo 5", "deposit b0b 5", "grant b0b 5", "offer x ann 5 bbo", "pay ann u1 5\npay ann bbo 5 rent"]
+    {
+        let error = market.ask("add", line).unwrap_err();
+        assert!(error.contains("and bob isn't: nothing was added"), "{error}");
+    }
+    assert_eq!(market.ask("balance", "ann").unwrap(), "has 100, today 0, who ann");
+    market.ask("add", "pay ann bbo 5 # new").unwrap();
+    market.ask("add", "pay ann bbo 5").unwrap();
+    market.ask("add", "offer y ann 5 sha256-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").unwrap();
+}
