@@ -231,6 +231,64 @@ fn personal_data_can_be_forgotten() {
     assert!(market.ask("gaps", "").unwrap().contains("missing_count 0"), "everything else goes on");
 }
 
+/// What an attacker found who had read all of the code.
+#[test]
+fn makers_cant_cheat_those_who_buy() {
+    let folder = Folder::new("cheats");
+    let money = "deposit ann 100\ndeposit mal 4008\ndeposit bob 400\ndeposit eve 8\n";
+    let x = "need n by ann wants x\nproduct real by bob gives x cost=5\n";
+    // Who has nothing left can't dispute, and would pay for nothing.
+    let mut market =
+        folder.market("need n by poor wants x\nproduct p by mal gives x cost=5", &format!("{money}deposit poor 9"));
+    assert_eq!(market.ask("buy", "n").unwrap_err(), "it costs 5, and to dispute it takes 5 more, and poor has 9");
+    assert!(market.ask("next", "poor").unwrap().starts_with("# n has to wait: it costs 5, and to dispute"));
+    market.ask("add", "deposit poor 1").unwrap();
+    market.ask("buy", "n").unwrap();
+    market.ask("add", "claim n.p mal\ndispute n.p poor").unwrap();
+    // A bait that is never claimed is bought once, also if its maker hides the tokens for the bond.
+    let mut market = folder.market(&format!("{x}product bait by mal gives x cost=1"), money);
+    assert!(market.ask("buy", "n").unwrap().starts_with("offered n.bait"));
+    market.ask("add", "offer park mal 4008\nday\ncancel n.bait ann\ncancel park mal").unwrap();
+    market.ask("add", "need m by ann wants x").unwrap();
+    let next = market.ask("next", "ann").unwrap();
+    assert!(next.contains("buy n # costs 5") && next.contains("buy m # costs 2"), "{next}");
+    assert_eq!(market.ask("buy", "n").unwrap(), "offered n.real ann 5 bob");
+    market.ask("add", "cancel n.real ann").unwrap();
+    market.ask("add", "retract bait by mal").unwrap();
+    assert_eq!(market.ask("buy", "n").unwrap(), "offered n.1.real ann 5 bob", "there is no other");
+    // What was begun for little isn't ended for much, if something else costs less.
+    let detour = "product cheap by mal gives x takes y cost=1\nproduct y1 by eve gives y cost=1\nproduct y2 by mal gives y cost=40";
+    let mut market = folder.market(&format!("{x}{detour}"), money);
+    assert_eq!(market.ask("buy", "n").unwrap().lines().count(), 2);
+    market.ask("add", "claim n.cheap mal\ncancel n.y1 ann\npay eve bob 8").unwrap();
+    assert_eq!(market.ask("buy", "n").unwrap(), "offered n.real ann 5 bob");
+    let mut market = folder.market(&format!("{x}{detour}"), money);
+    market.ask("buy", "n").unwrap();
+    market.ask("add", "claim n.cheap mal\ncancel n.y1 ann").unwrap();
+    market.ask("add", "retract y1 by eve\nretract y2 by mal").unwrap();
+    assert_eq!(market.ask("buy", "n").unwrap(), "offered n.real ann 5 bob", "nobody makes y now");
+    // Only the last order counts.
+    let again = "need n by ann wants x every=1\nproduct a by bob gives x cost=5\nproduct b by mal gives x cost=6";
+    let mut market = folder.market(again, money);
+    market.ask("buy", "n").unwrap();
+    market.ask("add", "cancel n.a ann\noffer n.1.a ann 5 bob\nclaim n.1.a bob\nday").unwrap();
+    assert_eq!(market.ask("buy", "n").unwrap(), "offered n.2.a ann 5 bob");
+    // Offers that are only called like orders of a product say nothing of it, neither bad nor good.
+    let nobody_can = format!("offer z.real mal 5 bob sha256-{}", "0".repeat(64));
+    let mut market = folder.market(x, &format!("{money}{nobody_can}\nday\ncancel z.real mal"));
+    market.ask("want", "poem.real ann 5 words <= 9; has a").unwrap();
+    market.ask("give", "poem.real bob a b").unwrap();
+    assert!(market.ask("why", "real").unwrap().ends_with("praise 0 from 0 buyers"));
+    // Nobody becomes the admin of a market in which something was said, whichever half of it is empty.
+    for (needs, deals) in [(x, ""), ("", money)] {
+        folder.market(needs, deals);
+        assert!(folder.with_keys("thief").key("mal").is_err());
+        let now =
+            ["needs", "deals"].map(|name| std::fs::read_to_string(folder.0.join(format!("market.{name}"))).unwrap());
+        assert_eq!(now.each_ref().map(|text| text.trim()), [needs.trim(), deals.trim()]);
+    }
+}
+
 /// Each has their key on their own computer, and no other one.
 #[test]
 fn everybody_makes_their_own_key() {
@@ -555,6 +613,7 @@ fn nobody_buys_twice_what_they_have() {
     market.ask("add", "claim n.p bob\nclaim n.q cy").unwrap();
     market.ask("add", "retract p by bob\nretract q by cy").unwrap();
     nothing(&mut market, "under way, and retracted");
+    market.ask("add", "retract cheap by eve").unwrap();
     // What a product takes is bought again if it didn't come, but not for more than the need may cost.
     market.ask("add", "judge judy\ndispute n.q ann\nrefute n.q judy").unwrap();
     market.ask("add", "product dear by eve gives b cost=6").unwrap();

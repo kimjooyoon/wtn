@@ -5,7 +5,7 @@
 //! they are told, without a thought, loses nothing.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use deals::{Claim, Ledger, Phase};
 use lines::{Document as _, Store};
@@ -24,7 +24,7 @@ trade: one from start to end. Bob sells, and needs 4 times the price as a bond: 
 
 const HELP: &str = r#"next WHO: all that somebody can do now, also what `wait` has told already
 wait WHO: what is new to do for WHO, as soon as there is something; run it in the background, and its end wakes you. `wait WHO SECONDS` gives up then
-buy NEED: offers the cheapest products that meet a need to their makers, but for those that are paid or on their way. If the need says `liked=N`, a product needs praise of at least N: 1 for each buyer who paid, less 1 for each who complained, won a dispute or got no answer. `why PRODUCT` tells the praise
+buy NEED: offers the cheapest products that meet a need to their makers, but for those that are paid or on their way. It takes twice the price, as what is left is for a dispute. If the need says `liked=N`, a product needs praise of at least N: 1 for each buyer who paid, less 1 for each who complained, won a dispute or got no answer. `why PRODUCT` tells the praise
 add STATEMENTS: to the needs or the deals, one on a line
 want NAME WHO N RULES: WHO offers N for a text that keeps the rules, and the first one who comes to `give` it is paid at once, without a bond, days to wait or a judge. Rules, with `;` between them: RULES. Nothing to see is never paid, but the rules don't say whether a text is any good
 give NAME WHO TEXT: delivers the text that an offer wants, for all to read. In quotes it can have many lines, also in a batch
@@ -106,9 +106,15 @@ impl Market {
     /// then on everybody signs what they say. Others make theirs where they are, so that nobody else ever has it, and the
     /// admin lets it in.
     pub fn key(&mut self, about: &str) -> Result<String, String> {
-        // (if the second fails, the same call again does what is missing)
-        let_in(&mut self.needs, about)?;
-        let_in(&mut self.deals, about)?;
+        // (an empty document takes any key as its first, and nobody may become the admin of half a market;
+        // a line break alone is nothing)
+        if self.needs.stamp()?.0 <= 1 {
+            let_in(&mut self.deals, about)?;
+            let_in(&mut self.needs, about)?;
+        } else {
+            let_in(&mut self.needs, about)?;
+            let_in(&mut self.deals, about)?;
+        }
         Ok(format!("{} has a key here", about.split(' ').next().unwrap_or_default()))
     }
 
@@ -124,6 +130,12 @@ impl Market {
             "help" => help(one()),
             "buy" => {
                 let offers = self.offers(one())?;
+                let payer = offers.iter().find_map(|offer| offer.strip_prefix("offer ")?.split(' ').nth(1));
+                let payer = payer.unwrap_or_default();
+                let has = self.deals.read()?.purse(&deals::Place::Person(payer.into())).sum();
+                if let Some(why) = too_dear(&offers, payer, has) {
+                    return Err(why);
+                }
                 deals::TOOL.ask(&mut self.deals, "add", &offers.join("\n"))?;
                 let deals = self.deals.read()?;
                 let said = |line: &String| match line.starts_with("offer ") {
@@ -329,9 +341,9 @@ impl Market {
             };
             let (offers, free): (Vec<_>, Vec<_>) = offers.into_iter().partition(|line| line.starts_with("offer "));
             waits.extend(free);
-            let cost: u64 = offers.iter().filter_map(|offer| offer.split(' ').nth(3)?.parse::<u64>().ok()).sum();
+            let cost = cost(&offers);
             let refused = offers.iter().find_map(|offer| deals.check(offer).err());
-            match refused.or((cost > has).then(|| format!("it costs {cost}, and {who} has {has}"))) {
+            match refused.or(too_dear(&offers, who, has)) {
                 Some(why) => waits.push(format!("# {need} has to wait: {why}")),
                 None if offers.is_empty() => {}
                 None => {
@@ -400,6 +412,21 @@ fn hex(text: &str) -> String {
     text.bytes().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// What these offers cost.
+fn cost<'a>(offers: impl IntoIterator<Item = &'a String>) -> u64 {
+    let offers = offers.into_iter().filter_map(|offer| offer.strip_prefix("offer "));
+    offers.filter_map(|offer| offer.split(' ').nth(2)?.parse::<u64>().ok()).sum()
+}
+
+/// Why somebody shouldn't make these offers with what they have. Who has nothing left for the stake can't dispute what isn't
+/// done, and a maker who sees that is paid for nothing.
+fn too_dear(offers: &[String], who: &str, has: u64) -> Option<String> {
+    let judged = offers.iter().filter(|offer| !offer.split(' ').next_back().is_some_and(deals::is_proof));
+    let (cost, stake) = (cost(offers), cost(judged));
+    let more = if stake > 0 { format!(", and to dispute it takes {stake} more") } else { String::new() };
+    (cost + stake > has).then(|| format!("it costs {cost}{more}, and {who} has {has}"))
+}
+
 /// What the next order of a product for a need is called.
 fn free_name(deals: &Ledger, need: &str, product: &str) -> String {
     let again = (1..).map(|round| format!("{need}.{round}.{product}"));
@@ -409,9 +436,12 @@ fn free_name(deals: &Ledger, need: &str, product: &str) -> String {
 
 /// What was bought for a need, and is under way or done. If the need comes back, only what was offered since then counts,
 /// and what still has to be taken or judged: no one buys more from a maker who doesn't deliver.
-fn held(document: &Document, deals: &Ledger, need: &str) -> Held {
-    let mut held = Held::default();
-    let Some((payer, every)) = document.get(need, |need, _| (need.by.to_string(), need.every)) else { return held };
+/// Also the products whose last order for it was taken back.
+fn held(document: &Document, deals: &Ledger, need: &str) -> (Held, HashSet<String>) {
+    let (mut held, mut last) = (Held::default(), HashMap::new());
+    let Some((payer, every)) = document.get(need, |need, _| (need.by.to_string(), need.every)) else {
+        return Default::default();
+    };
     let start = format!("{need}.");
     for (id, claim) in deals.called(need).filter(|(id, _)| id.starts_with(&start)) {
         let is_new = every.is_none_or(|days| deals.day < claim.offered + days);
@@ -422,7 +452,12 @@ fn held(document: &Document, deals: &Ledger, need: &str) -> Held {
         };
         // (`a.b.product` is for the need `a.b`, and not for `a`)
         let (round, product) = id[start.len()..].rsplit_once('.').unwrap_or(("0", &id[start.len()..]));
-        if !counts || claim.payer != payer || round.parse::<usize>().is_err() {
+        if claim.payer != payer || round.parse::<usize>().is_err() {
+            continue;
+        }
+        // (the last one comes first)
+        last.entry(product.to_string()).or_insert(claim.phase);
+        if !counts {
             continue;
         }
         // (also if its maker has retracted it)
@@ -437,7 +472,8 @@ fn held(document: &Document, deals: &Ledger, need: &str) -> Held {
             }
         });
     }
-    held
+    last.retain(|_, phase| *phase == Phase::Cancelled);
+    (held, last.into_keys().collect())
 }
 
 /// What a product gives, if that is one thing with a name like `sha256-HASH` or `check-HASH`. Then the ledger can see
@@ -465,7 +501,10 @@ pub(crate) fn praise(document: &Document, deals: &Ledger, product: &Statement, e
     // (that many can still speak against it)
     let mut against = deals.failed(product.by, product.name) as i64 + i64::from(document.against(product.name));
     let (mut heard, mut score) = (HashSet::new(), 0);
-    let mut orders = deals.ordered(product.by, product.name).filter(|(_, claim)| claim.amount >= cost);
+    // (an offer can be called like an order of the product, and be for something else, or for what nobody can make)
+    let proof = proof(deals, product).unwrap_or_default();
+    let is_order = |claim: &Claim| claim.amount >= cost && *claim.proof == *proof;
+    let mut orders = deals.ordered(product.by, product.name).filter(|(_, claim)| is_order(claim));
     while score - against < enough
         && let Some((_, claim)) = orders.next()
     {
@@ -515,32 +554,51 @@ fn open_offers(
         let proof = proof(deals, product).map(|proof| format!(" {proof}")).unwrap_or_default();
         format!("offer {} {buyer} {cost} {}{proof}", free_name(deals, need, product.name), product.by)
     };
-    let (failed, poor) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
-    let can_take = |product: &Statement| {
-        // Who can neither prove what they sell nor has the bond for it would keep the buyer waiting for nothing.
-        let bond = deals::bond(product.cost.unwrap_or(0).max(deals::least()));
-        let has = deals.purse(&deals::Place::Person(product.by.into())).sum();
-        if has < bond && proof(deals, product).is_none() {
-            poor.borrow_mut()
-                .push(format!("# {}: {} needs {bond} for the bond, and has {has}", product.name, product.by));
-            return false;
-        }
-        if cancelled.contains(&(product.by.into(), product.name.into())) {
-            return false;
-        }
-        let has_failed = has_failed(deals, product, &buyer);
-        if has_failed {
-            let why = format!("# {}: the last order of {buyer} came to nothing; to try again", product.name);
-            failed.borrow_mut().push(format!("{why}: add {}", offer(product)));
-        }
-        !has_failed
-    };
     let praise = |product: &Statement, enough| praise(document, deals, product, enough).map(|(score, _)| score);
-    let order = needs::offers(document, need, &held(document, deals, need), known, can_take, praise);
-    let failed = failed.into_inner();
-    let poor = poor.into_inner().into_iter().take(POOR);
-    let order =
-        order.map_err(|error| [error].into_iter().chain(failed.clone()).chain(poor).collect::<Vec<_>>().join(" "))?;
+    let plan = |held: &Held, gone: &HashSet<String>| {
+        let (failed, poor) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let can_take = |product: &Statement| {
+            // Who can neither prove what they sell nor has the bond for it would keep the buyer waiting for nothing.
+            let bond = deals::bond(product.cost.unwrap_or(0).max(deals::least()));
+            let has = deals.purse(&deals::Place::Person(product.by.into())).sum();
+            if has < bond && proof(deals, product).is_none() {
+                poor.borrow_mut()
+                    .push(format!("# {}: {} needs {bond} for the bond, and has {has}", product.name, product.by));
+                return false;
+            }
+            if gone.contains(product.name) || cancelled.contains(&(product.by.into(), product.name.into())) {
+                return false;
+            }
+            let has_failed = has_failed(deals, product, &buyer);
+            if has_failed {
+                let why = format!("# {}: the last order of {buyer} came to nothing; to try again", product.name);
+                failed.borrow_mut().push(format!("{why}: add {}", offer(product)));
+            }
+            !has_failed
+        };
+        // (what is known of a product is for all needs, but not which orders were taken back)
+        let own = Known::default();
+        let order = needs::offers(document, need, held, if gone.is_empty() { known } else { &own }, can_take, praise);
+        let failed = failed.into_inner();
+        let poor = poor.into_inner().into_iter().take(POOR);
+        let order = order
+            .map_err(|error| [error].into_iter().chain(failed.clone()).chain(poor).collect::<Vec<_>>().join(" "))?;
+        Ok::<_, String>((order, failed))
+    };
+    let (held, gone) = held(document, deals, need);
+    // Who took back an order gets another product, if there is one: else the cheapest could be one that never comes.
+    let plan = |held: &Held| {
+        plan(held, &gone).or_else(|error| if gone.is_empty() { Err(error) } else { plan(held, &HashSet::new()) })
+    };
+    let mut best = plan(&held);
+    // What is ordered already may take something that costs more now than to begin again.
+    if !held.takes.is_empty()
+        && let Ok(anew) = plan(&Held { cost: held.cost, ..Held::default() })
+        && best.as_ref().map_or(true, |best| cost(&anew.0) < cost(&best.0))
+    {
+        best = Ok(anew);
+    }
+    let (order, failed) = best?;
     let comes_back = document.get(need, |need, _| need.every.is_some()) == Some(true);
     let open = order.into_iter().filter_map(|line| match line.strip_prefix("offer ") {
         Some(rest) => document.get(rest.split(' ').next()?.rsplit('.').next()?, |product, _| offer(product)),
