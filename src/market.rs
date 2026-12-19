@@ -134,7 +134,9 @@ impl Market {
             let is_for = claim.by == who || claim.by.is_empty() && claim.payer != who;
             claim.phase == Phase::Offered && !claim.proof.is_empty() && is_for
         };
-        for (id, claim) in deals.open.iter().filter(|(_, claim)| provable(claim)).take(SHOWN) {
+        let mut wanted: Vec<_> = deals.open.iter().filter(|(_, claim)| provable(claim)).collect();
+        wanted.sort_by_key(|(_, claim)| std::cmp::Reverse(claim.amount));
+        for (id, claim) in wanted.into_iter().take(SHOWN) {
             let (proof, pays) = (&claim.proof, claim.amount - deals::fee(claim.amount));
             lines.push(format!(
                 "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content that {proof} wants; `try {id} HEX` tells"
