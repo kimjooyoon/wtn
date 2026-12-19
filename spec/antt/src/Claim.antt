@@ -89,3 +89,5 @@ a_lie_that_is_always_caught_needs_no_bond reward = omega
 -- recommendation R18 by spec about F18 "Write a verdict down as soon as it is there. If everybody signs, only the payer can, and it waits for them. Done in wtn"
 -- problem F19 by spec about R10 "Rules such as `words <= 20` held for a single space, or for letters that nobody can see: whoever sent one was paid at once, without a bond"
 -- recommendation R19 by spec about F19 "A text with nothing to see keeps no rules. Done in deals. Not prevented: a text that keeps the rules and is of no use, such as one word for `words <= 20`; the rules have to say what is wanted"
+-- problem F20 by spec about R13 "Names could have any letters, so a seller called like another one, but with a Cyrillic letter in it, was offered to a buyer as if it were them, and a Korean name in another spelling got the payment"
+-- recommendation R20 by spec about F20 "Names have only letters that look like no other: a-z, A-Z and whole Korean syllables. Done in lines. Not prevented: names that are alike in these, such as `bob` and `b0b`"
