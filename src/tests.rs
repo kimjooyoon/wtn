@@ -752,3 +752,65 @@ fn rules_in_words_are_bought_without_a_judge() {
     let told = market.ask("next", "bob").unwrap();
     assert!(told.len() < 600 && told.contains("`rules check-"), "{told}");
 }
+
+/// What a market answers, for `cargo formal measure` to compare with the published version: what it says to random
+/// events, right ones and wrong ones, and then to all questions.
+#[test]
+#[ignore = "a measurement"]
+fn the_answers_of_a_market() {
+    let (folder, mut dice) = (Folder::new("answers"), Dice(11));
+    let people = ["ann", "bob", "eve", "mal", "judy"];
+    let start = people.map(|who| format!("grant {who} 300\ndeposit {who} 2000\n")).concat();
+    let mut market = folder.market("", &format!("{start}judge judy\njudge eve\n"));
+    let mut ask = |name: &str, tool: &str, argument: &str| {
+        let answer = market.ask(tool, argument).unwrap_or_else(|error| format!("error: {error}"));
+        let line = answer.replace(folder.0.to_str().unwrap(), "FOLDER").replace('\n', " / ");
+        println!("answered {name} {tool} {argument} = {line}");
+        answer
+    };
+    let mut offers = vec!["none".to_string()];
+    for step in 0..2000 {
+        let name = step.to_string();
+        let who = people[dice.roll(5) as usize];
+        let (number, some, thing, other) = (2 + dice.roll(40), dice.roll(step / 20 + 1), dice.roll(6), dice.roll(6));
+        // (one of the last offers, as most others are over)
+        let id = offers[offers.len() - 1 - dice.roll(offers.len().min(6) as u64) as usize].clone();
+        let mut offer = |rest: &str| {
+            offers.push(format!("x{step}.p{}", some % 9));
+            format!("x{step}.p{} {who} {number}{rest}", some % 9)
+        };
+        let next;
+        let (tool, argument) = match dice.roll(24) {
+            0 => ("add", format!("need n{some} by {who} has t{thing} wants t{other}")),
+            1 => ("add", format!("product p{} by {who} takes t{thing} gives t{other} cost={number}", some % 9)),
+            2..5 => ("add", format!("offer {}", offer(""))),
+            5 => ("want", offer(" has right")),
+            6..10 => ("add", format!("claim {id} {who}")),
+            10..13 => ("add", format!("dispute {id} {who}")),
+            13 => ("add", format!("clear {id} {}", ["judy", "eve"][thing as usize % 2])),
+            14 | 15 => ("add", format!("refute {id} {}", ["judy", "eve"][thing as usize % 2])),
+            16 => ("add", format!("cancel {id} {who}")),
+            17 => ("add", format!("pay {who} {} {number}", people[thing as usize % 5])),
+            18 => ("give", format!("{id} {who} all is {}", ["right", "wrong"][thing as usize % 2])),
+            19 if number == 2 => ("add", "season".into()),
+            20 | 21 => ("add", "day".into()),
+            _ => {
+                next = ask(&name, "next", who);
+                let mut calls =
+                    next.lines().filter(|line| !line.starts_with('#')).filter_map(|line| line.split_once(' '));
+                let Some((tool, argument)) = calls.nth(dice.roll(3) as usize) else { continue };
+                (tool, argument.to_string())
+            }
+        };
+        ask(&name, tool, &argument);
+        if step % 200 == 199 {
+            let deals = deals::TOOL.questions.iter().map(|question| question.name);
+            let needs = needs::TOOL.questions.iter().map(|question| question.name);
+            for tool in deals.chain(needs).chain(["next", "records", "offers"]) {
+                for argument in ["", who, &id, &format!("n{some}"), "p1", "t1"] {
+                    ask(&name, tool, argument);
+                }
+            }
+        }
+    }
+}
