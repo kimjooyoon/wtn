@@ -24,9 +24,9 @@ buy NEED: offers the cheapest products that meet a need to their makers, but for
 add STATEMENTS: to the needs or the deals, one on a line
 want NAME WHO N RULES: WHO offers N for a text that keeps the rules, and the first one who comes to `give` it is paid at once, without a bond, days to wait or a judge. Rules, with `;` between them: RULES. Nothing to see is never paid, but the rules don't say whether a text is any good
 give NAME WHO TEXT: delivers the text that an offer wants, for all to read. In quotes it can have many lines, also in a batch
-forget TEXT: loses a text that was added as "~TEXT", for personal data
+forget TEXT: loses a private text, such as personal data, that was added as "~TEXT" in a statement
 batch LINES: many of these, one on a line; the answers too, several lines as a JSON string, like those of a text to `give`. It doesn't `wait` at the end if something was refused
-key NAME: for a person, in an empty market, gives the admin a key, and then others; from then on everybody has to sign"#;
+key NAME [KEY]: makes a key on this computer. In an empty market NAME is the admin then, and from then on everybody has to sign. Others do it where they are, and are told what the admin has to do to let them in"#;
 
 /// The tools and what can be added by these names, and the names of those that only mention them; or else what has most of
 /// these words. All, without words: from a short list of names, new agents asked for each name and read more than this.
@@ -96,18 +96,13 @@ impl Market {
     }
 
     /// Gives somebody a key for both documents. The first one that gets one, in an empty market, is the admin, and from
-    /// then on everybody signs what they say.
-    pub fn key(&mut self, name: &str) -> Result<String, String> {
-        let (needs, is_first) = self.needs.key(name)?;
-        if !is_first {
-            self.needs.add(&needs)?;
-        }
-        // (if this fails, the same call again does what is missing: a key can be given twice)
-        let (deals, is_first) = self.deals.key(name)?;
-        if !is_first {
-            self.deals.add(&deals)?;
-        }
-        Ok(format!("{name} has a key here"))
+    /// then on everybody signs what they say. Others make theirs where they are, so that nobody else ever has it, and the
+    /// admin lets it in.
+    pub fn key(&mut self, about: &str) -> Result<String, String> {
+        // (if the second fails, the same call again does what is missing)
+        let_in(&mut self.needs, about)?;
+        let_in(&mut self.deals, about)?;
+        Ok(format!("{} has a key here", about.split(' ').next().unwrap_or_default()))
     }
 
     pub fn ask(&mut self, tool: &str, argument: &str) -> Result<String, String> {
@@ -349,8 +344,33 @@ impl Market {
                 "# a product that gives {thing} would help {people} people; diff STATEMENTS tells what one would change"
             ));
         }
-        Ok(if lines.is_empty() { format!("# nothing to do for {who}") } else { lines.join("\n") })
+        if lines.is_empty() {
+            lines.push(format!("# nothing to do for {who}"));
+            let is_new = !deals.judges.contains(who)
+                && deals.bought(who).next().is_none()
+                && deals.list(&format!("of {who}"), "").next().is_none()
+                && document.needs_of(who, true, 1).next().is_none();
+            if is_new {
+                lines.push(format!("# to sell: add product NAME by {who} gives THING cost=N"));
+                lines.push(format!("# to buy, with tokens from `add deposit {who} N`: add need NAME by {who} wants THING, and then buy NAME; or a text: want NAME {who} N RULES"));
+            }
+        }
+        Ok(lines.join("\n"))
     }
+}
+
+fn let_in<D: lines::Document>(store: &mut lines::Store<D>, about: &str) -> Result<(), String> {
+    let (statement, is_there) = store.key(about)?;
+    if is_there {
+        return Ok(());
+    }
+    let why = |error: String| match statement.split(' ').collect::<Vec<_>>()[..] {
+        [_, name, key, _] if about == name && error.contains("has to sign this") => {
+            format!("{error}. {name} has a key on this computer now; this lets it in, on the admin's: key {name} {key}")
+        }
+        _ => error,
+    };
+    store.add(&statement).map(|_| ()).map_err(why)
 }
 
 /// The calls of a batch, with each text to `give` on one line, also if its quotes go over many. Else its first line alone

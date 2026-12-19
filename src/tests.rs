@@ -231,6 +231,45 @@ fn personal_data_can_be_forgotten() {
     assert!(market.ask("gaps", "").unwrap().contains("missing_count 0"), "everything else goes on");
 }
 
+/// Each has their key on their own computer, and no other one.
+#[test]
+fn everybody_makes_their_own_key() {
+    let folder = Folder::new("own-keys");
+    folder.market("", "");
+    let on = |who: &str| folder.with_keys(who);
+    assert_eq!(on("root").key("root").unwrap(), "root has a key here");
+    for who in ["ann", "bob"] {
+        let error = on(who).key(who).unwrap_err();
+        let call = error.rsplit_once(": key ").unwrap().1;
+        assert!(call.starts_with(&format!("{who} ")) && on("eve").key(call).is_err(), "{error}");
+        assert!(on(who).ask("add", &format!("product {who}.p by {who} gives x")).is_err());
+        on("root").key(call).unwrap();
+        assert_eq!(on(who).key(who).unwrap(), format!("{who} has a key here"), "nobody has to sign that again");
+        on(who).ask("add", &format!("product {who}.p by {who} gives x cost=5")).unwrap();
+        on("root").ask("add", &format!("deposit {who} 100")).unwrap();
+        assert_eq!(std::fs::read_dir(folder.0.join(who)).unwrap().count(), 1);
+    }
+    assert_eq!(std::fs::read_dir(folder.0.join("root")).unwrap().count(), 1, "the admin has no other key");
+    assert!(on("root").ask("add", "pay ann bob 5").is_err() && on("bob").ask("add", "pay ann bob 5").is_err());
+    on("ann").ask("add", "pay ann bob 5").unwrap();
+    for wrong in ["eve 00", "eve 1 2", "a/b", "", " "] {
+        assert!(on("root").key(wrong).is_err(), "{wrong}");
+    }
+}
+
+/// Who has never done anything here is told how to start, and others needn't read it again.
+#[test]
+fn who_is_new_is_told_how_to_start() {
+    let folder = Folder::new("start");
+    let mut market = folder.market(NEEDS, DEALS);
+    let next = market.ask("next", "pal").unwrap();
+    assert!(next.contains("to sell: add product") && next.contains("to buy, with tokens from"), "{next}");
+    assert!(market.ask("wait", "pal 0").unwrap().starts_with("# nothing new"));
+    assert!(!market.ask("next", "judy").unwrap().contains("to sell"));
+    market.ask("buy", "n").unwrap();
+    assert!(!market.ask("next", "ann").unwrap().contains("to sell"));
+}
+
 /// In a market with keys, everybody takes part as before, and Mal, who has only his own key, tries everything in the
 /// name of others.
 #[test]

@@ -13,6 +13,6 @@ cargo market examples/report wait mina      # ends when there is something new f
 
 The market joins [needs](https://github.com/kimjooyoon/needs) and [deals](https://github.com/kimjooyoon/deals). Tested with people who do what `next` says in any order, or try to cheat ([src/tests.rs](src/tests.rs)): nothing that it says is refused, only work by a product's own maker counts for or against it, and nobody can block an order by taking its names, or sell somebody what they have. A need with `every=7` is bought again every 7 days. Not prevented: one person with several names.
 
-Without keys, everybody can write in any name, which is enough to try it. `cargo market FOLDER key NAME` in an empty folder makes NAME the admin; then everybody signs what they say.
+Without keys, everybody can write in any name, which is enough to try it. `cargo market FOLDER key NAME` in an empty folder makes NAME the admin; then everybody signs what they say. Others do the same where they are, and it says what the admin has to do to let them in, so that each secret key is on one computer only.
 
 The plan: proofs and models in [spec](spec), and what they say as statements in [plan.needs](plan.needs), which the tool [needs](https://github.com/kimjooyoon/needs) answers questions about.
