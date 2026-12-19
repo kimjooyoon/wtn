@@ -327,12 +327,22 @@ fn proof(deals: &Ledger, product: &Statement) -> Option<String> {
     }
 }
 
-/// Is this the record of a purchase of this product that somebody paid for? Else a rival could ruin a name, and a friend
-/// make one, with a word. Once they have bought it, they may say what they like.
-fn bought(deals: &Ledger, product: &Statement, who: &str, record: &str) -> bool {
-    let id = deals::ENDS.iter().find_map(|end| Some(record.rsplit_once(end)?.0)).unwrap_or_default();
-    let is_it = id.rsplit_once('.').is_some_and(|(_, name)| name == product.name);
-    is_it && deals.find(id).is_some_and(|claim| claim.payer == who && claim.by == product.by && claim.phase.is_over())
+/// Is this the record of a purchase of this product at its price? Else a rival could ruin a name, and a friend make one,
+/// with a word. `Some(true)`: whoever paid may say what they like. `Some(false)`: who got nothing can only complain.
+fn bought(deals: &Ledger, product: &Statement, said: &Statement) -> Option<bool> {
+    let cost = product.cost.unwrap_or(0);
+    if cost == 0 {
+        // (it can't be bought, so everybody is heard)
+        return Some(true);
+    }
+    let id = deals::ENDS.iter().find_map(|end| Some(said.name.rsplit_once(end)?.0))?;
+    let is_it = |claim: &deals::Claim| claim.payer == said.by && claim.by == product.by && claim.amount >= cost;
+    let claim = deals.find(id).filter(is_it).filter(|_| id.rsplit('.').next() == Some(product.name))?;
+    match claim.phase {
+        Phase::Paid => Some(true),
+        Phase::Refuted | Phase::Ignored => Some(false),
+        _ => None,
+    }
 }
 
 /// The offers that are still to be made to meet a need, and what to say if something free isn't what it seems.
@@ -345,10 +355,7 @@ fn open_offers(document: &Document, deals: &Ledger, need: &str, known: &Known) -
             >= deals::bond(product.cost.unwrap_or(0).max(deals::least()))
             || proof(deals, product).is_some()
     };
-    // (what costs nothing can't be bought, so everybody is heard)
-    let is_heard = |product: &Statement, said: &Statement| {
-        product.cost.unwrap_or(0) == 0 || bought(deals, product, said.by, said.name)
-    };
+    let is_heard = |product: &Statement, said: &Statement| bought(deals, product, said);
     let order = needs::offers(document, need, &held(document, deals, need), known, can_take, is_heard)?;
     let comes_back = document.get(need, |need, _| need.every.is_some()) == Some(true);
     let open = order.iter().filter_map(|line| {

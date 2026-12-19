@@ -949,3 +949,34 @@ fn only_buyers_make_a_name() {
     say(&mut market, "retract broken by eve");
     assert_eq!(buys(&mut market).unwrap(), "offer n.good ann 10 bob");
 }
+
+/// A friend who pays nothing, or less than the price, can't praise. Who was ignored can complain, and no more.
+#[test]
+fn praise_costs_the_fee_on_the_price() {
+    let praise = "evidence a.bad.paid by fred about bad level=purchased";
+    let again = praise.replace("paid", "paid.2");
+    let (week, sold) = ("day\n".repeat(8), "claim a.bad mal");
+    let order = |deeds: &str, liked: u64| {
+        let folder = Folder::new("praise");
+        let needs = format!("product bad by mal gives x cost=100\nneed n by ann wants x liked={liked}\n");
+        let mut market = folder.market(&needs, "deposit ann 900\ndeposit mal 900\ndeposit fred 900\n");
+        // (one call adds to one document)
+        let (words, deeds): (Vec<&str>, Vec<&str>) = deeds.lines().partition(|line| line.contains(" by "));
+        [deeds, words].iter().for_each(|lines| _ = market.ask("add", &lines.join("\n")).unwrap());
+        market.ask("buy", "n").is_ok()
+    };
+    for price in [2, 99, 100] {
+        assert_eq!(order(&format!("offer a.bad fred {price} mal\n{sold}\n{week}{praise}"), 1), price == 100);
+        let ignored = format!("offer a.bad fred {price} mal\nday\nday\ncancel a.bad fred\n");
+        let complaint = "complaint a.bad.ignored by fred about bad";
+        assert!(order(&format!("{ignored}{praise}"), 0));
+        assert!(!order(&format!("{ignored}{praise}"), 1) && !order(&format!("{ignored}{complaint}\n{again}"), 1));
+        assert_eq!(order(&format!("{ignored}{complaint}"), 0), price < 100, "{price}");
+    }
+    assert!(!order(&format!("offer a.bad fred 100 mal\ncancel a.bad fred\n{praise}"), 1));
+    // What is free can't be bought, so everybody is heard.
+    let free =
+        "product free by mal gives y\nneed m by ann wants y liked=1\nevidence e by fred about free level=purchased";
+    let answer = Folder::new("free").market(free, "deposit mal 9\n").ask("buy", "m").unwrap_err();
+    assert!(answer.starts_with("nothing is left to buy for m"), "{answer}");
+}
