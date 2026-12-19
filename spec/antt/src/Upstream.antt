@@ -12,29 +12,8 @@ ci_memory_gib = 16
 pub ci_cannot_build_rattle : ci_memory_gib < rattle_memory_gib
 ci_cannot_build_rattle = omega
 
---@doc docs/UPSTREAM.ko.md 10
--- # Rattle 기여 방침
---
--- Rattle의 [README](https://github.com/anthropics/rattle)는 이 프로젝트가 유지보수되지 않으며 기여를 받지 않는다고 밝힙니다. 2026-12-19 현재 외부에서 연 PR은 여럿 있지만 병합된 것은 없습니다. 그래서 WTN의 일정은 원본 레포의 병합에 의존하지 않습니다.
---
--- - Rattle을 커밋 하나로 고정해서 씁니다([formal의 명세](https://github.com/kimjooyoon/formal/blob/main/spec/antt/src/Tooling.antt)).
--- - WTN을 만들면서 실제로 겪은 문제만 다룹니다. 재현 방법을 남기고, 같은 이슈나 PR이 있는지 먼저 확인합니다.
--- - 고쳐야 쓸 수 있는 문제는 포크에서 고칩니다. Apache-2.0 라이선스라 가능합니다.
--- - 포크의 수정은 작은 PR로 원본에도 보냅니다. 병합되지 않아도 우리 일정은 그대로입니다.
---
--- ## 지금까지 겪은 문제
---
--- | 문제 | 원본의 상태 |
--- |---|---|
--- | macOS에서 AnTT의 캐시가 꺼진다. 실행 파일을 `/proc/self/exe`로만 찾기 때문이며, 검사 결과에는 영향이 없다 | [anthropics/rattle#6](https://github.com/anthropics/rattle/issues/6)으로 이미 보고됨. 고쳐서 [anthropics/rattle#83](https://github.com/anthropics/rattle/pull/83)으로 보냄 |
---
--- 검사기는 이 수정이 든 [포크](https://github.com/kimjooyoon/rattle)의 커밋으로 빌드해서 씁니다. 원본에 병합되면 원본으로 돌아갑니다.
---
--- ## 환경
---
--- | 도구 | 조건 |
--- |---|---|
--- | AnTT (증명 검사기) | Cargo로 빌드. Apple Silicon Mac에서 빌드와 검사를 확인함 |
--- | Rattle 컴파일러 | x86-64 Linux, 메모리 {{value Upstream.rattle_memory_gib}}GiB, 12코어에서 4~6시간. 배포된 실행 파일 없음 |
---
--- GitHub의 무료 실행 환경은 메모리가 {{value Upstream.ci_memory_gib}}GiB라 Rattle 컴파일러를 빌드하기에 부족합니다({{def Upstream.ci_cannot_build_rattle}}). {{file crates/settle}}을 검증하려면 조건에 맞는 Linux 서버가 필요합니다.
+--@doc plan.needs 90
+-- constraint rattle.upstream by spec from wtn "anthropics/rattle says that it is not maintained and takes no contributions. No outside PR was merged by 2026-12-19. So nothing here waits for a merge"
+-- recommendation rattle.policy by spec about rattle.upstream "Pin one commit. Fix only what blocks WTN, in the fork kimjooyoon/rattle (Apache-2.0), and send it upstream as a small PR after looking for the same issue or PR"
+-- problem rattle.macos-cache by spec from rattle.upstream "AnTT has no cache on macOS: anthropics/rattle issue 6. Fixed in the fork and sent as anthropics/rattle PR 83. The prover is built from the fork until it is merged"
+-- constraint rattle.compiler by spec from wtn "The Rattle compiler builds only on x86-64 Linux with {{value Upstream.rattle_memory_gib}} GiB, in 4 to 6 hours on 12 cores. Free CI has {{value Upstream.ci_memory_gib}}: {{def Upstream.ci_cannot_build_rattle}}. So {{file crates/settle}} is a draft that was never compiled"

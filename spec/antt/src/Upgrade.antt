@@ -47,20 +47,16 @@ no_cycles u = omega u.better
 pub costly_patch_is_rejected : (c : Cost) → Upgrade (record c { latency = suc c.latency }) c → ⊥
 costly_patch_is_rejected c u = omega u.no_worse.1
 
---@doc docs/PLAN.ko.md 60
--- | 16.2 | 업그레이드는 어떤 비용 지표도 나빠지지 않고 하나 이상 좋아진다 | {{def Upgrade.Upgrade}} |
--- | 16.2 | 업그레이드를 여러 번 거쳐도 이 성질이 유지되고, 이전 상태로 돌아가지 않는다 | {{def Upgrade.compose}}, {{def Upgrade.no_cycles}} |
-
---@doc docs/FINDINGS.ko.md 40
--- ## F3. 업그레이드 규칙이 보안 패치를 막는다
---
--- "모든 비용 지표가 기존 이하"(16.2)를 그대로 적용하면 지연을 조금이라도 늘리는 보안 패치는 배포할 수 없습니다({{def Upgrade.costly_patch_is_rejected}}). 계획서는 예외 절차를 검토 사항으로 두었지만(16.4), 실제로는 필수입니다.
---
--- **제안:** 보안 패치는 예외로 배포하되, 늘어난 비용을 새 기준으로 기록합니다.
-
 -- The gate, metric by metric: what an upgrade promises to whoever pays the cost.
 pub nothing_gets_worse :
     {new old : Cost} → Upgrade new old →
     (new.time_per_request ≤ old.time_per_request) × (new.latency ≤ old.latency) ×
     (new.compute ≤ old.compute) × (new.storage ≤ old.storage) × (new.network ≤ old.network)
 nothing_gets_worse u = u.no_worse
+
+--@doc plan.needs 60
+-- constraint rule.16.2 by plan from wtn "An upgrade makes no cost worse and at least one better: {{def Upgrade.Upgrade}}. That holds over many upgrades, and none leads back: {{def Upgrade.compose}}, {{def Upgrade.no_cycles}}"
+
+--@doc plan.needs 130
+-- problem F3 by spec from rule.16.2 "The rule forbids a security patch that costs any latency: {{def Upgrade.costly_patch_is_rejected}}. The exception of plan 16.4 is needed, not optional"
+-- recommendation R3 by spec about F3 "Ship security patches as exceptions, and take their cost as the new base"

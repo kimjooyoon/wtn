@@ -104,18 +104,9 @@ pub fewer_people_miss : (people : ℕ)
     → 100 * (90 * people) < target_percent * (early.costs * 10000)
 fewer_people_miss people few = omega few
 
---@doc docs/PLAN.ko.md 70
--- | 20 | 세 가지 손익 시나리오의 합계가 맞다 | {{def Numbers.early_adds_up}}, {{def Numbers.growth_adds_up}}, {{def Numbers.scale_adds_up}} |
+--@doc plan.needs 70
+-- constraint rule.20 by plan from wtn "The three profit scenarios add up: {{def Numbers.early_adds_up}}, {{def Numbers.growth_adds_up}}, {{def Numbers.scale_adds_up}}"
 
---@doc docs/FINDINGS.ko.md 20
--- ## F1. 90일 목표와 초기 손익 시나리오가 맞지 않는다
---
--- 90일 목표(24)는 사용자 {{value Numbers.early_people}}명에서 운영비의 {{value Numbers.target_percent}}% 회수입니다. 같은 규모의 초기 시나리오(20)는 월 매출 {{value Numbers.early_revenue}}만원, 비용 {{value Numbers.early_costs}}만원이라 회수율이 **{{value Numbers.early_percent}}%**입니다({{def Numbers.early_misses_the_target}}).
---
--- 다른 조건이 같을 때 목표를 채우려면 다음 중 하나가 필요합니다.
---
--- - 월 스폰서 매출 {{value Numbers.sponsors_needed}}만원({{def Numbers.sponsors_suffice}})
--- - 월 거래액 {{value Numbers.volume_needed}}만원. 시나리오는 {{value Numbers.early_volume}}만원입니다({{def Numbers.volume_suffices}})
--- - 활성 사용자 {{value Numbers.people_needed}}명. 1인당 광고와 거래 수입이 그대로이고 비용이 늘지 않을 때입니다({{def Numbers.fewer_people_miss}})
---
--- **제안:** "스폰서 1곳 이상"이라는 목표에 "월 {{value Numbers.sponsors_needed}}만원 이상"을 붙입니다. 가장 적은 변화로 두 표가 맞습니다.
+--@doc plan.needs 110
+-- problem F1 by spec from rule.20 "The 90-day goal (plan 24) and the early scenario (plan 20) disagree. The goal is {{value Numbers.target_percent}}% of costs covered at {{value Numbers.early_people}} people; the scenario earns {{value Numbers.early_revenue}} of {{value Numbers.early_costs}} (10000 KRW a month), which is {{value Numbers.early_percent}}%: {{def Numbers.early_misses_the_target}}. Any one of these is enough: sponsors {{value Numbers.sponsors_needed}} ({{def Numbers.sponsors_suffice}}); volume {{value Numbers.volume_needed}} instead of {{value Numbers.early_volume}} ({{def Numbers.volume_suffices}}); {{value Numbers.people_needed}} people at the same income per person and the same costs ({{def Numbers.fewer_people_miss}})"
+-- recommendation R1 by spec about F1 "Say in the goal that sponsors pay at least {{value Numbers.sponsors_needed}} (10000 KRW a month)"

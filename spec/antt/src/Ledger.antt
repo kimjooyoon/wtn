@@ -65,16 +65,10 @@ pub marked_grants_never_leave : (n : ℕ) (a b : Account)
       ≡ withdrawable a + withdrawable b
 marked_grants_never_leave n a b = refl
 
---@doc docs/PLAN.ko.md 50
--- | 10.4 | 거래는 토큰의 합을 바꾸지 않는다 | {{def Ledger.earned_payment_conserves}}, {{def Ledger.granted_payment_conserves}} |
--- | 10.5 | 시즌이 끝나도 번 토큰은 남고, 토큰이 새로 생기지 않는다 | {{def Ledger.season_keeps_earnings}}, {{def Ledger.season_never_mints}} |
+--@doc plan.needs 50
+-- constraint rule.10.4 by plan from wtn "Trade keeps the sum of tokens: {{def Ledger.earned_payment_conserves}}, {{def Ledger.granted_payment_conserves}}"
+-- constraint rule.10.5 by plan from wtn "The end of a season keeps earned tokens and makes none: {{def Ledger.season_keeps_earnings}}, {{def Ledger.season_never_mints}}. What ends is undecided in the plan; assumed here: only free tokens, {{def Ledger.end_season}}"
 
---@doc docs/PLAN.ko.md 80
--- 시즌 종료 때 무엇이 만료되는지는 계획서에서 아직 정하지 않았습니다. 명세는 네 후보 중 "무료 지급분만 만료"를 가정합니다({{def Ledger.end_season}}).
-
---@doc docs/FINDINGS.ko.md 30
--- ## F2. 무료 토큰을 자기 거래로 현금화할 수 있다
---
--- 번 토큰만 USDC로 바꿀 수 있게 해도(10.6), 한 사람이 계정 두 개로 자기에게 지불하면 무료 토큰이 번 토큰이 됩니다({{def Ledger.self_trade_launders_grants}}). 거래 수수료를 떼도 막지 못합니다({{file spec/smt/self_trade_fee.smt2}}).
---
--- **제안:** 무료 토큰은 주인이 바뀌어도 무료 토큰으로 남게 합니다. 그러면 무료 토큰 거래로는 교환 가능한 양이 늘지 않습니다({{def Ledger.marked_grants_never_leave}}). 대신 무료 토큰을 받은 판매자는 그 토큰을 WTN 안에서만 쓸 수 있습니다.
+--@doc plan.needs 120
+-- problem F2 by spec from rule.10.5 "Free tokens can be cashed out by trade with oneself, even if only earned ones can be exchanged (plan 10.6): {{def Ledger.self_trade_launders_grants}}. A fee does not stop it: {{file spec/smt/self_trade_fee.smt2}}"
+-- recommendation R2 by spec about F2 "Free tokens stay free when they change hands: {{def Ledger.marked_grants_never_leave}}. Sellers can spend them only inside WTN. Done in deals"

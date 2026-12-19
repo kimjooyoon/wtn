@@ -48,16 +48,11 @@ pub lying_does_not_pay : (reward bond : ℕ)
     → (100 - caught_percent) * reward ≤ caught_percent * bond
 lying_does_not_pay reward bond enough = omega enough
 
---@doc docs/PLAN.ko.md 40
--- | 12.3 | 이의 제기 기간이 지나기 전에는 보상하지 않는다 | {{def Claim.paid_after_window}} |
--- | 12.3 | 분쟁 중인 건은 지급하지 않는다 | {{def Claim.disputed_is_not_paid}} |
--- | 12.3 | 지급이나 몰수가 끝난 건은 다시 바뀌지 않는다 | {{def Claim.paid_is_final}}, {{def Claim.slashed_is_final}} |
+--@doc plan.needs 40
+-- constraint rule.12.3.window by plan from wtn "Nobody is paid before the window for disputes has passed: {{def Claim.paid_after_window}}"
+-- constraint rule.12.3.dispute by plan from wtn "A claim in dispute is not paid: {{def Claim.disputed_is_not_paid}}"
+-- constraint rule.12.3.final by plan from wtn "Paid and slashed are final: {{def Claim.paid_is_final}}, {{def Claim.slashed_is_final}}"
 
---@doc docs/FINDINGS.ko.md 50
--- ## F4. 담보가 보상과 같은 금액이면 부족하다
---
--- 허위 주장이 {{value Claim.caught_percent}}% 확률로 적발된다고 가정하면, 담보가 보상과 같을 때는 거짓말이 평균적으로 이득입니다({{file spec/smt/fraud_bond_equal.smt2}}). 이득이 없으려면 담보가 보상의 **{{value Claim.bond_multiple}}배** 이상이어야 합니다({{def Claim.lying_does_not_pay}}). 적발 확률은 계획서에 없는 값이라 실제로 측정해야 합니다.
---
--- 그런데 담보가 크면 초기 자본 없이 참여한다는 원칙(3.3)과 충돌합니다.
---
--- **제안:** 새 참여자는 담보 대신 보상 한도를 낮게 두고, 기여 이력이 쌓이면 한도를 올립니다. 이 방식은 아직 명세로 옮기지 않았습니다.
+--@doc plan.needs 140
+-- problem F4 by spec from rule.12.3.window "A bond as large as the reward is too small. If {{value Claim.caught_percent}}% of false claims are caught (assumed; the plan has no number), lying pays on average: {{file spec/smt/fraud_bond_equal.smt2}}. A large bond conflicts with plan 3.3, taking part without capital"
+-- recommendation R4 by spec about F4 "A bond of {{value Claim.bond_multiple}} times the reward: {{def Claim.lying_does_not_pay}}. For newcomers a low limit on rewards instead, which grows with their record (not specified yet). Measure how many are caught"

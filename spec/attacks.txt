@@ -34,9 +34,9 @@ attack spec/smt/fraud_bond_safe.smt2: make a Z3 model hold for no reason
 attack spec/smt/fraud_bond_safe.smt2: ask Z3 nothing
 - (check-sat)
 + (echo "unsat")
-attack docs/PLAN.ko.md: edit a generated document
-- # WTN 계획
-+ # WTN 새 계획
+attack plan.needs: edit a generated document
+- # The business plan
++ # A business plan
 attack spec/antt/src/Ledger.antt: cite a theorem that doesn't exist
 - {{def Ledger.end_season}}
 + {{def Ledger.proved}}
