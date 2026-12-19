@@ -16,6 +16,8 @@ batch LINES: many of these, one on a line";
 
 /// How many of each kind `next` shows.
 const SHOWN: usize = 20;
+/// How many of the needs that can't be met now it shows.
+const WAITING: usize = 5;
 
 pub struct Market {
     needs: Store<Document>,
@@ -85,7 +87,7 @@ impl Market {
 
     /// The offers that are still to be made to meet a need.
     fn offers(&mut self, need: &str) -> Result<Vec<String>, String> {
-        let order = needs::TOOL.ask(&mut self.needs, "order", need)?;
+        let order = needs::offers(self.needs.read()?, need)?;
         let offers = open_offers(self.deals.read()?, need, &order);
         if offers.is_empty() { Err(format!("nothing is left to buy for {need}")) } else { Ok(offers) }
     }
@@ -118,34 +120,33 @@ impl Market {
             lines.push(format!("sync {who} # {records} purchases have ended"));
         }
 
-        let document = self.needs.read()?;
-        let mine = document.search(&[who.to_lowercase()], |mine: &mut Vec<String>, s| {
-            if s.kind == "need" && s.by == who && !s.retracted {
-                mine.push(s.name.to_string());
+        let has = deals.purse(&deals::Place::Person(who.into())).sum();
+        let (mut buys, mut waits) = (Vec::new(), Vec::new());
+        let document = self.needs.ready(["gaps"])?;
+        for need in document.needs_of(who, true, usize::MAX).chain(document.needs_of(who, false, WAITING)) {
+            if buys.len() == SHOWN {
+                break;
             }
-        })?;
-        for need in mine.into_iter().flatten().take(SHOWN) {
-            let order = match needs::TOOL.ask(&mut self.needs, "order", &need) {
+            let order = match needs::offers(document, &need) {
                 Ok(order) => order,
                 Err(why) => {
-                    lines.push(format!("# {need} has to wait: {why}"));
+                    waits.push(format!("# {need} has to wait: {why}"));
                     continue;
                 }
             };
-            let deals = self.deals.read()?;
             let offers = open_offers(deals, &need, &order);
             let cost: u64 = offers.iter().filter_map(|offer| offer.split(' ').nth(3)?.parse::<u64>().ok()).sum();
-            let has = deals.purse(&deals::Place::Person(who.into())).sum();
             let refused = offers.iter().find_map(|offer| deals.check(offer).err());
             match refused.or((cost > has).then(|| format!("it costs {cost}, and {who} has {has}"))) {
-                Some(why) => lines.push(format!("# {need} has to wait: {why}")),
+                Some(why) => waits.push(format!("# {need} has to wait: {why}")),
                 None if offers.is_empty() => {}
-                None => lines.push(format!("buy {need} # costs {cost}")),
+                None => buys.push(format!("buy {need} # costs {cost}")),
             }
         }
+        waits.truncate(WAITING);
+        lines.extend(buys.into_iter().chain(waits));
 
-        _ = self.needs.ready(["gaps"])?;
-        for gap in self.needs.read()?.gaps(5, 1).missing {
+        for gap in document.gaps(5, 1).missing {
             let (thing, waiting) = (gap.thing, gap.waiting);
             lines.push(format!("# a product that gives {thing} would help {waiting} needs"));
         }
@@ -156,9 +157,9 @@ impl Market {
 /// The offers of an order that their payer hasn't made yet, or whose work wasn't done.
 ///
 /// A name can be used once, by anybody. So that nobody can stop an order by taking its names, it gets a number then.
-fn open_offers(deals: &Ledger, need: &str, order: &str) -> Vec<String> {
+fn open_offers(deals: &Ledger, need: &str, order: &[String]) -> Vec<String> {
     let offers: Vec<Vec<&str>> =
-        order.lines().filter(|line| line.starts_with("offer ")).map(|line| line.split(' ').collect()).collect();
+        order.iter().filter(|line| line.starts_with("offer ")).map(|line| line.split(' ').collect()).collect();
     let name = |round: usize, product: &str| match round {
         0 => format!("{need}.{product}"),
         _ => format!("{need}.{round}.{product}"),

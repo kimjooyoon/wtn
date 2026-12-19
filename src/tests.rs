@@ -173,3 +173,35 @@ fn whatever_next_says_can_be_done() {
     }
     assert!(done > 1000 && paid > 50 && praised > 20, "{done} {paid} {praised}");
 }
+
+/// What is bought already doesn't hide what isn't.
+#[test]
+fn a_new_need_is_seen_after_many_old_ones() {
+    let folder = Folder::new("many");
+    let mut market = folder.market("product p by bob gives b cost=2\n", "deposit ann 500\n");
+    for i in 0..30 {
+        market.ask("add", &format!("need n{i} by ann wants b")).unwrap();
+        assert!(market.ask("next", "ann").unwrap().contains(&format!("buy n{i} ")), "n{i}");
+        market.ask("buy", &format!("n{i}")).unwrap();
+    }
+}
+
+/// Who finds a way that the search can't see sells it as a product of their own, at their own price. They earn only
+/// if the need couldn't be met as cheaply without them, and carry the risk that their way doesn't work.
+#[test]
+fn a_finder_is_paid_for_what_they_found() {
+    let folder = Folder::new("finder");
+    let mut market = folder.market("need n by ann has a wants z\nproduct p by bob takes a gives b cost=10\n", DEALS);
+    assert!(market.ask("buy", "n").unwrap_err().contains("nobody makes z"));
+    market.ask("add", "need n.way by mal has a wants b\nproduct way by mal takes a gives z cost=15").unwrap();
+    assert_eq!(market.ask("buy", "n").unwrap(), "offer n.way ann 15 mal");
+    assert_eq!(market.ask("buy", "n.way").unwrap(), "offer n.way.p mal 10 bob");
+    market.ask("add", "claim n.way mal\nclaim n.way.p bob").unwrap();
+    market.ask("add", &"day\n".repeat(7)).unwrap();
+    market.ask("add", "settle n.way\nsettle n.way.p").unwrap();
+    let has = |market: &mut Market, who: &str| market.ledger().purse(&Place::Person(who.into())).sum();
+    assert_eq!((has(&mut market, "ann"), has(&mut market, "mal"), has(&mut market, "bob")), (85, 504, 109));
+    // Bob does it alone for less, so nobody pays for the finding any more.
+    market.ask("add", "product whole by bob takes a gives z cost=12\nneed m by ann has a wants z").unwrap();
+    assert_eq!(market.ask("buy", "m").unwrap(), "offer m.whole ann 12 bob");
+}
