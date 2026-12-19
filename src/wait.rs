@@ -19,7 +19,7 @@ const LOOKED_AT: usize = 1000;
 
 /// What a line says to do, without the reason, which may change. Nothing, if it is only a remark.
 fn deed(line: &str) -> Option<&str> {
-    let line = if line.starts_with("# add ") { &line[2..] } else { line };
+    let line = if line.starts_with("# add ") || line.starts_with("# give ") { &line[2..] } else { line };
     line.split(" #").next().filter(|deed| !deed.starts_with('#') && !deed.is_empty())
 }
 

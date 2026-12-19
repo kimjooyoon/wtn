@@ -722,3 +722,33 @@ fn help_finds_what_is_asked_for() {
         assert!(!market.ask(tool, "").is_err_and(|e| e.contains("no tool")), "{tool}");
     }
 }
+
+/// Two calls for who wants something, and two for who makes it. No bond, no judge, and no day has to pass.
+#[test]
+fn rules_in_words_are_bought_without_a_judge() {
+    let folder = Folder::new("rules");
+    let mut market = folder.market("", "deposit ann 100\n");
+    let rules = "starts # Report; has Revenue; each words <= 4";
+    market.ask("want", &format!("report ann 20 {rules}")).unwrap();
+    let told = market.ask("wait", "bob 0").unwrap();
+    assert!(told.starts_with("# give report bob TEXT # pays 19 at once") && told.ends_with(rules), "{told}");
+    assert!(market.ask("wait", "bob 0").unwrap().contains("nothing new"), "told once");
+    assert!(market.ask("give", "report bob Revenue").unwrap_err().contains("isn't what report wants"));
+    market.ask("give", "report bob\n# Report\nRevenue: 5\n").unwrap();
+    let has = |market: &mut Market, who: &str| market.ledger().purse(&Place::Person(who.into())).sum();
+    assert_eq!((has(&mut market, "ann"), has(&mut market, "bob")), (80, 19));
+    assert_eq!(market.ask("wait", "ann 0").unwrap(), "read report # it came from bob");
+    assert_eq!(market.ask("read", "report").unwrap(), "# Report\nRevenue: 5\n");
+    assert!(market.ask("read", "nothing").is_err());
+    market.ask("add", "day\nday").unwrap();
+    assert!(!market.ask("next", "ann").unwrap().contains("read"), "not for ever");
+    assert_eq!(market.ask("read", "report").unwrap(), "# Report\nRevenue: 5\n", "but it stays");
+    for wrong in ["", "x", "x ann", "x ann 20", "x ann 20 good work", "x ann 900 has a", "x bob 20 has a\nadd day"] {
+        assert!(market.ask("want", wrong).is_err(), "{wrong}");
+        assert!(market.ask("give", wrong).is_err(), "{wrong}");
+    }
+    // Long rules don't cost those who only look.
+    market.ask("want", &format!("long ann 20 has {}", "a".repeat(3000))).unwrap();
+    let told = market.ask("next", "bob").unwrap();
+    assert!(told.len() < 600 && told.contains("`rules check-"), "{told}");
+}

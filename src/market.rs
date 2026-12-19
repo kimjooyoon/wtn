@@ -13,13 +13,15 @@ pub const START: &str = "\
 wtn FOLDER wait WHO: what WHO can do now, as lines to ask here; if that is nothing new, waits until there is something
 wtn FOLDER batch -: does the lines in the input; if the last is `wait WHO`, the same call then waits for what is next
 wtn FOLDER next WHO: all that WHO can do, also what was told before; for a start after a break
-wtn FOLDER help WORDS: the tools and statements that have these words, such as `help offer`";
+wtn FOLDER help WORDS: the tools and statements that have these words, such as `help want` to order a text";
 
 const HELP: &str = r#"next WHO: all that somebody can do now, also what `wait` has told already
 wait WHO: what is new to do for WHO, as soon as there is something; run it in the background, and its end wakes you. `wait WHO SECONDS` gives up then
 buy NEED: offers the cheapest products that meet a need to their makers, but for those that are paid or on their way
 sync WHO: takes what came of WHO's purchases into the needs, as evidence and complaints; `wait` does it by itself
 add STATEMENTS: to the needs or the deals, one on a line
+want NAME WHO N RULES: offers N for a text that keeps the rules, and the first one is paid at once, without a bond, days to wait or a judge. Rules, with `;` between them: RULES. They say nothing about whether a text is any good
+give NAME WHO TEXT: the text that an offer wants, for all to read; from the input, it can have many lines
 forget TEXT: loses a text that was added as "~TEXT", for personal data
 batch LINES: many of these, one on a line; the answers too, several lines as a JSON string. It doesn't `wait` at the end if something was refused
 key NAME: for a person, in an empty market, gives the admin a key, and then others; from then on everybody has to sign"#;
@@ -27,7 +29,8 @@ key NAME: for a person, in an empty market, gives the admin a key, and then othe
 /// What has all these words, of the tools and of what can be added. All, without words.
 fn help(words: &str) -> Result<String, String> {
     let events = deals::EVENTS.iter().map(|event| format!("add {}: {}", event.0, event.2));
-    let tools = [HELP, &needs::TOOL.list(), &deals::TOOL.list()].join("\n");
+    let tools =
+        [HELP.replace("RULES.", &format!("{}.", deals::RULES)), needs::TOOL.list(), deals::TOOL.list()].join("\n");
     let all = tools.lines().map(str::to_string).chain(events).chain([format!("add {}", (needs::TOOL.statement)())]);
     let has = |line: &String| words.split_whitespace().all(|word| line.to_lowercase().contains(&word.to_lowercase()));
     let found: Vec<String> = all.filter(|line| !line.is_empty() && has(line)).collect();
@@ -36,6 +39,10 @@ fn help(words: &str) -> Result<String, String> {
 
 /// How many of each kind `next` shows.
 pub const SHOWN: usize = 20;
+/// For so many days it says that content came.
+const ARRIVED: u64 = 2;
+/// How much it shows of the rules for an offer. Anybody can write them, and long ones would cost all who read them.
+const RULES: usize = 300;
 /// How many of the needs that can't be met now it shows.
 const WAITING: usize = 5;
 
@@ -90,6 +97,13 @@ impl Market {
                 records => needs::TOOL.ask(&mut self.needs, "add", &records.join("\n")),
             },
             "add" => self.add(argument),
+            "want" => self.want(argument),
+            "give" => {
+                let wrong = "give NAME WHO TEXT";
+                let (name, rest) = argument.trim_start().split_once([' ', '\n']).ok_or(wrong)?;
+                let (who, text) = rest.trim_start().split_once([' ', '\n']).ok_or(wrong)?;
+                self.add(&format!("prove {name} {who} {}", hex(text)))
+            }
             "forget" => needs::TOOL.ask(&mut self.needs, tool, argument),
             "batch" => Ok(self.batch(argument)),
             _ if deals::TOOL.questions.iter().any(|question| question.name == tool) => {
@@ -130,6 +144,15 @@ impl Market {
         }
     }
 
+    /// Offers a reward for text that keeps some rules.
+    fn want(&mut self, argument: &str) -> Result<String, String> {
+        let words: Vec<&str> = argument.trim().splitn(4, ' ').collect();
+        let [name, who, reward, rules] = words[..] else { return Err("want NAME WHO N RULES".into()) };
+        let proof = deals::hash(rules.as_bytes());
+        self.add(&format!("check {}\noffer {name} {who} {reward} check-{proof}", hex(rules)))?;
+        Ok(format!("offered {name}: {rules}"))
+    }
+
     /// The offers that are still to be made to meet a need.
     fn offers(&mut self, need: &str) -> Result<Vec<String>, String> {
         let deals = self.deals.read()?;
@@ -165,10 +188,23 @@ impl Market {
         let mut lines: Vec<String> = todo.take(shown).map(|(event, why)| format!("add {event} # {why}")).collect();
         for (id, claim) in deals.offers(who, true, u64::MAX).take(shown) {
             let (proof, pays) = (&claim.proof, claim.amount - deals::fee(claim.amount));
+            if let Some(rules) = deals.rules(proof) {
+                let short: String = rules.chars().take(RULES).collect();
+                let rest =
+                    if short.len() < rules.len() { format!(" .. `rules {proof}` has all") } else { String::new() };
+                lines.push(format!(
+                    "# give {id} {who} TEXT # pays {pays} at once, if TEXT is as follows: {short}{rest}"
+                ));
+                continue;
+            }
             lines.push(format!(
                 "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content that {proof} wants; `try {id} HEX` tells"
             ));
         }
+        let is_new = |claim: &deals::Claim| deals.day < claim.since + ARRIVED;
+        let came =
+            deals.bought(who).take_while(|(_, claim)| is_new(claim)).filter(|(_, claim)| claim.content.is_some());
+        lines.extend(came.take(shown).map(|(id, claim)| format!("read {id} # it came from {}", claim.by)));
         // (an offer for them alone, or they would never know why nothing happens)
         let theirs = deals.list(&format!("for {who}"), "").filter(|(.., claim)| claim.proof.is_empty());
         let refused = theirs.filter_map(|(_, id, _)| Some((deals.check(&format!("claim {id} {who}")).err()?, id)));
@@ -210,6 +246,10 @@ impl Market {
         }
         Ok(if lines.is_empty() { format!("# nothing to do for {who}") } else { lines.join("\n") })
     }
+}
+
+fn hex(text: &str) -> String {
+    text.bytes().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn name(need: &str, round: usize, product: &str) -> String {
