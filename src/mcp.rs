@@ -37,6 +37,12 @@ const TOOLS: &[Tool] = &[
         &[("who", Name), ("cursor", Cursor)],
         false,
     ),
+    Tool(
+        "usage",
+        "Paid jobs and gross rewards for one payer on the local ledger. Excludes transfers and pending work.",
+        &[("payer", Name)],
+        false,
+    ),
     Tool("audit", "Check conservation of issued tokens.", &[], false),
     Tool(
         "offers",
@@ -124,6 +130,7 @@ impl Tool {
         let arg = |key: &str| args[key].as_str().unwrap_or_default();
         let first = self.2.first().map_or("", |p| arg(p.0));
         match self.0 {
+            "usage" => Ok(wtn::usage(m.deals.read()?, first)),
             "balances" => {
                 let ledger = m.deals.read()?;
                 let mut accounts = json!({});

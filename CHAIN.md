@@ -41,3 +41,15 @@ The four genesis IDs should match. The restored balance is 108. `export HEIGHT` 
 - Block IDs cover a version tag, height, parent and ordered additions to both documents. The first parent commits to genesis. Each validator verifies the chain and replays WTN rules and document signatures before voting. The signed data excludes the list of votes so peers may collect different valid quorums for the same block.
 - Keep each validator's vote records durable and unique. Copying or rolling back its state can let it vote twice. Coordinate one proposal per height. Split votes or unavailable validators can halt progress. This protocol has no view change or automatic recovery from a split. Treat the local node directory and validator roster as trusted. The implementation has not been independently audited.
 - Use matching WTN versions and pause writes while proposing. The two source files are read separately. A block carries at most 4 MiB of JSON, including a reserved margin for votes. Finalize frequently. Each operation rechecks history using temporary disk space and application state proportional to the market. A node does not serve peers or discover them. Transfer only public events you intend every replica to retain.
+
+## Pin an initial allocation of test points
+
+On a new signed market, register the intended recipients' keys. Agree on the public allocation before starting validators. Use only keys, `deposit` and `grant` in the initial ledger. In this simulation, deposits enter the earned balance and grants enter the free balance that expires at season end. No funds move outside the ledger. Check that every recipient controls their own key.
+
+Replace `init` with `init-fixed` on every node and independently compare the genesis IDs. This commits to the entire initial signed deals file, including recipient names, and both cumulative issuance totals. Keep that ledger unchanged until block one is finalized. A different allocation requires a new chain. Existing `init` chains still allow issuance.
+
+Inspect `wtn-chain NODE supply WHO EXPECTED_HEAD` after finality. The optional head should come from a trusted checkpoint. Compare `first_block_available` with `available` for this account. Both exclude locked funds. The fields `issued`, `fees`, `withdrawn` and `expired` cover the whole ledger. A fixed chain refuses additional issuance even after expiry or withdrawal. Fees and expiry can reduce spendable balances. A fixed allocation introduces no vesting or transfer restrictions.
+
+Local market commands can still append an event that validators reject. Keep such a market separate and restore a fresh working copy from the last trusted head. A balance at genesis alone conveys no claim on off-chain assets.
+
+The `usage` object counts this payer's settled positive rewards before fees. It excludes ordinary transfers, open offers and cancelled work. Several accounts may belong to one person. Review independent demand separately.

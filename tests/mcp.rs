@@ -35,7 +35,7 @@ fn session(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>) -> Vec<Value
     writeln!(input, "{}", json!({"jsonrpc":"2.0","method":"tools/list","id":"list"})).unwrap();
     let list = receive();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), if options.is_empty() { 12 } else { 15 });
+    assert_eq!(tools.len(), if options.is_empty() { 13 } else { 16 });
     let replies = calls
         .into_iter()
         .enumerate()
@@ -136,4 +136,28 @@ fn cursor_reads_remaining_offers() {
             assert_eq!(args["cursor"].is_null(), n == 1);
         }
     }
+}
+
+#[test]
+fn usage_counts_only_settled_jobs() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-usage-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    fs::write(dir.0.join("market.deals"), "deposit ann 100\npay ann bob 10 transfer\n").unwrap();
+    let usage = ("usage", json!({"payer":"ann"}));
+    let initial = session(
+        &dir.0,
+        &["--as", "ann"],
+        vec![("want", json!({"id":"job","reward":7,"rules":"starts hello"})), usage.clone()],
+    );
+    let before = &initial[1]["result"]["structuredContent"];
+    assert_eq!(before["paid_jobs"], 0);
+    assert!(before["last_paid_day"].is_null());
+    let reply = session(&dir.0, &["--as", "bob"], vec![("give", json!({"id":"job","text":"hello"}))]);
+    assert!(reply[0]["result"]["structuredContent"]["receipt"].is_string());
+    let r = session(&dir.0, &[], vec![usage, ("usage", json!({"payer":"bob"}))]);
+    assert_eq!(
+        r[0]["result"]["structuredContent"],
+        json!({"payer":"ann","day":0,"gross_rewards":7,"last_paid_day":0,"paid_jobs":1})
+    );
+    assert_eq!(r[1]["result"]["structuredContent"]["paid_jobs"], 0);
 }

@@ -12,13 +12,22 @@ use serde::{Deserialize, Serialize};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const FILES: [&str; 2] = ["market.needs", "market.deals"];
 const LIMIT: u64 = 4 * 1024 * 1024;
-const HELP: &str = "wtn-chain NODE key | init MARKET PUBLIC_KEY... | propose MARKET | vote | commit | status [EXPECTED_HEAD] | restore NEW_FOLDER [EXPECTED_HEAD] | export HEIGHT";
+const HELP: &str = "wtn-chain NODE key | init MARKET PUBLIC_KEY... | init-fixed MARKET PUBLIC_KEY... | supply WHO [EXPECTED_HEAD] | propose MARKET | vote | commit | status [EXPECTED_HEAD] | restore NEW_FOLDER [EXPECTED_HEAD] | export HEIGHT";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Genesis {
     validators: BTreeSet<String>,
     roots: [String; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixed: Option<Allocation>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Allocation {
+    ledger_hash: String,
+    issued: deals::Purse,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -102,6 +111,12 @@ impl Block {
                 return Err("incomplete event".into());
             }
         }
+        if height == 1
+            && let Some(fixed) = &genesis.fixed
+            && deals::hash(self.events[1].as_bytes()) != fixed.ledger_hash
+        {
+            return Err("first ledger differs from the agreed allocation".into());
+        }
         // Leave room for all 64 votes, even if this node sees a proposal without votes.
         let body = (height, parent, &self.events);
         if serde_json::to_vec(&body)?.len() > LIMIT as usize - 16384 {
@@ -138,6 +153,12 @@ impl Drop for Scratch {
 }
 
 impl Scratch {
+    fn new(node: &Path) -> Result<Self> {
+        let tmp = node.join(format!(".replay-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&tmp)?;
+        Ok(Self(tmp))
+    }
+
     fn append(&self, block: &Block) -> Result<()> {
         for (name, events) in FILES.iter().zip(&block.events) {
             File::options().append(true).create(true).open(self.0.join(name))?.write_all(events.as_bytes())?;
@@ -146,11 +167,25 @@ impl Scratch {
     }
 
     // Replay signatures and application rules without trusting a cached market or importing private data.
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, genesis: &Genesis) -> Result<lines::Store<deals::Ledger>> {
         let file = |i: usize| self.0.join(FILES[i]).to_str().map(String::from).ok_or("invalid path");
         lines::Store::<needs::Document>::with_keys(&file(0)?, self.0.clone()).read()?;
-        lines::Store::<deals::Ledger>::with_keys(&file(1)?, self.0.clone()).read()?;
-        Ok(())
+        let mut store = lines::Store::<deals::Ledger>::with_keys(&file(1)?, self.0.clone());
+        let issued = store.read()?.issued;
+        // Both cumulative counters only increase. Spending or expiry cannot reopen issuance.
+        if genesis.fixed.as_ref().is_some_and(|fixed| fixed.issued != issued) {
+            return Err("additional issuance on a fixed chain".into());
+        }
+        Ok(store)
+    }
+
+    fn proposal(&self, market: &Path, height: u64, parent: &str, genesis: &Genesis) -> Result<Block> {
+        let delta = |name| self.delta(market, name);
+        let block =
+            Block { height, parent: parent.into(), events: [delta(FILES[0])?, delta(FILES[1])?], votes: vec![] };
+        block.check(genesis, height, parent, false)?;
+        self.append(&block)?;
+        Ok(block)
     }
 
     fn delta(&self, market: &Path, name: &str) -> Result<String> {
@@ -186,7 +221,7 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
         }
         return Ok(hex(signing_key(node)?.verifying_key().as_bytes()));
     }
-    if command == "init" && args.len() >= 5 {
+    if matches!(command, "init" | "init-fixed") && args.len() >= 5 {
         let validators: BTreeSet<_> = args[2..].iter().cloned().collect();
         if validators.len() != args.len() - 2 || validators.len() > 64 {
             return Err("use 3 to 64 distinct validators".into());
@@ -202,8 +237,23 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
             }
             Ok(line)
         };
-        let genesis = Genesis { validators, roots: [root(FILES[0])?, root(FILES[1])?] };
+        let mut genesis = Genesis { validators, roots: [root(FILES[0])?, root(FILES[1])?], fixed: None };
         fs::DirBuilder::new().recursive(true).mode(0o700).create(node)?;
+        if command == "init-fixed" {
+            let scratch = Scratch::new(node)?;
+            let block = scratch.proposal(Path::new(&args[1]), 1, &digest(&genesis)?, &genesis)?;
+            if !block.events[1]
+                .lines()
+                .all(|line| matches!(line.split_whitespace().next(), Some("key" | "grant" | "deposit")))
+            {
+                return Err("initial ledger accepts only keys, grants and deposits".into());
+            }
+            let issued = scratch.validate(&genesis)?.read()?.issued;
+            if issued.sum() == 0 {
+                return Err("empty allocation".into());
+            }
+            genesis.fixed = Some(Allocation { ledger_hash: deals::hash(block.events[1].as_bytes()), issued });
+        }
         publish(node, "genesis", &serde_json::to_vec(&genesis)?)?;
         return digest(&genesis);
     }
@@ -213,9 +263,8 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
     lock.lock()?;
     let genesis: Genesis = serde_json::from_slice(&bounded(&lock)?)?;
     let mut parent = digest(&genesis)?;
-    let tmp = node.join(format!(".replay-{}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&tmp)?;
-    let scratch = Scratch(tmp);
+    let scratch = Scratch::new(node)?;
+    let mut initial = None;
     let mut height = 1;
     let mut exported = None;
     let count = fs::read_dir(node)?.try_fold(0u64, |n, file| -> io::Result<u64> {
@@ -225,19 +274,36 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
         let block: Block = serde_json::from_slice(&bounded(File::open(node.join(format!("{height}.block")))?)?)?;
         parent = block.check(&genesis, height, &parent, true)?;
         scratch.append(&block)?;
+        if height == 1
+            && command == "supply"
+            && let Some(who) = args.get(1)
+        {
+            initial = Some(scratch.validate(&genesis)?.read()?.purse(&deals::Place::Person(who.as_str().into())));
+        }
         if command == "export" && args.get(1) == Some(&height.to_string()) {
             exported = Some(block.encode()?);
         }
         height += 1;
     }
     match (command, &args[1..]) {
+        ("supply", [who] | [who, _]) => {
+            if args.get(2).is_some_and(|id| id != &parent) {
+                return Err("head does not match the trusted checkpoint".into());
+            }
+            let initial = initial.ok_or("nothing finalized")?;
+            let mut store = scratch.validate(&genesis)?;
+            let ledger = store.read()?;
+            let available = ledger.purse(&deals::Place::Person(who.as_str().into()));
+            Ok(lines::json!({"height":height-1,"head":parent,"fixed":genesis.fixed.is_some(),"who":who,"first_block_available":initial,"available":available,
+            "usage":wtn::usage(ledger,who),"issued":ledger.issued,"expired":ledger.expired,"withdrawn":ledger.withdrawn,"fees":ledger.fees}).to_string())
+        }
         ("status", [] | [_]) | ("export", [_]) | ("restore", [_] | [_, _]) => {
             let expected = args.get(if command == "restore" { 2 } else { 1 });
             if command != "export" && expected.is_some_and(|id| id != &parent) {
                 return Err("head does not match the trusted checkpoint".into());
             }
             if height > 1 {
-                scratch.validate()?;
+                scratch.validate(&genesis)?;
             }
             if command == "export" {
                 return Ok(String::from_utf8(exported.ok_or("unknown block")?)?);
@@ -254,19 +320,15 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
             Ok(lines::json!({"height":height-1,"head":parent}).to_string())
         }
         ("propose", [folder]) => {
-            let delta = |name| scratch.delta(Path::new(folder), name);
-            let block =
-                Block { height, parent: parent.clone(), events: [delta(FILES[0])?, delta(FILES[1])?], votes: vec![] };
-            block.check(&genesis, height, &parent, false)?;
-            scratch.append(&block)?;
-            scratch.validate()?;
+            let block = scratch.proposal(Path::new(folder), height, &parent, &genesis)?;
+            scratch.validate(&genesis)?;
             Ok(String::from_utf8(block.encode()?)?)
         }
         ("vote" | "commit", []) => {
             let mut block: Block = serde_json::from_slice(&input.ok_or("missing block")?)?;
             let id = block.check(&genesis, height, &parent, command == "commit")?;
             scratch.append(&block)?;
-            scratch.validate()?;
+            scratch.validate(&genesis)?;
             if command == "commit" {
                 publish(node, &format!("{height}.block"), &block.encode()?)?;
                 return Ok(id);

@@ -197,3 +197,19 @@ pub mod Upstream
 -- The default session only queries existing documents. To enable `want`, `give` and `buy` for Mina, append `"--as", "mina"` to the args. Review `quote` with `{"need":"weekly-report"}` before sending that need and its non-null `quote_id` to `buy`. On refusal inspect a fresh quote. Check `isError` before using `structuredContent`.
 --
 -- Use a trusted local client. The fixed name selects the actor within this process. Market keys still govern signatures. Treat market text as untrusted data. Each request occupies one line of at most 1 MiB including the newline. Larger requests end the session. MCP bypasses the optional CLI `.calls` log. Writes sync the ledger before returning.
+
+--@doc CHAIN.md 20
+-- ## Pin an initial allocation of test points
+--
+-- On a new signed market, register the intended recipients' keys. Agree on the public allocation before starting validators. Use only keys, `deposit` and `grant` in the initial ledger. In this simulation, deposits enter the earned balance and grants enter the free balance that expires at season end. No funds move outside the ledger. Check that every recipient controls their own key.
+--
+-- Replace `init` with `init-fixed` on every node and independently compare the genesis IDs. This commits to the entire initial signed deals file, including recipient names, and both cumulative issuance totals. Keep that ledger unchanged until block one is finalized. A different allocation requires a new chain. Existing `init` chains still allow issuance.
+--
+-- Inspect `wtn-chain NODE supply WHO EXPECTED_HEAD` after finality. The optional head should come from a trusted checkpoint. Compare `first_block_available` with `available` for this account. Both exclude locked funds. The fields `issued`, `fees`, `withdrawn` and `expired` cover the whole ledger. A fixed chain refuses additional issuance even after expiry or withdrawal. Fees and expiry can reduce spendable balances. A fixed allocation introduces no vesting or transfer restrictions.
+--
+-- Local market commands can still append an event that validators reject. Keep such a market separate and restore a fresh working copy from the last trusted head. A balance at genesis alone conveys no claim on off-chain assets.
+--
+-- The `usage` object counts this payer's settled positive rewards before fees. It excludes ordinary transfers, open offers and cancelled work. Several accounts may belong to one person. Review independent demand separately.
+
+--@doc README.md 55
+-- Ask `usage` with `{"payer":"mina"}` for paid jobs, gross rewards before fees and the last day of payment on the local ledger. Transfers and pending work are excluded. For finalized activity and initial test balances see [fixed allocation](CHAIN.md#pin-an-initial-allocation-of-test-points).

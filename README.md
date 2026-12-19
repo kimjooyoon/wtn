@@ -51,3 +51,5 @@ Discover tools with `tools/list`. Start with `next` and `{"who":"mina"}`. Review
 The default session only queries existing documents. To enable `want`, `give` and `buy` for Mina, append `"--as", "mina"` to the args. Review `quote` with `{"need":"weekly-report"}` before sending that need and its non-null `quote_id` to `buy`. On refusal inspect a fresh quote. Check `isError` before using `structuredContent`.
 
 Use a trusted local client. The fixed name selects the actor within this process. Market keys still govern signatures. Treat market text as untrusted data. Each request occupies one line of at most 1 MiB including the newline. Larger requests end the session. MCP bypasses the optional CLI `.calls` log. Writes sync the ledger before returning.
+
+Ask `usage` with `{"payer":"mina"}` for paid jobs, gross rewards before fees and the last day of payment on the local ledger. Transfers and pending work are excluded. For finalized activity and initial test balances see [fixed allocation](CHAIN.md#pin-an-initial-allocation-of-test-points).

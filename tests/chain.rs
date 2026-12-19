@@ -14,30 +14,31 @@ impl Drop for Sandbox {
     }
 }
 
+fn run(dir: &Sandbox, exe: &str, args: &[&str], input: &str, success: bool) -> String {
+    let mut child = Command::new(exe)
+        .current_dir(&dir.0)
+        .env("LINES_KEYS", dir.0.join("keys"))
+        .env("LINES_CACHE", dir.0.join("cache"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(i32::from(!success)), "{args:?}: {out:?}");
+    String::from_utf8(if success { out.stdout } else { out.stderr }).unwrap().trim().to_string()
+}
+
 #[test]
 fn validators_replay_two_blocks_and_refuse_conflicting_history() {
     let dir = Sandbox(std::env::temp_dir().join(format!("wtn-chain-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
     fs::create_dir(dir.0.join("market")).unwrap();
-    let run = |exe: &str, args: &[&str], input: &str, success: bool| {
-        let mut child = Command::new(exe)
-            .current_dir(&dir.0)
-            .env("LINES_KEYS", dir.0.join("keys"))
-            .env("LINES_CACHE", dir.0.join("cache"))
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert_eq!(out.status.code(), Some(i32::from(!success)), "{args:?}: {out:?}");
-        String::from_utf8(if success { out.stdout } else { out.stderr }).unwrap().trim().to_string()
-    };
-    let chain = |args: &[&str], input: &str| run(CHAIN, args, input, true);
-    let reject = |args: &[&str], input: &str| run(CHAIN, args, input, false);
-    let market = |args: &[&str]| run(MARKET, args, "", true);
+    let chain = |args: &[&str], input: &str| run(&dir, CHAIN, args, input, true);
+    let reject = |args: &[&str], input: &str| run(&dir, CHAIN, args, input, false);
+    let market = |args: &[&str]| run(&dir, MARKET, args, "", true);
     let nodes = ["a", "b", "c", "d"];
     let keys = nodes.map(|node| chain(&[node, "key"], ""));
     let [a, b, c, d] = keys.each_ref().map(String::as_str);
@@ -130,4 +131,63 @@ fn streamed_and_logged_batches_have_identical_output() {
     fs::write(&log, "").unwrap();
     assert_eq!(batch(&input, false), streamed);
     assert_eq!(fs::read_to_string(log).unwrap(), format!("> batch {input}{streamed}"));
+}
+
+#[test]
+fn fixed_allocation_pins_owners_and_rejects_reissuance_after_expiry() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-fixed-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    fs::create_dir(dir.0.join("market")).unwrap();
+    let chain = |args: &[&str], input: &str| run(&dir, CHAIN, args, input, true);
+    let reject = |args: &[&str], input: &str| run(&dir, CHAIN, args, input, false);
+    let market = |args: &[&str]| run(&dir, MARKET, args, "", true);
+    let nodes = ["a", "b", "c"];
+    let keys = nodes.map(|n| chain(&[n, "key"], ""));
+    let [a, b, c] = keys.each_ref().map(String::as_str);
+    market(&["market", "key", "ann"]);
+    assert!(reject(&["a", "init-fixed", "market", a, b, c], "").contains("empty allocation"));
+    market(&["market", "add", "deposit ann 100"]);
+    market(&["market", "key", "bob"]);
+    market(&["market", "add", "grant bob 50"]);
+    let ids = nodes.map(|n| chain(&[n, "init-fixed", "market", a, b, c], ""));
+    assert!(ids.iter().all(|id| id == &ids[0]));
+    assert!(reject(&["a", "supply", "ann"], "").contains("nothing finalized"));
+    let first = chain(&["a", "propose", "market"], "");
+    assert!(reject(&["a", "vote"], &first.replace("deposit ann", "deposit bob")).contains("allocation"));
+    let finalize = |block: String| {
+        let signed = nodes.iter().fold(block, |s, n| chain(&[n, "vote"], &s));
+        let heads = nodes.map(|n| chain(&[n, "commit"], &signed));
+        assert!(heads.iter().all(|h| h == &heads[0]));
+        heads[0].clone()
+    };
+    let head = finalize(first);
+    market(&["market", "add", "pay ann bob 10 transfer"]);
+    market(&["market", "add", "season"]);
+    market(&["market", "add", "withdraw ann 5"]);
+    market(&["market", "want", "doc", "ann", "10", "starts hello"]);
+    market(&["market", "give", "doc", "bob", "hello"]);
+    market(&["market", "want", "pending", "ann", "5", "starts hello"]);
+    assert!(reject(&["other", "init-fixed", "market", a, b, c], "").contains("only keys"));
+    let latest = finalize(chain(&["a", "propose", "market"], ""));
+    assert!(reject(&["b", "supply", "ann", &head], "").contains("checkpoint"));
+    let summary: lines::Value = chain(&["c", "supply", "ann", &latest], "").parse().unwrap();
+    assert_eq!(summary["fixed"], true);
+    assert_eq!(summary["first_block_available"]["earned"], 100);
+    assert_eq!(summary["available"]["earned"], 70);
+    assert_eq!(summary["usage"]["paid_jobs"], 1);
+    assert_eq!(summary["usage"]["gross_rewards"], 10);
+    assert_eq!(summary["issued"], lines::json!({"free":50,"earned":100}));
+    assert_eq!(summary["expired"]["free"], 50);
+    assert_eq!(summary["withdrawn"]["earned"], 5);
+    let file = dir.0.join("market/market.deals");
+    let base = fs::read_to_string(&file).unwrap();
+    for event in ["grant bob 50", "deposit ann 5"] {
+        fs::write(&file, &base).unwrap();
+        market(&["market", "add", event]);
+        assert!(reject(&["a", "propose", "market"], "").contains("additional issuance"));
+        let ledger = fs::read_to_string(&file).unwrap();
+        let bad = lines::json!({"height":3,"parent":latest,"events":["",&ledger[base.len()..]],"votes":[]});
+        assert!(reject(&["b", "vote"], &bad.to_string()).contains("additional issuance"));
+        assert!(!dir.0.join("b/3.vote").exists());
+    }
 }
