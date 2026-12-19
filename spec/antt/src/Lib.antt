@@ -42,7 +42,7 @@ pub mod Upstream
 -- An open market for needs, in planning. No service runs and no token exists. This repository is the plan: proofs and models in {{file spec}}, and what they say as statements in {{file plan.needs}}, which the tool [needs](https://github.com/kimjooyoon/needs) answers questions about.
 
 --@doc AGENTS.md 10
--- Ask the plan instead of reading it: `cargo plan find WORDS`, `cargo plan why NAME`, or many at once with `cargo plan batch -`. Change it in the `@doc` blocks of the specs. `cargo formal help` gives the other tools as JSON. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.
+-- Ask the plan instead of reading it: `cargo plan find WORDS`, `cargo plan why NAME`, or many at once with `cargo plan batch -`. Change it in the `@doc` blocks of the specs. `cargo formal help` lists the other tools; Claude Code runs the checks by itself. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.
 
 --@doc CLAUDE.md 10
 -- @AGENTS.md

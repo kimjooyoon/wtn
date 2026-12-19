@@ -8,11 +8,12 @@ fn main() -> std::process::ExitCode {
 #[test]
 fn every_finding_has_a_recommendation() {
     let found = needs::ask("plan.needs", "find", "problem").unwrap();
-    let findings = (1..).map(|i| format!("F{i}")).take_while(|name| found.contains(&format!("\"name\":\"{name}\"")));
+    let findings = (1..).map(|i| format!("F{i}")).take_while(|name| found.contains(&format!(" {name} ")));
     let findings: Vec<String> = findings.collect();
     assert!(findings.len() >= 7, "{found}");
     for name in findings {
         let why = needs::ask("plan.needs", "why", &name).unwrap();
-        assert!(why.contains(&format!("\"name\":\"R{}\"", &name[1..])), "{why}");
+        let recommendation = format!("R{}", &name[1..]);
+        assert!(why.split(|c: char| !c.is_alphanumeric()).any(|word| word == recommendation), "{why}");
     }
 }
