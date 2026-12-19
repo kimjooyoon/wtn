@@ -18,22 +18,5 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      # The proof checker and its libraries, without build leftovers. Only a new
-      # Rattle commit needs the slow build.
-      - uses: actions/cache/restore@v4
-        id: tools
-        with:
-          path: .tools
-          key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rattle-commit') }}
-      - if: steps.tools.outputs.cache-hit != 'true'
-        run: cargo wtn setup
-      # Saved right away, so that a failing check doesn't cost another build.
-      - if: steps.tools.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: .tools
-          key: ${{ steps.tools.outputs.cache-primary-key }}
-      - run: sudo apt-get install -y --no-install-recommends z3 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends z3)
-      - run: cargo wtn check --fresh
-      - run: cargo wtn attack
-      - run: cargo clippy --release -- -D warnings
+      - uses: kimjooyoon/formal@main
+      - run: cargo fmt --check && cargo clippy --release --all-targets -- -D warnings && cargo test --release

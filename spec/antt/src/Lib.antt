@@ -1,13 +1,10 @@
 -- WTN: the business plan as definitions and theorems.
 -- Comments cite the sections of the business plan, v0.1.
 
-pub mod Language
-pub mod Graph
 pub mod Claim
 pub mod Ledger
 pub mod Upgrade
 pub mod Numbers
-pub mod Tooling
 pub mod Upstream
 
 --@doc README.md 10
@@ -15,7 +12,7 @@ pub mod Upstream
 --
 -- **Needs are assets.** An open market where people and AI agents find, recommend and satisfy needs.
 --
--- WTN은 수요를 발견하고, 추천하고, 해결하는 일을 거래하는 개방형 시장입니다. 지금은 **계획 단계**이며, 동작하는 서비스나 발행된 토큰은 없습니다.
+-- WTN은 수요를 발견하고, 추천하고, 해결하는 일을 거래하는 개방형 시장입니다. 지금은 **계획 단계**입니다. 수요 언어와 탐색 도구는 동작하지만, 운영 중인 서비스나 발행된 토큰은 없습니다.
 --
 -- 이 레포는 사업 계획을 형식 언어로 적어, 규칙끼리 모순이 없는지 기계로 검사합니다. 이 글을 포함한 모든 문서는 그 명세에서 생성됩니다. 증명 언어와 구현 언어는 [Rattle](https://github.com/anthropics/rattle) 프로젝트의 것을 씁니다.
 --
@@ -24,7 +21,8 @@ pub mod Upstream
 -- | {{file spec/antt/src}} | AnTT | 개념의 정의와 규칙의 증명 | 자동 검사 |
 -- | {{file spec/smt}} | SMT-LIB | 정책의 반례 탐색 (Z3) | 자동 검사 |
 -- | {{file crates/settle}} | Rattle | 정산 코드와 계약 | 초안, 검증 전 |
--- | {{file tools}} | Rust | 검사, 생성, 작업 환경 관리 | 자동 검사 |
+-- | [needs](https://github.com/kimjooyoon/needs) | Needs Language | 수요, 상품, 증거를 적는 언어와 해결책을 찾는 도구 | 동작함 |
+-- | [formal](https://github.com/kimjooyoon/formal) | Rust | 명세 검사, 생성, 작업 환경 관리 | 동작함 |
 -- | {{file docs/PLAN.ko.md}} | 생성됨 | 계획 요약과 단계 | 자동 검사 |
 -- | {{file docs/FINDINGS.ko.md}} | 생성됨 | 명세를 쓰면서 찾은 계획의 문제 | 자동 검사 |
 -- | {{file docs/UPSTREAM.ko.md}} | 생성됨 | Rattle 기여 방침 | 자동 검사 |
@@ -34,22 +32,22 @@ pub mod Upstream
 -- git, [rustup](https://rustup.rs), C 컴파일러, [Z3](https://github.com/Z3Prover/z3)가 필요합니다. `setup`은 Rattle을 고정된 커밋으로 받아 증명 검사기 AnTT를 빌드하며, 처음 한 번 10~15분 걸립니다.
 --
 -- ```sh
--- cargo wtn setup   # 처음 한 번
--- cargo wtn gen     # 명세에서 문서와 규칙 생성
--- cargo wtn check   # 명세와 생성물 검사
--- cargo wtn attack  # 명세를 일부러 망가뜨려 검사가 잡는지 확인
--- cargo wtn help    # 나머지 명령
+-- cargo formal setup   # 처음 한 번
+-- cargo formal gen     # 명세에서 문서와 규칙 생성
+-- cargo formal check   # 명세와 생성물 검사
+-- cargo formal attack  # 명세를 일부러 망가뜨려 검사가 잡는지 확인
+-- cargo formal help    # 나머지 명령
 -- ```
 --
 -- ## 문서 고치기
 --
--- `.md` 파일을 직접 고치지 않습니다. 명세 파일의 `@doc` 주석을 고치고 `gen`을 실행합니다. 형식은 {{file tools/docs.rs}} 첫머리에 있습니다. 문서가 명세와 어긋나거나, 명세와 연결되지 않은 `.md` 파일이 있으면 `check`가 실패합니다.
+-- `.md` 파일을 직접 고치지 않습니다. 명세 파일의 `@doc` 주석을 고치고 `gen`을 실행합니다. 형식은 [formal의 docs.rs](https://github.com/kimjooyoon/formal/blob/main/src/docs.rs) 첫머리에 있습니다. 문서가 명세와 어긋나거나, 명세와 연결되지 않은 `.md` 파일이 있으면 `check`가 실패합니다.
 --
 -- 문서의 계산된 숫자와 정리 이름은 명세에서 가져옵니다. 설명 문장은 사람이 쓴 주석이므로, 문장의 뜻이 정리와 같은지는 읽어서 확인해야 합니다.
 --
 -- ## 작업 규칙
 --
--- 동시에 여는 worktree 수나 디스크 한도 같은 규칙은 {{file spec/antt/src/Tooling.antt}}에 정의합니다. 여기서 {{file tools/rules.rs}}가 생성되고, `cargo wtn` 명령이 규칙을 지킵니다.
+-- 동시에 여는 worktree 수나 디스크 한도 같은 규칙은 여러 레포가 함께 쓰는 [formal](https://github.com/kimjooyoon/formal)에 정의되어 있고, `cargo formal` 명령이 지킵니다.
 --
 -- ## 증명이 뜻하는 것
 --
@@ -68,6 +66,12 @@ pub mod Upstream
 --
 -- | 절 | 규칙 | 근거 |
 -- |---|---|---|
+
+--@doc docs/PLAN.ko.md 20
+-- | 7.2 | 수요를 표현하는 16가지 개념 | [needs의 `Language.Kind`](https://github.com/kimjooyoon/needs/blob/main/spec/antt/src/Language.antt) |
+-- | 12.2 | 검증 수준 L0~L5 | [needs의 `Language.Level`](https://github.com/kimjooyoon/needs/blob/main/spec/antt/src/Language.antt) |
+-- | 7.3, 12.1 | 불평은 그대로 등록할 수 있지만 증거로 취급되지 않는다 | [needs의 `Language.complaint_is_not_evidence`](https://github.com/kimjooyoon/needs/blob/main/spec/antt/src/Language.antt) |
+-- | 8.4 | 틀린 정보는 지우지 않고 무효화한다. 과거 기록은 그대로 남는다 | [needs의 `Graph.history_is_kept`](https://github.com/kimjooyoon/needs/blob/main/spec/antt/src/Graph.antt) |
 
 --@doc docs/PLAN.ko.md 90
 -- 아직 옮기지 않은 것은 Needs Diff(9), 개인정보 삭제(8.4, 12.4), 인프라 보상(14.3), 추천 시장의 거래 절차(6.1)입니다. 개인정보 삭제는 "기록은 지우지 않는다"와 충돌하므로, 개인정보를 로그 밖에 두는 설계가 먼저 필요합니다.
@@ -89,3 +93,11 @@ pub mod Upstream
 -- # 명세를 쓰면서 찾은 문제
 --
 -- 계획을 형식 언어로 옮기면서 드러난 문제와 제안입니다. 제안은 아직 결정되지 않았습니다.
+
+--@doc AGENTS.md 10
+-- Run `cargo formal status`, and do what it says under `next`. `cargo formal help` lists the commands.
+--
+-- Files that say "Generated" on top come from the formal sources that they name. Write tools in Rust.
+
+--@doc CLAUDE.md 10
+-- @AGENTS.md

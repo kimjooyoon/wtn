@@ -17,7 +17,7 @@ ci_cannot_build_rattle = omega
 --
 -- Rattle의 [README](https://github.com/anthropics/rattle)는 이 프로젝트가 유지보수되지 않으며 기여를 받지 않는다고 밝힙니다. 2026-12-19 현재 외부에서 연 PR은 여럿 있지만 병합된 것은 없습니다. 그래서 WTN의 일정은 원본 레포의 병합에 의존하지 않습니다.
 --
--- - Rattle을 커밋 하나로 고정해서 씁니다({{file rattle-commit}}).
+-- - Rattle을 커밋 하나로 고정해서 씁니다([formal의 명세](https://github.com/kimjooyoon/formal/blob/main/spec/antt/src/Tooling.antt)).
 -- - WTN을 만들면서 실제로 겪은 문제만 다룹니다. 재현 방법을 남기고, 같은 이슈나 PR이 있는지 먼저 확인합니다.
 -- - 고쳐야 쓸 수 있는 문제는 포크에서 고칩니다. Apache-2.0 라이선스라 가능합니다.
 -- - 원본이 기여를 받기 시작하면 포크의 수정을 작은 PR로 나누어 보냅니다.

@@ -1,0 +1,42 @@
+attack spec/antt/src/Ledger.antt: assume anything by an axiom
++ axiom pub free_money : ⊥
+attack spec/antt/src/Ledger.antt: leave a hole in a proof
+- season_never_mints a = omega
++ season_never_mints a = ?later
+attack spec/antt/src/Ledger.antt: mint tokens at the end of a season
+- { granted = 0 }
++ { granted = a.granted + 1 }
+attack spec/antt/src/Lib.antt: leave a module out of the library
+- pub mod Ledger
++ -- (no ledger)
+attack spec/antt/src/Claim.antt: pay before the dispute window ends
+- window ≤ age → Step
++ zero ≤ age → Step
+attack spec/antt/src/Claim.antt: pay a claim in dispute
+-   clear :
++   bribe : {age : ℕ} → Step window age disputed age paid
++   clear :
+attack spec/antt/src/Upgrade.antt: let an upgrade raise latency
+- (new.latency ≤ old.latency)
++ (old.latency ≤ new.latency)
+attack spec/antt/src/Claim.antt: ask for a smaller bond
+- / caught_percent
++ / 40
+attack spec/antt/src/Upstream.antt: change a number but not the documents
+- rattle_memory_gib = 32
++ rattle_memory_gib = 64
+attack spec/smt/fraud_bond_safe.smt2: weaken the assumption of a Z3 model
+- (>= (* p bond)
++ (>= (* 2 p bond)
+attack spec/smt/fraud_bond_safe.smt2: make a Z3 model hold for no reason
+- (and (> p 0)
++ (and (> p 1)
+attack spec/smt/fraud_bond_safe.smt2: ask Z3 nothing
+- (check-sat)
++ (echo "unsat")
+attack docs/PLAN.ko.md: edit a generated document
+- # WTN 계획
++ # WTN 새 계획
+attack spec/antt/src/Ledger.antt: cite a theorem that doesn't exist
+- {{def Ledger.end_season}}
++ {{def Ledger.proved}}

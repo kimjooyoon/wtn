@@ -1,2 +1,2 @@
 [alias]
-wtn = "run --quiet --release --"
+formal = "run --quiet --release --"
