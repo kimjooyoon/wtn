@@ -104,8 +104,9 @@ impl Market {
 
     /// The offers that are still to be made to meet a need.
     fn offers(&mut self, need: &str) -> Result<Vec<String>, String> {
-        let order = needs::offers(self.needs.read()?, need)?;
-        let offers = open_offers(self.deals.read()?, need, &order);
+        let deals = self.deals.read()?;
+        let order = needs::offers(self.needs.read()?, need, can_take(deals, need))?;
+        let offers = open_offers(deals, need, &order);
         if offers.is_empty() { Err(format!("nothing is left to buy for {need}")) } else { Ok(offers) }
     }
 
@@ -144,7 +145,7 @@ impl Market {
             if buys.len() == SHOWN {
                 break;
             }
-            let order = match needs::offers(document, &need) {
+            let order = match needs::offers(document, &need, can_take(deals, &need)) {
                 Ok(order) => order,
                 Err(why) => {
                     waits.push(format!("# {need} has to wait: {why}"));
@@ -173,27 +174,46 @@ impl Market {
     }
 }
 
+fn rounds<'a>(deals: &'a Ledger, need: &'a str, product: &'a str) -> impl Iterator<Item = &'a Claim> {
+    (0..).map_while(move |round| deals.claims.get(&name(need, round, product)))
+}
+
+fn name(need: &str, round: usize, product: &str) -> String {
+    match round {
+        0 => format!("{need}.{product}"),
+        _ => format!("{need}.{round}.{product}"),
+    }
+}
+
+/// Is the work offered, under way or done?
+fn holds(claim: &Claim) -> bool {
+    matches!(claim.phase, Phase::Offered | Phase::Open | Phase::Disputed | Phase::Paid)
+}
+
+/// Whether a maker has the bond for their product, or took the work for this need already. Who can't take an offer
+/// would keep the buyer waiting for nothing.
+fn can_take(deals: &Ledger, need: &str) -> impl Fn(&str, &str, u64) -> bool {
+    move |product, maker, cost| {
+        deals.purse(&deals::Place::Person(maker.into())).sum() >= deals::bond(cost.max(deals::least()))
+            || rounds(deals, need, product).any(|claim| claim.by == maker && holds(claim))
+    }
+}
+
 /// The offers of an order that their payer hasn't made yet, or whose work wasn't done.
 ///
 /// A name can be used once, by anybody. So that nobody can stop an order by taking its names, it gets a number then.
 fn open_offers(deals: &Ledger, need: &str, order: &[String]) -> Vec<String> {
     let offers: Vec<Vec<&str>> =
         order.iter().filter(|line| line.starts_with("offer ")).map(|line| line.split(' ').collect()).collect();
-    let name = |round: usize, product: &str| match round {
-        0 => format!("{need}.{product}"),
-        _ => format!("{need}.{round}.{product}"),
-    };
-    let rounds =
-        |product: &str| -> Vec<&Claim> { (0..).map_while(|round| deals.claims.get(&name(round, product))).collect() };
-    let holds = |claim: &Claim| matches!(claim.phase, Phase::Offered | Phase::Open | Phase::Disputed | Phase::Paid);
     let open = offers.iter().filter_map(|words| {
         let [_, id, payer, cost, maker] = words[..] else { return None };
         let product = id.rsplit('.').next()?;
         let has = |claim: &Claim| claim.payer == payer && claim.by == maker && holds(claim);
-        if rounds(product).into_iter().any(has) {
+        if rounds(deals, need, product).any(has) {
             return None;
         }
-        Some(format!("offer {} {payer} {cost} {maker}", name(rounds(product).len(), product)))
+        let cost = cost.parse::<u64>().ok()?.max(deals::least());
+        Some(format!("offer {} {payer} {cost} {maker}", name(need, rounds(deals, need, product).count(), product)))
     });
     open.collect()
 }

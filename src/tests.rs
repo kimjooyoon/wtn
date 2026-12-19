@@ -185,7 +185,7 @@ fn whatever_next_says_can_be_done() {
 #[test]
 fn a_new_need_is_seen_after_many_old_ones() {
     let folder = Folder::new("many");
-    let mut market = folder.market("product p by bob gives b cost=2\n", "deposit ann 500\n");
+    let mut market = folder.market("product p by bob gives b cost=2\n", "deposit ann 500\ndeposit bob 500\n");
     for i in 0..30 {
         market.ask("add", &format!("need n{i} by ann wants b")).unwrap();
         assert!(market.ask("next", "ann").unwrap().contains(&format!("buy n{i} ")), "n{i}");
@@ -338,4 +338,41 @@ fn a_provider_who_fails_is_replaced() {
         market.ask("add", settle).unwrap();
     }
     assert!(has(&mut market, "sam") > 100 && has(&mut market, "carl") < 60, "paid for what was delivered");
+}
+
+/// Products that cost next to nothing and never come. Who has no bond is passed over at once, and who has one gets one
+/// day from each buyer.
+#[test]
+fn baits_dont_keep_a_buyer_waiting() {
+    let folder = Folder::new("bait");
+    let baits: String = (0..300).map(|i| format!("product bait{i} by mal{i} gives x cost={}\n", i % 3 + 1)).collect();
+    let needs = format!(
+        "{baits}product rich by max gives x cost=2\nproduct real by sam gives x cost=8\nneed n by ann wants x\n"
+    );
+    let mut market = folder.market(&needs, "deposit ann 100\ndeposit sam 100\ndeposit max 100\n");
+    assert_eq!(market.ask("buy", "n").unwrap(), "offer n.rich ann 2 max");
+    assert!(!market.ask("next", "ann").unwrap().contains("cancel"), "Max has the day to take it");
+    market.ask("add", "day").unwrap();
+    for wanted in ["add cancel n.rich ann #", "sync ann #", "buy n # costs 8"] {
+        let next = market.ask("next", "ann").unwrap();
+        let first = next.lines().next().unwrap();
+        assert!(first.starts_with(wanted), "{wanted}: {next}");
+        market.ask("batch", first).unwrap();
+    }
+    assert!(market.ledger().claims["n.real"].by == "sam");
+    // What is under way stays so, though the bond took all that Sam had for another one.
+    market.ask("add", "claim n.real sam\npay sam eve 60").unwrap();
+    assert!(!market.ask("next", "ann").unwrap().contains("buy n"));
+    market.ask("add", "need m by ann wants x").unwrap();
+    assert!(market.ask("buy", "m").unwrap_err().contains("nobody who could take an offer now"));
+}
+
+#[test]
+fn the_smallest_price_can_be_ordered() {
+    let folder = Folder::new("least");
+    let mut market =
+        folder.market("product p by bob gives x cost=1\nneed n by ann wants x\n", "deposit ann 9\ndeposit bob 9\n");
+    assert_eq!(market.ask("buy", "n").unwrap(), "offer n.p ann 2 bob");
+    market.ask("add", &format!("claim n.p bob\n{}settle n.p", "day\n".repeat(7))).unwrap();
+    assert_eq!(market.ledger().purse(&Place::Person("bob".into())).sum(), 10, "Bob gets what he asked for");
 }
