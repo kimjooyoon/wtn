@@ -48,9 +48,6 @@ const RULES: usize = 300;
 /// How many of the needs that can't be met now it shows.
 const WAITING: usize = 5;
 
-/// How many offers for somebody are looked at to find these, the best paid ones first.
-const LOOKED_AT: usize = 100;
-
 pub struct Market {
     pub needs: Store<Document>,
     pub deals: Store<Ledger>,
@@ -225,10 +222,6 @@ impl Market {
         let came =
             deals.bought(who).take_while(|(_, claim)| is_new(claim)).filter(|(_, claim)| claim.content.is_some());
         lines.extend(came.take(shown).map(|(id, claim)| format!("read {id} # it came from {}", claim.by)));
-        // (an offer for them alone, or they would never know why nothing happens)
-        let theirs = deals.list(&format!("for {who}"), "").take(LOOKED_AT).filter(|(.., claim)| claim.proof.is_empty());
-        let refused = theirs.filter_map(|(_, id, _)| Some((deals.check(&format!("claim {id} {who}")).err()?, id)));
-        lines.extend(refused.take(WAITING).map(|(why, id)| format!("# claim {id} has to wait: {why}")));
         if records > 0 {
             lines.push(format!("sync {who} # {records} purchases have ended"));
         }

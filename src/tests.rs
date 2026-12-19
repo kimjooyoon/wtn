@@ -640,11 +640,11 @@ fn who_has_much_to_do_still_hears_of_more() {
 }
 
 #[test]
-fn who_cant_take_an_offer_is_told_why() {
+fn who_cant_take_an_offer_sends_it_back() {
     let folder = Folder::new("no-bond");
     let mut market = folder.market("", "deposit ann 100\ndeposit bob 10\noffer o ann 10 bob");
     let said = market.ask("next", "bob").unwrap();
-    assert!(said.contains("# claim o has to wait: bob has only 10, and the bond is 40"), "{said}");
+    assert!(said.contains("add cancel o bob # bob lacks the bond of 40 for it now"), "{said}");
     market.ask("add", "deposit bob 30").unwrap();
     assert!(market.ask("next", "bob").unwrap().starts_with("# add claim o bob #"));
 }
