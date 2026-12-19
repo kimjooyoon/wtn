@@ -163,7 +163,7 @@ fn whatever_next_says_can_be_done() {
             _ = market.ask("sync", who);
         }
         let hanging = |phase: &Phase| matches!(phase, Phase::Open | Phase::Disputed);
-        let claims = market.ledger().claims.clone();
+        let claims = market.ledger().claims();
         assert!(!claims.values().any(|claim| hanging(&claim.phase)));
         paid += claims.values().filter(|claim| claim.phase == Phase::Paid).count();
         let held = |place: &&Place| matches!(place, Place::Bond(_) | Place::Stake(_));
@@ -260,7 +260,7 @@ fn nobody_acts_for_another_in_a_market_with_keys() {
     let (mut refused, mut done) = (0, 0);
     let mut attack = |all: &mut Market, dice: &mut Dice| {
         let before = ["market.needs", "market.deals"].map(|name| std::fs::read(folder.0.join(name)).unwrap());
-        let id = all.ledger().claims.keys().nth(dice.roll(3) as usize).cloned().unwrap_or("n.p".into());
+        let id = all.ledger().claims().keys().nth(dice.roll(3) as usize).cloned().unwrap_or("n.p".into());
         let who = ["ann", "bob", "eve", "judy"][dice.roll(4) as usize];
         let event = ["claim", "cancel", "dispute", "clear", "refute"][dice.roll(5) as usize];
         let forged = [
@@ -359,7 +359,7 @@ fn baits_dont_keep_a_buyer_waiting() {
         assert!(first.starts_with(wanted), "{wanted}: {next}");
         market.ask("batch", first).unwrap();
     }
-    assert!(market.ledger().claims["n.real"].by == "sam");
+    assert!(market.ledger().claims()["n.real"].by == "sam");
     // What is under way stays so, though the bond took all that Sam had for another one.
     market.ask("add", "claim n.real sam\npay sam eve 60").unwrap();
     assert!(!market.ask("next", "ann").unwrap().contains("buy n"));

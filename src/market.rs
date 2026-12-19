@@ -113,7 +113,9 @@ impl Market {
         let is_new = |(id, record): &(String, String)| {
             let name = record.split_whitespace().nth(1).unwrap_or_default();
             let product = id.rsplit('.').next().unwrap_or_default();
-            let made = |s: &Statement, _| s.kind == "product" && !s.retracted && s.by == deals.claims[id].by;
+            let made = |s: &Statement, _| {
+                s.kind == "product" && !s.retracted && deals.find(id).is_some_and(|claim| claim.by == s.by)
+            };
             needs.get(name, |_, _| ()).is_none() && needs.get(product, made) == Some(true)
         };
         Ok(records.into_iter().filter(is_new).map(|(_, record)| record).collect())
@@ -132,7 +134,7 @@ impl Market {
             let is_for = claim.by == who || claim.by.is_empty() && claim.payer != who;
             claim.phase == Phase::Offered && !claim.proof.is_empty() && is_for
         };
-        for (id, claim) in deals.claims.iter().filter(|(_, claim)| provable(claim)).take(SHOWN) {
+        for (id, claim) in deals.open.iter().filter(|(_, claim)| provable(claim)).take(SHOWN) {
             let (proof, pays) = (&claim.proof, claim.amount - deals::fee(claim.amount));
             lines.push(format!(
                 "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content that {proof} wants; `try {id} HEX` tells"
@@ -190,7 +192,7 @@ fn held(document: &Document, deals: &Ledger, need: &str) -> Held {
     let mut held = Held::default();
     let Some((payer, every)) = document.get(need, |need, _| (need.by.to_string(), need.every)) else { return held };
     let start = format!("{need}.");
-    for (id, claim) in deals.claims.range(start.clone()..).take_while(|(id, _)| id.starts_with(&start)) {
+    for (id, claim) in deals.called(need).filter(|(id, _)| id.starts_with(&start)) {
         let is_new = every.is_none_or(|days| deals.day < claim.offered + days);
         let counts = match claim.phase {
             Phase::Offered | Phase::Disputed => true,
@@ -242,7 +244,7 @@ fn open_offers(document: &Document, deals: &Ledger, need: &str) -> Result<Vec<St
         let [_, id, payer, cost, maker] = line.split(' ').collect::<Vec<_>>()[..] else { return None };
         let product = id.rsplit('.').next()?;
         let cost = cost.parse::<u64>().ok()?.max(deals::least());
-        let name = (0..).map(|round| name(need, round, product)).find(|name| !deals.claims.contains_key(name))?;
+        let name = (0..).map(|round| name(need, round, product)).find(|name| !deals.has(name))?;
         let proof = proof(document, deals, product).map(|proof| format!(" {proof}")).unwrap_or_default();
         Some(format!("offer {name} {payer} {cost} {maker}{proof}"))
     });
