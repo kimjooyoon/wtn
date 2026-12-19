@@ -835,6 +835,11 @@ fn who_makes_a_part_is_told_which_and_a_dispute_says_why() {
     let judge = market.ask("next", "judy").unwrap();
     assert!(judge.contains("bob gives table for it") && judge.contains("why n.t.ann # what ann says"), "{judge}");
     assert!(market.ask("why", "n.t.ann").unwrap().contains("5 is missing"));
+    // (a need can have a dot in its name)
+    market.ask("add", "need n.x ann").unwrap_err();
+    market.ask("add", "need n.x by ann wants summary \"Short\"").unwrap();
+    market.ask("buy", "n.x").unwrap();
+    assert!(market.ask("next", "bob").unwrap().contains("why n.x # what is wanted in the end; bob gives table for it"));
     // What is wrong with the reason comes before the dispute.
     market.ask("give", "n.s eve Two").unwrap();
     for wrong in [r#"dispute n.s ann "a "b" c""#, r#"dispute n.s ann "open"#, r#"dispute n.s "why""#] {

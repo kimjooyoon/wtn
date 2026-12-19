@@ -127,14 +127,12 @@ impl Market {
                 Ok(answer)
             }
             "wait" => self.wait(one()),
-            "read" => deals::TOOL.ask(&mut self.deals, tool, one()),
             "help" => help(one()),
             "buy" => {
                 let offers = self.offers(one())?;
                 let payer = offers.iter().find_map(|offer| offer.strip_prefix("offer ")?.split(' ').nth(1));
                 let payer = payer.unwrap_or_default();
-                let has = self.deals.read()?.purse(&deals::Place::Person(payer.into())).sum();
-                if let Some(why) = too_dear(&offers, payer, has) {
+                if let Some(why) = too_dear(&offers, payer, has(self.deals.read()?, payer)) {
                     return Err(why);
                 }
                 deals::TOOL.ask(&mut self.deals, "add", &offers.join("\n"))?;
@@ -182,7 +180,7 @@ impl Market {
             // (the statement and the question have the same name)
             "claim" if one().contains(' ') => self.add(&format!("claim {}", one())),
             _ if deals::TOOL.questions.iter().any(|question| question.name == tool) => {
-                deals::TOOL.ask(&mut self.deals, tool, argument)
+                deals::TOOL.ask(&mut self.deals, tool, one())
             }
             _ if needs::TOOL.questions.iter().any(|question| question.name == tool) => {
                 needs::TOOL.ask(&mut self.needs, tool, argument)
@@ -243,8 +241,9 @@ impl Market {
                     let order = error
                         .split(' ')
                         .find(|word| word.contains('.') && error.contains(&format!("{word} isn't defined")));
-                    let product = order.and_then(|order| order.rsplit('.').next());
-                    product.map_or(error.clone(), |product| format!("{error}; of an order, say the product: {product}"))
+                    order.map_or(error.clone(), |order| {
+                        format!("{error}; of an order, say the product: {}", parts(order).1)
+                    })
                 })
             }
             all if all == words.len() => {
@@ -269,13 +268,11 @@ impl Market {
                 };
                 let Some((id, who, claim)) = judged else { return deals::TOOL.ask(&mut self.deals, "add", statements) };
                 let people = BTreeSet::from([who, &claim.by, &claim.payer, &claim.disputed_by]);
-                let has = |deals: &Ledger| -> Vec<u64> {
-                    people.iter().map(|who| deals.purse(&deals::Place::Person((*who).into())).sum()).collect()
-                };
-                let before = has(self.deals.read()?);
+                let all = |deals: &Ledger| -> Vec<u64> { people.iter().map(|who| has(deals, who)).collect() };
+                let before = all(self.deals.read()?);
                 let added = deals::TOOL.ask(&mut self.deals, "add", statements)?;
                 let deals = self.deals.read()?;
-                let gets = people.iter().zip(has(deals)).zip(before).filter(|((_, now), before)| now > before);
+                let gets = people.iter().zip(all(deals)).zip(before).filter(|((_, now), before)| now > before);
                 let gets: String = gets.map(|((who, now), before)| format!(", {who} gets {}", now - before)).collect();
                 Ok(match deals.find(id).map(|claim| claim.phase) {
                     Some(Phase::Disputed) => format!("{added}; another judge has to find it wrong too"),
@@ -324,34 +321,33 @@ impl Market {
         }
         let deals = self.deals.read()?;
         let todo = deals::todo(deals, who);
-        let is_safe = |event: &str| event.starts_with("cancel ");
         let needs = self.needs.read()?;
         let line = |(event, why): (String, String)| -> Vec<String> {
             let id = event.split(' ').nth(1).unwrap_or_default();
-            let need = first(id);
+            let need = parts(id).0;
             // (who wrote what is wanted knows it)
             let says = needs.get(need, |s, _| s.by != who && !s.text.is_empty()).unwrap_or_default();
             let claim = deals.find(id).unwrap_or_default();
             let wanted = (says && !event.starts_with("refute "))
-                .then(|| format!("why {need} # what is wanted{}", part(needs, need, id, &claim.by)));
+                .then(|| format!("why {need} # what is wanted{}", part(needs, id, &claim.by)));
             let inputs = if claim.phase == Phase::Offered { inputs(needs, deals, id, &claim) } else { Vec::new() };
-            let missing = |(thing, input): &(String, Option<(String, Claim)>)| match input {
-                Some((from, input)) if input.phase == Phase::Offered => {
-                    Some(format!("# {id} has to wait: {} hasn't given {thing} yet, as {from}", input.by))
-                }
-                _ => None,
-            };
             if let Some(done) = event.strip_prefix("claim ") {
-                if let Some(missing) = inputs.iter().find_map(missing) {
-                    return vec![missing];
+                let inputs: Vec<_> =
+                    inputs.iter().filter_map(|(thing, input)| Some((thing, input.as_ref()?))).collect();
+                if let Some((thing, (from, input))) =
+                    inputs.iter().find(|(_, (_, input))| input.phase == Phase::Offered)
+                {
+                    return vec![format!("# {id} has to wait: {} hasn't given {thing} yet, as {from}", input.by)];
                 }
                 // (who works with it sees first what is wrong with it)
-                let wrong = |from: &str, input: &Claim| match input.phase {
-                    Phase::Open => format!("; if it is wrong: add dispute {from} {who} \"WHY\""),
-                    _ => String::new(),
+                let wrong = |from: &str, input: &Claim| {
+                    if input.phase == Phase::Open {
+                        format!("; if it is wrong: add dispute {from} {who} \"WHY\"")
+                    } else {
+                        String::new()
+                    }
                 };
-                let inputs = inputs.iter().filter_map(|(thing, input)| input.as_ref().map(|input| (thing, input)));
-                let inputs = inputs.map(|(thing, (from, input))| match input.content {
+                let inputs = inputs.into_iter().map(|(thing, (from, input))| match input.content {
                     Some(_) => format!("read {from} # the {thing} from {}, for {id}{}", input.by, wrong(from, input)),
                     None => format!("# {} says that {thing} is there, without a text: {from}", input.by),
                 });
@@ -366,7 +362,7 @@ impl Market {
             }
             let given = Some(&claim).filter(|claim| claim.content.is_some() && !event.starts_with("refute "));
             let given = given.map(|claim| format!("read {id} # what {} gave", claim.by));
-            let line = format!("{}add {event} # {why}", if is_safe(&event) { "" } else { "# " });
+            let line = format!("{}add {event} # {why}", if event.starts_with("cancel ") { "" } else { "# " });
             wanted.into_iter().chain(given).chain([line]).collect()
         };
         let mut lines: Vec<String> = todo.take(shown).flat_map(line).collect();
@@ -397,18 +393,17 @@ impl Market {
         }
         for (id, claim) in deals.offers(who, true, u64::MAX).take(shown) {
             let (proof, pays) = (&claim.proof, claim.amount - deals::fee(claim.amount));
-            if let Some(rules) = deals.rules(proof) {
-                let short: String = rules.chars().take(RULES).collect();
-                let rest =
-                    if short.len() < rules.len() { format!(" .. `rules {proof}` has all") } else { String::new() };
+            let Some(rules) = deals.rules(proof) else {
                 lines.push(format!(
-                    "# give {id} {who} TEXT # pays {pays} at once, {} less the fee, if TEXT is as follows: {short}{rest}",
-                    claim.amount
+                    "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content that {proof} wants"
                 ));
                 continue;
-            }
+            };
+            let short: String = rules.chars().take(RULES).collect();
+            let rest = if short.len() < rules.len() { format!(" .. `rules {proof}` has all") } else { String::new() };
             lines.push(format!(
-                "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content that {proof} wants"
+                "# give {id} {who} TEXT # pays {pays} at once, {} less the fee, if TEXT is as follows: {short}{rest}",
+                claim.amount
             ));
         }
         let is_new = |claim: &Claim| deals.day < claim.since + ARRIVED;
@@ -419,13 +414,13 @@ impl Market {
             .filter(|(_, claim)| claim.content.is_some() && !claim.proof.is_empty());
         lines.extend(came.take(shown).map(|(id, claim)| format!("read {id} # it came from {}", claim.by)));
 
-        let mut has = deals.purse(&deals::Place::Person(who.into())).sum();
+        let mut has = has(deals, who);
         let (mut buys, mut waits) = (Vec::new(), Vec::new());
         let (document, known) = (self.needs.ready(["gaps"])?, Known::default());
         // (who does these lines in turn doesn't buy again what they cancel first)
         let cancelled = |line: &String| {
             let id = line.strip_prefix("add cancel ")?.split(' ').next()?;
-            Some((deals.find(id)?.by.to_string(), id.rsplit_once('.')?.1.to_string()))
+            Some((deals.find(id)?.by.to_string(), parts(id).1.to_string()))
         };
         let cancelled: HashSet<(String, String)> = lines.iter().filter_map(cancelled).collect();
         for need in document.needs_of(who, true, usize::MAX).chain(document.needs_of(who, false, WAITING)) {
@@ -527,9 +522,23 @@ fn too_dear(offers: &[String], who: &str, has: u64) -> Option<String> {
     (cost + stake > has).then(|| format!("it costs {cost}{more}, and {who} has {has}"))
 }
 
-/// The need that an order is for.
-fn first(id: &str) -> &str {
-    id.split('.').next().unwrap_or(id)
+/// What somebody has that nothing holds.
+fn has(deals: &Ledger, who: &str) -> u64 {
+    deals.purse(&deals::Place::Person(who.into())).sum()
+}
+
+/// The need and the product of an order, which is called `NEED.PRODUCT`, and `NEED.2.PRODUCT` when it comes again.
+/// (`a.b.product` is for the need `a.b`, and not for `a`)
+fn parts(id: &str) -> (&str, &str) {
+    let (need, product) = id.rsplit_once('.').unwrap_or((id, ""));
+    match need.rsplit_once('.') {
+        Some((need, round)) if round.parse::<usize>().is_ok() => (need, product),
+        _ => (need, product),
+    }
+}
+
+fn owned(things: &[&str]) -> Vec<String> {
+    things.iter().map(|thing| thing.to_string()).collect()
 }
 
 /// What the next order of a product for a need is called.
@@ -542,39 +551,38 @@ fn free_name(deals: &Ledger, need: &str, product: &str) -> String {
 /// What an order builds on: each thing that its product takes and the need doesn't have, and the last order for the same
 /// need that brings it, if there is one.
 fn inputs(document: &Document, deals: &Ledger, id: &str, claim: &Claim) -> Vec<(String, Option<(String, Claim)>)> {
-    let (rest, name) = id.rsplit_once('.').unwrap_or_default();
-    let need = rest.rsplit_once('.').filter(|(_, round)| round.parse::<usize>().is_ok()).map_or(rest, |(need, _)| need);
-    let names = |things: &[&str]| things.iter().map(|thing| thing.to_string()).collect::<Vec<_>>();
+    let (need, name) = parts(id);
+    let has = document.get(need, |need, _| owned(&need.has)).unwrap_or_default();
     let takes =
-        document.get(name, |product, _| if product.by == claim.by { names(&product.takes) } else { Vec::new() });
-    let has = document.get(need, |need, _| names(&need.has)).unwrap_or_default();
+        document.get(name, |product, _| if product.by == claim.by { owned(&product.takes) } else { Vec::new() });
     let brings = |thing: &str, (id, other): &(String, Claim)| {
-        let product = id.rsplit('.').next().unwrap_or_default();
         other.payer == claim.payer
             && matches!(other.phase, Phase::Offered | Phase::Open | Phase::Disputed | Phase::Paid)
-            && document.get(product, |product, _| product.by == other.by && product.gives.contains(&thing))
+            && document.get(parts(id).1, |product, _| product.by == other.by && product.gives.contains(&thing))
                 == Some(true)
     };
     let takes = takes.unwrap_or_default().into_iter().filter(|thing| !has.contains(thing));
-    takes.map(|thing| (deals.called(need).find(|order| brings(&thing, order)), thing)).map(|(a, b)| (b, a)).collect()
+    takes.map(|thing| (thing.clone(), deals.called(need).find(|order| brings(&thing, order)))).collect()
 }
 
 /// What a maker gives for a need, if it isn't what is wanted in the end.
-fn part(document: &Document, need: &str, id: &str, maker: &str) -> String {
-    let wants = document.get(need, |need, _| need.wants.iter().map(|thing| thing.to_string()).collect::<Vec<_>>());
+fn part(document: &Document, id: &str, maker: &str) -> String {
+    let (need, product) = parts(id);
+    let wants = document.get(need, |need, _| owned(&need.wants)).unwrap_or_default();
     let part = |product: &Statement, _| {
-        let is_part =
-            product.by == maker && !product.gives.iter().any(|thing| wants.iter().flatten().any(|w| w == thing));
+        let is_part = product.by == maker && !wants.iter().any(|thing| product.gives.contains(&thing.as_str()));
         is_part.then(|| format!(" in the end; {maker} gives {} for it", product.gives.join(" ")))
     };
-    document.get(id.rsplit('.').next().unwrap_or_default(), part).flatten().unwrap_or_default()
+    document.get(product, part).flatten().unwrap_or_default()
 }
 
 /// What somebody says of an order is from its need and its product, as far as they are there.
 fn sources(needs: &Document, id: &str) -> String {
-    let names = [id.split('.').next(), id.rsplit('.').next()].into_iter().flatten();
-    let names: String =
-        names.filter(|name| needs.get(name, |_, _| ()).is_some()).map(|name| format!(" {name}")).collect();
+    let names: String = <[_; 2]>::from(parts(id))
+        .into_iter()
+        .filter(|name| needs.get(name, |_, _| ()).is_some())
+        .map(|name| format!(" {name}"))
+        .collect();
     if names.is_empty() { names } else { format!(" from{names}") }
 }
 
@@ -586,19 +594,17 @@ fn held(document: &Document, deals: &Ledger, need: &str) -> (Held, HashSet<Strin
     let Some((payer, every)) = document.get(need, |need, _| (need.by.to_string(), need.every)) else {
         return Default::default();
     };
-    let start = format!("{need}.");
-    for (id, claim) in deals.called(need).filter(|(id, _)| id.starts_with(&start)) {
+    for (id, claim) in deals.called(need) {
+        let (wanted, product) = parts(&id);
+        if claim.payer != payer || wanted != need {
+            continue;
+        }
         let is_new = every.is_none_or(|days| deals.day < claim.offered + days);
         let counts = match claim.phase {
             Phase::Offered | Phase::Disputed => true,
             Phase::Open | Phase::Paid => is_new,
             _ => false,
         };
-        // (`a.b.product` is for the need `a.b`, and not for `a`)
-        let (round, product) = id[start.len()..].rsplit_once('.').unwrap_or(("0", &id[start.len()..]));
-        if claim.payer != payer || round.parse::<usize>().is_err() {
-            continue;
-        }
         // (the last one comes first)
         last.entry(product.to_string()).or_insert(claim.phase);
         if !counts {
@@ -607,11 +613,10 @@ fn held(document: &Document, deals: &Ledger, need: &str) -> (Held, HashSet<Strin
         // (also if its maker has retracted it)
         document.get(product, |product, _| {
             if product.kind == "product" && product.by == claim.by {
-                let names = |things: &[&str]| things.iter().map(|thing| thing.to_string()).collect::<Vec<_>>();
-                held.gives.extend(names(&product.gives));
+                held.gives.extend(owned(&product.gives));
                 held.cost += product.cost.unwrap_or(0).max(deals::least());
                 if claim.phase != Phase::Paid {
-                    held.takes.extend(names(&product.takes));
+                    held.takes.extend(owned(&product.takes));
                 }
             }
         });
@@ -666,7 +671,7 @@ pub(crate) fn praise(document: &Document, deals: &Ledger, product: &Statement, e
 fn has_failed(deals: &Ledger, product: &Statement, buyer: &str) -> Option<Phase> {
     let is_it = |(id, claim): &(String, Claim)| {
         claim.by == product.by
-            && id.rsplit_once('.').is_some_and(|(_, name)| name == product.name)
+            && parts(id).1 == product.name
             && matches!(claim.phase, Phase::Paid | Phase::Refuted | Phase::Ignored)
     };
     let is_known = deals.failed(product.by, product.name) > 0;
@@ -706,7 +711,7 @@ fn open_offers(
         let can_take = |product: &Statement| {
             // Who can neither prove what they sell nor has the bond for it would keep the buyer waiting for nothing.
             let bond = deals::bond(product.cost.unwrap_or(0).max(deals::least()));
-            let has = deals.purse(&deals::Place::Person(product.by.into())).sum();
+            let has = has(deals, product.by);
             if has < bond && proof(deals, product).is_none() {
                 poor.borrow_mut()
                     .push(format!("# {}: {} needs {bond} for the bond, and has {has}", product.name, product.by));
@@ -753,7 +758,7 @@ fn open_offers(
     let (order, failed) = best?;
     let comes_back = document.get(need, |need, _| need.every.is_some()) == Some(true);
     let open = order.into_iter().filter_map(|line| match line.strip_prefix("offer ") {
-        Some(rest) => document.get(rest.split(' ').next()?.rsplit('.').next()?, |product, _| offer(product)),
+        Some(rest) => document.get(parts(rest.split(' ').next()?).1, |product, _| offer(product)),
         None => Some(line).filter(|line| line.starts_with("# add ")),
     });
     // (who won a dispute isn't told how to buy from the same maker again)
