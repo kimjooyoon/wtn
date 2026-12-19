@@ -790,7 +790,7 @@ fn work_that_people_judge_can_be_read_before_it_is_paid() {
         product q by mal gives french cost=10\nneed m by ann wants french\n";
     let mut market = folder.market(needs, DEALS);
     market.ask("batch", "buy n\nbuy m").unwrap();
-    assert!(market.ask("next", "bob").unwrap().contains("`why n` says what is wanted"));
+    assert!(market.ask("next", "bob").unwrap().starts_with("why n # what is wanted\n# give n.p bob TEXT #"));
     assert!(market.ask("why", "n").unwrap().contains("The lamp is out."));
     let said = market.ask("batch", "give n.p bob \"Die Lampe\\nist aus.\"").unwrap();
     assert_eq!(said, "given; paid on day 7, unless disputed");
@@ -804,7 +804,15 @@ fn work_that_people_judge_can_be_read_before_it_is_paid() {
     market.ask("add", "dispute n.p ann").unwrap();
     let judged = market.ask("next", "judy").unwrap();
     assert_eq!(judged.matches("read n.p # what bob gave").count(), 1, "{judged}");
-    market.ask("add", "clear n.p judy").unwrap();
+    assert_eq!(judged.matches("why n # what is wanted").count(), 1, "{judged}");
+    let told = market.ask("add", "clear n.p judy").unwrap();
+    assert_eq!(told, "added 1; bob is paid in some days, bob gets 9, judy gets 1");
+    // Two judges have to find it wrong, if there are two.
+    market.ask("add", "judge jo\ndispute m.q ann").unwrap();
+    let told = market.ask("add", "refute m.q judy").unwrap();
+    assert_eq!(told, "added 1; another judge has to find it wrong too");
+    let told = market.ask("add", "refute m.q jo").unwrap();
+    assert!(told.starts_with("added 1; mal isn't paid, ann gets ") && told.contains(", jo gets "), "{told}");
     assert_eq!(market.ask("read", "n.p").unwrap(), "Die Lampe\nist aus.");
     market.ask("add", &"day\n".repeat(7)).unwrap();
     let next = market.ask("next", "ann").unwrap();
@@ -1077,7 +1085,13 @@ fn both_sides_of_a_dispute_are_heard() {
     let wanted = "# add context n.good.eve by eve from n good \"TEXT: why you are right, for the judge of n.good, before day 14\"";
     assert_eq!(ask("next", "eve"), wanted);
     let judge = ask("wait", "jo 0");
-    assert!(judge.contains("if bob is right: pays 5, before day 14") && !judge.contains("why "), "{judge}");
+    assert!(
+        judge.contains("if bob is right: pays 5, before day 14")
+            && judge.starts_with("why n # what is wanted\n")
+            && !judge.contains("why n."),
+        "{judge}"
+    );
+    assert_eq!(judge.matches("bob gave no text").count(), 1, "{judge}");
     ask("add", "context n.good.eve by eve from n good \"One page\"\ncontext n.good.bob by mal \"I lied\"");
     let said = "why n.good.eve # what eve says of n.good, in their own words";
     assert_eq!(ask("wait", "jo 0"), said);

@@ -250,7 +250,26 @@ impl Market {
                         ));
                     }
                 }
-                deals::TOOL.ask(&mut self.deals, "add", statements)
+                // Who judges is told what came of it.
+                let judged = match statements.split_whitespace().collect::<Vec<_>>()[..] {
+                    ["clear" | "refute", id, who] => self.deals.read()?.find(id).map(|claim| (id, who, claim)),
+                    _ => None,
+                };
+                let Some((id, who, claim)) = judged else { return deals::TOOL.ask(&mut self.deals, "add", statements) };
+                let people = BTreeSet::from([who, &claim.by, &claim.payer, &claim.disputed_by]);
+                let has = |deals: &Ledger| -> Vec<u64> {
+                    people.iter().map(|who| deals.purse(&deals::Place::Person((*who).into())).sum()).collect()
+                };
+                let before = has(self.deals.read()?);
+                let added = deals::TOOL.ask(&mut self.deals, "add", statements)?;
+                let deals = self.deals.read()?;
+                let gets = people.iter().zip(has(deals)).zip(before).filter(|((_, now), before)| now > before);
+                let gets: String = gets.map(|((who, now), before)| format!(", {who} gets {}", now - before)).collect();
+                Ok(match deals.find(id).map(|claim| claim.phase) {
+                    Some(Phase::Disputed) => format!("{added}; another judge has to find it wrong too"),
+                    Some(Phase::Refuted) => format!("{added}; {} isn't paid{gets}", claim.by),
+                    _ => format!("{added}; {} is paid in some days{gets}", claim.by),
+                })
             }
             _ => Err("these belong to both documents: add those for the needs and those for the deals apart".into()),
         }
@@ -295,19 +314,20 @@ impl Market {
         let todo = deals::todo(deals, who);
         let is_safe = |event: &str| event.starts_with("cancel ");
         let needs = self.needs.read()?;
-        let line = |(event, why): (String, String)| {
+        let line = |(event, why): (String, String)| -> Vec<String> {
             let id = event.split(' ').nth(1).unwrap_or_default();
             let need = first(id);
             // (who wrote what is wanted knows it)
             let says = needs.get(need, |s, _| s.by != who && !s.text.is_empty()).unwrap_or_default();
-            let wanted = if says { format!("; `why {need}` says what is wanted") } else { String::new() };
+            let wanted = (says && !event.starts_with("refute ")).then(|| format!("why {need} # what is wanted"));
             if let Some(done) = event.strip_prefix("claim ") {
-                return vec![format!("# give {done} TEXT # {why}{wanted}")];
+                let give = format!("# give {done} TEXT # {why}");
+                return wanted.into_iter().chain([give]).collect();
             }
             let given = deals.find(id).filter(|claim| claim.content.is_some() && !event.starts_with("refute "));
-            let given = given.map(|claim| format!("read {id} # what {} gave{wanted}", claim.by));
+            let given = given.map(|claim| format!("read {id} # what {} gave", claim.by));
             let line = format!("{}add {event} # {why}", if is_safe(&event) { "" } else { "# " });
-            given.into_iter().chain([line]).collect()
+            wanted.into_iter().chain(given).chain([line]).collect()
         };
         let mut lines: Vec<String> = todo.take(shown).flat_map(line).collect();
         // Who has a part in a dispute says what they know, and a judge reads it with the need and the product.
