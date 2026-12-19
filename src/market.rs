@@ -27,7 +27,8 @@ forget TEXT: loses a text that was added as "~TEXT", for personal data
 batch LINES: many of these, one on a line; the answers too, several lines as a JSON string, like those of a text to `give`. It doesn't `wait` at the end if something was refused
 key NAME: for a person, in an empty market, gives the admin a key, and then others; from then on everybody has to sign"#;
 
-/// What has most of these words, of the tools and of what can be added. All, without words.
+/// The tools and what can be added by these names, and the names of those that only mention them; or else what has most of
+/// these words. All, without words.
 fn help(words: &str) -> Result<String, String> {
     let events = deals::EVENTS.iter().map(|event| format!("add {}: {}", event.0, event.2));
     let tools =
@@ -35,10 +36,25 @@ fn help(words: &str) -> Result<String, String> {
     let lines: Vec<String> =
         tools.lines().map(str::to_string).chain(events).chain([format!("add {}", (needs::TOOL.statement)())]).collect();
     let lines: Vec<String> = lines.into_iter().filter(|line| !line.is_empty()).collect();
+    // (`add` is also the name of what has no event after it)
+    let named = |line: &String| {
+        let mut names = line.split([' ', ':']);
+        let (tool, event) = (names.next().unwrap_or_default(), names.next().unwrap_or_default());
+        let is_event = event.starts_with(|c: char| c.is_lowercase());
+        if is_event { (event.to_string(), format!("add {event}")) } else { (tool.to_string(), tool.to_string()) }
+    };
+    let is_wanted = |line: &&String| words.split_whitespace().any(|word| word.eq_ignore_ascii_case(&named(line).0));
     let words_in = |line: &&String| {
         let line = line.to_lowercase();
         words.split_whitespace().filter(|word| line.contains(&word.to_lowercase())).count()
     };
+    let wanted: Vec<&str> = lines.iter().filter(is_wanted).map(String::as_str).collect();
+    if !wanted.is_empty() {
+        let others = lines.iter().filter(|line| !is_wanted(line) && words_in(line) > 0).map(|line| named(line).1);
+        let others = Vec::from_iter(others).join(", ");
+        let more = if others.is_empty() { others } else { format!("\nalso in: {others}") };
+        return Ok(wanted.join("\n") + &more);
+    }
     // (what has most of them; without words that is all)
     let most = lines.iter().map(|line| words_in(&line)).max().unwrap_or(0);
     let is_found = |line: &&String| (most > 0 || words.is_empty()) && words_in(line) == most;

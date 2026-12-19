@@ -776,9 +776,15 @@ fn help_finds_what_is_asked_for() {
     for name in ["wait WHO", "balance WHO", "add offer NAME WHO N", "add KIND NAME by WHO", "key NAME"] {
         assert_eq!(all.lines().filter(|line| line.starts_with(name)).count(), 1, "{name}: {all}");
     }
-    let offer = help("OFFER reward").unwrap();
-    assert!(offer.contains("add offer NAME WHO N") && offer.len() < 1000, "{offer}");
-    assert!(offer.lines().all(|line| line.to_lowercase().contains("offer") && line.contains("reward")), "{offer}");
+    // What has that name, and the others only by theirs.
+    let claim = help("CLAIM").unwrap();
+    let lines: Vec<&str> = claim.lines().map(|line| line.split(" NAME").next().unwrap()).collect();
+    assert_eq!(lines, ["claim", "add claim", "also in: balance, offers, add offer, add cancel, add dispute, add day"]);
+    assert!(
+        help("add").unwrap().starts_with("add STATEMENTS: ") && help("add").unwrap().contains("\nadd KIND NAME by WHO")
+    );
+    let both = help("bond reward").unwrap();
+    assert!(both.lines().all(|line| line.contains("bond") && line.contains("reward")), "{both}");
     assert!(help("xyzzy").is_err());
     // Each tool that `help` names is there, and says what it wants if it gets nothing.
     let named: Vec<String> = all.lines().map(|line| line.split([' ', ':']).next().unwrap().to_string()).collect();
