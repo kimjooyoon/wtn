@@ -72,7 +72,7 @@ fn a_need_is_met_by_following_next() {
     }
     market.ask("add", &"day\n".repeat(7)).unwrap();
     assert!(!market.ask("next", "ann").unwrap().contains("sync"), "what came of it is a fact, and is written down");
-    assert!(market.ask("sync", "ann").is_err(), "it is taken in once");
+    assert!(market.ask("sync", "ann").unwrap().starts_with("nothing new"), "it is taken in once");
     assert_eq!(market.document().about("p", |s| s.name.to_string()), ["n.p.paid"]);
 }
 
@@ -82,7 +82,7 @@ fn deals_between_friends_say_nothing_about_another_ones_product() {
     let folder = Folder::new("friends");
     let mut market = folder.market(NEEDS, DEALS);
     market.ask("add", "offer x.p mal 10 pal\nclaim x.p pal\ndispute x.p mal\nrefute x.p judy\nday").unwrap();
-    assert!(market.ask("sync", "mal").is_err());
+    assert!(market.ask("sync", "mal").unwrap().starts_with("nothing new"));
     assert!(market.document().about("p", |_| ()).is_empty());
 }
 
@@ -93,7 +93,7 @@ fn nobody_can_stop_an_order_by_taking_its_names() {
     let mut market = folder.market(NEEDS, DEALS);
     market.ask("add", "offer n.p mal 2\ncancel n.p mal\noffer n.1.p mal 2").unwrap();
     let offers = market.ask("buy", "n").unwrap();
-    assert_eq!(offers, "offer n.2.p ann 10 bob\noffer n.q ann 20 eve");
+    assert_eq!(offers, "offered n.2.p ann 10 bob\noffered n.q ann 20 eve");
     assert!(market.ask("buy", "n").is_err());
 }
 
@@ -184,15 +184,15 @@ fn a_finder_is_paid_for_what_they_found() {
     let mut market = folder.market("need n by ann has a wants z\nproduct p by bob takes a gives b cost=10\n", DEALS);
     assert!(market.ask("buy", "n").unwrap_err().contains("nobody makes z"));
     market.ask("add", "need n.way by mal has a wants b\nproduct way by mal takes a gives z cost=15").unwrap();
-    assert_eq!(market.ask("buy", "n").unwrap(), "offer n.way ann 15 mal");
-    assert_eq!(market.ask("buy", "n.way").unwrap(), "offer n.way.p mal 10 bob");
+    assert_eq!(market.ask("buy", "n").unwrap(), "offered n.way ann 15 mal");
+    assert_eq!(market.ask("buy", "n.way").unwrap(), "offered n.way.p mal 10 bob");
     market.ask("add", "claim n.way mal\nclaim n.way.p bob").unwrap();
     market.ask("add", &"day\n".repeat(7)).unwrap();
     let has = |market: &mut Market, who: &str| market.ledger().purse(&Place::Person(who.into())).sum();
     assert_eq!((has(&mut market, "ann"), has(&mut market, "mal"), has(&mut market, "bob")), (85, 504, 109));
     // Bob does it alone for less, so nobody pays for the finding any more.
     market.ask("add", "product whole by bob takes a gives z cost=12\nneed m by ann has a wants z").unwrap();
-    assert_eq!(market.ask("buy", "m").unwrap(), "offer m.whole ann 12 bob");
+    assert_eq!(market.ask("buy", "m").unwrap(), "offered m.whole ann 12 bob");
 }
 
 /// Before somebody makes a product, they can see whom it would help, and at what price.
@@ -327,7 +327,7 @@ fn baits_dont_keep_a_buyer_waiting() {
         "{baits}product rich by max gives x cost=2\nproduct real by sam gives x cost=8\nneed n by ann wants x\n"
     );
     let mut market = folder.market(&needs, "deposit ann 100\ndeposit sam 100\ndeposit max 100\n");
-    assert_eq!(market.ask("buy", "n").unwrap(), "offer n.rich ann 2 max");
+    assert_eq!(market.ask("buy", "n").unwrap(), "offered n.rich ann 2 max");
     assert!(!market.ask("next", "ann").unwrap().contains("cancel"), "Max has the day to take it");
     market.ask("add", "day").unwrap();
     for wanted in ["add cancel n.rich ann #", "buy n # costs 8"] {
@@ -355,7 +355,7 @@ fn nobody_silences_a_complaint() {
     market.ask("add", "claim n.p mal\ndispute n.p ann\nrefute n.p judy").unwrap();
     assert!(market.ask("next", "ann").unwrap().starts_with("buy n # costs 9"));
     // It is said once, and what ends later is said too.
-    assert!(market.ask("sync", "ann").is_err());
+    assert!(market.ask("sync", "ann").unwrap().starts_with("nothing new"));
     market.ask("batch", "buy n\nadd claim n.q bob").unwrap();
     market.ask("add", &"day\n".repeat(9)).unwrap();
     market.ask("next", "ann").unwrap();
@@ -391,7 +391,7 @@ fn no_answer_is_long() {
     // The longest names that there can be can still be bought and spoken of.
     let (need, product) = ("n".repeat(100), "p".repeat(100));
     market.ask("add", &format!("product {product} by bob gives z cost=2\nneed {need} by ann wants z")).unwrap();
-    assert!(market.ask("buy", &need).unwrap().starts_with(&format!("offer {need}.{product} ann 2 bob")));
+    assert!(market.ask("buy", &need).unwrap().starts_with(&format!("offered {need}.{product} ann 2 bob")));
     market.ask("add", "day\nday").unwrap();
     market.ask("add", &format!("cancel {need}.{product} ann")).unwrap();
     market.ask("next", "ann").unwrap();
@@ -409,7 +409,7 @@ fn a_free_lie_is_told_apart() {
     assert!(market.ask("buy", "n").unwrap_err().ends_with(line));
     market.ask("batch", &line[2..]).unwrap();
     assert!(market.ask("next", "ann").unwrap().starts_with("buy n # costs 9"));
-    assert_eq!(market.ask("buy", "n").unwrap(), "offer n.real ann 9 bob");
+    assert_eq!(market.ask("buy", "n").unwrap(), "offered n.real ann 9 bob");
 }
 
 #[test]
@@ -417,7 +417,7 @@ fn the_smallest_price_can_be_ordered() {
     let folder = Folder::new("least");
     let mut market =
         folder.market("product p by bob gives x cost=1\nneed n by ann wants x\n", "deposit ann 9\ndeposit bob 9\n");
-    assert_eq!(market.ask("buy", "n").unwrap(), "offer n.p ann 2 bob");
+    assert_eq!(market.ask("buy", "n").unwrap(), "offered n.p ann 2 bob");
     market.ask("add", &format!("claim n.p bob\n{}", "day\n".repeat(7))).unwrap();
     assert_eq!(market.ledger().purse(&Place::Person("bob".into())).sum(), 10, "Bob gets what he asked for");
 }
@@ -432,7 +432,7 @@ fn content_is_paid_for_at_once_by_its_hash() {
     );
     let mut market = folder.market(&format!("{products}need n by ann wants {abc}\n"), "deposit ann 100\n");
     // Kim gives two things, so a hash can't show that both came, and has no bond. Mal has nothing to prove.
-    assert_eq!(market.ask("buy", "n").unwrap(), format!("offer n.bait ann 2 mal {abc}"));
+    assert_eq!(market.ask("buy", "n").unwrap(), format!("offered n.bait ann 2 mal {abc}"));
     assert!(market.ask("add", "prove n.bait mal 616264").is_err());
     market.ask("add", "day").unwrap();
     for _ in 0..3 {
@@ -464,7 +464,7 @@ fn an_answer_is_judged_by_a_program() {
     market.ask("add", &needs).unwrap();
     assert!(market.ask("buy", "n").is_err(), "without the program, Bob needs a bond");
     market.ask("add", &format!("check {hex}")).unwrap();
-    assert_eq!(market.ask("buy", "n").unwrap(), format!("offer n.search ann 5 bob {name}"));
+    assert_eq!(market.ask("buy", "n").unwrap(), format!("offered n.search ann 5 bob {name}"));
     for wrong in ["01dd", "0d", "0d12", "ffff"] {
         assert!(market.ask("add", &format!("prove n.search bob {wrong}")).is_err(), "{wrong}");
     }
@@ -508,7 +508,7 @@ fn nobody_buys_twice_what_they_have() {
     market.ask("add", "product dear by eve gives b cost=6").unwrap();
     assert!(market.ask("buy", "n").is_err_and(|e| e.contains("costs 10")));
     market.ask("add", "product fair by eve gives b cost=5").unwrap();
-    assert_eq!(market.ask("buy", "n").unwrap(), "offer n.fair ann 5 eve");
+    assert_eq!(market.ask("buy", "n").unwrap(), "offered n.fair ann 5 eve");
     (0..8).for_each(|_| _ = market.ask("add", "day").unwrap());
     nothing(&mut market, "paid");
 }
@@ -521,20 +521,20 @@ fn a_need_comes_back() {
     let buys = |market: &mut Market| market.ask("next", "ann").unwrap().contains("buy n #");
     market.ask("buy", "n.b").unwrap();
     assert!(buys(&mut market), "n.b is another need");
-    assert_eq!(market.ask("buy", "n").unwrap(), "offer n.p ann 5 bob");
+    assert_eq!(market.ask("buy", "n").unwrap(), "offered n.p ann 5 bob");
     for _ in 0..5 {
         market.ask("add", "day").unwrap();
         assert!(!buys(&mut market), "nobody took it");
     }
     market.ask("add", "claim n.p bob").unwrap();
-    assert_eq!(market.ask("buy", "n").unwrap(), "offer n.1.p ann 5 bob", "before the first one is paid");
+    assert_eq!(market.ask("buy", "n").unwrap(), "offered n.1.p ann 5 bob", "before the first one is paid");
     market.ask("add", "claim n.1.p bob\nday").unwrap();
     assert!(!buys(&mut market), "one day later");
     market.ask("add", "day").unwrap();
     // Bob has bonds for two at a time. That he did this before is no reason to wait for him.
     assert!(!buys(&mut market), "Bob has {:?}", market.ledger().purse(&Place::Person("bob".into())));
     market.ask("add", "product e by eve gives a cost=6").unwrap();
-    assert_eq!(market.ask("buy", "n").unwrap(), "offer n.e ann 6 eve");
+    assert_eq!(market.ask("buy", "n").unwrap(), "offered n.e ann 6 eve");
     for wrong in ["need m by ann wants a every=0", "need m by ann wants a every=x", "product m by ann gives a every=2"]
     {
         assert!(market.ask("add", wrong).is_err(), "{wrong}");
@@ -561,7 +561,7 @@ fn only_what_she_bought_from_its_maker_counts() {
     let money = "deposit ann 100\ndeposit bob 100\ndeposit cy 100\ndeposit eve 100\n";
     let mut market = folder.market("need n by ann wants a\nproduct p by bob gives a cost=5\n", money);
     market.ask("add", "offer n.p eve 5 bob\noffer n.1.p ann 5 cy").unwrap();
-    assert_eq!(market.ask("buy", "n").unwrap(), "offer n.2.p ann 5 bob");
+    assert_eq!(market.ask("buy", "n").unwrap(), "offered n.2.p ann 5 bob");
     assert!(market.ask("buy", "n").is_err());
 }
 
@@ -976,7 +976,7 @@ fn only_buyers_make_a_name() {
     say(&mut market, "complaint broken by eve about good");
     assert!(buys(&mut market).is_err());
     say(&mut market, "retract broken by eve");
-    assert_eq!(buys(&mut market).unwrap(), "offer n.good ann 10 bob");
+    assert_eq!(buys(&mut market).unwrap(), "offered n.good ann 10 bob");
 }
 
 /// A friend who pays nothing, or less than the price, can't praise. Who was ignored can complain, and no more.
@@ -1008,4 +1008,25 @@ fn praise_costs_the_fee_on_the_price() {
         "product free by mal gives y\nneed m by ann wants y liked=1\nevidence e by fred about free level=purchased";
     let answer = Folder::new("free").market(free, "deposit mal 9\n").ask("buy", "m").unwrap_err();
     assert!(answer.starts_with("nothing is left to buy for m"), "{answer}");
+}
+
+#[test]
+fn a_newcomer_is_told_what_happened() {
+    let needs =
+        "product fix by bob gives fixed cost=10\nneed n by ann wants fixed\nneed m by eve wants fixed liked=1\n";
+    let deals = "judge jo\njudge kim\ndeposit ann 100\ndeposit bob 100\ndeposit eve 100\n";
+    let folder = Folder::new("newcomer");
+    let mut market = folder.market(needs, deals);
+    assert_eq!(market.ask("buy", "n").unwrap(), "offered n.fix ann 10 bob");
+    market.ask("add", "claim n.fix bob\ndispute n.fix ann\nrefute n.fix jo").unwrap();
+    let mut why = || market.ask("why", "n.fix").unwrap();
+    assert!(why().contains("phase doubted"), "`why` knows purchases too");
+    market.ask("add", "refute n.fix kim").unwrap();
+    assert!(market.ask("claim", "n.fix").unwrap().contains("phase refuted"), "it is decided");
+    assert!(market.ask("why", "nothing").unwrap_err().contains("find"));
+    assert!(market.ask("why", "fix").unwrap().contains("A judge found"), "also before ann comes back");
+    let error = market.ask("buy", "m").unwrap_err();
+    assert_eq!(error, "nobody whom enough buyers praise, less those who complain, makes fixed");
+    market.ask("want", "poem ann 5 words<=3").unwrap();
+    assert_eq!(market.ask("give", "poem bob rain again").unwrap(), "poem is paid to bob");
 }

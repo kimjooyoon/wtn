@@ -19,7 +19,7 @@ wtn FOLDER help WORDS: the tools and statements that have these words, such as `
 
 const HELP: &str = r#"next WHO: all that somebody can do now, also what `wait` has told already
 wait WHO: what is new to do for WHO, as soon as there is something; run it in the background, and its end wakes you. `wait WHO SECONDS` gives up then
-buy NEED: offers the cheapest products that meet a need to their makers, but for those that are paid or on their way. For `liked=N` only people who bought the product are heard
+buy NEED: offers the cheapest products that meet a need to their makers, but for those that are paid or on their way. If the need says `liked=N`, at least N more of the people who bought a product have to praise it than complain
 sync WHO: takes what came of WHO's purchases into the needs, as evidence and complaints; `next` and `wait` do it by themselves
 add STATEMENTS: to the needs or the deals, one on a line
 want NAME WHO N RULES: offers N for a text that keeps the rules, and the first one is paid at once, without a bond, days to wait or a judge. Rules, with `;` between them: RULES. They say nothing about whether a text is any good
@@ -92,11 +92,11 @@ impl Market {
             "buy" => {
                 let offers = self.offers(one())?;
                 deals::TOOL.ask(&mut self.deals, "add", &offers.join("\n"))?;
-                Ok(offers.join("\n"))
+                Ok(offers.iter().map(|offer| offer.replacen("offer", "offered", 1)).collect::<Vec<_>>().join("\n"))
             }
             "order" => Ok(self.offers(one())?.join("\n")),
             "sync" => match self.records(one())? {
-                none if none.is_empty() => Err(format!("nothing new came of what {} bought", one())),
+                none if none.is_empty() => Ok(format!("nothing new came of what {} bought", one())),
                 records => needs::TOOL.ask(&mut self.needs, "add", &records.join("\n")),
             },
             "add" => self.add(argument),
@@ -105,18 +105,21 @@ impl Market {
                 let wrong = "give NAME WHO TEXT";
                 let (name, rest) = argument.trim_start().split_once([' ', '\n']).ok_or(wrong)?;
                 let (who, text) = rest.trim_start().split_once([' ', '\n']).ok_or(wrong)?;
-                self.add(&format!("prove {name} {who} {}", hex(text)))
+                self.add(&format!("prove {name} {who} {}", hex(text)))?;
+                Ok(format!("{name} is paid to {who}"))
             }
             "forget" => needs::TOOL.ask(&mut self.needs, tool, argument),
             "batch" => Ok(self.batch(argument)),
-            "why" => needs::TOOL.ask(&mut self.needs, tool, one()),
+            "why" => needs::TOOL
+                .ask(&mut self.needs, tool, one())
+                .or_else(|error| deals::TOOL.ask(&mut self.deals, "claim", one()).map_err(|_| error)),
             _ if deals::TOOL.questions.iter().any(|question| question.name == tool) => {
                 deals::TOOL.ask(&mut self.deals, tool, argument)
             }
             _ if needs::TOOL.questions.iter().any(|question| question.name == tool) => {
                 needs::TOOL.ask(&mut self.needs, tool, argument)
             }
-            _ => Err(format!("no tool {tool}: ask `help WORDS`")),
+            _ => Err(format!("no tool {tool}: ask `help WORDS`; statements go through `add`")),
         }
     }
 
@@ -143,7 +146,16 @@ impl Market {
         let events = words.iter().filter(|word| event(word)).count();
         match events {
             0 => needs::TOOL.ask(&mut self.needs, "add", statements),
-            all if all == words.len() => deals::TOOL.ask(&mut self.deals, "add", statements),
+            all if all == words.len() => {
+                let added = deals::TOOL.ask(&mut self.deals, "add", statements)?;
+                // What a judge found wrong concerns all who may buy it, also before the payer comes back. (If only the
+                // payer's key can write it down, it waits for them.)
+                for line in statements.lines().filter(|line| line.starts_with("refute ")) {
+                    let claim = self.deals.read()?.find(line.split_whitespace().nth(1).unwrap_or_default());
+                    _ = claim.map(|claim| self.ask("sync", &claim.payer));
+                }
+                Ok(added)
+            }
             _ => Err("these belong to both documents: add those for the needs and those for the deals apart".into()),
         }
     }
