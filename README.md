@@ -21,7 +21,7 @@ WTN은 수요를 발견하고, 추천하고, 해결하는 일을 거래하는 �
 
 ## 검사하기
 
-git, [rustup](https://rustup.rs), C 컴파일러, [Z3](https://github.com/Z3Prover/z3)가 필요합니다. `setup`은 Rattle을 고정된 커밋으로 받아 증명 검사기 AnTT를 빌드하며, 처음 한 번 10~15분 걸립니다.
+git과 [rustup](https://rustup.rs)이 필요합니다. `setup`은 증명 검사기 AnTT와 Z3를 미리 빌드한 꾸러미로 내려받습니다. 꾸러미의 해시는 [formal의 명세](https://github.com/kimjooyoon/formal/blob/main/spec/antt/src/Tooling.antt)에 고정되어 있습니다. 꾸러미가 없는 시스템에서는 `setup --build`로 빌드하며 10~15분 걸립니다.
 
 ```sh
 cargo formal setup   # 처음 한 번

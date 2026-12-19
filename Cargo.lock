@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "formal"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/formal#ceeddb9dbe5d91e120a04c0c3b3b7084e99fad84"
+source = "git+https://github.com/kimjooyoon/formal#fca39e0bbf8566b047f447a62b8ef6b90ae13e9f"
 
 [[package]]
 name = "wtn"
