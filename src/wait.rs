@@ -32,7 +32,44 @@ fn deed(line: &str) -> Option<&str> {
     line.split(" #").next().filter(|deed| !deed.starts_with('#') && !deed.is_empty())
 }
 
+fn unseen<'a>(answer: &'a str, told: &mut BTreeSet<&str>) -> Vec<&'a str> {
+    let there: BTreeSet<&str> = answer.lines().filter_map(deed).collect();
+    told.retain(|deed| there.contains(deed));
+    let is_new = |line: &&str| deed(line).is_some_and(|deed| !told.contains(deed));
+    answer.lines().filter(is_new).take(SHOWN).collect()
+}
+
 impl Market {
+    /// One coordinator checks its agents after a document change. A quiet agent costs no write.
+    pub fn poll(&mut self, names: &str) -> Result<String, String> {
+        let names: BTreeSet<_> = names.split_whitespace().collect();
+        if names.is_empty() {
+            return Err("poll needs at least one name".into());
+        }
+        let mut ready = std::collections::BTreeMap::new();
+        let mut updates = Vec::new();
+        for who in names {
+            let remembered = self.deals.remembered(who);
+            let mut told = remembered.lines().collect();
+            let answer = self.next(who, LOOKED_AT)?;
+            let new = unseen(&answer, &mut told);
+            if !new.is_empty() {
+                ready.insert(who, new.join("\n"));
+                updates.push((
+                    who,
+                    told.into_iter().chain(new.into_iter().filter_map(deed)).collect::<Vec<_>>().join("\n"),
+                ));
+            } else if told.len() != remembered.lines().count() {
+                updates.push((who, told.into_iter().collect::<Vec<_>>().join("\n")));
+            }
+        }
+        // Do not consume notifications if a later lookup fails.
+        for (who, note) in updates {
+            self.deals.remember(who, &note);
+        }
+        Ok(lines::json!(ready).to_string())
+    }
+
     /// Remembers what somebody was told to do, so that nobody wakes them for it again.
     pub fn tell<'a>(&mut self, who: &str, told: impl Iterator<Item = &'a str>) {
         self.deals.remember(who, &told.filter_map(deed).collect::<Vec<_>>().join("\n"));
@@ -56,17 +93,12 @@ impl Market {
             let start = Instant::now();
             let answer = self.next(who, LOOKED_AT)?;
             rested = rested.max(start.checked_sub(SAVED).unwrap_or(start)) + (start.elapsed() * REST).min(LONGEST);
-            // (what isn't there any more is forgotten, and new if it comes back)
-            let there: BTreeSet<&str> = answer.lines().filter_map(deed).collect();
-            told.retain(|deed| there.contains(deed));
-            let is_new = |line: &&str| deed(line).is_some_and(|deed| !told.contains(deed));
-            let new: Vec<&str> = answer.lines().filter(is_new).take(SHOWN).collect();
+            let new = unseen(&answer, &mut told);
             if !new.is_empty() {
                 self.tell(who, told.into_iter().chain(new.iter().copied()));
                 return Ok(new.join("\n"));
             }
             // A sleeping agent needs only the stamps and the deeds it has seen.
-            drop(there);
             drop(answer);
             self.needs.reopen();
             self.deals.reopen();

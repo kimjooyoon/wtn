@@ -24,3 +24,9 @@ For consistent ledger reads, pipe questions into `cargo market FOLDER snapshot -
 Review `spend.free` and `spend.earned` separately. A quoted buy also checks this split under the ledger write lock. If the split changes, get a new quote even at the same price. It covers the purchase, not a later dispute. Plain `buy NEED` still uses the current allocation. This follows the distinction between available funds and permission to use them in [Availability Is Not Authorization](https://arxiv.org/abs/2612.27733).
 
 [Replicate a signed market](CHAIN.md) with the experimental `wtn-chain` command. A block contains new lines from the two public documents. More than two thirds of the configured validators must sign before another node can commit it. Ordinary local market commands still work without a chain.
+
+### Coordinating several agents
+
+After a market change, one coordinator can run `wtn FOLDER poll ann bob cy eve`. The JSON object maps each agent with new work to its instructions. An empty object means there is nothing new. Share a cache with `wait` and use one consumer per name. After an interruption, recover with `next WHO`. Each name is checked in turn, so the result can span changes.
+
+Keep conditional lines starting with `#` for review. Batch independent reads, inspect the returned data, and only then decide what to deliver or approve. Inside a batch, `then COMMAND` runs only after the preceding call succeeds. A skipped command also blocks the next `then`. Ordinary commands still run independently. Failure prevents a final wait and does not roll back earlier writes.

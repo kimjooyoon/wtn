@@ -1733,3 +1733,24 @@ fn then_needs_success_but_independent_calls_can_continue() {
     assert!(replies.contains("\nerror: ok\n"), "{replies}");
     assert_eq!(market.ledger().day, 2);
 }
+
+#[test]
+fn poll_shares_delivery_with_wait_and_never_acts() {
+    let folder = Folder::new("poll");
+    let mut market = folder.market(NEEDS, DEALS);
+    assert!(market.ask("poll", "").is_err());
+    let first: lines::Value = market.ask("poll", "ann ann bob eve").unwrap().parse().unwrap();
+    assert_eq!(first, lines::json!({"ann":"buy n # costs 30"}));
+    assert_eq!(market.ask("wait", "ann 0").unwrap(), "# nothing new for ann");
+    assert_eq!(market.ask("poll", "bob ann eve").unwrap(), "{}");
+    market.ask("buy", "n").unwrap();
+    let expected = market.next("bob", 1000).unwrap();
+    let ready: lines::Value = market.ask("poll", "bob ann eve").unwrap().parse().unwrap();
+    assert_eq!(ready["bob"], expected);
+    assert!(expected.contains("# give n.p bob TEXT"));
+    assert_eq!(market.next("bob", 1000).unwrap(), expected);
+    assert_eq!(market.ask("poll", "bob ann eve").unwrap(), "{}");
+    market.ask("give", "n.p bob done").unwrap();
+    assert!(market.ask("wait", "eve 0").unwrap().contains("read n.p"));
+    assert_eq!(market.ask("poll", "eve").unwrap(), "{}");
+}

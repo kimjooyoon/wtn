@@ -23,6 +23,7 @@ pub const TRADE: &str = "\
 trade: one from start to end. Bob sells, and needs 4 times the price as a bond: `add deposit bob 100`, `add product p by bob gives x cost=5`. Ann buys: `add deposit ann 100`, `add need n by ann wants x`, `buy n`. Bob delivers it: `give n.p bob The work`, and all can `read n.p`; if he never does, `next ann` tells in a few days how to take it back. He is paid 7 times `add day` later, unless Ann objects: `add dispute n.p ann \"It is empty\"`. Then a judge, whom `add judge jo` made one, says `add clear n.p jo` or `add refute n.p jo`. What Ann says of it counts for others who buy: `add complaint c by ann about p`, until `add retract c by ann`. A text that keeps rules is paid at once: `want t ann 5 words <= 9; has blue`, `give t bob The blue sky`. If all have to sign, each starts with `key NAME`, and the admin gives the tokens";
 
 const HELP: &str = r#"next WHO: all that somebody can do now, also what `wait` has told already
+poll WHO ...: after a change, get new instructions for several agents as a JSON object. Quiet agents are omitted. Shares delivery history with wait. Check # conditions yourself
 wait WHO: what is new to do for WHO, as soon as there is something; run it in the background, and its end wakes you. `wait WHO SECONDS` gives up then
 quote NEED: preview cost, free and earned spend, dispute stake and offers as JSON. Its `buy NEED if=...` command checks the offers and spending split again. `quote -` reads one need per line against fixed inputs
 buy NEED: offers the cheapest products that meet a need to their makers, but for those that are paid or on their way. Keep the price of judged work available for disputes. If the need says `liked=N`, a product needs praise of at least N: 1 for each buyer who paid, less 1 for each who complained, won a dispute or got no answer. `why PRODUCT` tells the praise
@@ -132,6 +133,7 @@ impl Market {
                 Ok(answer)
             }
             "wait" => self.wait(one()),
+            "poll" => self.poll(one()),
             "help" => help(one()),
             "snapshot" => Err("run wtn FOLDER snapshot - with ledger questions on stdin".into()),
             "quote" => quote(self.needs.read()?, self.deals.read()?, one()).map(|value| value.to_string()),
