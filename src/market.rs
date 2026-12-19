@@ -19,7 +19,7 @@ wtn FOLDER help WORDS: the tools and statements that have these words, such as `
 
 const HELP: &str = r#"next WHO: all that somebody can do now, also what `wait` has told already
 wait WHO: what is new to do for WHO, as soon as there is something; run it in the background, and its end wakes you. `wait WHO SECONDS` gives up then
-buy NEED: offers the cheapest products that meet a need to their makers, but for those that are paid or on their way
+buy NEED: offers the cheapest products that meet a need to their makers, but for those that are paid or on their way. For `liked=N` only people who bought the product are heard
 sync WHO: takes what came of WHO's purchases into the needs, as evidence and complaints; `next` and `wait` do it by themselves
 add STATEMENTS: to the needs or the deals, one on a line
 want NAME WHO N RULES: offers N for a text that keeps the rules, and the first one is paid at once, without a bond, days to wait or a judge. Rules, with `;` between them: RULES. They say nothing about whether a text is any good
@@ -48,7 +48,8 @@ const RULES: usize = 300;
 /// How many of the needs that can't be met now it shows.
 const WAITING: usize = 5;
 
-/// How many offers for somebody are looked at to find these, the best paid ones first.
+/// How many offers for somebody are looked at to find these, the best paid ones first, and how many of their needs that
+/// seem to be out of reach: that also comes from what anybody says, and only what buyers say counts.
 const LOOKED_AT: usize = 100;
 
 pub struct Market {
@@ -236,7 +237,7 @@ impl Market {
         let mut has = deals.purse(&deals::Place::Person(who.into())).sum();
         let (mut buys, mut waits) = (Vec::new(), Vec::new());
         let (document, known) = (self.needs.ready(["gaps"])?, Known::default());
-        for need in document.needs_of(who, true, usize::MAX).chain(document.needs_of(who, false, WAITING)) {
+        for need in document.needs_of(who, true, usize::MAX).chain(document.needs_of(who, false, LOOKED_AT)) {
             if buys.len() == shown {
                 break;
             }
@@ -327,6 +328,14 @@ fn proof(deals: &Ledger, product: &Statement) -> Option<String> {
     }
 }
 
+/// Is this the record of a purchase of this product that somebody paid for? Else a rival could ruin a name, and a friend
+/// make one, with a word. Once they have bought it, they may say what they like.
+fn bought(deals: &Ledger, product: &Statement, who: &str, record: &str) -> bool {
+    let id = deals::ENDS.iter().find_map(|end| Some(record.rsplit_once(end)?.0)).unwrap_or_default();
+    let is_it = id.rsplit_once('.').is_some_and(|(_, name)| name == product.name);
+    is_it && deals.find(id).is_some_and(|claim| claim.payer == who && claim.by == product.by && claim.phase.is_over())
+}
+
 /// The offers that are still to be made to meet a need, and what to say if something free isn't what it seems.
 ///
 /// A name can be used once, by anybody. So that nobody can stop an order by taking its names, it gets a number then.
@@ -337,7 +346,11 @@ fn open_offers(document: &Document, deals: &Ledger, need: &str, known: &Known) -
             >= deals::bond(product.cost.unwrap_or(0).max(deals::least()))
             || proof(deals, product).is_some()
     };
-    let order = needs::offers(document, need, &held(document, deals, need), known, can_take)?;
+    // (what costs nothing can't be bought, so everybody is heard)
+    let is_heard = |product: &Statement, said: &Statement| {
+        product.cost.unwrap_or(0) == 0 || bought(deals, product, said.by, said.name)
+    };
+    let order = needs::offers(document, need, &held(document, deals, need), known, can_take, is_heard)?;
     let comes_back = document.get(need, |need, _| need.every.is_some()) == Some(true);
     let open = order.iter().filter_map(|line| {
         if line.starts_with("# add ") {

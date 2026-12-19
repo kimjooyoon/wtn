@@ -924,3 +924,26 @@ fn who_does_all_without_a_thought_loses_nothing() {
     });
     assert!(bought > 100 && told > 100, "{bought} {told}");
 }
+
+/// Rex bought nothing. He speaks against what Bob sells and his friend for what he sells, also as if they had bought it.
+#[test]
+fn only_buyers_make_a_name() {
+    let folder = Folder::new("name");
+    let needs = "product good by bob gives x cost=10\nproduct bad by rex gives x cost=9\nneed n0 by eve wants x\n";
+    let mut market = folder.market(needs, "deposit ann 900\ndeposit bob 900\ndeposit rex 900\ndeposit eve 900\n");
+    let say = |market: &mut Market, lines: &str| _ = market.ask("add", lines).unwrap();
+    say(&mut market, "offer n0.good eve 10 bob\nclaim n0.good bob");
+    say(&mut market, &"day\n".repeat(8));
+    market.ask("next", "eve").unwrap();
+    say(&mut market, "need n by ann wants x liked=1");
+    let buys = |market: &mut Market| market.ask("buy", "n");
+    let lies = "complaint c by rex about good\ncomplaint n0.good.refuted by rex about good\n\
+                evidence n0.bad.paid by fred about bad level=purchased\nevidence n0.good.paid.1 by fred about bad level=purchased";
+    say(&mut market, lies);
+    assert!(market.ask("next", "ann").unwrap().lines().any(|line| line == "buy n # costs 10"));
+    // A buyer is heard, whatever they call it, and the last thing that they say counts.
+    say(&mut market, "complaint broken by eve about good");
+    assert!(buys(&mut market).is_err());
+    say(&mut market, "retract broken by eve");
+    assert_eq!(buys(&mut market).unwrap(), "offer n.good ann 10 bob");
+}
