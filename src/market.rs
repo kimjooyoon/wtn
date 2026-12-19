@@ -151,7 +151,7 @@ impl Market {
                 self.buy(need, expected, None)
             }
             "add" => self.add(argument),
-            "want" => self.want(argument),
+            "want" => self.want(argument, None),
             "give" => {
                 let wrong = r#"give NAME WHO TEXT; in a batch on one line, as "LINE\nLINE" if it has many"#;
                 let (name, rest) = argument.trim_start().split_once([' ', '\n']).ok_or(wrong)?;
@@ -322,11 +322,12 @@ impl Market {
     }
 
     /// Offers a reward for text that keeps some rules.
-    fn want(&mut self, argument: &str) -> Result<String, String> {
+    pub fn want(&mut self, argument: &str, maker: Option<&str>) -> Result<String, String> {
         let words: Vec<&str> = argument.trim().splitn(4, ' ').collect();
         let [name, who, reward, rules] = words[..] else { return Err("want NAME WHO N RULES".into()) };
         let proof = deals::hash(rules.as_bytes());
-        self.add(&format!("check {}\noffer {name} {who} {reward} check-{proof}", hex(rules)))?;
+        let maker = maker.map(|by| format!(" {by}")).unwrap_or_default();
+        self.add(&format!("check {}\noffer {name} {who} {reward}{maker} check-{proof}", hex(rules)))?;
         // (who pays for anything may get it)
         let is_any = self.deals.read()?.attempt(name, &hex("."))?;
         let hint = if is_any { " # a dot would be paid: say what it `has`, or how many words at least" } else { "" };

@@ -14,6 +14,7 @@ enum Kind {
     Amount,
     Names,
     Cursor,
+    OptionalName,
 }
 
 struct Tool(&'static str, &'static str, &'static [(&'static str, Kind)], bool);
@@ -100,8 +101,8 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "want",
-        "Reserve a reward for the first accepted text. Example rules: starts hello",
-        &[("id", Name), ("reward", Amount), ("rules", Text)],
+        "Reserve a reward for accepted text. Set maker to restrict who can deliver. Omit for an open race. Example rules: starts hello",
+        &[("id", Name), ("reward", Amount), ("rules", Text), ("maker", OptionalName)],
         true,
     ),
 ];
@@ -115,7 +116,7 @@ impl Tool {
         let mut props = json!({});
         for &(field, kind) in self.2 {
             props[field] = match kind {
-                Name => {
+                Name | OptionalName => {
                     json!({"type":"string","minLength":1,"description":"One identifier without whitespace, quotes or #"})
                 }
                 Text | Cursor => json!({"type":"string","minLength":1}),
@@ -126,7 +127,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor)).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
+            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|OptionalName)).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
     }
 
     fn accepts(&self, args: &Value) -> bool {
@@ -134,6 +135,7 @@ impl Tool {
             && self.2.iter().all(|&(field, kind)| {
                 let v = &args[field];
                 match kind {
+                    OptionalName => args.get(field).is_none() || v.as_str().is_some_and(name),
                     Name => v.as_str().is_some_and(name),
                     Cursor => args.get(field).is_none() || v.as_str().is_some_and(|s| !s.is_empty()),
                     Text => v.as_str().is_some_and(|s| !s.is_empty()),
@@ -190,7 +192,9 @@ impl Tool {
                 } else {
                     format!("{first} {who} {} {}", args["reward"], arg("rules"))
                 };
-                m.ask(self.0, &call).map(|s| json!({"receipt":s}))
+                let result =
+                    if self.0 == "want" { m.want(&call, args["maker"].as_str()) } else { m.ask("give", &call) };
+                result.map(|s| json!({"receipt":s}))
             }
             "find" | "why" | "gaps" => m.ask(self.0, first).map(|s| json!({"text":s})),
             tool => {
@@ -214,7 +218,17 @@ impl Tool {
                     page["next_cursor"] = json!(next);
                     return Ok(page);
                 }
-                let answer = (question.answer)(m.deals.read()?, first)?;
+                let ledger = m.deals.read()?;
+                let mut answer = (question.answer)(ledger, first)?;
+                if tool == "claim"
+                    && let Some(c) = ledger.find(first)
+                    && c.phase == deals::Phase::Offered
+                {
+                    let gross = c.reward.sum();
+                    let fee = deals::fee(gross);
+                    answer["if_paid"] = json!({"gross":gross,"fee":fee,"net":gross-fee});
+                    answer["proof"] = json!((!c.proof.is_empty()).then_some(c.proof));
+                }
                 Ok(if answer.is_object() { answer } else { json!({"value":answer}) })
             }
         }

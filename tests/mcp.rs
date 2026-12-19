@@ -216,3 +216,31 @@ fn a_reviewed_demand_is_paid_once_and_buys_a_report() {
     assert_eq!(accounts["seller"]["earned"], 57);
     assert_eq!(accounts["pool"]["earned"], 100);
 }
+
+#[test]
+fn directed_work_rejects_an_earlier_rival_and_exposes_the_fee() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-maker-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    fs::write(dir.0.join("market.deals"), "deposit mina 30\n").unwrap();
+    let want = |maker| ("want", json!({"id":"order","rules":"starts OCR","reward":30,"maker":maker}));
+    let r = session(
+        &dir.0,
+        &["--as", "mina"],
+        vec![want("seller rival"), want("mina"), want("seller"), ("claim", json!({"id":"order"}))],
+    );
+    assert_eq!(r[0]["error"]["code"], -32602);
+    assert_eq!(r[1]["result"]["isError"], true);
+    let offer = &r[3]["result"]["structuredContent"];
+    assert_eq!(offer["by"], "seller", "{r:?}");
+    assert_eq!(offer["if_paid"], json!({"gross":30,"fee":2,"net":28}));
+    let give = ("give", json!({"id":"order","text":"OCR summary"}));
+    let r = session(&dir.0, &["--as", "rival"], vec![give.clone()]);
+    assert_eq!(r[0]["result"]["isError"], true);
+    let r = session(
+        &dir.0,
+        &["--as", "seller"],
+        vec![("rules", json!({"proof":offer["proof"]})), give, ("balance", json!({"who":"seller"}))],
+    );
+    assert_eq!(r[0]["result"]["structuredContent"]["value"], "starts OCR");
+    assert_eq!(r[2]["result"]["structuredContent"]["has"], 28);
+}
