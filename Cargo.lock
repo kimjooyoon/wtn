@@ -106,7 +106,7 @@ dependencies = [
 [[package]]
 name = "deals"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/deals#e421ed75dc4ae94bce544555755c30f382ed235f"
+source = "git+https://github.com/kimjooyoon/deals#81daadcb4091b7ec300939ef9ed24370255c91a6"
 dependencies = [
  "lines",
  "serde",
@@ -180,7 +180,7 @@ checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 [[package]]
 name = "formal"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/formal#e642394c1f35821cf090fc7bd6f5c4c51b047a8b"
+source = "git+https://github.com/kimjooyoon/formal#3c18c9906e31163ba1fbffa343d3fe3255a1899b"
 dependencies = [
  "serde_json",
 ]
@@ -240,10 +240,11 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "lines"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/lines#0ea3d97b6e45675b27ec4611242b9ed74158c50d"
+source = "git+https://github.com/kimjooyoon/lines#46dbaf47a94283dc88b4c63caa0c9a6eb699c347"
 dependencies = [
  "bytemuck",
  "ed25519-dalek",
+ "libc",
  "memmap2",
  "postcard",
  "serde",
@@ -269,7 +270,7 @@ dependencies = [
 [[package]]
 name = "needs"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/needs#c4747b9c9473ce1dc2954b35ff901a5c08bd0a2a"
+source = "git+https://github.com/kimjooyoon/needs#399640488d5321d2fee40e732330a9871d547f5c"
 dependencies = [
  "bytemuck",
  "lines",
