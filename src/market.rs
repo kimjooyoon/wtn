@@ -144,7 +144,7 @@ impl Market {
         for (id, claim) in deals.claims.iter().filter(|(_, claim)| provable(claim)).take(SHOWN) {
             let (proof, pays) = (&claim.proof, claim.amount - deals::fee(claim.amount));
             lines.push(format!(
-                "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content that {proof} wants"
+                "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content that {proof} wants; `try {id} HEX` tells"
             ));
         }
         if records > 0 {
