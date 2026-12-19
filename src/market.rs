@@ -447,19 +447,24 @@ impl Market {
             if buys.len() == shown {
                 break;
             }
+            let waiting = |waits: &mut Vec<String>, why: String| {
+                if waits.len() < WAITING {
+                    waits.push(format!("# {need} has to wait: {why}"));
+                }
+            };
             let offers = match open_offers(document, deals, &need, &known, &cancelled) {
                 Ok(offers) => offers,
                 Err(why) => {
-                    waits.push(format!("# {need} has to wait: {why}"));
+                    waiting(&mut waits, why);
                     continue;
                 }
             };
             let (offers, free): (Vec<_>, Vec<_>) = offers.into_iter().partition(|line| line.starts_with("offer "));
-            waits.extend(free);
+            waits.extend(free.into_iter().take(WAITING - waits.len()));
             let cost = cost(&offers);
             let refused = offers.iter().find_map(|offer| deals.check(offer).err());
             match refused.or(too_dear(&offers, who, has)) {
-                Some(why) => waits.push(format!("# {need} has to wait: {why}")),
+                Some(why) => waiting(&mut waits, why),
                 None if offers.is_empty() => {}
                 None => {
                     // (all of these can be bought, and not only each of them)
@@ -469,7 +474,6 @@ impl Market {
                 }
             }
         }
-        waits.truncate(WAITING);
         lines.extend(buys.into_iter().chain(waits));
 
         for gap in document.gaps(5, 1).missing {
@@ -527,7 +531,13 @@ fn unquoted(argument: &str) -> Result<String, String> {
 }
 
 fn hex(text: &str) -> String {
-    text.bytes().map(|byte| format!("{byte:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(text.len() * 2);
+    for byte in text.bytes() {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 15) as usize] as char);
+    }
+    out
 }
 
 /// What these offers cost.
@@ -740,8 +750,10 @@ fn open_offers(
             let bond = deals::bond(product.cost.unwrap_or(0).max(deals::least()));
             let has = has(deals, product.by);
             if has < bond && proof(deals, product).is_none() {
-                poor.borrow_mut()
-                    .push(format!("# {}: {} needs {bond} for the bond, and has {has}", product.name, product.by));
+                let mut poor = poor.borrow_mut();
+                if poor.len() < POOR {
+                    poor.push(format!("# {}: {} needs {bond} for the bond, and has {has}", product.name, product.by));
+                }
                 return false;
             }
             if gone.contains(product.name) || cancelled.contains(&(product.by.into(), product.name.into())) {
@@ -764,7 +776,7 @@ fn open_offers(
         let own = Known::default();
         let order = needs::offers(document, need, held, if gone.is_empty() { known } else { &own }, can_take, praise);
         let failed = failed.into_inner();
-        let poor = poor.into_inner().into_iter().take(POOR);
+        let poor = poor.into_inner();
         let order = order
             .map_err(|error| [error].into_iter().chain(failed.clone()).chain(poor).collect::<Vec<_>>().join(" "))?;
         Ok::<_, String>((order, failed))
