@@ -1,12 +1,12 @@
 //! How a payment is split, and when a claim may be paid.
 
-/// Splits a payment into the seller's part and a fee of 5%, rounded down.
+/// Splits a payment into the seller's part and a fee of 5%, rounded up: else a payment of 19 is free.
 #[total]
 pub fn split_fee(amount: u64) -> (u64, u64)
     ensures conserves { result.0 + result.1 ≡ amount }
-    ensures fee { result.1 ≡ amount / 20 }
+    ensures fee { amount <= result.1 * 20 }
 {
-    let fee = amount / 20;
+    let fee = if amount % 20 == 0 { amount / 20 } else { amount / 20 + 1 };
     (amount - fee, fee)
 }
 

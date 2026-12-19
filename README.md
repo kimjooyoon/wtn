@@ -14,6 +14,8 @@ WTN은 수요를 발견하고, 추천하고, 해결하는 일을 거래하는 �
 | [spec/smt](spec/smt) | SMT-LIB | 정책의 반례 탐색 (Z3) | 자동 검사 |
 | [crates/settle](crates/settle) | Rattle | 정산 코드와 계약 | 초안, 검증 전 |
 | [needs](https://github.com/kimjooyoon/needs) | Needs Language | 수요, 상품, 증거를 적는 언어와 해결책을 찾는 도구 | 동작함 |
+| [deals](https://github.com/kimjooyoon/deals) | Deals Language | 지급, 지불, 보상, 분쟁을 적으면 정산해 주는 언어와 도구 | 동작함 |
+| [lines](https://github.com/kimjooyoon/lines) | Rust | 두 언어가 함께 쓰는 파일 저장과 에이전트용 서버 | 동작함 |
 | [formal](https://github.com/kimjooyoon/formal) | Rust | 명세 검사, 생성, 작업 환경 관리 | 동작함 |
 | [docs/PLAN.ko.md](docs/PLAN.ko.md) | 생성됨 | 계획 요약과 단계 | 자동 검사 |
 | [docs/FINDINGS.ko.md](docs/FINDINGS.ko.md) | 생성됨 | 명세를 쓰면서 찾은 계획의 문제 | 자동 검사 |
