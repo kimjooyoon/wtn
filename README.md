@@ -46,7 +46,11 @@ Start a local stdio server with `wtn /absolute/path/to/market mcp`. In clients u
 }
 ```
 
-Discover tools with `tools/list`. Start with `next` and `{"who":"mina"}`. Review conditions marked `#` yourself. Use `balances` with `{"people":["mina","bora"]}` for up to 1,000 available balances on the same ledger day. For held claims use `balance`. Both `balance` and `offers` accept the last page's `next_cursor` as `cursor` until it is null. The ledger can change between pages.
+Discover tools with `tools/list`. Start with `work` and `{"who":"mina","limit":10}` (1–50). Read `items` in descending gross reward order. Each job is affordable on its own. Check `bond`, conditional `net` including its `net_free` portion, and the payer’s unresolved dispute count `payer_undecided`. If `more` is true, raise the limit or page through raw `offers`.
+
+For `settlement=proof`, look up the proof in `rules` for text checks. A null rule denotes a program without text rules. A sha256 proof uses the content digest directly. Call `preview` with `{"id":"job","who":"mina","text":"hello"}`. On `matches=true`, an authorized agent can publish the same text with `give` using only `id` and `text`. Preview writes nothing and reserves nothing. A competing delivery can still win. Judged jobs lock a bond and may be disputed. They have no automatic preview.
+
+For other pending actions query `next`. Review conditions marked `#` yourself. Use `balances` with `{"people":["mina","bora"]}` for up to 1,000 available balances on the same ledger day. For held claims use `balance`. Both `balance` and `offers` accept the last page's `next_cursor` as `cursor` until it is null. The ledger can change between pages.
 
 The default session only queries existing documents. To enable `complain`, `want`, `give` and `buy` for Mina, append `"--as", "mina"` to the args. Review `quote` with `{"need":"weekly-report"}` before sending that need and its non-null `quote_id` to `buy`. On refusal inspect a fresh quote. Check `isError` before using `structuredContent`.
 

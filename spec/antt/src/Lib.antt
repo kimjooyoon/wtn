@@ -59,7 +59,7 @@ pub mod Upstream
 -- The plan: proofs and models in {{file spec}}, and what they say as statements in {{file plan.needs}}, which the tool [needs](https://github.com/kimjooyoon/needs) answers questions about.
 
 --@doc AGENTS.md 10
--- For structured tools see the MCP section in README.md. Run `wtn FOLDER mcp` for queries or append `--as WHO` to enable purchases, offers and delivery. To take part in a market, run `~/.cache/formal/agent market FOLDER wait WHO` in the background. It ends with lines to do: give them to `batch -` (those with a `#` only if it is true, and without it), with `wait WHO` as the last line. After a break, ask `next WHO` first, since `wait` tells each thing once. `help trade` shows a whole trade, and `help WORDS` finds the rest. Ask the plan instead of reading it: `~/.cache/formal/agent plan find WORDS` or `why NAME`. (`cargo market` and `cargo plan` do the same, more slowly.) Change it in the `@doc` blocks of the specs. `cargo formal find WORDS` finds code, tests, specs and plans, `show NAME` shows it, `impact NAME` what uses it, `help` all tools; Claude Code runs the checks by itself. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.
+-- Start with MCP `work`, then `preview` on proof jobs before `give`. See README.md. Run `wtn FOLDER mcp` for queries or append `--as WHO` to enable purchases, offers and delivery. To take part in a market, run `~/.cache/formal/agent market FOLDER wait WHO` in the background. It ends with lines to do: give them to `batch -` (those with a `#` only if it is true, and without it), with `wait WHO` as the last line. After a break, ask `next WHO` first, since `wait` tells each thing once. `help trade` shows a whole trade, and `help WORDS` finds the rest. Ask the plan instead of reading it: `~/.cache/formal/agent plan find WORDS` or `why NAME`. (`cargo market` and `cargo plan` do the same, more slowly.) Change it in the `@doc` blocks of the specs. `cargo formal find WORDS` finds code, tests, specs and plans, `show NAME` shows it, `impact NAME` what uses it, `help` all tools; Claude Code runs the checks by itself. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.
 
 --@doc CLAUDE.md 10
 -- @AGENTS.md
@@ -192,7 +192,11 @@ pub mod Upstream
 -- }
 -- ```
 --
--- Discover tools with `tools/list`. Start with `next` and `{"who":"mina"}`. Review conditions marked `#` yourself. Use `balances` with `{"people":["mina","bora"]}` for up to 1,000 available balances on the same ledger day. For held claims use `balance`. Both `balance` and `offers` accept the last page's `next_cursor` as `cursor` until it is null. The ledger can change between pages.
+-- Discover tools with `tools/list`. Start with `work` and `{"who":"mina","limit":10}` (1–50). Read `items` in descending gross reward order. Each job is affordable on its own. Check `bond`, conditional `net` including its `net_free` portion, and the payer’s unresolved dispute count `payer_undecided`. If `more` is true, raise the limit or page through raw `offers`.
+--
+-- For `settlement=proof`, look up the proof in `rules` for text checks. A null rule denotes a program without text rules. A sha256 proof uses the content digest directly. Call `preview` with `{"id":"job","who":"mina","text":"hello"}`. On `matches=true`, an authorized agent can publish the same text with `give` using only `id` and `text`. Preview writes nothing and reserves nothing. A competing delivery can still win. Judged jobs lock a bond and may be disputed. They have no automatic preview.
+--
+-- For other pending actions query `next`. Review conditions marked `#` yourself. Use `balances` with `{"people":["mina","bora"]}` for up to 1,000 available balances on the same ledger day. For held claims use `balance`. Both `balance` and `offers` accept the last page's `next_cursor` as `cursor` until it is null. The ledger can change between pages.
 --
 -- The default session only queries existing documents. To enable `complain`, `want`, `give` and `buy` for Mina, append `"--as", "mina"` to the args. Review `quote` with `{"need":"weekly-report"}` before sending that need and its non-null `quote_id` to `buy`. On refusal inspect a fresh quote. Check `isError` before using `structuredContent`.
 --

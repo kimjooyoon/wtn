@@ -550,7 +550,7 @@ fn unquoted(argument: &str) -> Result<String, String> {
     }
 }
 
-fn hex(text: &str) -> String {
+pub(crate) fn hex(text: &str) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(text.len() * 2);
     for byte in text.bytes() {

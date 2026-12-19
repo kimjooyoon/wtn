@@ -38,9 +38,9 @@ fn session(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>) -> Vec<Value
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 16,
-            Some(&"--sponsor") => 18,
-            _ => 20,
+            None => 18,
+            Some(&"--sponsor") => 20,
+            _ => 22,
         }
     );
     let replies = calls
@@ -294,4 +294,68 @@ fn bulk_reads_match_individual_results_including_duplicates_and_errors() {
         assert_eq!(r["error"]["code"], -32602);
     }
     assert_eq!(fs::read_to_string(file).unwrap(), initial);
+}
+
+#[test]
+fn work_is_affordable_ranked_and_read_only() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-work-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    fs::write(&path, "deposit p 500\ndeposit a 44\noffer own a 20\ncancel own a\noffer high p 12 a\noffer exact p 11 a\noffer other p 50 b\noffer low p 6\noffer gone p 40\ncancel gone p\n").unwrap();
+    let want = |id, reward| ("want", json!({"id":id,"reward":reward,"rules":"starts hello"}));
+    let r = session(&dir.0, &["--as", "p"], vec![want("check1", 20), want("check2", 9)]);
+    assert!(r.iter().all(|x| x["result"]["structuredContent"].is_object()), "{r:?}");
+    let before = fs::read(&path).unwrap();
+    let query = ("work", json!({"who":"a"}));
+    let r = session(
+        &dir.0,
+        &[],
+        vec![
+            query.clone(),
+            ("work", json!({"who":"a","limit":1})),
+            ("work", json!({"who":"p"})),
+            ("work", json!({"who":"poor"})),
+            ("work", json!({"who":"a","limit":0})),
+            ("work", json!({"who":"a","limit":51})),
+        ],
+    );
+    let page = |i: usize| &r[i]["result"]["structuredContent"];
+    let ids = |i| page(i)["items"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(ids(0), ["check1", "exact", "check2", "low"]);
+    assert_eq!(ids(1), ["check1"]);
+    assert!(ids(2).is_empty());
+    assert_eq!(ids(3), ["check1", "check2"]);
+    assert_eq!(page(0)["more"], false);
+    assert_eq!(page(1)["more"], true);
+    assert_eq!(page(0)["rules"].as_object().unwrap().len(), 1);
+    let rows = &page(0)["items"];
+    assert_eq!(page(0)["rules"][rows[0]["proof"].as_str().unwrap()], "starts hello");
+    assert_eq!(rows[0]["bond"], 0);
+    assert_eq!(rows[1]["bond"], 44);
+    assert_eq!(rows[1]["assigned"], true);
+    assert_eq!(rows[1]["net"], 10);
+    for reply in &r[4..] {
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+    assert_eq!(before, fs::read(&path).unwrap());
+    let preview = |id, who, text| ("preview", json!({"id":id,"who":who,"text":text}));
+    let yes = preview("check1", "poor", "hello");
+    let r = session(
+        &dir.0,
+        &[],
+        vec![
+            yes.clone(),
+            preview("check1", "poor", "bye"),
+            preview("check1", "p", "hello"),
+            preview("exact", "a", "hello"),
+            preview("other", "a", "hello"),
+        ],
+    );
+    assert_eq!(r[0]["result"]["structuredContent"]["matches"], true);
+    assert_eq!(r[1]["result"]["structuredContent"]["matches"], false);
+    assert!(r[2..].iter().all(|v| v["result"]["isError"] == true));
+    assert_eq!(before, fs::read(&path).unwrap());
+    let r = session(&dir.0, &["--as", "poor"], vec![("give", json!({"id":"check1","text":"hello"})), query, yes]);
+    assert_eq!(r[2]["result"]["isError"], true);
+    assert_eq!(r[1]["result"]["structuredContent"]["items"][0]["id"], "exact");
 }
