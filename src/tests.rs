@@ -76,7 +76,7 @@ fn a_need_is_met_by_following_next() {
     let once = written(&mut market);
     market.sync("ann").unwrap();
     assert_eq!(written(&mut market), once, "it is taken in once");
-    assert_eq!(market.document().about("p", |s| s.name.to_string()), ["n.p.paid"]);
+    assert_eq!(market.document().about("p", 9, |s| s.name.to_string()).1, ["n.p.paid"]);
 }
 
 /// Mal tries to spoil the name of Bob's product, by a claim that a friend loses on purpose.
@@ -86,7 +86,7 @@ fn deals_between_friends_say_nothing_about_another_ones_product() {
     let mut market = folder.market(NEEDS, DEALS);
     market.ask("add", "offer x.p mal 10 pal\nclaim x.p pal\ndispute x.p mal\nrefute x.p judy\nday").unwrap();
     assert!(market.records("mal").unwrap().is_empty());
-    assert!(market.document().about("p", |_| ()).is_empty());
+    assert!(market.document().about("p", 9, |_| ()).1.is_empty());
 }
 
 /// Mal takes the names of Ann's offers before she orders.
@@ -362,8 +362,8 @@ fn nobody_silences_a_complaint() {
     market.ask("batch", "buy n\nadd claim n.q bob").unwrap();
     market.ask("add", &"day\n".repeat(9)).unwrap();
     market.ask("next", "ann").unwrap();
-    assert_eq!(market.document().about("q", |s| s.name.to_string()), ["n.q.paid"]);
-    assert_eq!(market.document().about("p", |s| s.name.to_string()), ["n.p.refuted.2"]);
+    assert_eq!(market.document().about("q", 9, |s| s.name.to_string()).1, ["n.q.paid"]);
+    assert_eq!(market.document().about("p", 9, |s| s.name.to_string()).1, ["n.p.refuted.2"]);
 }
 
 /// Whoever asks pays for each word. So nobody can make the answers that others get long.
@@ -398,7 +398,7 @@ fn no_answer_is_long() {
     market.ask("add", "day\nday").unwrap();
     market.ask("add", &format!("cancel {need}.{product} ann")).unwrap();
     market.ask("next", "ann").unwrap();
-    assert_eq!(market.document().about(&product, |s| s.kind.to_string()), ["complaint"]);
+    assert_eq!(market.document().about(&product, 9, |s| s.kind.to_string()).1, ["complaint"]);
 }
 
 /// Something free that is a lie doesn't stop a need for ever: its buyer is told what to say.
