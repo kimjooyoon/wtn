@@ -21,4 +21,6 @@ For consistent ledger reads, pipe questions into `cargo market FOLDER snapshot -
 
 `cargo market FOLDER quote NEED` previews an order without spending. The JSON shows the payer, offers, cost, extra stake for disputes, balance and shortfall. If the order is feasible, copy its `buy NEED if=...` command to require the same offer lines when buying. It checks again without reserving funds. Signing permissions still apply. For many independent quotes, send one name per line to `cargo market FOLDER quote -`. It reads each document once. Start a new stream for fresh data.
 
+Review `spend.free` and `spend.earned` separately. A quoted buy also checks this split under the ledger write lock. If the split changes, get a new quote even at the same price. It covers the purchase, not a later dispute. Plain `buy NEED` still uses the current allocation. This follows the distinction between available funds and permission to use them in [Availability Is Not Authorization](https://arxiv.org/abs/2612.27733).
+
 [Replicate a signed market](CHAIN.md) with the experimental `wtn-chain` command. A block contains new lines from the two public documents. More than two thirds of the configured validators must sign before another node can commit it. Ordinary local market commands still work without a chain.

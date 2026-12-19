@@ -605,6 +605,27 @@ fn a_quote_never_spends_and_a_changed_order_is_refused() {
 }
 
 #[test]
+fn the_same_price_does_not_authorize_a_different_kind_of_spending() {
+    let folder = Folder::new("spending");
+    let mut market = folder.market(NEEDS, DEALS);
+    let quote = |market: &mut Market| market.ask("quote", "n").unwrap().parse::<lines::Value>().unwrap();
+    let first = quote(&mut market);
+    assert_eq!(first["spend"], lines::json!({"free":0,"earned":30}));
+    let mut other = Market::open(folder.0.to_str().unwrap()).unwrap();
+    other.ask("grant", "ann 10").unwrap();
+    let command = first["buy"].as_str().unwrap();
+    assert!(market.ask("batch", command).unwrap().contains("spending changed"));
+    assert!(market.ledger().find("n.p").is_none());
+    let second = quote(&mut market);
+    assert_eq!(second["spend"], lines::json!({"free":10,"earned":20}));
+    assert_eq!(second["offers"], first["offers"]);
+    other.ask("deposit", "ann 1").unwrap();
+    let paid = market.ask("batch", second["buy"].as_str().unwrap()).unwrap();
+    assert!(paid.starts_with("\"offered"), "{paid}");
+    assert_eq!(market.ledger().purse(&Place::Person("ann".into())), deals::Purse { free: 0, earned: 81 });
+}
+
+#[test]
 fn a_maker_name_never_becomes_a_proof() {
     let folder = Folder::new("maker-name");
     let maker = format!("sha256-{}", deals::hash(b"abc"));

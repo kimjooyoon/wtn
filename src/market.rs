@@ -24,7 +24,7 @@ trade: one from start to end. Bob sells, and needs 4 times the price as a bond: 
 
 const HELP: &str = r#"next WHO: all that somebody can do now, also what `wait` has told already
 wait WHO: what is new to do for WHO, as soon as there is something; run it in the background, and its end wakes you. `wait WHO SECONDS` gives up then
-quote NEED: preview cost, dispute stake and offers as JSON without buying. Its `buy NEED if=...` command checks the offers again. `quote -` reads one need per line against fixed inputs
+quote NEED: preview cost, free and earned spend, dispute stake and offers as JSON. Its `buy NEED if=...` command checks the offers and spending split again. `quote -` reads one need per line against fixed inputs
 buy NEED: offers the cheapest products that meet a need to their makers, but for those that are paid or on their way. Keep the price of judged work available for disputes. If the need says `liked=N`, a product needs praise of at least N: 1 for each buyer who paid, less 1 for each who complained, won a dispute or got no answer. `why PRODUCT` tells the praise
 add STATEMENTS: to the needs or the deals, one on a line
 want NAME WHO N RULES: WHO offers N for a text that keeps the rules, and the first one who comes to `give` it is paid at once, without a bond, days to wait or a judge. Rules, with `;` between them: RULES. Nothing to see is never paid, but the rules don't say whether a text is any good
@@ -139,13 +139,15 @@ impl Market {
                 let (need, expected) = argument.split_once(" if=").map_or((argument, None), |(n, id)| (n, Some(id)));
                 let order = Order::plan(self.needs.read()?, self.deals.read()?, need)?;
                 let statements = order.offers.join("\n");
-                if expected.is_some_and(|id| id != deals::hash(statements.as_bytes())) {
-                    return Err(format!("offers changed or invalid quote: ask `quote {need}` again"));
-                }
-                if let Some(why) = order.refused {
-                    return Err(why);
-                }
-                deals::TOOL.ask(&mut self.deals, "add", &statements)?;
+                self.deals.add_if(&statements, |ledger| {
+                    let purse = ledger.purse(&deals::Place::Person(order.payer.as_str().into()));
+                    if expected.is_some_and(|id| id != order.price.id(&statements, purse)) {
+                        return Err(format!(
+                            "offers changed, spending changed or invalid quote: ask `quote {need}` again"
+                        ));
+                    }
+                    order.price.refused(ledger, &order.offers, &order.payer, purse.sum()).map_or(Ok(()), Err)
+                })?;
                 let deals = self.deals.read()?;
                 let said = |line: &String| match line.starts_with("offer ") {
                     true => format!("{}{}", line.replacen("offer", "offered", 1), warnings(deals, line)),
@@ -536,6 +538,11 @@ struct Price {
 }
 
 impl Price {
+    // Bind the free-first allocation to the reviewed offers. Unrelated deposits need not invalidate them.
+    fn id(&self, offers: &str, purse: deals::Purse) -> String {
+        deals::hash(format!("wtn quote v2\n{}\n{offers}", purse.free.min(self.cost)).as_bytes())
+    }
+
     fn of(offers: &[String]) -> Self {
         let mut price = Self::default();
         for offer in offers.iter().filter_map(|s| s.strip_prefix("offer ")) {
@@ -572,9 +579,7 @@ impl Price {
 struct Order {
     offers: Vec<String>,
     payer: String,
-    balance: u64,
     price: Price,
-    refused: Option<String>,
 }
 
 impl Order {
@@ -590,23 +595,29 @@ impl Order {
             let free: String = offers.iter().map(|line| format!("; {line}")).collect();
             return Err(format!("nothing is left to buy for {need}: what it wants is there or on its way{free}"));
         };
-        let balance = has(deals, payer);
         let price = Price::of(&offers);
-        let refused = price.refused(deals, &offers, payer, balance);
-        Ok(Self { payer: payer.into(), offers, balance, price, refused })
+        Ok(Self { payer: payer.into(), offers, price })
     }
 }
 
 pub fn quote(document: &Document, deals: &Ledger, need: &str) -> Result<lines::Value, String> {
-    let Order { offers, payer, balance, price: Price { cost, stake }, refused } = Order::plan(document, deals, need)?;
-    let buy = refused.is_none().then(|| format!("buy {need} if={}", deals::hash(offers.join("\n").as_bytes())));
+    let Order { offers, payer, price } = Order::plan(document, deals, need)?;
+    let purse = deals.purse(&deals::Place::Person(payer.as_str().into()));
+    let balance = purse.sum();
+    let refused = price.refused(deals, &offers, &payer, balance);
+    let buy = refused.is_none().then(|| format!("buy {need} if={}", price.id(&offers.join("\n"), purse)));
+    let Price { cost, stake } = price;
+    let spend = (cost <= balance).then(|| {
+        let free = purse.free.min(cost);
+        lines::json!({"free": free, "earned": cost - free})
+    });
     let warnings: Vec<_> = offers
         .iter()
         .filter(|s| s.starts_with("offer "))
         .map(|s| warnings(deals, s))
         .filter(|s| !s.is_empty())
         .collect();
-    Ok(lines::json!({"need":need,"payer":payer,"cost":cost,"stake":stake,"balance":balance,
+    Ok(lines::json!({"need":need,"payer":payer,"cost":cost,"spend":spend,"stake":stake,"balance":balance,
         "shortfall":(cost + stake).saturating_sub(balance),"offers":offers,"warnings":warnings,"buy":buy,"refused":refused}))
 }
 
