@@ -1146,6 +1146,10 @@ fn both_sides_of_a_dispute_are_heard() {
     let wanted = "# add context n.good.eve by eve from n good \"TEXT: why you are right, for the judge of n.good, before day 14\"";
     assert_eq!(ask("next", "eve"), wanted);
     let judge = ask("wait", "jo 0");
+    let silent = |sides: &str| format!("# {sides} said nothing of n.good yet; it is day 0, and disputed since day 0");
+    let next = ask("next", "jo");
+    assert!(next.ends_with(&silent("bob and eve")), "{next}");
+    assert!(!ask("next", "bob").contains("said nothing"));
     assert!(
         judge.contains("if bob is right: pays 5, before day 14")
             && judge.starts_with("why n # what is wanted\n")
@@ -1156,6 +1160,7 @@ fn both_sides_of_a_dispute_are_heard() {
     ask("add", "context n.good.eve by eve from n good \"One page\"\ncontext n.good.bob by mal \"I lied\"");
     let said = "why n.good.eve # what eve says of n.good, in their own words";
     assert_eq!(ask("wait", "jo 0"), said);
+    assert!(ask("next", "jo").contains(&silent("bob")));
     assert_eq!(
         ask("next", "bob"),
         format!("{}\n{said}", wanted.replace("eve", "bob").replace("good.bob", "good.bob.1"))

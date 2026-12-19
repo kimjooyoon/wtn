@@ -375,6 +375,7 @@ impl Market {
         let disputes = deals.list(&list, "");
         for (_, id, claim) in disputes.take(shown) {
             let sides = BTreeSet::from([&claim.payer, &claim.by, &claim.disputed_by]);
+            let mut silent = Vec::new();
             for side in sides {
                 let Some((name, is_there)) = own_name(needs, &format!("{id}.{side}"), side) else { continue };
                 if is_there && side != who {
@@ -382,7 +383,16 @@ impl Market {
                 } else if !is_there && side == who {
                     let due = Ledger::due(&claim);
                     lines.push(format!("# add context {name} by {who}{} \"TEXT: why you are right, for the judge of {id}, before day {due}\"", sources(needs, &id)));
+                } else if !is_there {
+                    silent.push(side.as_str());
                 }
+            }
+            if !silent.is_empty() && deals.judges.contains(who) {
+                let (today, since) = (deals.day, claim.since);
+                lines.push(format!(
+                    "# {} said nothing of {id} yet; it is day {today}, and disputed since day {since}",
+                    silent.join(" and ")
+                ));
             }
         }
         for (id, claim) in deals.offers(who, true, u64::MAX).take(shown) {
