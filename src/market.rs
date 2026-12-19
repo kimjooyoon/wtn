@@ -21,7 +21,7 @@ const HELP: &str = r#"next WHO: all that somebody can do now, also what `wait` h
 wait WHO: what is new to do for WHO, as soon as there is something; run it in the background, and its end wakes you. `wait WHO SECONDS` gives up then
 buy NEED: offers the cheapest products that meet a need to their makers, but for those that are paid or on their way. If the need says `liked=N`, at least N more of the people who bought a product have to praise it than complain
 add STATEMENTS: to the needs or the deals, one on a line
-want NAME WHO N RULES: offers N for a text that keeps the rules, and the first one is paid at once, without a bond, days to wait or a judge. Rules, with `;` between them: RULES. They say nothing about whether a text is any good
+want NAME WHO N RULES: offers N for a text that keeps the rules, and the first one is paid at once, without a bond, days to wait or a judge. Rules, with `;` between them: RULES. Nothing to see is never paid, but the rules don't say whether a text is any good
 give NAME WHO TEXT: delivers the text that an offer wants, for all to read. In quotes it can have many lines, also in a batch
 forget TEXT: loses a text that was added as "~TEXT", for personal data
 batch LINES: many of these, one on a line; the answers too, several lines as a JSON string, like those of a text to `give`. It doesn't `wait` at the end if something was refused
