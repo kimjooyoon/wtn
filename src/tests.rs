@@ -345,6 +345,20 @@ fn baits_dont_keep_a_buyer_waiting() {
     assert!(market.ask("buy", "m").unwrap_err().contains("nobody who could take an offer now"));
 }
 
+/// Something free that is a lie doesn't stop a need for ever: its buyer is told what to say.
+#[test]
+fn a_free_lie_is_told_apart() {
+    let folder = Folder::new("free");
+    let needs = "product lie by mal gives x\nproduct real by bob gives x cost=9\nneed n by ann wants x\n";
+    let mut market = folder.market(needs, "deposit ann 100\ndeposit bob 100\n");
+    let next = market.ask("next", "ann").unwrap();
+    let line = next.lines().find(|line| line.starts_with("# add complaint n.lie by ann about lie #")).unwrap();
+    assert!(market.ask("buy", "n").unwrap_err().ends_with(line));
+    market.ask("batch", &line[2..]).unwrap();
+    assert!(market.ask("next", "ann").unwrap().starts_with("buy n # costs 9"));
+    assert_eq!(market.ask("buy", "n").unwrap(), "offer n.real ann 9 bob");
+}
+
 #[test]
 fn the_smallest_price_can_be_ordered() {
     let folder = Folder::new("least");

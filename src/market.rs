@@ -159,7 +159,9 @@ impl Market {
     fn offers(&mut self, need: &str) -> Result<Vec<String>, String> {
         let deals = self.deals.read()?;
         let offers = open_offers(self.needs.read()?, deals, need)?;
-        if offers.is_empty() { Err(format!("nothing is left to buy for {need}")) } else { Ok(offers) }
+        let (offers, free): (Vec<_>, Vec<_>) = offers.into_iter().partition(|line| line.starts_with("offer "));
+        let free: String = free.iter().map(|line| format!("; {line}")).collect();
+        if offers.is_empty() { Err(format!("nothing is left to buy for {need}{free}")) } else { Ok(offers) }
     }
 
     /// What came of somebody's purchases and isn't in the needs yet. It counts only if the maker of the product did the
@@ -237,6 +239,8 @@ impl Market {
                     continue;
                 }
             };
+            let (offers, free): (Vec<_>, Vec<_>) = offers.into_iter().partition(|line| line.starts_with("offer "));
+            waits.extend(free);
             let cost: u64 = offers.iter().filter_map(|offer| offer.split(' ').nth(3)?.parse::<u64>().ok()).sum();
             let refused = offers.iter().find_map(|offer| deals.check(offer).err());
             match refused.or((cost > has).then(|| format!("it costs {cost}, and {who} has {has}"))) {
@@ -253,9 +257,9 @@ impl Market {
         lines.extend(buys.into_iter().chain(waits));
 
         for gap in document.gaps(5, 1).missing {
-            let (thing, waiting) = (gap.thing, gap.waiting);
+            let (thing, people) = (gap.thing, gap.people);
             lines.push(format!(
-                "# a product that gives {thing} would help {waiting} needs; diff STATEMENTS tells what one would change"
+                "# a product that gives {thing} would help {people} people; diff STATEMENTS tells what one would change"
             ));
         }
         Ok(if lines.is_empty() { format!("# nothing to do for {who}") } else { lines.join("\n") })
@@ -316,7 +320,7 @@ fn proof(document: &Document, deals: &Ledger, product: &str) -> Option<String> {
     document.get(product, only)?
 }
 
-/// The offers that are still to be made to meet a need.
+/// The offers that are still to be made to meet a need, and what to say if something free isn't what it seems.
 ///
 /// A name can be used once, by anybody. So that nobody can stop an order by taking its names, it gets a number then.
 fn open_offers(document: &Document, deals: &Ledger, need: &str) -> Result<Vec<String>, String> {
@@ -327,7 +331,10 @@ fn open_offers(document: &Document, deals: &Ledger, need: &str) -> Result<Vec<St
     };
     let order = needs::offers(document, need, &held(document, deals, need), can_take)?;
     let comes_back = document.get(need, |need, _| need.every.is_some()) == Some(true);
-    let open = order.iter().filter(|line| line.starts_with("offer ")).filter_map(|line| {
+    let open = order.iter().filter_map(|line| {
+        if line.starts_with("# add ") {
+            return Some(line.clone());
+        }
         let [_, id, payer, cost, maker] = line.split(' ').collect::<Vec<_>>()[..] else { return None };
         let product = id.rsplit('.').next()?;
         let cost = cost.parse::<u64>().ok()?.max(deals::least());
@@ -336,7 +343,9 @@ fn open_offers(document: &Document, deals: &Ledger, need: &str) -> Result<Vec<St
         Some(format!("offer {name} {payer} {cost} {maker}{proof}"))
     });
     let open: Vec<String> = open.collect();
-    if comes_back && let Some(offer) = open.iter().find(|offer| offer.split(' ').count() > 5) {
+    if comes_back
+        && let Some(offer) = open.iter().find(|offer| offer.starts_with("offer ") && offer.split(' ').count() > 5)
+    {
         let thing = offer.rsplit(' ').next().unwrap_or_default();
         return Err(format!("what meets {thing} once does so for ever, and everybody can read it then"));
     }
