@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use deals::{Ledger, Phase};
 use lines::{Document as _, Store};
-use needs::{Document, Held, Statement};
+use needs::{Document, Held, Known, Statement};
 
 /// All that an agent has to know to take part.
 pub const START: &str = "\
@@ -47,6 +47,9 @@ const ARRIVED: u64 = 2;
 const RULES: usize = 300;
 /// How many of the needs that can't be met now it shows.
 const WAITING: usize = 5;
+
+/// How many offers for somebody are looked at to find these, the best paid ones first.
+const LOOKED_AT: usize = 100;
 
 pub struct Market {
     pub needs: Store<Document>,
@@ -158,7 +161,7 @@ impl Market {
     /// The offers that are still to be made to meet a need.
     fn offers(&mut self, need: &str) -> Result<Vec<String>, String> {
         let deals = self.deals.read()?;
-        let offers = open_offers(self.needs.read()?, deals, need)?;
+        let offers = open_offers(self.needs.read()?, deals, need, &Known::default())?;
         let (offers, free): (Vec<_>, Vec<_>) = offers.into_iter().partition(|line| line.starts_with("offer "));
         let free: String = free.iter().map(|line| format!("; {line}")).collect();
         if offers.is_empty() { Err(format!("nothing is left to buy for {need}{free}")) } else { Ok(offers) }
@@ -223,7 +226,7 @@ impl Market {
             deals.bought(who).take_while(|(_, claim)| is_new(claim)).filter(|(_, claim)| claim.content.is_some());
         lines.extend(came.take(shown).map(|(id, claim)| format!("read {id} # it came from {}", claim.by)));
         // (an offer for them alone, or they would never know why nothing happens)
-        let theirs = deals.list(&format!("for {who}"), "").filter(|(.., claim)| claim.proof.is_empty());
+        let theirs = deals.list(&format!("for {who}"), "").take(LOOKED_AT).filter(|(.., claim)| claim.proof.is_empty());
         let refused = theirs.filter_map(|(_, id, _)| Some((deals.check(&format!("claim {id} {who}")).err()?, id)));
         lines.extend(refused.take(WAITING).map(|(why, id)| format!("# claim {id} has to wait: {why}")));
         if records > 0 {
@@ -232,12 +235,12 @@ impl Market {
 
         let mut has = deals.purse(&deals::Place::Person(who.into())).sum();
         let (mut buys, mut waits) = (Vec::new(), Vec::new());
-        let document = self.needs.ready(["gaps"])?;
+        let (document, known) = (self.needs.ready(["gaps"])?, Known::default());
         for need in document.needs_of(who, true, usize::MAX).chain(document.needs_of(who, false, WAITING)) {
             if buys.len() == shown {
                 break;
             }
-            let offers = match open_offers(document, deals, &need) {
+            let offers = match open_offers(document, deals, &need, &known) {
                 Ok(offers) => offers,
                 Err(why) => {
                     waits.push(format!("# {need} has to wait: {why}"));
@@ -317,24 +320,24 @@ fn held(document: &Document, deals: &Ledger, need: &str) -> Held {
 
 /// What a product gives, if that is one thing with a name like `sha256-HASH` or `check-HASH`. Then the ledger can see
 /// whether it came.
-fn proof(document: &Document, deals: &Ledger, product: &str) -> Option<String> {
-    let only = |s: &Statement, _| match s.gives[..] {
+fn proof(deals: &Ledger, product: &Statement) -> Option<String> {
+    match product.gives[..] {
         [thing] if deals.proof(thing).is_ok() => Some(thing.to_string()),
         _ => None,
-    };
-    document.get(product, only)?
+    }
 }
 
 /// The offers that are still to be made to meet a need, and what to say if something free isn't what it seems.
 ///
 /// A name can be used once, by anybody. So that nobody can stop an order by taking its names, it gets a number then.
-fn open_offers(document: &Document, deals: &Ledger, need: &str) -> Result<Vec<String>, String> {
+fn open_offers(document: &Document, deals: &Ledger, need: &str, known: &Known) -> Result<Vec<String>, String> {
     // Who can neither prove what they sell nor has the bond for it would keep the buyer waiting for nothing.
-    let can_take = |product: &str, maker: &str, cost: u64| {
-        deals.purse(&deals::Place::Person(maker.into())).sum() >= deals::bond(cost.max(deals::least()))
-            || proof(document, deals, product).is_some()
+    let can_take = |product: &Statement| {
+        deals.purse(&deals::Place::Person(product.by.into())).sum()
+            >= deals::bond(product.cost.unwrap_or(0).max(deals::least()))
+            || proof(deals, product).is_some()
     };
-    let order = needs::offers(document, need, &held(document, deals, need), can_take)?;
+    let order = needs::offers(document, need, &held(document, deals, need), known, can_take)?;
     let comes_back = document.get(need, |need, _| need.every.is_some()) == Some(true);
     let open = order.iter().filter_map(|line| {
         if line.starts_with("# add ") {
@@ -344,7 +347,11 @@ fn open_offers(document: &Document, deals: &Ledger, need: &str) -> Result<Vec<St
         let product = id.rsplit('.').next()?;
         let cost = cost.parse::<u64>().ok()?.max(deals::least());
         let name = (0..).map(|round| name(need, round, product)).find(|name| !deals.has(name))?;
-        let proof = proof(document, deals, product).map(|proof| format!(" {proof}")).unwrap_or_default();
+        let proof = document
+            .get(product, |product, _| proof(deals, product))
+            .flatten()
+            .map(|proof| format!(" {proof}"))
+            .unwrap_or_default();
         Some(format!("offer {name} {payer} {cost} {maker}{proof}"))
     });
     let open: Vec<String> = open.collect();

@@ -365,6 +365,41 @@ fn nobody_silences_a_complaint() {
     assert_eq!(market.document().about("p", |s| s.name.to_string()), ["n.p.refuted.2"]);
 }
 
+/// Whoever asks pays for each word. So nobody can make the answers that others get long.
+#[test]
+fn no_answer_is_long() {
+    let folder = Folder::new("long");
+    let spam = "spam ".repeat(20_000);
+    let junk: String = (0..3000).map(|i| format!(" junk{i}")).collect();
+    let mut needs =
+        format!("product p by mal gives x cost=5 \"{spam}\"\nneed n by ann wants x\nneed m by ann wants{junk}\n");
+    (0..3000).for_each(|i| needs += &format!("complaint c{i} by mal{i} about p \"{spam:.2000}\"\n"));
+    needs += "product q by bob gives y cost=2\nneed k by ann wants y\n";
+    let mut deals = "deposit ann 100000\ndeposit mal 100000\ndeposit bob 10\n".to_string();
+    (0..3000).for_each(|i| deals += &format!("offer {}.{i}.p mal 2 ann\noffer s{i}.p mal 3\n", "n".repeat(90)));
+    let mut market = folder.market(&needs, &deals);
+    for call in "next ann\nnext mal\nwhy p\nfind spam\ngaps\nsolve m\nsolve n\norder n\noffers ann\ntodo ann\nrating p\nbalance mal\nuses p\ndiff product r by zed gives x cost=1\nwait ann 0".lines() {
+        let (tool, argument) = call.split_once(' ').unwrap_or((call, ""));
+        let said = market.ask(tool, argument).unwrap_or_else(|error| error);
+        assert!(said.len() < 80_000, "{call}: {}", said.len());
+    }
+    assert!(market.ask("order", "m").unwrap_err().len() < 1000);
+    let long = "a".repeat(101);
+    for line in
+        [format!("product {long} by mal gives x"), format!("need z by mal wants {long}"), format!("deposit {long} 5")]
+    {
+        assert!(market.ask("add", &line).unwrap_err().contains("at most 100"), "{line}");
+    }
+    // The longest names that there can be can still be bought and spoken of.
+    let (need, product) = ("n".repeat(100), "p".repeat(100));
+    market.ask("add", &format!("product {product} by bob gives z cost=2\nneed {need} by ann wants z")).unwrap();
+    assert!(market.ask("buy", &need).unwrap().starts_with(&format!("offer {need}.{product} ann 2 bob")));
+    market.ask("add", "day\nday").unwrap();
+    market.ask("add", &format!("cancel {need}.{product} ann")).unwrap();
+    market.ask("next", "ann").unwrap();
+    assert!(market.ask("rating", &product).unwrap().contains("against [ann]"));
+}
+
 /// Something free that is a lie doesn't stop a need for ever: its buyer is told what to say.
 #[test]
 fn a_free_lie_is_told_apart() {
