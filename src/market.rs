@@ -102,7 +102,7 @@ impl Market {
     fn add(&mut self, statements: &str) -> Result<String, String> {
         let first = |line: &str| line.split_whitespace().next().unwrap_or_default().to_string();
         let words: BTreeSet<String> = statements.lines().map(first).filter(|word| !word.is_empty()).collect();
-        let event = |word: &String| deals::EVENTS.split(", ").any(|event| event.split(' ').next() == Some(word));
+        let event = |word: &String| deals::EVENTS.iter().any(|event| event.is_called(word));
         let events = words.iter().filter(|word| event(word)).count();
         match events {
             0 => needs::TOOL.ask(&mut self.needs, "add", statements),
