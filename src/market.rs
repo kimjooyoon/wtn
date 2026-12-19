@@ -13,7 +13,7 @@ buy NEED: offers the cheapest products that meet a need to their makers, but for
 sync WHO: takes what came of WHO's purchases into the needs, as evidence and complaints
 add STATEMENTS: to the needs or the deals, one on a line
 forget TEXT: loses a text that was added as "~TEXT", for personal data
-batch LINES: many of these, one on a line"#;
+batch LINES: many of these, one on a line; the answers too, several lines as a JSON string"#;
 
 /// How many of each kind `next` shows.
 const SHOWN: usize = 20;
@@ -78,13 +78,8 @@ impl Market {
     }
 
     fn batch(&mut self, calls: &str) -> String {
-        let calls = calls.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#'));
-        let answers = calls.map(|call| {
-            let (tool, argument) = call.split_once(' ').unwrap_or((call, ""));
-            match if tool == "batch" { Err("no batch in a batch".into()) } else { self.ask(tool, argument) } {
-                Ok(answer) => answer,
-                Err(error) => format!("error: {}", error.replace('\n', " ")),
-            }
+        let answers = lines::calls(calls).filter(|(tool, _)| !tool.starts_with('#')).map(|(tool, argument)| {
+            lines::line(if tool == "batch" { Err("no batch in a batch".into()) } else { self.ask(tool, argument) })
         });
         answers.collect::<Vec<_>>().join("\n")
     }
