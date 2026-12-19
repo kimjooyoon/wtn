@@ -208,21 +208,19 @@ impl Market {
     fn batch(&mut self, calls: &str) -> String {
         let calls = whole(calls);
         let mut calls = lines::calls(&calls).filter(|(tool, _)| !tool.starts_with('#')).peekable();
-        let (mut answers, mut is_refused) = (String::new(), false);
-        while let Some((tool, argument)) = calls.next() {
-            let answer = lines::say(lines::line(match tool {
+        let mut is_refused = false;
+        lines::answers(std::iter::from_fn(|| {
+            let (tool, argument) = calls.next()?;
+            let answer = lines::line(match tool {
                 "batch" => Err("no batch in a batch".into()),
                 "wait" if calls.peek().is_some() => Err("wait has to be the last line".into()),
                 "wait" if is_refused => Err("didn't wait, since something was refused".into()),
                 "want" | "give" => unquoted(argument).and_then(|argument| self.ask(tool, &argument)),
                 tool => self.ask(tool, argument),
-            }));
+            });
             is_refused |= answer.starts_with("error: ");
-            answers.push_str(&answer);
-            answers.push('\n');
-        }
-        answers.pop();
-        answers
+            Some(answer)
+        }))
     }
 
     /// The first word says which document it is. Lines for both at once could be added by halves.

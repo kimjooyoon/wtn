@@ -93,3 +93,41 @@ fn validators_replay_two_blocks_and_refuse_conflicting_history() {
     reject(&["d", "restore", "corrupt"], "");
     assert!(!dir.0.join("corrupt").exists());
 }
+
+#[test]
+fn streamed_and_logged_batches_have_identical_output() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-batch-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    fs::create_dir(dir.0.join("market")).unwrap();
+    let batch = |input: &str, disconnect: bool| {
+        let mut child = Command::new(MARKET)
+            .current_dir(&dir.0)
+            .env("LINES_KEYS", dir.0.join("keys"))
+            .env("LINES_CACHE", dir.0.join("cache"))
+            .args(["market", "batch", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if disconnect {
+            drop(child.stdout.take());
+        }
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let setup = batch("add deposit ann 100\nwant doc ann 10 starts text\ngive doc bob \"text 한글\\n끝\"", false);
+    assert!(!setup.contains("error:"), "{setup}");
+    let input = format!("# skip\n{}nosuch\nbalance ann\nwait ann 0\n", "read doc\n".repeat(100));
+    let streamed = batch(&input, false);
+    assert_eq!(streamed.lines().count(), 103);
+    assert_eq!(streamed.matches("한글\\n끝").count(), 100);
+    assert!(streamed.ends_with("error: didn't wait, since something was refused\n"));
+    batch(&format!("{}add deposit cy 123", "read doc\n".repeat(200)), true);
+    assert!(batch("balance cy", false).contains("123"));
+    let log = dir.0.join("market.calls");
+    fs::write(&log, "").unwrap();
+    assert_eq!(batch(&input, false), streamed);
+    assert_eq!(fs::read_to_string(log).unwrap(), format!("> batch {input}{streamed}"));
+}
