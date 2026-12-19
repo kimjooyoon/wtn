@@ -257,17 +257,20 @@ fn everybody_makes_their_own_key() {
     }
 }
 
-/// Who has never done anything here is told how to start, and others needn't read it again.
+/// What new agents read first works as it stands there, whatever the judge says.
 #[test]
-fn who_is_new_is_told_how_to_start() {
-    let folder = Folder::new("start");
-    let mut market = folder.market(NEEDS, DEALS);
-    let next = market.ask("next", "pal").unwrap();
-    assert!(next.contains("to sell: add product") && next.contains("to buy, with tokens from"), "{next}");
-    assert!(market.ask("wait", "pal 0").unwrap().starts_with("# nothing new"));
-    assert!(!market.ask("next", "judy").unwrap().contains("to sell"));
-    market.ask("buy", "n").unwrap();
-    assert!(!market.ask("next", "ann").unwrap().contains("to sell"));
+fn the_trade_that_is_shown_works() {
+    let folder = Folder::new("shown");
+    for other in ["add clear", "add refute"] {
+        let mut market = folder.market("", "");
+        let calls = crate::market::TRADE.split('`').skip(1).step_by(2).filter(|call| !call.starts_with(other));
+        for call in calls.filter(|call| *call != "key NAME") {
+            let (tool, argument) = call.split_once(' ').unwrap();
+            market.ask(tool, argument).unwrap_or_else(|error| panic!("{call}: {error}"));
+        }
+        assert_eq!(market.ask("read", "t").unwrap(), "The blue sky");
+    }
+    assert!(folder.market("", "").ask("next", "ann").unwrap().contains("`help trade`"));
 }
 
 /// In a market with keys, everybody takes part as before, and Mal, who has only his own key, tries everything in the
@@ -390,7 +393,11 @@ fn baits_dont_keep_a_buyer_waiting() {
     market.ask("add", "claim n.real sam\npay sam eve 60").unwrap();
     assert!(!market.ask("next", "ann").unwrap().contains("buy n"));
     market.ask("add", "need m by ann wants x").unwrap();
-    assert!(market.ask("buy", "m").unwrap_err().contains("nobody who could take an offer now"));
+    let error = market.ask("buy", "m").unwrap_err();
+    assert!(
+        error.contains("nobody who could take an offer now") && error.contains(" for the bond, and has "),
+        "{error}"
+    );
 }
 
 /// A maker can't keep a buyer from speaking by taking the name of what they would say.
@@ -753,7 +760,7 @@ fn a_trade_takes_few_calls() {
 #[ignore = "a measurement"]
 fn the_costs_of_a_trade() {
     let (calls, bytes) = trade();
-    let start = crate::market::START.len() + include_str!("../AGENTS.md").len();
+    let start = crate::market::START.len() + crate::market::TRADE.len() + include_str!("../AGENTS.md").len();
     measured("start.bytes", start as f64, "bytes");
     measured("trade.calls", calls as f64, "calls");
     measured("trade.bytes", bytes as f64, "bytes");
@@ -837,7 +844,10 @@ fn help_finds_what_is_asked_for() {
     // What has that name, and the others only by theirs.
     let claim = help("CLAIM").unwrap();
     let lines: Vec<&str> = claim.lines().map(|line| line.split(" NAME").next().unwrap()).collect();
-    assert_eq!(lines, ["claim", "add claim", "also in: balance, offers, add offer, add cancel, add dispute, add day"]);
+    assert_eq!(
+        lines,
+        ["claim", "add claim", "also in: trade, balance, offers, add offer, add cancel, add dispute, add day"]
+    );
     assert!(
         help("add").unwrap().starts_with("add STATEMENTS: ") && help("add").unwrap().contains("\nadd KIND NAME by WHO")
     );
@@ -846,7 +856,7 @@ fn help_finds_what_is_asked_for() {
     assert!(help("xyzzy").is_err());
     // Each tool that `help` names is there, and says what it wants if it gets nothing.
     let named: Vec<String> = all.lines().map(|line| line.split([' ', ':']).next().unwrap().to_string()).collect();
-    for tool in named.iter().filter(|tool| !["wait", "key"].contains(&tool.as_str())) {
+    for tool in named.iter().filter(|tool| !["wait", "key", "trade"].contains(&tool.as_str())) {
         assert!(!market.ask(tool, "").is_err_and(|e| e.contains("no tool")), "{tool}");
     }
 }
@@ -965,7 +975,7 @@ fn both_sides_of_a_dispute_are_heard() {
     );
     let all = ask("batch", said);
     assert!(["One page", "Three pages", "On bees"].iter().all(|text| all.contains(text)), "{all}");
-    assert_eq!(ask("next", "eve"), "# nothing to do for eve");
+    assert_eq!(ask("next", "eve"), "# nothing to do for eve; `help trade` shows how to start");
     // Nobody answers, and the next one who works for her can know.
     let late = "; 1 of 1 disputes got no answer from a judge; 1 disputes of eve undecided";
     ask("add", &format!("{}offer o eve 100 bob", "day\n".repeat(14)));

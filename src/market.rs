@@ -16,7 +16,11 @@ pub const START: &str = "\
 wtn FOLDER wait WHO: what WHO can do now, as lines to ask here; if that is nothing new, waits until there is something
 wtn FOLDER batch -: does the lines in the input, but for those with a #: take it away if it is true; if the last is `wait WHO`, the same call then waits for what is next
 wtn FOLDER next WHO: all that WHO can do, also what was told before; for a start after a break
-wtn FOLDER help WORDS: the tools and statements that have these words, such as `help want` to order a text";
+wtn FOLDER help WORDS: the tools and statements that have these words";
+
+/// A whole trade, so that nobody has to ask for each word of it. A test does what it says.
+pub const TRADE: &str = "\
+trade: one from start to end. Bob sells, and needs 4 times the price as a bond: `add deposit bob 100`, `add product p by bob gives x cost=5`. Ann buys: `add deposit ann 100`, `add need n by ann wants x`, `buy n`. Bob says that it is done: `add claim n.p bob`; if he never does, `next ann` tells in a few days how to take it back. He is paid 7 times `add day` later, unless Ann objects: `add dispute n.p ann`. Then a judge, whom `add judge jo` made one, says `add clear n.p jo` or `add refute n.p jo`. What Ann says of it counts for others who buy: `add complaint c by ann about p`, until `add retract c by ann`. A text that keeps rules is paid at once: `want t ann 5 words <= 9; has blue`, `give t bob The blue sky`. If all have to sign, each starts with `key NAME`";
 
 const HELP: &str = r#"next WHO: all that somebody can do now, also what `wait` has told already
 wait WHO: what is new to do for WHO, as soon as there is something; run it in the background, and its end wakes you. `wait WHO SECONDS` gives up then
@@ -33,7 +37,8 @@ key NAME [KEY]: makes a key on this computer. In an empty market NAME is the adm
 fn help(words: &str) -> Result<String, String> {
     let events = deals::EVENTS.iter().map(|event| format!("add {}: {}", event.0, event.2));
     let tools =
-        [HELP.replace("RULES.", &format!("{}.", deals::RULES)), needs::TOOL.list(), deals::TOOL.list()].join("\n");
+        [TRADE.into(), HELP.replace("RULES.", &format!("{}.", deals::RULES)), needs::TOOL.list(), deals::TOOL.list()]
+            .join("\n");
     let lines: Vec<String> =
         tools.lines().map(str::to_string).chain(events).chain([format!("add {}", (needs::TOOL.statement)())]).collect();
     let lines: Vec<String> = lines.into_iter().filter(|line| !line.is_empty()).collect();
@@ -71,6 +76,8 @@ fn help(words: &str) -> Result<String, String> {
 pub const SHOWN: usize = 20;
 /// For so many days it says that content came.
 const ARRIVED: u64 = 2;
+/// How many makers without the bond it names, if nobody else makes what is wanted.
+const POOR: usize = 3;
 /// How much it shows of the rules for an offer. Anybody can write them, and long ones would cost all who read them.
 const RULES: usize = 300;
 /// How many of the needs that can't be met now it shows.
@@ -344,18 +351,11 @@ impl Market {
                 "# a product that gives {thing} would help {people} people; diff STATEMENTS tells what one would change"
             ));
         }
-        if lines.is_empty() {
-            lines.push(format!("# nothing to do for {who}"));
-            let is_new = !deals.judges.contains(who)
-                && deals.bought(who).next().is_none()
-                && deals.list(&format!("of {who}"), "").next().is_none()
-                && document.needs_of(who, true, 1).next().is_none();
-            if is_new {
-                lines.push(format!("# to sell: add product NAME by {who} gives THING cost=N"));
-                lines.push(format!("# to buy, with tokens from `add deposit {who} N`: add need NAME by {who} wants THING, and then buy NAME; or a text: want NAME {who} N RULES"));
-            }
-        }
-        Ok(lines.join("\n"))
+        Ok(if lines.is_empty() {
+            format!("# nothing to do for {who}; `help trade` shows how to start")
+        } else {
+            lines.join("\n")
+        })
     }
 }
 
@@ -515,13 +515,17 @@ fn open_offers(
         let proof = proof(deals, product).map(|proof| format!(" {proof}")).unwrap_or_default();
         format!("offer {} {buyer} {cost} {}{proof}", free_name(deals, need, product.name), product.by)
     };
-    let failed = RefCell::new(Vec::new());
+    let (failed, poor) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
     let can_take = |product: &Statement| {
         // Who can neither prove what they sell nor has the bond for it would keep the buyer waiting for nothing.
-        let has_bond = deals.purse(&deals::Place::Person(product.by.into())).sum()
-            >= deals::bond(product.cost.unwrap_or(0).max(deals::least()))
-            || proof(deals, product).is_some();
-        if !has_bond || cancelled.contains(&(product.by.into(), product.name.into())) {
+        let bond = deals::bond(product.cost.unwrap_or(0).max(deals::least()));
+        let has = deals.purse(&deals::Place::Person(product.by.into())).sum();
+        if has < bond && proof(deals, product).is_none() {
+            poor.borrow_mut()
+                .push(format!("# {}: {} needs {bond} for the bond, and has {has}", product.name, product.by));
+            return false;
+        }
+        if cancelled.contains(&(product.by.into(), product.name.into())) {
             return false;
         }
         let has_failed = has_failed(deals, product, &buyer);
@@ -534,7 +538,9 @@ fn open_offers(
     let praise = |product: &Statement, enough| praise(document, deals, product, enough).map(|(score, _)| score);
     let order = needs::offers(document, need, &held(document, deals, need), known, can_take, praise);
     let failed = failed.into_inner();
-    let order = order.map_err(|error| [&[error][..], &failed].concat().join(" "))?;
+    let poor = poor.into_inner().into_iter().take(POOR);
+    let order =
+        order.map_err(|error| [error].into_iter().chain(failed.clone()).chain(poor).collect::<Vec<_>>().join(" "))?;
     let comes_back = document.get(need, |need, _| need.every.is_some()) == Some(true);
     let open = order.into_iter().filter_map(|line| match line.strip_prefix("offer ") {
         Some(rest) => document.get(rest.split(' ').next()?.rsplit('.').next()?, |product, _| offer(product)),
