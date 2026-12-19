@@ -142,9 +142,9 @@ impl Market {
             claim.phase == Phase::Offered && !claim.proof.is_empty() && is_for
         };
         for (id, claim) in deals.claims.iter().filter(|(_, claim)| provable(claim)).take(SHOWN) {
-            let (hash, pays) = (&claim.proof, claim.amount - deals::fee(claim.amount));
+            let (proof, pays) = (&claim.proof, claim.amount - deals::fee(claim.amount));
             lines.push(format!(
-                "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content with sha256 {hash}"
+                "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content that {proof} wants"
             ));
         }
         if records > 0 {
@@ -203,11 +203,11 @@ fn holds(claim: &Claim) -> bool {
     matches!(claim.phase, Phase::Offered | Phase::Open | Phase::Disputed | Phase::Paid)
 }
 
-/// The hash of what a product gives, if that is one thing with a name like `sha256-HASH`. Then the ledger can see whether
-/// it came.
-fn hash(document: &Document, product: &str) -> Option<String> {
+/// What a product gives, if that is one thing with a name like `sha256-HASH` or `check-HASH`. Then the ledger can see
+/// whether it came.
+fn proof(document: &Document, deals: &Ledger, product: &str) -> Option<String> {
     let only = |s: &Statement, _| match s.gives[..] {
-        [thing] if deals::proof(thing).is_some() => Some(thing.to_string()),
+        [thing] if deals.proof(thing).is_ok() => Some(thing.to_string()),
         _ => None,
     };
     document.get(product, only)?
@@ -218,7 +218,7 @@ fn hash(document: &Document, product: &str) -> Option<String> {
 fn can_take(document: &Document, deals: &Ledger, need: &str) -> impl Fn(&str, &str, u64) -> bool {
     move |product, maker, cost| {
         deals.purse(&deals::Place::Person(maker.into())).sum() >= deals::bond(cost.max(deals::least()))
-            || hash(document, product).is_some()
+            || proof(document, deals, product).is_some()
             || rounds(deals, need, product).any(|claim| claim.by == maker && holds(claim))
     }
 }
@@ -238,8 +238,8 @@ fn open_offers(document: &Document, deals: &Ledger, need: &str, order: &[String]
         }
         let cost = cost.parse::<u64>().ok()?.max(deals::least());
         let name = name(need, rounds(deals, need, product).count(), product);
-        let hash = hash(document, product).map(|hash| format!(" {hash}")).unwrap_or_default();
-        Some(format!("offer {name} {payer} {cost} {maker}{hash}"))
+        let proof = proof(document, deals, product).map(|proof| format!(" {proof}")).unwrap_or_default();
+        Some(format!("offer {name} {payer} {cost} {maker}{proof}"))
     });
     open.collect()
 }

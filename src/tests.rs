@@ -396,7 +396,7 @@ fn content_is_paid_for_at_once_by_its_hash() {
     }
     let next = market.ask("next", "bob").unwrap();
     let line = next.lines().find(|line| line.contains("prove n.file bob HEX")).expect(&next);
-    assert!(line.contains(&abc[7..]) && line.contains("pays 4 at once"), "{line}");
+    assert!(line.contains(abc) && line.contains("pays 4 at once"), "{line}");
     assert!(!market.ask("next", "eve").unwrap().contains("prove"), "it is Bob's");
     let call = line.trim_start_matches("# ").split(" #").next().unwrap().replace("HEX", "616263");
     market.ask("batch", &call).unwrap();
@@ -404,4 +404,26 @@ fn content_is_paid_for_at_once_by_its_hash() {
     assert_eq!(market.ask("sync", "ann").unwrap(), "added 1");
     let (good, bad) = market.document().rating("file").unwrap();
     assert_eq!((good.len(), bad.len()), (1, 0), "proved work speaks for its product");
+}
+
+const CHECK: &str = "0061736d0100000001070160027f7f017f030201000503010001071202066d656d6f7279020005636865636b00000a22012000200141024620002d000041014b20002d000020002d00016c41dd014671710b";
+const CHECK_HASH: &str = "26f6687f4fdabf869184130edf4a428a548b89c6c11d74f2b9ab799a51b95d0d";
+
+/// Agents ask for something that nobody knows yet, with a program that tells whether an answer is right, and another one
+/// finds it. Here: two numbers below 256 whose product is 221.
+#[test]
+fn an_answer_is_judged_by_a_program() {
+    let folder = Folder::new("program");
+    let (hex, name) = (CHECK, format!("check-{CHECK_HASH}"));
+    let mut market = folder.market("", "deposit ann 100\n");
+    let needs = format!("need n by ann wants {name}\nproduct search by bob gives {name} cost=5");
+    market.ask("add", &needs).unwrap();
+    assert!(market.ask("buy", "n").is_err(), "without the program, Bob needs a bond");
+    market.ask("add", &format!("check {hex}")).unwrap();
+    assert_eq!(market.ask("buy", "n").unwrap(), format!("offer n.search ann 5 bob {name}"));
+    for wrong in ["01dd", "0d", "0d12", "ffff"] {
+        assert!(market.ask("add", &format!("prove n.search bob {wrong}")).is_err(), "{wrong}");
+    }
+    market.ask("add", "prove n.search bob 0d11").unwrap();
+    assert_eq!(market.ledger().purse(&Place::Person("bob".into())).sum(), 4);
 }
