@@ -1031,7 +1031,7 @@ fn a_newcomer_is_told_what_happened() {
     let error = market.ask("buy", "m").unwrap_err();
     assert_eq!(
         error,
-        "nobody with enough praise (1 for each buyer who paid, less 1 for each who complains or won a dispute) makes fixed"
+        "nobody with praise 1 makes fixed: fix has -1 (1 for each buyer who paid, less 1 for each who complains or won a dispute)"
     );
     market.ask("want", "poem ann 5 words<=3").unwrap();
     assert_eq!(market.ask("give", "poem bob rain again").unwrap(), "poem is paid to bob");
@@ -1074,6 +1074,11 @@ fn what_newcomers_try_is_understood() {
     }
     let two = "give ode bob \"Rain\nagain\"\nread ode\nfind \"";
     assert_eq!(ask("batch", two).unwrap(), "ode is paid to bob\n\"Rain\\nagain\"\ncount 0");
+    ask("want", "elegy ann 5 has Rain").unwrap();
+    ask("want", "psalm ann 5 has Rain").unwrap();
+    let inch = "give elegy bob 5\" of Rain\nread elegy\ngive psalm bob \"Rain \\\" \nagain\"\nread psalm";
+    let said = "elegy is paid to bob\n5\" of Rain\npsalm is paid to bob\n\"Rain \\\" \\nagain\"";
+    assert_eq!(ask("batch", inch).unwrap(), said, "no line is lost in a text");
     let names = ask("help", "haiku").unwrap_err();
     assert!(
         names.contains("there is add, ") && names.contains("want") && names.contains("buy") && names.len() < 400,

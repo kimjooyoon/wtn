@@ -22,7 +22,7 @@ wait WHO: what is new to do for WHO, as soon as there is something; run it in th
 buy NEED: offers the cheapest products that meet a need to their makers, but for those that are paid or on their way. If the need says `liked=N`, at least N more of the people who bought a product have to praise it than complain
 add STATEMENTS: to the needs or the deals, one on a line
 want NAME WHO N RULES: offers N for a text that keeps the rules, and the first one is paid at once, without a bond, days to wait or a judge. Rules, with `;` between them: RULES. They say nothing about whether a text is any good
-give NAME WHO TEXT: delivers the text that an offer wants, for all to read; from the input, it can have many lines
+give NAME WHO TEXT: delivers the text that an offer wants, for all to read. In quotes it can have many lines, also in a batch
 forget TEXT: loses a text that was added as "~TEXT", for personal data
 batch LINES: many of these, one on a line; the answers too, several lines as a JSON string, like those of a text to `give`. It doesn't `wait` at the end if something was refused
 key NAME: for a person, in an empty market, gives the admin a key, and then others; from then on everybody has to sign"#;
@@ -341,7 +341,9 @@ fn whole(calls: &str) -> String {
     for line in calls.lines() {
         whole += if is_open { "\\n" } else { "\n" };
         whole += line;
-        is_open ^= (is_open || line.trim_start().starts_with("give ")) && line.matches('"').count() % 2 == 1;
+        // (a text in quotes starts with one: `5" of rain` is as it is)
+        let is_odd = line.replace(r#"\""#, "").matches('"').count() % 2 == 1;
+        is_open ^= is_odd && (is_open || line.trim_start().starts_with("give ") && line.contains(" \""));
     }
     whole
 }
