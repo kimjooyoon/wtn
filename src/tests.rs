@@ -1064,6 +1064,11 @@ fn what_newcomers_try_is_understood() {
     assert_eq!(ask("batch", r#"give poem bob "Rain\nagain""#).unwrap(), "poem is paid to bob");
     assert_eq!(ask("read", "poem").unwrap(), "Rain\nagain");
     ask("want", "ode ann 5 has Rain").unwrap();
+    assert_eq!(
+        ask("batch", "give ode bob Snow\nread poem").unwrap().lines().count(),
+        2,
+        "without quotes it is one line"
+    );
     for half in ["give ode bob \"Rain", "give ode bob \"Rain\" again"] {
         assert!(ask("batch", half).unwrap().starts_with("error: a text in quotes"), "nobody pays for {half}");
     }

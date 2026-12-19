@@ -15,10 +15,7 @@ pub const START: &str = "\
 wtn FOLDER wait WHO: what WHO can do now, as lines to ask here; if that is nothing new, waits until there is something
 wtn FOLDER batch -: does the lines in the input, but for those with a #: take it away if it is true; if the last is `wait WHO`, the same call then waits for what is next
 wtn FOLDER next WHO: all that WHO can do, also what was told before; for a start after a break
-wtn FOLDER product NAME by WHO gives THING cost=N: sells something; then `next WHO` tells who wants it
-wtn FOLDER need NAME by WHO wants THING: says what WHO needs, with `liked=N` only from makers with so much praise; then `buy NAME` orders the cheapest, and `why NAME.PRODUCT` tells how it goes
-wtn FOLDER want NAME WHO N 'words <= 20; has rain': orders a text that keeps such rules for N, paid at once; then `read NAME`
-wtn FOLDER help WORDS: all else that has to do with these words";
+wtn FOLDER help WORDS: the tools and statements that have these words, such as `help want` to order a text";
 
 const HELP: &str = r#"next WHO: all that somebody can do now, also what `wait` has told already
 wait WHO: what is new to do for WHO, as soon as there is something; run it in the background, and its end wakes you. `wait WHO SECONDS` gives up then
