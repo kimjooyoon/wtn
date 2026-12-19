@@ -162,13 +162,13 @@ impl Market {
         let mut answers: Vec<String> = Vec::new();
         for (at, (tool, argument)) in calls.iter().enumerate() {
             let is_refused = answers.iter().any(|answer| answer.starts_with("error: "));
-            answers.push(lines::line(match *tool {
+            answers.push(lines::say(lines::line(match *tool {
                 "batch" => Err("no batch in a batch".into()),
                 "wait" if at + 1 < calls.len() => Err("wait has to be the last line".into()),
                 "wait" if is_refused => Err("didn't wait, since something was refused".into()),
                 "want" | "give" => unquoted(argument).and_then(|argument| self.ask(tool, &argument)),
                 tool => self.ask(tool, argument),
-            }));
+            })));
         }
         answers.join("\n")
     }
