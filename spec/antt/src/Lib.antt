@@ -30,7 +30,7 @@ pub mod Upstream
 -- problem F6 by spec from rule.10.5 "Free tokens set aside for a reward: if they outlive the season, an offer that is cancelled later avoids the end; if not, somebody who did the work loses the reward"
 -- recommendation R6 by spec about F6 "No exception (done in deals). Offer tokens that aren't free for work that may outlast a season"
 -- problem F7 by spec from rule.12.3.dispute "The plan doesn't say what happens if nobody judges. If late claims are paid, whoever floods the judges with false claims takes the money; if not, honest work may go unpaid"
--- recommendation R7 by spec about F7 "After 14 days everybody gets back what they set aside (done in deals), since that does less harm. Watch that there are enough judges"
+-- recommendation R7 by spec about F7 "After 14 days everybody gets back what they set aside (done in deals), since that does less harm. A judge gets a part of the fee that the loser pays, the same whoever is right, so there is a reason to judge, and a claim says if nobody could (both done in deals)"
 
 --@doc plan.needs 160
 -- goal stage.0 by plan from wtn "Specs: the rules pass the check, and F1 to F7 are decided. All recommendations here are still undecided by the owner of the plan"

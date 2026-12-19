@@ -599,7 +599,7 @@ fn trade() -> (usize, usize) {
     let (folder, people) = (Folder::new("trade"), ["ann", "bob", "cy", "eve"]);
     let needs = "product p by bob takes b gives a cost=10\nproduct q by cy gives b cost=10\n\
         product r by eve gives c cost=10\nneed n by ann wants a c\n";
-    let mut market = folder.market(needs, &people.map(|who| format!("deposit {who} 1000\n")).concat());
+    let mut market = folder.market(needs, &(people.map(|who| format!("deposit {who} 1000\n")).concat() + "judge judy"));
     // What Ann could dispute is done, so she doesn't.
     let deeds = |told: &str| -> Vec<String> {
         let told = yes(told);
