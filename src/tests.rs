@@ -1118,3 +1118,20 @@ fn who_lacks_the_key_is_told_what_stays_unwritten() {
     assert!(folder.with_keys("none").ask("next", "ann").unwrap().contains("# what came of your purchases can't be"));
     assert!(!all.ask("next", "ann").unwrap().contains("purchases"));
 }
+
+/// Praise has to cost days in which the buyer could have complained, so a payment isn't a purchase, whatever its name is.
+#[test]
+fn a_payment_is_no_praise() {
+    let folder = Folder::new("praise");
+    let needs = "product p by bob gives a cost=10\nneed n by ann wants a liked=1\n";
+    let mut market = folder.market(needs, "deposit ann 1000\ndeposit eve 100\ndeposit bob 1000\njudge jo\n");
+    market.ask("add", "pay eve bob 10 x.p").unwrap();
+    market.ask("next", "eve").unwrap();
+    _ = market.ask("add", "evidence x.p.paid by eve about p level=purchased");
+    assert!(market.ask("buy", "n").unwrap_err().contains("nobody with praise 1"));
+    // Nor does it stand in for what was ordered.
+    market.ask("add", "need m by eve wants a\npay eve bob 10 m.p").unwrap_err();
+    market.ask("add", "need m by eve wants a").unwrap();
+    market.ask("add", "pay eve bob 10 m.p").unwrap();
+    assert_eq!(market.ask("buy", "m").unwrap(), "offered m.1.p eve 10 bob");
+}
