@@ -4,9 +4,9 @@
 //! says something that only they can know, such as that some work is done, has a `#` before it: so whoever does all that
 //! they are told, without a thought, loses nothing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
-use deals::{Ledger, Phase};
+use deals::{Claim, Ledger, Phase};
 use lines::{Document as _, Store};
 use needs::{Document, Held, Known, Statement};
 
@@ -75,6 +75,9 @@ const RULES: usize = 300;
 /// How many of the needs that can't be met now it shows.
 const WAITING: usize = 5;
 
+/// `why` counts the praise of a product only so far.
+const COUNTED: i64 = 100;
+
 pub struct Market {
     pub needs: Store<Document>,
     pub deals: Store<Ledger>,
@@ -142,6 +145,15 @@ impl Market {
             "batch" => Ok(self.batch(argument)),
             "why" => needs::TOOL
                 .ask(&mut self.needs, tool, one())
+                .and_then(|answer| {
+                    let (document, deals) = (self.needs.read()?, self.deals.read()?);
+                    let count = |s: &Statement, _| praise(document, deals, s, COUNTED);
+                    let praise = document.get(one(), count).flatten();
+                    Ok(answer
+                        + &praise.map_or(String::new(), |n| {
+                            format!(", praise {n}{}", if n < COUNTED { "" } else { " or more" })
+                        }))
+                })
                 .or_else(|error| deals::TOOL.ask(&mut self.deals, "claim", one()).map_err(|_| error)),
             // (the statement and the question have the same name)
             "claim" if one().contains(' ') => self.add(&format!("claim {}", one())),
@@ -199,14 +211,7 @@ impl Market {
                         ));
                     }
                 }
-                let added = deals::TOOL.ask(&mut self.deals, "add", statements)?;
-                // What a judge found wrong concerns all who may buy it, also before the payer comes back. (If only the
-                // payer's key can write it down, it waits for them.)
-                for line in statements.lines().filter(|line| line.starts_with("refute ")) {
-                    let claim = self.deals.read()?.find(line.split_whitespace().nth(1).unwrap_or_default());
-                    _ = claim.map(|claim| self.sync(&claim.payer));
-                }
-                Ok(added)
+                deals::TOOL.ask(&mut self.deals, "add", statements)
             }
             _ => Err("these belong to both documents: add those for the needs and those for the deals apart".into()),
         }
@@ -232,7 +237,7 @@ impl Market {
             let more = "; first say `need NAME by WHO wants THING liked=N`, then buy NAME";
             error + if is_name { "" } else { more }
         };
-        let offers = open_offers(self.needs.read()?, deals, need, &Known::default()).map_err(hint)?;
+        let offers = open_offers(self.needs.read()?, deals, need, &Known::default(), &HashSet::new()).map_err(hint)?;
         let (offers, free): (Vec<_>, Vec<_>) = offers.into_iter().partition(|line| line.starts_with("offer "));
         let free: String = free.iter().map(|line| format!("; {line}")).collect();
         if offers.is_empty() {
@@ -242,43 +247,11 @@ impl Market {
         }
     }
 
-    /// What came of somebody's purchases and isn't in the needs yet. It counts only if the maker of the product did the
-    /// work: whoever deals with a friend in the name of somebody else's product says nothing about that product.
-    pub fn records(&mut self, who: &str) -> Result<Vec<String>, String> {
-        let deals = self.deals.read()?;
-        let needs = self.needs.read()?;
-        let is_made = |(id, _): &(String, String)| {
-            let product = id.rsplit('.').next().unwrap_or_default();
-            let made = |s: &Statement, _| {
-                s.kind == "product" && !s.retracted && deals.find(id).is_some_and(|claim| claim.by == s.by)
-            };
-            needs.get(product, made) == Some(true)
-        };
-        // (they are written down all at once, so before one that is there no other is missing)
-        let new = |(_, record): (String, String)| {
-            let name = record.split(' ').nth(1)?;
-            let (free, is_there) = own_name(needs, name, who)?;
-            (!is_there).then(|| record.replacen(name, &free, 1))
-        };
-        Ok(deals::ended(deals, who, 0..deals.day + 1).filter(is_made).map_while(new).collect())
-    }
-
-    /// Writes down what came of somebody's purchases.
-    pub fn sync(&mut self, who: &str) -> Result<(), String> {
-        match self.records(who)? {
-            none if none.is_empty() => Ok(()),
-            records => needs::TOOL.ask(&mut self.needs, "add", &records.join("\n")).map(|_| ()),
-        }
-    }
-
     /// As many of each kind as `shown`.
     pub fn next(&mut self, who: &str, shown: usize) -> Result<String, String> {
         if who.is_empty() {
             return Err("next needs a name".into());
         }
-        // What came of their purchases is a fact, and nobody has to be asked to write it down. (If it can't be done here,
-        // they are told.)
-        let unwritten = self.sync(who).err();
         let deals = self.deals.read()?;
         let todo = deals::todo(deals, who);
         let is_safe = |event: &str| event.starts_with("cancel ");
@@ -323,20 +296,25 @@ impl Market {
                 "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content that {proof} wants"
             ));
         }
-        let is_new = |claim: &deals::Claim| deals.day < claim.since + ARRIVED;
+        let is_new = |claim: &Claim| deals.day < claim.since + ARRIVED;
         let came =
             deals.bought(who).take_while(|(_, claim)| is_new(claim)).filter(|(_, claim)| claim.content.is_some());
         lines.extend(came.take(shown).map(|(id, claim)| format!("read {id} # it came from {}", claim.by)));
-        lines.extend(unwritten.map(|why| format!("# what came of your purchases can't be written down: {why}")));
 
         let mut has = deals.purse(&deals::Place::Person(who.into())).sum();
         let (mut buys, mut waits) = (Vec::new(), Vec::new());
         let (document, known) = (self.needs.ready(["gaps"])?, Known::default());
+        // (who does these lines in turn doesn't buy again what they cancel first)
+        let cancelled = |line: &String| {
+            let id = line.strip_prefix("add cancel ")?.split(' ').next()?;
+            Some((deals.find(id)?.by.to_string(), id.rsplit_once('.')?.1.to_string()))
+        };
+        let cancelled: HashSet<(String, String)> = lines.iter().filter_map(cancelled).collect();
         for need in document.needs_of(who, true, usize::MAX).chain(document.needs_of(who, false, WAITING)) {
             if buys.len() == shown {
                 break;
             }
-            let offers = match open_offers(document, deals, &need, &known) {
+            let offers = match open_offers(document, deals, &need, &known, &cancelled) {
                 Ok(offers) => offers,
                 Err(why) => {
                     waits.push(format!("# {need} has to wait: {why}"));
@@ -455,22 +433,41 @@ fn own_name(needs: &Document, name: &str, who: &str) -> Option<(String, bool)> {
     Some((free, is_there))
 }
 
-/// Is this the record of a purchase of this product at its price? Else a rival could ruin a name, and a friend make one,
-/// with a word. `Some(true)`: whoever paid may say what they like. `Some(false)`: who got nothing can only complain.
-fn bought(deals: &Ledger, product: &Statement, said: &Statement) -> Option<bool> {
-    let cost = product.cost.unwrap_or(0);
-    if cost == 0 {
-        // (it can't be bought, so everybody is heard)
-        return Some(true);
+/// How many more of its buyers speak for a product than against it, or at least `enough`. Only who paid its price to its
+/// maker is heard, or who ordered it and got nothing, and only the last order of each. Else a rival could ruin a name, and a
+/// friend make one, with a word. What is free can't be bought, so there everybody is heard.
+pub(crate) fn praise(document: &Document, deals: &Ledger, product: &Statement, enough: i64) -> Option<i64> {
+    let cost = product.cost.filter(|cost| *cost > 0)?;
+    // (that many can still speak against it)
+    let mut against = deals.failed(product.by, product.name) as i64 + document.against(product.name) as i64;
+    let (mut heard, mut score) = (HashSet::new(), 0);
+    let mut orders = deals.ordered(product.by, product.name).filter(|(_, claim)| claim.amount >= cost);
+    while score - against < enough
+        && let Some((_, claim)) = orders.next()
+    {
+        let is_good = match claim.phase {
+            Phase::Paid => document.says(&claim.payer, product.name) >= 0,
+            Phase::Refuted | Phase::Ignored => false,
+            _ => continue,
+        };
+        if heard.insert(claim.payer) {
+            score += if is_good { 1 } else { -1 };
+            against -= i64::from(!is_good);
+        }
     }
-    let id = deals::ENDS.iter().find_map(|end| Some(said.name.rsplit_once(end)?.0))?;
-    let is_it = |claim: &deals::Claim| claim.payer == said.by && claim.by == product.by && claim.amount >= cost;
-    let claim = deals.find(id).filter(is_it).filter(|_| id.rsplit('.').next() == Some(product.name))?;
-    match claim.phase {
-        Phase::Paid => Some(true),
-        Phase::Refuted | Phase::Ignored => Some(false),
-        _ => None,
-    }
+    Some(score)
+}
+
+/// Did the last order of this product by this buyer come to nothing? They can praise it to try it again.
+fn has_failed(document: &Document, deals: &Ledger, product: &Statement, buyer: &str) -> bool {
+    let is_it = |(id, claim): &(String, Claim)| {
+        claim.by == product.by
+            && id.rsplit_once('.').is_some_and(|(_, name)| name == product.name)
+            && matches!(claim.phase, Phase::Paid | Phase::Refuted | Phase::Ignored)
+    };
+    deals.failed(product.by, product.name) > 0
+        && document.says(buyer, product.name) <= 0
+        && deals.bought(buyer).find(is_it).is_some_and(|(_, claim)| claim.phase != Phase::Paid)
 }
 
 /// Who sells can have a name like that of somebody better known, or a new name for what was found wrong.
@@ -486,15 +483,25 @@ fn warnings(deals: &Ledger, offer: &str) -> String {
 /// The offers that are still to be made to meet a need, and what to say if something free isn't what it seems.
 ///
 /// A name can be used once, by anybody. So that nobody can stop an order by taking its names, it gets a number then.
-fn open_offers(document: &Document, deals: &Ledger, need: &str, known: &Known) -> Result<Vec<String>, String> {
+fn open_offers(
+    document: &Document,
+    deals: &Ledger,
+    need: &str,
+    known: &Known,
+    cancelled: &HashSet<(String, String)>,
+) -> Result<Vec<String>, String> {
     // Who can neither prove what they sell nor has the bond for it would keep the buyer waiting for nothing.
+    let buyer = document.get(need, |need, _| need.by.to_string()).unwrap_or_default();
     let can_take = |product: &Statement| {
-        deals.purse(&deals::Place::Person(product.by.into())).sum()
+        let has_bond = deals.purse(&deals::Place::Person(product.by.into())).sum()
             >= deals::bond(product.cost.unwrap_or(0).max(deals::least()))
-            || proof(deals, product).is_some()
+            || proof(deals, product).is_some();
+        has_bond
+            && !cancelled.contains(&(product.by.into(), product.name.into()))
+            && !has_failed(document, deals, product, &buyer)
     };
-    let is_heard = |product: &Statement, said: &Statement| bought(deals, product, said);
-    let order = needs::offers(document, need, &held(document, deals, need), known, can_take, is_heard)?;
+    let praise = |product: &Statement, enough| praise(document, deals, product, enough);
+    let order = needs::offers(document, need, &held(document, deals, need), known, can_take, praise)?;
     let comes_back = document.get(need, |need, _| need.every.is_some()) == Some(true);
     let open = order.iter().filter_map(|line| {
         if line.starts_with("# add ") {

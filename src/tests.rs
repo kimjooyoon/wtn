@@ -74,12 +74,12 @@ fn a_need_is_met_by_following_next() {
         market.ask("batch", &yes(&next)).unwrap();
     }
     market.ask("add", &"day\n".repeat(7)).unwrap();
-    assert!(!market.ask("next", "ann").unwrap().contains("sync"), "what came of it is a fact, and is written down");
-    let written = |market: &mut Market| market.ask("find", "Paid").unwrap();
-    let once = written(&mut market);
-    market.sync("ann").unwrap();
-    assert_eq!(written(&mut market), once, "it is taken in once");
-    assert_eq!(market.document().about("p", 9, |s| s.name.to_string()).1, ["n.p.paid"]);
+    assert!(market.ask("why", "p").unwrap().ends_with(", praise 1"));
+    let size =
+        |market: &mut Market| market.document().search(&[], |n: &mut usize, _| *n += 1).unwrap().iter().sum::<usize>();
+    let before = size(&mut market);
+    market.ask("next", "ann").unwrap();
+    assert_eq!(size(&mut market), before, "who asks writes nothing");
 }
 
 /// Mal tries to spoil the name of Bob's product, by a claim that a friend loses on purpose.
@@ -88,8 +88,7 @@ fn deals_between_friends_say_nothing_about_another_ones_product() {
     let folder = Folder::new("friends");
     let mut market = folder.market(NEEDS, DEALS);
     market.ask("add", "offer x.p mal 10 pal\nclaim x.p pal\ndispute x.p mal\nrefute x.p judy\nday").unwrap();
-    assert!(market.records("mal").unwrap().is_empty());
-    assert!(market.document().about("p", 9, |_| ()).1.is_empty());
+    assert!(market.ask("why", "p").unwrap().ends_with(", praise 0"));
 }
 
 /// Mal takes the names of Ann's offers before she orders.
@@ -147,23 +146,26 @@ fn whatever_next_says_can_be_done() {
 
         // All deadlines pass, and nobody has to do anything for it.
         market.ask("add", &"day\n".repeat(30)).unwrap();
-        for who in people {
-            _ = market.sync(who);
-        }
         let hanging = |phase: &Phase| matches!(phase, Phase::Open | Phase::Disputed);
         let claims = market.ledger().claims();
         assert!(!claims.values().any(|claim| hanging(&claim.phase)));
         let paid = claims.values().filter(|claim| claim.phase == Phase::Paid).count() as u64;
         let held = |place: &&Place| matches!(place, Place::Bond(_) | Place::Stake(_));
         assert_eq!(market.ledger().places().filter(|(place, _)| held(&place)).count(), 0);
-        let praise = market.document().search(&[".paid".into()], |all: &mut Vec<_>, s| {
-            all.push((s.name.trim_end_matches(".paid").to_string(), s.about[0].to_string()));
-        });
-        let mut seen = BTreeSet::new();
-        for (id, product) in praise.unwrap().concat() {
-            let maker = market.document().get(&product, |s, _| s.by.to_string()).unwrap();
-            assert!(claims[&id].phase == Phase::Paid && claims[&id].by == maker && seen.insert(id));
-            praised += 1;
+        for product in claims.keys().filter_map(|id| Some(id.rsplit_once('.')?.1)).collect::<BTreeSet<_>>() {
+            let Some((maker, cost)) = market.document().get(product, |s, _| (s.by.to_string(), s.cost.unwrap_or(0)))
+            else {
+                continue;
+            };
+            let is_one =
+                |claim: &&deals::Claim| claim.phase == Phase::Paid && claim.by == maker && claim.amount >= cost;
+            let paid = claims.iter().filter(|(id, _)| id.rsplit_once('.').is_some_and(|(_, name)| name == product));
+            let payers: BTreeSet<_> =
+                paid.map(|(_, claim)| claim).filter(is_one).map(|claim| claim.payer.clone()).collect();
+            let why = market.ask("why", product).unwrap();
+            let praise: i64 = why.rsplit_once(", praise ").map_or(0, |(_, n)| n.parse().unwrap());
+            assert!(praise <= payers.len() as i64, "{product}: {why}");
+            praised += praise.max(0) as u64;
         }
         [done, paid, praised]
     });
@@ -360,13 +362,11 @@ fn nobody_silences_a_complaint() {
     market.ask("buy", "n").unwrap();
     market.ask("add", "claim n.p mal\ndispute n.p ann\nrefute n.p judy").unwrap();
     assert!(market.ask("next", "ann").unwrap().starts_with("buy n # costs 9"));
-    // It is said once, and what ends later is said too.
-    assert!(market.records("ann").unwrap().is_empty());
     market.ask("batch", "buy n\nadd claim n.q bob").unwrap();
     market.ask("add", &"day\n".repeat(9)).unwrap();
-    market.ask("next", "ann").unwrap();
-    assert_eq!(market.document().about("q", 9, |s| s.name.to_string()).1, ["n.q.paid"]);
-    assert_eq!(market.document().about("p", 9, |s| s.name.to_string()).1, ["n.p.refuted.2"]);
+    let mut praise =
+        |product: &str| market.ask("why", product).unwrap().rsplit_once(", praise ").unwrap().1.to_string();
+    assert_eq!((praise("q"), praise("p")), ("1".into(), "-1".into()));
 }
 
 /// Whoever asks pays for each word. So nobody can make the answers that others get long.
@@ -400,8 +400,7 @@ fn no_answer_is_long() {
     assert!(market.ask("buy", &need).unwrap().starts_with(&format!("offered {need}.{product} ann 2 bob")));
     market.ask("add", "day\nday").unwrap();
     market.ask("add", &format!("cancel {need}.{product} ann")).unwrap();
-    market.ask("next", "ann").unwrap();
-    assert_eq!(market.document().about(&product, 9, |s| s.kind.to_string()).1, ["complaint"]);
+    assert!(market.ask("why", &product).unwrap().ends_with(", praise -1"));
 }
 
 /// Something free that is a lie doesn't stop a need for ever: its buyer is told what to say.
@@ -452,8 +451,7 @@ fn content_is_paid_for_at_once_by_its_hash() {
     let call = line.trim_start_matches("# ").split(" #").next().unwrap().replace("HEX", "616263");
     market.ask("batch", &call).unwrap();
     assert_eq!(market.ledger().purse(&Place::Person("bob".into())).sum(), 4);
-    assert_eq!(market.sync("ann"), Ok(()));
-    assert!(market.document().praises("ann", "file"), "proved work speaks for its product");
+    assert!(market.ask("why", "file").unwrap().ends_with(", praise 1"), "proved work speaks for its product");
 }
 
 const CHECK: &str = "0061736d0100000001070160027f7f017f030201000503010001071202066d656d6f7279020005636865636b00000a22012000200141024620002d000041014b20002d000020002d00016c41dd014671710b";
@@ -1019,21 +1017,25 @@ fn praise_costs_the_fee_on_the_price() {
         let mut market = folder.market(&needs, "deposit ann 900\ndeposit mal 900\ndeposit fred 900\n");
         // (one call adds to one document)
         let (words, deeds): (Vec<&str>, Vec<&str>) = deeds.lines().partition(|line| line.contains(" by "));
-        [deeds, words].iter().for_each(|lines| _ = market.ask("add", &lines.join("\n")).unwrap());
+        [deeds, words]
+            .iter()
+            .filter(|lines| !lines.is_empty())
+            .for_each(|lines| _ = market.ask("add", &lines.join("\n")).unwrap());
         market.ask("buy", "n").is_ok()
     };
     for price in [2, 99, 100] {
         assert_eq!(order(&format!("offer a.bad fred {price} mal\n{sold}\n{week}{praise}"), 1), price == 100);
         let ignored = format!("offer a.bad fred {price} mal\nday\nday\ncancel a.bad fred\n");
         let complaint = "complaint a.bad.ignored by fred about bad";
-        assert!(order(&format!("{ignored}{praise}"), 0));
+        // (who got nothing can't praise it all the same)
+        assert_eq!(order(&format!("{ignored}{praise}"), 0), price < 100, "{price}");
         assert!(!order(&format!("{ignored}{praise}"), 1) && !order(&format!("{ignored}{complaint}\n{again}"), 1));
         assert_eq!(order(&format!("{ignored}{complaint}"), 0), price < 100, "{price}");
+        assert_eq!(order(&ignored, 0), price < 100, "{price}");
     }
     assert!(!order(&format!("offer a.bad fred 100 mal\ncancel a.bad fred\n{praise}"), 1));
     // What is free can't be bought, so everybody is heard.
-    let free =
-        "product free by mal gives y\nneed m by ann wants y liked=1\nevidence e by fred about free level=purchased";
+    let free = "product free by mal gives y cost=0\nneed m by ann wants y liked=1\nevidence e by fred about free level=purchased";
     let answer = Folder::new("free").market(free, "deposit mal 9\n").ask("buy", "m").unwrap_err();
     assert!(answer.starts_with("nothing is left to buy for m"), "{answer}");
 }
@@ -1052,7 +1054,7 @@ fn a_newcomer_is_told_what_happened() {
     market.ask("add", "refute n.fix kim").unwrap();
     assert!(market.ask("claim", "n.fix").unwrap().contains("phase refuted"), "it is decided");
     assert!(market.ask("why", "nothing").unwrap_err().contains("find"));
-    assert!(market.ask("why", "fix").unwrap().contains("A judge found"), "also before ann comes back");
+    assert!(market.ask("why", "fix").unwrap().ends_with(", praise -1"), "also before ann comes back");
     let error = market.ask("buy", "m").unwrap_err();
     assert_eq!(
         error,
@@ -1120,7 +1122,7 @@ fn what_newcomers_try_is_understood() {
 }
 
 #[test]
-fn who_lacks_the_key_is_told_what_stays_unwritten() {
+fn praise_needs_nobodys_key() {
     let folder = Folder::new("unwritten");
     folder.market("", "");
     let mut all = folder.with_keys("all");
@@ -1131,8 +1133,7 @@ fn who_lacks_the_key_is_told_what_stays_unwritten() {
     all.ask("add", "deposit ann 100\ndeposit bob 100").unwrap();
     all.ask("buy", "n").unwrap();
     all.ask("add", &format!("claim n.fix bob\n{}", "day\n".repeat(7))).unwrap();
-    assert!(folder.with_keys("none").ask("next", "ann").unwrap().contains("# what came of your purchases can't be"));
-    assert!(!all.ask("next", "ann").unwrap().contains("purchases"));
+    assert!(folder.with_keys("none").ask("why", "fix").unwrap().ends_with(", praise 1"), "ann never came back");
 }
 
 /// Praise has to cost days in which the buyer could have complained, so a payment isn't a purchase, whatever its name is.
@@ -1196,4 +1197,90 @@ fn who_lost_a_dispute_is_told_about() {
     market.ask("add", "retract good by mal\nproduct better by mal gives a cost=10").unwrap();
     assert_eq!(market.ask("next", "ann").unwrap().lines().next(), Some("buy n # costs 10; mal lost 1 disputes"));
     assert_eq!(market.ask("buy", "n").unwrap(), "offered n.better ann 10 mal # mal lost 1 disputes");
+}
+
+/// Who didn't answer once isn't asked again by the same buyer, also not in the answer that takes the first order back. The
+/// buyer can change their mind.
+#[test]
+fn who_was_ignored_goes_elsewhere_until_they_say_otherwise() {
+    let folder = Folder::new("ignored");
+    let needs = "product p by bob gives x cost=5\nproduct q by rex gives x cost=9\nneed n by ann wants x\nneed m by ann wants x\n";
+    let mut market = folder.market(needs, "deposit ann 100\ndeposit bob 100\ndeposit rex 100\n");
+    assert_eq!(market.ask("buy", "n").unwrap(), "offered n.p ann 5 bob");
+    // (an offer to all that nobody took says nothing about Rex)
+    market.ask("add", "offer o.q ann 9").unwrap();
+    market.ask("add", &"day\n".repeat(8)).unwrap();
+    let next = market.ask("next", "ann").unwrap();
+    assert!(
+        next.contains("add cancel n.p ann") && next.contains("add cancel o.q ann") && next.contains("buy m # costs 9"),
+        "{next}"
+    );
+    market.ask("add", "cancel n.p ann").unwrap();
+    assert!(market.ask("next", "ann").unwrap().contains("buy n # costs 9"));
+    // (what else Bob sells says nothing about this)
+    market.ask("add", "offer o.r ann 5 bob\nclaim o.r bob").unwrap();
+    market.ask("add", &"day\n".repeat(8)).unwrap();
+    assert!(market.ask("next", "ann").unwrap().contains("buy n # costs 9"));
+    market.ask("add", "evidence again by ann about p level=claimed").unwrap();
+    assert!(market.ask("next", "ann").unwrap().contains("buy n # costs 9"), "that is no evidence");
+    market.ask("add", "evidence again.2 by ann about p level=purchased").unwrap();
+    assert!(market.ask("next", "ann").unwrap().contains("buy n # costs 5"));
+}
+
+/// What `praise` says is what somebody finds who looks at all orders, and who stops early says the same.
+#[test]
+fn praise_is_what_the_last_orders_say() {
+    let [liked, disliked] = lines::dice::rounds(300, |_, dice| {
+        let folder = Folder::new("orders");
+        let mut deals = "judge jo\ndeposit bob 90000\ndeposit rex 90000\n".to_string();
+        (0..5).for_each(|i| deals += &format!("deposit u{i} 9000\n"));
+        let mut needs = "product p by bob gives a cost=10\n".to_string();
+        for i in 0..dice.roll(12) {
+            let who = format!("u{}", dice.roll(5));
+            let (price, maker) =
+                ([10, 10, 10, 11, 9][dice.roll(5) as usize], ["bob", "bob", "bob", "rex"][dice.roll(4) as usize]);
+            let (id, judged) = (format!("n{i}.p"), format!("claim n{i}.p {maker}\ndispute n{i}.p {who}\n"));
+            deals += &format!("offer {id} {who} {price} {maker}\n");
+            deals += &match dice.roll(6) {
+                0 => format!("{judged}refute {id} jo\n"),
+                1 => format!("{judged}clear {id} jo\n{}", "day\n".repeat(7)),
+                2 => format!("day\nday\ncancel {id} {who}\n"),
+                3 => format!("cancel {id} {who}\n"),
+                _ => format!("claim {id} {maker}\n{}", "day\n".repeat(dice.roll(9) as usize)),
+            };
+            if dice.roll(4) == 0 {
+                needs += &format!("complaint c{i} by u{} about p\n", dice.roll(5));
+            }
+        }
+        let mut market = folder.market(&needs, &deals);
+        let claims = market.ledger().claims();
+        let mut last = std::collections::BTreeMap::new();
+        for (id, claim) in &claims {
+            let is_one = matches!(claim.phase, Phase::Paid | Phase::Refuted | Phase::Ignored);
+            if is_one && claim.by == "bob" && claim.amount >= 10 {
+                // (those that end on one day end in some order, which is that of the ledger)
+                let at = market.ledger().ordered("bob", "p").position(|(other, _)| other == *id).unwrap();
+                let best = last.entry(claim.payer.to_string()).or_insert((at, claim.phase));
+                if at < best.0 {
+                    *best = (at, claim.phase);
+                }
+            }
+        }
+        let worth = |(who, (_, phase)): (&String, &(usize, Phase))| {
+            let speaks_against = needs.contains(&format!(" by {who} about p\n"));
+            if *phase == Phase::Paid && !speaks_against { 1 } else { -1 }
+        };
+        let wanted: i64 = last.iter().map(worth).sum();
+        let deals = market.deals.read().unwrap();
+        let document = market.needs.read().unwrap();
+        for enough in -6..7 {
+            let said = document.get("p", |p, _| crate::market::praise(document, deals, p, enough).unwrap()).unwrap();
+            assert!(
+                if wanted < enough { said == wanted } else { said >= enough },
+                "{enough}: {said}, {wanted}\n{needs}"
+            );
+        }
+        [u64::from(wanted > 0), u64::from(wanted < 0)]
+    });
+    assert!(liked > 50 && disliked > 50, "{liked} {disliked}");
 }
