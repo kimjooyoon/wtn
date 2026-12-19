@@ -185,7 +185,10 @@ impl Market {
         let [name, who, reward, rules] = words[..] else { return Err("want NAME WHO N RULES".into()) };
         let proof = deals::hash(rules.as_bytes());
         self.add(&format!("check {}\noffer {name} {who} {reward} check-{proof}", hex(rules)))?;
-        Ok(format!("offered {name}: {rules}"))
+        // (who pays for anything may get it)
+        let is_any = self.deals.read()?.attempt(name, &hex("."))?;
+        let hint = if is_any { " # a dot would be paid: say what it `has`, or how many words at least" } else { "" };
+        Ok(format!("offered {name}: {rules}{hint}"))
     }
 
     /// The offers that are still to be made to meet a need.

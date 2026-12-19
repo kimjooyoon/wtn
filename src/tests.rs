@@ -1074,6 +1074,14 @@ fn what_newcomers_try_is_understood() {
     }
     let two = "give ode bob \"Rain\nagain\"\nread ode\nfind \"";
     assert_eq!(ask("batch", two).unwrap(), "ode is paid to bob\n\"Rain\\nagain\"\ncount 0");
+    for (rules, is_any) in [("words <= 20", true), ("lacks x", true), ("words >= 2", false), ("has Rain", false)] {
+        let name = rules.replace([' ', '<', '>', '='], "");
+        assert_eq!(
+            ask("want", &format!("{name} ann 5 {rules}")).unwrap().contains("a dot would be paid"),
+            is_any,
+            "{rules}"
+        );
+    }
     ask("want", "elegy ann 5 has Rain").unwrap();
     ask("want", "psalm ann 5 has Rain").unwrap();
     let inch = "give elegy bob 5\" of Rain\nread elegy\ngive psalm bob \"Rain \\\" \nagain\"\nread psalm";
