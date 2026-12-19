@@ -38,9 +38,9 @@ fn session(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>) -> Vec<Value
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 13,
-            Some(&"--sponsor") => 15,
-            _ => 17,
+            None => 16,
+            Some(&"--sponsor") => 18,
+            _ => 20,
         }
     );
     let replies = calls
@@ -243,4 +243,55 @@ fn directed_work_rejects_an_earlier_rival_and_exposes_the_fee() {
     );
     assert_eq!(r[0]["result"]["structuredContent"]["value"], "starts OCR");
     assert_eq!(r[2]["result"]["structuredContent"]["has"], 28);
+}
+
+#[test]
+fn bulk_reads_match_individual_results_including_duplicates_and_errors() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-bulk-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    fs::write(
+        dir.0.join("market.needs"),
+        "product p by bob gives x cost=5\nneed n by ann wants x\nneed poor by cy wants x\n",
+    )
+    .unwrap();
+    let initial = "deposit ann 100\ndeposit bob 100\noffer a ann 5 bob\npay ann bob 10 transfer\n";
+    let file = dir.0.join("market.deals");
+    fs::write(&file, initial).unwrap();
+    let calls = vec![
+        ("claims", json!({"ids":["a","bad","a","transfer"]})),
+        ("claim", json!({"id":"a"})),
+        ("claim", json!({"id":"bad"})),
+        ("claim", json!({"id":"transfer"})),
+        ("quotes", json!({"needs":["n","bad","n","poor"]})),
+        ("quote", json!({"need":"n"})),
+        ("quote", json!({"need":"bad"})),
+        ("quote", json!({"need":"poor"})),
+        ("activity", json!({"payers":["ann","bob","ann"]})),
+        ("usage", json!({"payer":"ann"})),
+        ("usage", json!({"payer":"bob"})),
+        ("quotes", json!({"needs":vec!["n";65]})),
+        ("claims", json!({"ids":["a","a bob"]})),
+        ("activity", json!({"payers":[]})),
+    ];
+    let replies = session(&dir.0, &[], calls);
+    let result = |i: usize| &replies[i]["result"]["structuredContent"];
+    for i in [0, 4] {
+        let items = &result(i)["items"];
+        assert_eq!(items[0], *result(i + 1));
+        assert_eq!(items[1]["error"], replies[i + 2]["result"]["content"][0]["text"]);
+        assert_eq!(items[2], items[0]);
+        assert_eq!(items[3], *result(i + 3));
+        assert_eq!(
+            serde_json::from_str::<Value>(replies[i]["result"]["content"][0]["text"].as_str().unwrap()).unwrap(),
+            *result(i)
+        );
+    }
+    assert_eq!(result(0)["items"][0]["if_paid"]["net"], 4);
+    assert!(result(4)["items"][0]["quote_id"].is_string());
+    assert!(result(4)["items"][3]["refused"].is_string());
+    assert_eq!(result(8)["items"], json!([result(9), result(10), result(9)]));
+    for r in &replies[11..] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    assert_eq!(fs::read_to_string(file).unwrap(), initial);
 }

@@ -241,3 +241,14 @@ pub mod Upstream
 -- A complete review earns the same amount for either verdict once the round settles. The demonstration compares five synthetic costs against 100 each for latency, memory, compute, storage and network. Every cost must stay at or below baseline and at least one must fall. Correctness checks must pass. In a separate replay, the sponsor compares the built-in candidate fee function with the existing rule over amounts 2 through 10,000. Two positive reviews cannot override a discrepancy. A finder needs a matching replay and two confirmations. Unresolved objections, conflicting verdicts and missing evidence hold all payment. Named transfers settle together and retries cannot collect twice in the same ledger.
 --
 -- This example exercises the rules with fixtures. Its local sponsor controls the keys, advances the day and can spend the budget outside the example. The replay covers only the fee function. Cost measurements are simulated. Neither independent human identities nor the safety of arbitrary patches is established. The example does not authorize a merge, operate on live funds or enforce payouts on other nodes.
+
+--@doc README.md 56
+-- ### Review several orders at once
+--
+-- | MCP tool | Example arguments | Item limit |
+-- | --- | --- | ---: |
+-- | `claims` | `{"ids":["guide","order"]}` | 256 |
+-- | `quotes` | `{"needs":["weekly-report","tax-filing"]}` | 64 |
+-- | `activity` | `{"payers":["mina","bora"]}` | 256 |
+--
+-- Each call reads the ledger once. The returned `items` follow input order, including duplicates. An item with `error` and `id` failed individually. Split a group if its combined items exceed 1 MiB. Quotes read the needs document separately, share no budget and reserve nothing. Check each `refused` and `quote_id` before buying. To check usage in a CLI snapshot, include `usage mina` on its own line.

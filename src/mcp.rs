@@ -12,7 +12,7 @@ enum Kind {
     Name,
     Text,
     Amount,
-    Names,
+    Names(usize),
     Cursor,
     OptionalName,
 }
@@ -30,7 +30,7 @@ const TOOLS: &[Tool] = &[
     Tool(
         "balances",
         "Available funds for up to 1000 people at one ledger day. Use balance for held claims.",
-        &[("people", Names)],
+        &[("people", Names(1000))],
         false,
     ),
     Tool(
@@ -43,6 +43,19 @@ const TOOLS: &[Tool] = &[
         "usage",
         "Paid jobs and gross rewards for one payer on the local ledger. Excludes transfers and pending work.",
         &[("payer", Name)],
+        false,
+    ),
+    Tool("activity", "Paid work for up to 256 payers. Items follow input order.", &[("payers", Names(256))], false),
+    Tool(
+        "claims",
+        "Inspect up to 256 claims on one ledger. Items follow input order and may contain an error.",
+        &[("ids", Names(256))],
+        false,
+    ),
+    Tool(
+        "quotes",
+        "Compare up to 64 independent quotes. Items follow input order and may contain an error. No funds reserved.",
+        &[("needs", Names(64))],
         false,
     ),
     Tool("audit", "Check conservation of issued tokens.", &[], false),
@@ -121,7 +134,9 @@ impl Tool {
                 }
                 Text | Cursor => json!({"type":"string","minLength":1}),
                 Amount => json!({"type":"integer","minimum":2,"maximum":1000000000}),
-                Names => json!({"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":1000}),
+                Names(max) => {
+                    json!({"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":max})
+                }
             }
         }
         let description =
@@ -140,8 +155,8 @@ impl Tool {
                     Cursor => args.get(field).is_none() || v.as_str().is_some_and(|s| !s.is_empty()),
                     Text => v.as_str().is_some_and(|s| !s.is_empty()),
                     Amount => v.as_u64().is_some_and(|n| (2..=1_000_000_000).contains(&n)),
-                    Names => v.as_array().is_some_and(|names| {
-                        (1..=1000).contains(&names.len()) && names.iter().all(|n| n.as_str().is_some_and(name))
+                    Names(max) => v.as_array().is_some_and(|names| {
+                        (1..=max).contains(&names.len()) && names.iter().all(|n| n.as_str().is_some_and(name))
                     }),
                 }
             })
@@ -168,7 +183,28 @@ impl Tool {
                 args["reward"].as_u64().unwrap(),
                 args["review_id"].as_str(),
             ),
-            "usage" => Ok(wtn::usage(m.deals.read()?, first)),
+            "activity" => {
+                let ledger = m.deals.read()?;
+                many(&args["payers"], |payer| Ok(ledger.usage(payer)))
+            }
+            "claims" | "claim" => {
+                let ledger = m.deals.read()?;
+                let question =
+                    deals::TOOL.questions.iter().find(|q| q.name == "claim").ok_or("unknown claim question")?;
+                let claim = |id: &str| {
+                    let mut answer = (question.answer)(ledger, id)?;
+                    if answer["phase"] == "offered"
+                        && let Some(c) = ledger.find(id)
+                    {
+                        let gross = c.reward.sum();
+                        let fee = deals::fee(gross);
+                        answer["if_paid"] = json!({"gross":gross,"fee":fee,"net":gross-fee});
+                        answer["proof"] = json!((!c.proof.is_empty()).then_some(c.proof));
+                    }
+                    Ok(answer)
+                };
+                if self.0 == "claim" { claim(first) } else { many(&args["ids"], claim) }
+            }
             "balances" => {
                 let ledger = m.deals.read()?;
                 let mut accounts = json!({});
@@ -176,13 +212,19 @@ impl Tool {
                     let purse = ledger.purse(&deals::Place::Person(who.into()));
                     accounts[who] = json!({"free":purse.free,"earned":purse.earned});
                 }
-                Ok(json!({"day":ledger.day,"accounts":accounts}))
+                let mut result = json!({"day":ledger.day});
+                result["accounts"] = accounts;
+                Ok(result)
             }
             "next" => Ok(json!({"instructions":m.next(first,market::SHOWN)?.lines().collect::<Vec<_>>()})),
-            "quote" => {
-                let mut q = market::quote(m.needs.read()?, m.deals.read()?, first)?;
-                q.as_object_mut().unwrap().remove("buy");
-                Ok(q)
+            "quotes" | "quote" => {
+                let (doc, ledger) = (m.needs.read()?, m.deals.read()?);
+                let quote = |id: &str| {
+                    let mut q = market::quote(doc, ledger, id)?;
+                    q.as_object_mut().unwrap().remove("buy");
+                    Ok(q)
+                };
+                if self.0 == "quote" { quote(first) } else { many(&args["needs"], quote) }
             }
             "buy" => m.buy(first, Some(arg("quote_id")), actor).map(|s| json!({"receipt":s})),
             "give" | "want" => {
@@ -218,21 +260,27 @@ impl Tool {
                     page["next_cursor"] = json!(next);
                     return Ok(page);
                 }
-                let ledger = m.deals.read()?;
-                let mut answer = (question.answer)(ledger, first)?;
-                if tool == "claim"
-                    && let Some(c) = ledger.find(first)
-                    && c.phase == deals::Phase::Offered
-                {
-                    let gross = c.reward.sum();
-                    let fee = deals::fee(gross);
-                    answer["if_paid"] = json!({"gross":gross,"fee":fee,"net":gross-fee});
-                    answer["proof"] = json!((!c.proof.is_empty()).then_some(c.proof));
-                }
+                let answer = (question.answer)(m.deals.read()?, first)?;
                 Ok(if answer.is_object() { answer } else { json!({"value":answer}) })
             }
         }
     }
+}
+
+fn many(ids: &Value, query: impl Fn(&str) -> Result<Value, String>) -> Result<Value, String> {
+    let mut rows = Vec::new();
+    let mut bytes = 0;
+    for id in ids.as_array().unwrap().iter().filter_map(Value::as_str) {
+        let row = query(id).unwrap_or_else(|error| json!({"id":id,"error":error}));
+        bytes += row.to_string().len() + 1;
+        if bytes > LIMIT {
+            return Err("Combined items exceed 1 MiB. Request fewer IDs or use a single lookup.".into());
+        }
+        rows.push(row);
+    }
+    let mut result = json!({});
+    result["items"] = Value::Array(rows);
+    Ok(result)
 }
 
 fn reward(m: &mut Market, sponsor: &str, id: &str, amount: u64, review: Option<&str>) -> Result<Value, String> {
@@ -318,13 +366,19 @@ fn reply(m: &mut Market, actor: Option<&str>, sponsor: bool, ready: &mut bool, r
                 ));
             }
             match tool.run(m, actor, args) {
-                Ok(value) => json!({"structuredContent":value,"content":[{"type":"text","text":value.to_string()}]}),
+                Ok(value) => {
+                    let mut result = json!({"content":[{"type":"text","text":value.to_string()}]});
+                    result["structuredContent"] = value;
+                    result
+                }
                 Err(message) => json!({"isError":true,"content":[{"type":"text","text":message}]}),
             }
         }
         _ => return Some(error(id, -32601, "Method not found")),
     };
-    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    let mut response = json!({"jsonrpc":"2.0","id":id});
+    response["result"] = result;
+    Some(response)
 }
 
 pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
@@ -358,4 +412,14 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
             writeln!(output, "{response}").and_then(|_| output.flush()).map_err(|e| e.to_string())?;
         }
     }
+}
+
+#[test]
+fn oversized_group_returns_an_error_instead_of_partial_results() {
+    let ids = json!(["a", "b", "c"]);
+    let result = many(&ids, |id| {
+        assert_ne!(id, "c");
+        Ok(Value::String("x".repeat(LIMIT / 2)))
+    });
+    assert!(result.unwrap_err().contains("1 MiB"));
 }

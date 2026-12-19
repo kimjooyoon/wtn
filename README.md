@@ -54,6 +54,16 @@ Use a trusted local client. The fixed name selects the actor within this process
 
 Ask `usage` with `{"payer":"mina"}` for paid jobs, gross rewards before fees and the last day of payment on the local ledger. Transfers and pending work are excluded. For finalized activity and initial test balances see [fixed allocation](CHAIN.md#pin-an-initial-allocation-of-test-points).
 
+### Review several orders at once
+
+| MCP tool | Example arguments | Item limit |
+| --- | --- | ---: |
+| `claims` | `{"ids":["guide","order"]}` | 256 |
+| `quotes` | `{"needs":["weekly-report","tax-filing"]}` | 64 |
+| `activity` | `{"payers":["mina","bora"]}` | 256 |
+
+Each call reads the ledger once. The returned `items` follow input order, including duplicates. An item with `error` and `id` failed individually. Split a group if its combined items exceed 1 MiB. Quotes read the needs document separately, share no budget and reserve nothing. Check each `refused` and `quote_id` before buying. To check usage in a CLI snapshot, include `usage mina` on its own line.
+
 ### Earn test points by describing a need
 
 1. In a signed test market, start with `--as mina`. Call `complain` with `{"id":"receipts","text":"Can I sort PDF receipts automatically?"}`. Publishing is free and public. Omit personal data. Use one line without double quotes or a leading tilde.
