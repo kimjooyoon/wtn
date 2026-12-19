@@ -696,7 +696,7 @@ fn trade() -> (usize, usize) {
         }
         market.ask("add", "day").unwrap();
     }
-    assert!(people[1..].iter().all(|who| market.ledger().purse(&Place::Person(who.to_string())).sum() == 1009));
+    assert!(people[1..].iter().all(|who| market.ledger().purse(&Place::Person((*who).into())).sum() == 1009));
     (calls, bytes)
 }
 
