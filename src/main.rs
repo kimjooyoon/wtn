@@ -3,6 +3,7 @@
 mod market;
 #[cfg(test)]
 mod tests;
+mod wait;
 
 use std::process::ExitCode;
 

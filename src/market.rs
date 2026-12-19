@@ -9,6 +9,7 @@ use lines::{Document as _, Store};
 use needs::{Document, Held, Statement};
 
 pub const HELP: &str = r#"next WHO: what somebody can do now, as lines to ask here, with the reason after `#`
+wait WHO: waits until there is something new to do for WHO, and says only that; run it in the background, and its end wakes you. `wait WHO SECONDS` gives up then
 buy NEED: offers the cheapest products that meet a need to their makers, but for those that are paid or on their way
 sync WHO: takes what came of WHO's purchases into the needs, as evidence and complaints
 add STATEMENTS: to the needs or the deals, one on a line
@@ -16,7 +17,7 @@ forget TEXT: loses a text that was added as "~TEXT", for personal data
 batch LINES: many of these, one on a line; the answers too, several lines as a JSON string"#;
 
 /// How many of each kind `next` shows.
-const SHOWN: usize = 20;
+pub const SHOWN: usize = 20;
 /// How many of the needs that can't be met now it shows.
 const WAITING: usize = 5;
 
@@ -54,7 +55,12 @@ impl Market {
     pub fn ask(&mut self, tool: &str, argument: &str) -> Result<String, String> {
         let one = || argument.split('#').next().unwrap_or_default().trim();
         match tool {
-            "next" => self.next(one()),
+            "next" => {
+                let answer = self.next(one(), SHOWN)?;
+                self.tell(one(), answer.lines());
+                Ok(answer)
+            }
+            "wait" => self.wait(one()),
             "buy" => {
                 let offers = self.offers(one())?;
                 deals::TOOL.ask(&mut self.deals, "add", &offers.join("\n"))?;
@@ -79,7 +85,8 @@ impl Market {
 
     fn batch(&mut self, calls: &str) -> String {
         let answers = lines::calls(calls).filter(|(tool, _)| !tool.starts_with('#')).map(|(tool, argument)| {
-            lines::line(if tool == "batch" { Err("no batch in a batch".into()) } else { self.ask(tool, argument) })
+            let is_alone = ["batch", "wait"].contains(&tool);
+            lines::line(if is_alone { Err(format!("no {tool} in a batch")) } else { self.ask(tool, argument) })
         });
         answers.collect::<Vec<_>>().join("\n")
     }
@@ -121,15 +128,16 @@ impl Market {
         Ok(records.into_iter().filter(is_new).map(|(_, record)| record).collect())
     }
 
-    fn next(&mut self, who: &str) -> Result<String, String> {
+    /// As many of each kind as `shown`.
+    pub fn next(&mut self, who: &str, shown: usize) -> Result<String, String> {
         if who.is_empty() {
             return Err("next needs a name".into());
         }
         let records = self.records(who)?.len();
         let deals = self.deals.read()?;
         let todo = deals::todo(deals, who);
-        let mut lines: Vec<String> = todo.take(SHOWN).map(|(event, why)| format!("add {event} # {why}")).collect();
-        for (id, claim) in deals.offers(who, true, u64::MAX).take(SHOWN) {
+        let mut lines: Vec<String> = todo.take(shown).map(|(event, why)| format!("add {event} # {why}")).collect();
+        for (id, claim) in deals.offers(who, true, u64::MAX).take(shown) {
             let (proof, pays) = (&claim.proof, claim.amount - deals::fee(claim.amount));
             lines.push(format!(
                 "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content that {proof} wants; `try {id} HEX` tells"
@@ -143,7 +151,7 @@ impl Market {
         let (mut buys, mut waits) = (Vec::new(), Vec::new());
         let document = self.needs.ready(["gaps"])?;
         for need in document.needs_of(who, true, usize::MAX).chain(document.needs_of(who, false, WAITING)) {
-            if buys.len() == SHOWN {
+            if buys.len() == shown {
                 break;
             }
             let offers = match open_offers(document, deals, &need) {

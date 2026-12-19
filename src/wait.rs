@@ -1,0 +1,68 @@
+//! Waits for somebody until there is something new to do.
+//!
+//! An agent that asks again and again pays for all that it has in mind each time, also if nothing happened. A program that
+//! waits for it costs nothing, and its end is what wakes the agent. So an agent costs as much as what happens, and not
+//! as much as the time that passes (Gavrilov, arXiv:2612.25264).
+
+use std::collections::BTreeSet;
+use std::os::unix::process::parent_id;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use crate::market::{Market, SHOWN};
+
+/// How long it waits before it looks at the documents again: the longer, the more often it has woken for nothing.
+const PAUSES: [Duration; 2] = [Duration::from_millis(50), Duration::from_secs(1)];
+
+/// How many things of each kind are looked at for something new. Who has more than this to do isn't woken for the rest.
+const LOOKED_AT: usize = 1000;
+
+/// What a line says to do, without the reason, which may change. Nothing, if it is only a remark.
+fn deed(line: &str) -> Option<&str> {
+    let line = if line.starts_with("# add ") { &line[2..] } else { line };
+    line.split(" #").next().filter(|deed| !deed.starts_with('#') && !deed.is_empty())
+}
+
+impl Market {
+    /// Remembers what somebody was told to do, so that nobody wakes them for it again.
+    pub fn tell<'a>(&mut self, who: &str, told: impl Iterator<Item = &'a str>) {
+        self.deals.remember(who, &told.filter_map(deed).collect::<Vec<_>>().join("\n"));
+    }
+
+    /// `WHO`, or `WHO SECONDS` to wait no longer than that.
+    pub fn wait(&mut self, argument: &str) -> Result<String, String> {
+        let (who, seconds) = argument.split_once(' ').unwrap_or((argument, ""));
+        let seconds = Some(seconds.trim()).filter(|seconds| !seconds.is_empty());
+        let seconds = seconds.map(|s| s.parse().map_err(|_| format!("{s} isn't a number of seconds"))).transpose()?;
+        let end = seconds.map(|seconds| Instant::now() + Duration::from_secs(seconds));
+        let (parent, mut pause) = (parent_id(), PAUSES[0]);
+        let mut told: BTreeSet<String> = self.deals.remembered(who).lines().map(str::to_string).collect();
+        loop {
+            // (from before the documents are read, so that what is written meanwhile isn't missed)
+            let stamps = (self.needs.stamp()?, self.deals.stamp()?);
+            let answer = self.next(who, LOOKED_AT)?;
+            // (what isn't there any more is forgotten, and new if it comes back)
+            let there: BTreeSet<&str> = answer.lines().filter_map(deed).collect();
+            told.retain(|deed| there.contains(deed.as_str()));
+            let is_new = |line: &&str| deed(line).is_some_and(|deed| !told.contains(deed));
+            let new: Vec<&str> = answer.lines().filter(is_new).take(SHOWN).collect();
+            if !new.is_empty() {
+                self.tell(who, told.iter().map(String::as_str).chain(new.iter().copied()));
+                return Ok(new.join("\n"));
+            }
+            while (self.needs.stamp()?, self.deals.stamp()?) == stamps {
+                if end.is_some_and(|end| Instant::now() >= end) {
+                    self.tell(who, told.iter().map(String::as_str));
+                    return Ok(format!("# nothing new for {who}"));
+                }
+                if parent_id() != parent {
+                    return Err("who asked is gone".into());
+                }
+                sleep(pause);
+            }
+            pause = (pause * 2).min(PAUSES[1]);
+            self.needs.reopen();
+            self.deals.reopen();
+        }
+    }
+}

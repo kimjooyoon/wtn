@@ -521,3 +521,71 @@ fn only_what_she_bought_from_its_maker_counts() {
     assert_eq!(market.ask("buy", "n").unwrap(), "offer n.2.p ann 5 bob");
     assert!(market.ask("buy", "n").is_err());
 }
+
+#[test]
+fn who_waits_is_woken_once_for_each_thing() {
+    let needs = "product p by bob gives x cost=10\nneed n by ann wants x\nproduct q by eve gives y cost=10\nneed m by ann wants y";
+    let folder = Folder::new("wait");
+    let cache = folder.0.join("cache");
+    folder.market(needs, "deposit ann 100\ndeposit bob 100\ndeposit eve 100");
+    let open = || {
+        let store = |name: &str| (folder.0.join(name).to_str().unwrap().to_string(), folder.0.join("keys"));
+        let ((needs, keys), (deals, _)) = (store("market.needs"), store("market.deals"));
+        let needs = lines::Store::with_keys(&needs, keys.clone()).with_cache(cache.clone());
+        Market { needs, deals: lines::Store::with_keys(&deals, keys).with_cache(cache.clone()) }
+    };
+    let ask = |tool: &str, argument: &str| open().ask(tool, argument).unwrap();
+    assert_eq!(ask("wait", "bob 0"), "# nothing new for bob");
+    // (what `next` said is known, and everybody is told apart)
+    assert!(ask("next", "ann").contains("buy n # costs 10"));
+    assert_eq!(ask("wait", "ann 0"), "# nothing new for ann");
+    assert!(ask("batch", "wait bob").contains("no wait in a batch"));
+
+    // What concerns only others wakes nobody; an offer does, at once, and says only what is new.
+    std::thread::scope(|scope| {
+        let bob = scope.spawn(|| (ask("wait", "bob 20"), std::time::Instant::now()));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        ask("buy", "m");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!bob.is_finished());
+        ask("buy", "n");
+        let offered = std::time::Instant::now();
+        let (said, woken) = bob.join().unwrap();
+        assert!(said.starts_with("add claim n.p bob #") && said.lines().count() == 1, "{said}");
+        assert!(woken - offered < std::time::Duration::from_secs(3));
+    });
+    assert_eq!(ask("wait", "bob 0"), "# nothing new for bob");
+
+    // What happened while nobody waited isn't lost, and what comes back is new.
+    ask("add", "claim n.p bob");
+    assert!(ask("wait", "ann 0").starts_with("add dispute n.p ann #"));
+    ask("add", "dispute n.p ann");
+    assert_eq!(ask("wait", "ann 0"), "# nothing new for ann");
+    ask("add", "judge eve");
+    assert!(ask("wait", "eve 0").contains("add clear n.p eve"));
+    ask("add", "clear n.p eve");
+    assert!(ask("wait", "ann 0").starts_with("add dispute n.p ann #"));
+    assert!(open().ask("wait", "ann soon").is_err() && open().ask("wait", "").is_err());
+}
+
+/// Bob has more to do than an answer shows, and is told of all of it, and then of what is new.
+#[test]
+fn who_has_much_to_do_still_hears_of_more() {
+    let folder = Folder::new("wait-much");
+    let offers: String = (10..70).map(|n| format!("offer o{n} ann 10 bob\n")).collect();
+    folder.market("", &format!("deposit ann 1000\ndeposit bob 1000\n{offers}"));
+    let open = || {
+        let file = |name: &str| folder.0.join(name).to_str().unwrap().to_string();
+        let store = |name: &str| (file(name), folder.0.join("keys"), folder.0.join("cache"));
+        let ((needs, keys, cache), (deals, ..)) = (store("market.needs"), store("market.deals"));
+        let needs = lines::Store::with_keys(&needs, keys.clone()).with_cache(cache.clone());
+        Market { needs, deals: lines::Store::with_keys(&deals, keys).with_cache(cache) }
+    };
+    let ask = |tool: &str, argument: &str| open().ask(tool, argument).unwrap();
+    let claims = |answer: &str| answer.lines().filter(|line| line.starts_with("add claim")).count();
+    let seen = ["next bob", "wait bob 0", "wait bob 0"].map(|call| claims(&ask(&call[..4], &call[5..])));
+    assert_eq!(seen, [20, 20, 20]);
+    assert_eq!(ask("wait", "bob 0"), "# nothing new for bob");
+    ask("add", "offer z ann 2 bob");
+    assert!(ask("wait", "bob 0").starts_with("add claim z bob #"));
+}

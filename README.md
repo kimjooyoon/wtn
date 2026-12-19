@@ -8,6 +8,7 @@ An open market for needs, in planning. No service runs and no token exists. This
 cargo market examples/report next mina      # what Mina can do now, as lines to ask
 cargo market examples/report buy weekly-report
 cargo market examples/report next bora
+cargo market examples/report wait mina      # ends when there is something new for her
 ```
 
 The market joins [needs](https://github.com/kimjooyoon/needs) and [deals](https://github.com/kimjooyoon/deals). Tested with people who do what `next` says in any order, or try to cheat ([src/tests.rs](src/tests.rs)): nothing that it says is refused, only work by a product's own maker counts for or against it, and nobody can block an order by taking its names, or sell somebody what they have. A need with `every=7` is bought again every 7 days. Not prevented: one person with several names.
