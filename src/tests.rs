@@ -757,17 +757,30 @@ fn the_speed_of_a_large_market() {
     fastest("large.add.ms", "add", &|i| format!("pay u{i} u{} 100", i + 1));
     fastest("large.day.ms", "add", &|_| "day".into());
     fastest("large.after.ms", "next", &|i| format!("u{i}"));
-    // Who waits is woken by what somebody else writes.
-    let mut waiting = Market::open(&path).unwrap();
+    // Who waits is woken by what somebody else writes, after some things that were none of their business. (They look from
+    // time to time, so one try says little.)
+    let mut times: Vec<f64> = (0..9).map(|i| woken(&path, &format!("offer new{i}.p1 u1 5 m1"))).collect();
+    times.sort_by(f64::total_cmp);
+    measured("large.wake.ms", times[4], "ms");
+}
+
+/// How long it takes until m1, who waits, hears of a line, in milliseconds.
+fn woken(path: &str, line: &str) -> f64 {
+    let mut waiting = Market::open(path).unwrap();
     waiting.ask("wait", "m1 0").unwrap();
     let woken = std::thread::spawn(move || {
         waiting.ask("wait", "m1 60").unwrap();
         std::time::Instant::now()
     });
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    Market::open(&path).unwrap().ask("add", "offer new.p1 u1 5 m1").unwrap();
+    let mut other = Market::open(path).unwrap();
+    for _ in 0..8 {
+        std::thread::sleep(std::time::Duration::from_millis(137));
+        other.ask("add", "pay u5 u6 100").unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(137));
+    other.ask("add", line).unwrap();
     let written = std::time::Instant::now();
-    measured("large.wake.ms", woken.join().unwrap().saturating_duration_since(written).as_secs_f64() * 1000.0, "ms");
+    woken.join().unwrap().saturating_duration_since(written).as_secs_f64() * 1000.0
 }
 
 #[test]

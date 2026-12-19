@@ -11,8 +11,11 @@ use std::time::{Duration, Instant};
 
 use crate::market::{Market, SHOWN};
 
-/// How long it waits before it looks at the documents again: the longer, the more often it has woken for nothing.
-const PAUSES: [Duration; 2] = [Duration::from_millis(50), Duration::from_secs(1)];
+/// It rests this many times as long as it took to look at the documents, so many who wait cost little in a busy market.
+const REST: u32 = 30;
+
+/// The shortest and the longest rest.
+const PAUSES: [Duration; 2] = [Duration::from_millis(10), Duration::from_secs(1)];
 
 /// How many things of each kind are looked at for something new. Who has more than this to do isn't woken for the rest.
 const LOOKED_AT: usize = 1000;
@@ -35,12 +38,14 @@ impl Market {
         let seconds = Some(seconds.trim()).filter(|seconds| !seconds.is_empty());
         let seconds = seconds.map(|s| s.parse().map_err(|_| format!("{s} isn't a number of seconds"))).transpose()?;
         let end = seconds.map(|seconds| Instant::now() + Duration::from_secs(seconds));
-        let (parent, mut pause) = (parent_id(), PAUSES[0]);
+        let parent = parent_id();
         let mut told: BTreeSet<String> = self.deals.remembered(who).lines().map(str::to_string).collect();
         loop {
             // (from before the documents are read, so that what is written meanwhile isn't missed)
             let stamps = (self.needs.stamp()?, self.deals.stamp()?);
+            let start = Instant::now();
             let answer = self.next(who, LOOKED_AT)?;
+            let took = start.elapsed();
             // (what isn't there any more is forgotten, and new if it comes back)
             let there: BTreeSet<&str> = answer.lines().filter_map(deed).collect();
             told.retain(|deed| there.contains(deed.as_str()));
@@ -50,6 +55,7 @@ impl Market {
                 self.tell(who, told.iter().map(String::as_str).chain(new.iter().copied()));
                 return Ok(new.join("\n"));
             }
+            let rest = (took * REST).clamp(PAUSES[0], PAUSES[1]);
             while (self.needs.stamp()?, self.deals.stamp()?) == stamps {
                 if end.is_some_and(|end| Instant::now() >= end) {
                     self.tell(who, told.iter().map(String::as_str));
@@ -58,9 +64,8 @@ impl Market {
                 if parent_id() != parent {
                     return Err("who asked is gone".into());
                 }
-                sleep(pause);
+                sleep(rest);
             }
-            pause = (pause * 2).min(PAUSES[1]);
             // (with a million deals it would take 31 MB and not 6, and ten times the work, to go on without this)
             self.needs.reopen();
             self.deals.reopen();
