@@ -1025,13 +1025,14 @@ fn woken(path: &str, line: &str) -> f64 {
         waiting.ask("wait", "m1 60").unwrap();
         std::time::Instant::now()
     });
-    let mut other = Market::open(path).unwrap();
+    // (as programs that end after it, and say then that the rest is as it was)
+    let add = |line: &str| _ = Market::open(path).unwrap().ask("add", line).unwrap();
     for _ in 0..8 {
         std::thread::sleep(std::time::Duration::from_millis(137));
-        other.ask("add", "pay u5 u6 100").unwrap();
+        add("pay u5 u6 100");
     }
     std::thread::sleep(std::time::Duration::from_millis(137));
-    other.ask("add", line).unwrap();
+    add(line);
     let written = std::time::Instant::now();
     woken.join().unwrap().saturating_duration_since(written).as_secs_f64() * 1000.0
 }

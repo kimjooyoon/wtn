@@ -14,8 +14,14 @@ use crate::market::{Market, SHOWN};
 /// It rests this many times as long as it took to look at the documents, so many who wait cost little in a busy market.
 const REST: u32 = 30;
 
-/// The shortest and the longest rest.
-const PAUSES: [Duration; 2] = [Duration::from_millis(10), Duration::from_secs(1)];
+/// The longest rest after one look.
+const LONGEST: Duration = Duration::from_secs(1);
+
+/// So much rest can be saved up. What comes after a quiet time is seen at once, and only what never ends is seen later.
+const SAVED: Duration = Duration::from_secs(10);
+
+/// How often it asks whether the files changed, which takes a few microseconds.
+const PAUSE: Duration = Duration::from_millis(5);
 
 /// How many things of each kind are looked at for something new. Who has more than this to do isn't woken for the rest.
 const LOOKED_AT: usize = 1000;
@@ -40,12 +46,13 @@ impl Market {
         let end = seconds.map(|seconds| Instant::now() + Duration::from_secs(seconds));
         let parent = parent_id();
         let mut told: BTreeSet<String> = self.deals.remembered(who).lines().map(str::to_string).collect();
+        let mut rested = Instant::now().checked_sub(SAVED).unwrap_or_else(Instant::now);
         loop {
             // (from before the documents are read, so that what is written meanwhile isn't missed)
             let stamps = (self.needs.stamp()?, self.deals.stamp()?);
             let start = Instant::now();
             let answer = self.next(who, LOOKED_AT)?;
-            let took = start.elapsed();
+            rested = rested.max(start.checked_sub(SAVED).unwrap_or(start)) + (start.elapsed() * REST).min(LONGEST);
             // (what isn't there any more is forgotten, and new if it comes back)
             let there: BTreeSet<&str> = answer.lines().filter_map(deed).collect();
             told.retain(|deed| there.contains(deed.as_str()));
@@ -55,8 +62,7 @@ impl Market {
                 self.tell(who, told.iter().map(String::as_str).chain(new.iter().copied()));
                 return Ok(new.join("\n"));
             }
-            let rest = (took * REST).clamp(PAUSES[0], PAUSES[1]);
-            while (self.needs.stamp()?, self.deals.stamp()?) == stamps {
+            while Instant::now() < rested || (self.needs.stamp()?, self.deals.stamp()?) == stamps {
                 if end.is_some_and(|end| Instant::now() >= end) {
                     self.tell(who, told.iter().map(String::as_str));
                     return Ok(format!("# nothing new for {who}"));
@@ -64,7 +70,7 @@ impl Market {
                 if parent_id() != parent {
                     return Err("who asked is gone".into());
                 }
-                sleep(rest);
+                sleep(PAUSE);
             }
             // (with a million deals it would take 31 MB and not 6, and ten times the work, to go on without this)
             self.needs.reopen();
