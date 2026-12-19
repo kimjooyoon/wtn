@@ -38,9 +38,9 @@ fn session(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>) -> Vec<Value
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 18,
-            Some(&"--sponsor") => 20,
-            _ => 22,
+            None => 19,
+            Some(&"--sponsor") => 21,
+            _ => 24,
         }
     );
     let replies = calls
@@ -358,4 +358,128 @@ fn work_is_affordable_ranked_and_read_only() {
     let r = session(&dir.0, &["--as", "poor"], vec![("give", json!({"id":"check1","text":"hello"})), query, yes]);
     assert_eq!(r[2]["result"]["isError"], true);
     assert_eq!(r[1]["result"]["structuredContent"]["items"][0]["id"], "exact");
+}
+
+#[test]
+fn one_draft_checks_many_orders_and_only_publishes_the_selected_group() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-draft-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let text = "보고서\ndeposit maker 5000";
+    let digest = deals::hash(text.as_bytes());
+    fs::write(&path,format!("deposit p 500\ndeposit maker 100\noffer a p 21 maker sha256-{digest}\noffer b p 11 sha256-{digest}\noffer private p 3 other sha256-{digest}\noffer own maker 5 sha256-{digest}\noffer judged p 5\n")).unwrap();
+    let order = |id, rules| ("want", json!({"id":id,"reward":7,"rules":rules}));
+    let run = |opts: &[&str], calls| session(&dir.0, opts, calls);
+    let created = run(&["--as", "p"], vec![order("yes", "starts 보고서"), order("no", "starts different")]);
+    assert!(created.iter().all(|r| r["result"]["structuredContent"].is_object()));
+    let initial = fs::read(&path).unwrap();
+    let preview = |ids: Vec<&str>| ("previews", json!({"who":"maker","ids":ids,"text":text}));
+    let give = |ids: Vec<&str>| ("give_many", json!({"ids":ids,"text":text}));
+    let orders = vec!["a", "private", "own", "judged", "missing", "no", "yes", "b", "a"];
+    let mut queries = vec![preview(orders.clone())];
+    queries.extend(orders.iter().map(|id| ("preview", json!({"id":id,"who":"maker","text":text}))));
+    let replies = run(&[], queries);
+    let rows = replies[0]["result"]["structuredContent"]["items"].as_array().unwrap();
+    assert_eq!(rows.len(), orders.len());
+    for ((row, reply), id) in rows.iter().zip(&replies[1..]).zip(orders) {
+        assert_eq!(row["id"], id);
+        if reply["result"]["isError"] == true {
+            assert_eq!(row["error"], reply["result"]["content"][0]["text"]);
+        } else {
+            assert_eq!(*row, reply["result"]["structuredContent"]);
+        }
+    }
+    assert_eq!(rows[0]["matches"], true);
+    assert!(rows[1..5].iter().all(|row| row["error"].is_string()));
+    assert_eq!(rows[5]["matches"], false);
+    assert_eq!(rows[6]["matches"], true);
+    let selected = give(vec!["a", "yes"]);
+    let maker = &["--as", "maker"][..];
+    for opts in [&[][..], &["--sponsor", "p"][..]] {
+        assert_eq!(run(opts, vec![selected.clone()])[0]["error"]["code"], -32602);
+    }
+    let bad = run(
+        maker,
+        vec![
+            give(vec!["a", "no"]),
+            give(vec!["a", "judged"]),
+            give(vec!["a", "a"]),
+            give(vec!["a", "private"]),
+            give(vec!["a", "own"]),
+            give(vec!["a", "missing"]),
+            give(vec!["a"; 65]),
+            preview(vec!["a"; 257]),
+            preview(vec![]),
+            give(vec!["a\nday"]),
+            ("give_many", json!({"ids":["a"],"who":"other","text":text})),
+        ],
+    );
+    assert!(bad[..6].iter().all(|r| r["result"]["isError"] == true), "{bad:?}");
+    assert!(bad[6..].iter().all(|r| r["error"]["code"] == -32602));
+    assert_eq!(fs::read(&path).unwrap(), initial);
+    let r = run(
+        maker,
+        vec![
+            selected.clone(),
+            selected,
+            give(vec!["b", "a"]),
+            preview(vec!["a", "b"]),
+            ("read", json!({"id":"a"})),
+            ("balances", json!({"people":["maker"]})),
+        ],
+    );
+    assert_eq!(
+        r[0]["result"]["structuredContent"],
+        json!({"status":"paid","ids":["a","yes"],"who":"maker","gross":28,"fee":3,"net":25})
+    );
+    assert!(r[1..3].iter().all(|r| r["result"]["isError"] == true));
+    let after = &r[3]["result"]["structuredContent"]["items"];
+    assert!(after[0]["error"].is_string());
+    assert_eq!(after[1]["matches"], true);
+    assert_eq!(r[4]["result"]["structuredContent"]["value"], text);
+    assert_eq!(r[5]["result"]["structuredContent"]["accounts"]["maker"]["earned"], 120);
+    assert_eq!(fs::read_to_string(path).unwrap().lines().filter(|s| s.starts_with("prove ")).count(), 2);
+}
+
+#[test]
+fn overlapping_signed_deliveries_pay_only_one_group() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-draft-race-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let market = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_wtn"))
+            .arg(&dir.0)
+            .args(args)
+            .env("LINES_CACHE", dir.0.join("setup"))
+            .env("LINES_KEYS", dir.0.join("keys"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    market(&["key", "buyer"]);
+    market(&["key", "maker"]);
+    market(&["add", "deposit buyer 100"]);
+    for id in ["a", "b", "c"] {
+        market(&["want", id, "buyer", "11", "starts ok"]);
+    }
+    let submit =
+        |ids| session(&dir.0, &["--as", "maker"], vec![("give_many", json!({"ids":ids,"text":"ok"}))]).remove(0);
+    let replies = std::thread::scope(|scope| {
+        let r = scope.spawn(|| submit(["a", "b"]));
+        let s = submit(["c", "b"]);
+        [r.join().unwrap(), s]
+    });
+    assert_eq!(
+        replies.iter().filter(|r| r["result"]["structuredContent"]["status"] == "paid").count(),
+        1,
+        "{replies:?}"
+    );
+    assert_eq!(replies.iter().filter(|r| r["result"]["isError"] == true).count(), 1);
+    let file = fs::read_to_string(dir.0.join("market.deals")).unwrap();
+    assert_eq!(file.lines().filter(|s| s.starts_with("prove ") && s.contains(" ~")).count(), 2);
+    let r =
+        session(&dir.0, &[], vec![("claims", json!({"ids":["a","b","c"]})), ("balances", json!({"people":["maker"]}))]);
+    let rows = r[0]["result"]["structuredContent"]["items"].as_array().unwrap();
+    assert_eq!(rows[1]["phase"], "paid");
+    assert_eq!(rows.iter().filter(|row| row["phase"] == "offered").count(), 1);
+    assert_eq!(r[1]["result"]["structuredContent"]["accounts"]["maker"]["earned"], 20);
 }

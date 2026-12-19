@@ -62,11 +62,20 @@ Ask `usage` with `{"payer":"mina"}` for paid jobs, gross rewards before fees and
 
 | MCP tool | Example arguments | Item limit |
 | --- | --- | ---: |
+| `previews` | `{"who":"mina","ids":["guide","order"],"text":"hello"}` | 256 |
 | `claims` | `{"ids":["guide","order"]}` | 256 |
 | `quotes` | `{"needs":["weekly-report","tax-filing"]}` | 64 |
 | `activity` | `{"payers":["mina","bora"]}` | 256 |
 
 Each call reads the ledger once. The returned `items` follow input order, including duplicates. An item with `error` and `id` failed individually. Split a group if its combined items exceed 1 MiB. Quotes read the needs document separately, share no budget and reserve nothing. Check each `refused` and `quote_id` before buying. To check usage in a CLI snapshot, include `usage mina` on its own line.
+
+### Deliver one public draft to several proof jobs
+
+Use `previews` to test the same text against several jobs locally. Check each item's `matches` or `error`. The server checks maker eligibility separately for every ID and reuses proof results only inside this request. No job is reserved.
+
+In a session started with `--as mina`, call `give_many` with `{"ids":["guide","order"],"text":"hello"}` only for the jobs selected for public delivery. Supply 1–64 distinct IDs. Each job must still be available and accept the exact text. Judged work requires `give`. The combined unsigned ledger lines must fit in 1 MiB.
+
+The server validates the group under one write lock. A validation failure appends nothing. Success returns `status`, `ids`, `who`, `gross`, `fee` and `net` in ledger units. Each job incurs its own rounded fee. After a lost response, crash or sync error, check `claims` before retrying. Local publication does not imply chain finality.
 
 ### Earn test points by describing a need
 

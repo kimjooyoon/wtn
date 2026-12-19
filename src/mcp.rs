@@ -29,6 +29,12 @@ const TOOLS: &[Tool] = &[
         false,
     ),
     Tool(
+        "previews",
+        "Check one draft against up to 256 proof jobs on one ledger. Ordered results, no publication or reservation.",
+        &[("ids", Names(256)), ("who", Name), ("text", Text)],
+        false,
+    ),
+    Tool(
         "preview",
         "Test text locally on an available proof job without publication, payment or reservation. Give checks again.",
         &[("id", Name), ("who", Name), ("text", Text)],
@@ -117,6 +123,12 @@ const TOOLS: &[Tool] = &[
         "buy",
         "Spend only after reviewing the quote for this need. If refused, obtain a fresh quote.",
         &[("need", Name), ("quote_id", Name)],
+        true,
+    ),
+    Tool(
+        "give_many",
+        "Publish identical public text to up to 64 distinct proof jobs. All must validate. No judged jobs or bonds.",
+        &[("ids", Names(64)), ("text", Text)],
         true,
     ),
     Tool(
@@ -232,16 +244,23 @@ impl Tool {
                 Ok(result)
             }
             "work" => work(m.deals.read()?, first, args["limit"].as_u64().unwrap_or(10) as usize),
-            "preview" => {
+            "previews" | "preview" => {
                 let ledger = m.deals.read()?;
                 let who = arg("who");
-                let c = ledger.find(first).ok_or("unknown job")?;
-                if c.phase != deals::Phase::Offered || c.payer == who || !c.by.is_empty() && c.by != who {
-                    return Err("Job unavailable to this maker".into());
-                }
-                let matches = ledger.attempt(first, &market::hex(arg("text")))?;
-                Ok(json!({"id":first,"who":who,"day":ledger.day,"matches":matches}))
+                let content = market::hex(arg("text"));
+                let mut checks = std::collections::HashMap::new();
+                let mut preview = |id: &str| {
+                    let c = proof_job(ledger, id, who)?;
+                    let matches = if self.0 == "preview" {
+                        ledger.attempt(id, &content)?
+                    } else {
+                        checks.entry(c.proof).or_insert_with(|| ledger.attempt(id, &content)).clone()?
+                    };
+                    Ok(json!({"id":id,"who":who,"day":ledger.day,"matches":matches}))
+                };
+                if self.0 == "preview" { preview(first) } else { many(&args["ids"], preview) }
             }
+            "give_many" => give_many(m, actor.ok_or("read-only session")?, &args["ids"], arg("text")),
             "next" => Ok(json!({"instructions":m.next(first,market::SHOWN)?.lines().collect::<Vec<_>>()})),
             "quotes" | "quote" => {
                 let (doc, ledger) = (m.needs.read()?, m.deals.read()?);
@@ -318,7 +337,46 @@ fn work(ledger: &deals::Ledger, who: &str, limit: usize) -> Result<Value, String
     Ok(result)
 }
 
-fn many(ids: &Value, query: impl Fn(&str) -> Result<Value, String>) -> Result<Value, String> {
+// A shared proof says nothing about which maker can collect a particular reward.
+fn proof_job(ledger: &deals::Ledger, id: &str, who: &str) -> Result<deals::Claim, String> {
+    let c = ledger.find(id).ok_or("unknown job")?;
+    if c.phase != deals::Phase::Offered || c.payer == who || !c.by.is_empty() && c.by != who {
+        return Err("Job unavailable to this maker".into());
+    }
+    if c.proof.is_empty() {
+        return Err(format!("{id} has no hash, so people have to judge it"));
+    }
+    Ok(c)
+}
+
+fn give_many(m: &mut Market, who: &str, ids: &Value, text: &str) -> Result<Value, String> {
+    use std::fmt::Write;
+    let mut events = String::new();
+    let content = market::hex(text);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut totals = (0u64, 0u64);
+    for id in ids.as_array().unwrap().iter().filter_map(Value::as_str) {
+        if !seen.insert(id) {
+            return Err("Duplicate job ID".into());
+        }
+        if events.len() + id.len() + who.len() + content.len() + 9 > LIMIT {
+            return Err("Combined deliveries exceed 1 MiB".into());
+        }
+        writeln!(events, "prove {id} {who} {content}").unwrap();
+    }
+    m.deals.add_if(&events, |ledger| {
+        for id in seen {
+            let c = proof_job(ledger, id, who)?;
+            totals.0 += c.amount;
+            totals.1 += deals::fee(c.amount);
+        }
+        Ok(())
+    })?;
+    let (gross, fee) = totals;
+    Ok(json!({"status":"paid","ids":ids,"who":who,"gross":gross,"fee":fee,"net":gross-fee}))
+}
+
+fn many(ids: &Value, mut query: impl FnMut(&str) -> Result<Value, String>) -> Result<Value, String> {
     let mut rows = Vec::new();
     let mut bytes = 0;
     for id in ids.as_array().unwrap().iter().filter_map(Value::as_str) {
