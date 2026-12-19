@@ -1,2 +1,3 @@
 [alias]
-formal = "run --quiet --release --"
+formal = "run --quiet --release --package tools --"
+plan = "run --quiet --release --package wtn -- plan.needs"
