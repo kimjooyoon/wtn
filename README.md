@@ -64,3 +64,17 @@ Ask `usage` with `{"payer":"mina"}` for paid jobs, gross rewards before fees and
 Anyone controlling a sponsor session can approve multiple distinct texts. Never connect a treasury or expose sponsor access to untrusted clients. Rewording, copying, multiple accounts and reserving a receipt name can defeat the intended allocation policy. Review the needs document before approval and pause edits while paying. The needs and ledger files have separate locks. A transfer does not count as a paid job in `usage`. Finalize blocks separately when using validators.
 
 If the seller must pay for inputs first, add `"maker":"seller"` to `want`. Only that seller can deliver. Before spending, call `claim` with the order ID. Check the payer, offered phase, named seller in `by`, fee and net reward in `if_paid`. For text checks, pass `proof` to `rules`. The payer can still cancel before delivery and checks can still fail. Leaving out `maker` keeps the offer open to the first successful submission.
+
+### Test a contribution bounty
+
+Run `cargo run --release --locked -p wtn --example contributions` for three isolated markets. Each uses a fresh test budget of 1,000 points and separate signing keys on the same machine. No money moves. The sponsor, maker, two reviewers and counterexample finder are distinct roles. Reviewers sign a report about the same candidate. Settlement waits seven simulated ledger days from the opening of the round.
+
+| Outcome | Maker | Each reviewer | Finder | Unspent | Fees |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Accepted improvement | 760 | 95 | 0 | 0 | 50 |
+| Cost regression | 0 | 95 | 0 | 800 | 10 |
+| Confirmed counterexample | 0 | 95 | 190 | 600 | 20 |
+
+A complete review earns the same amount for either verdict once the round settles. The demonstration compares five synthetic costs against 100 each for latency, memory, compute, storage and network. Every cost must stay at or below baseline and at least one must fall. Correctness checks must pass. In a separate replay, the sponsor compares the built-in candidate fee function with the existing rule over amounts 2 through 10,000. Two positive reviews cannot override a discrepancy. A finder needs a matching replay and two confirmations. Unresolved objections, conflicting verdicts and missing evidence hold all payment. Named transfers settle together and retries cannot collect twice in the same ledger.
+
+This example exercises the rules with fixtures. Its local sponsor controls the keys, advances the day and can spend the budget outside the example. The replay covers only the fee function. Cost measurements are simulated. Neither independent human identities nor the safety of arbitrary patches is established. The example does not authorize a merge, operate on live funds or enforce payouts on other nodes.
