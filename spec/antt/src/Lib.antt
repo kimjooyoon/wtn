@@ -112,3 +112,7 @@ pub mod Upstream
 -- The ordinary batch took 47% of the baseline time. Snapshot serves a narrower use case. It avoids refreshing the ledger for every question, emits JSON and never executes events. Times are rounded to 10 ms. These figures do not predict purchase, settlement or write throughput.
 --
 -- At c631526, a trade took 10 calls and 968 bytes by the built-in measure. For a million deals the first audit took 4.4 s, next 1.5 ms, add 0.3 ms, advancing a day 92.1 ms and waking a waiter 1,008 ms. These are starting points for additional comparisons. No speedup is claimed for them.
+--
+-- ## Wake latency
+--
+-- At 9d39d77 the test distinguishes a writer kept open across all events (`large.wake.ms`) from one closed after each event (`large.wake.cli.ms`). Closing the store lets other processes reuse a hint about the saved prefix. A long-lived writer can leave readers with more work. Each measurement checks for the specific new order, so a timeout cannot count as a delivery.
