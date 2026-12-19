@@ -16,6 +16,7 @@ pub const START: &str = "\
 wtn FOLDER wait WHO: what WHO can do now, as lines to ask here; if that is nothing new, waits until there is something
 wtn FOLDER batch -: does the lines in the input, but for those with a #: take it away if it is true; if the last is `wait WHO`, the same call then waits for what is next
 wtn FOLDER next WHO: all that WHO can do, also what was told before; for a start after a break
+wtn FOLDER mcp: local MCP tools over stdio. Read-only unless started with --as WHO
 wtn FOLDER help WORDS: the tools and statements that have these words";
 
 /// A whole trade, so that nobody has to ask for each word of it. A test does what it says.
@@ -105,7 +106,14 @@ impl Market {
             let file = std::fs::OpenOptions::new().append(true).create(true).open(path(name));
             file.map_err(|e| format!("{}: {e}", path(name)))?;
         }
-        Ok(Market { needs: Store::new(&path("needs")), deals: Store::new(&path("deals")) })
+        Ok(Self::connect(folder))
+    }
+
+    pub fn connect(folder: &str) -> Market {
+        Market {
+            needs: Store::new(&format!("{folder}/market.needs")),
+            deals: Store::new(&format!("{folder}/market.deals")),
+        }
     }
 
     /// Gives somebody a key for both documents. The first one that gets one, in an empty market, is the admin, and from
@@ -140,23 +148,7 @@ impl Market {
             "buy" => {
                 let argument = one();
                 let (need, expected) = argument.split_once(" if=").map_or((argument, None), |(n, id)| (n, Some(id)));
-                let order = Order::plan(self.needs.read()?, self.deals.read()?, need)?;
-                let statements = order.offers.join("\n");
-                self.deals.add_if(&statements, |ledger| {
-                    let purse = ledger.purse(&deals::Place::Person(order.payer.as_str().into()));
-                    if expected.is_some_and(|id| id != order.price.id(&statements, purse)) {
-                        return Err(format!(
-                            "offers changed, spending changed or invalid quote: ask `quote {need}` again"
-                        ));
-                    }
-                    order.price.refused(ledger, &order.offers, &order.payer, purse.sum()).map_or(Ok(()), Err)
-                })?;
-                let deals = self.deals.read()?;
-                let said = |line: &String| match line.starts_with("offer ") {
-                    true => format!("{}{}", line.replacen("offer", "offered", 1), warnings(deals, line)),
-                    false => line.clone(),
-                };
-                Ok(order.offers.iter().map(said).collect::<Vec<_>>().join("\n"))
+                self.buy(need, expected, None)
             }
             "add" => self.add(argument),
             "want" => self.want(argument),
@@ -207,6 +199,27 @@ impl Market {
                 false => error,
             }),
         }
+    }
+
+    pub fn buy(&mut self, need: &str, expected: Option<&str>, actor: Option<&str>) -> Result<String, String> {
+        let order = Order::plan(self.needs.read()?, self.deals.read()?, need)?;
+        if actor.is_some_and(|who| who != order.payer) {
+            return Err("the need belongs to a different payer".into());
+        }
+        let statements = order.offers.join("\n");
+        self.deals.add_if(&statements, |ledger| {
+            let purse = ledger.purse(&deals::Place::Person(order.payer.as_str().into()));
+            if expected.is_some_and(|id| id != order.price.id(&statements, purse)) {
+                return Err(format!("offers changed, spending changed or invalid quote: ask `quote {need}` again"));
+            }
+            order.price.refused(ledger, &order.offers, &order.payer, purse.sum()).map_or(Ok(()), Err)
+        })?;
+        let deals = self.deals.read()?;
+        let said = |line: &String| match line.starts_with("offer ") {
+            true => format!("{}{}", line.replacen("offer", "offered", 1), warnings(deals, line)),
+            false => line.clone(),
+        };
+        Ok(order.offers.iter().map(said).collect::<Vec<_>>().join("\n"))
     }
 
     fn batch(&mut self, calls: &str) -> String {
@@ -621,7 +634,8 @@ pub fn quote(document: &Document, deals: &Ledger, need: &str) -> Result<lines::V
     let purse = deals.purse(&deals::Place::Person(payer.as_str().into()));
     let balance = purse.sum();
     let refused = price.refused(deals, &offers, &payer, balance);
-    let buy = refused.is_none().then(|| format!("buy {need} if={}", price.id(&offers.join("\n"), purse)));
+    let quote_id = refused.is_none().then(|| price.id(&offers.join("\n"), purse));
+    let buy = quote_id.as_ref().map(|id| format!("buy {need} if={id}"));
     let Price { cost, stake } = price;
     let spend = (cost <= balance).then(|| {
         let free = purse.free.min(cost);
@@ -634,7 +648,7 @@ pub fn quote(document: &Document, deals: &Ledger, need: &str) -> Result<lines::V
         .filter(|s| !s.is_empty())
         .collect();
     Ok(lines::json!({"need":need,"payer":payer,"cost":cost,"spend":spend,"stake":stake,"balance":balance,
-        "shortfall":(cost + stake).saturating_sub(balance),"offers":offers,"warnings":warnings,"buy":buy,"refused":refused}))
+        "shortfall":(cost + stake).saturating_sub(balance),"offers":offers,"warnings":warnings,"buy":buy,"quote_id":quote_id,"refused":refused}))
 }
 
 /// What somebody has that nothing holds.

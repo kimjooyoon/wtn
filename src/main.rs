@@ -1,6 +1,7 @@
 //! `wtn FOLDER TOOL ARGUMENT` asks a market; `cargo plan TOOL ARGUMENT` asks the plan.
 
 mod market;
+mod mcp;
 #[cfg(test)]
 mod tests;
 mod wait;
@@ -11,6 +12,16 @@ use std::process::ExitCode;
 use market::{Market, START, TRADE};
 
 fn main() -> ExitCode {
+    if std::env::args().nth(2).as_deref() == Some("mcp") {
+        let args: Vec<_> = std::env::args().skip(1).collect();
+        return match mcp::serve(&args[0], &args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if std::env::args().nth(1).is_some_and(|document| document.ends_with(".needs")) {
         return needs::main();
     }

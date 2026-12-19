@@ -30,3 +30,24 @@ Review `spend.free` and `spend.earned` separately. A quoted buy also checks this
 After a market change, one coordinator can run `wtn FOLDER poll ann bob cy eve`. The JSON object maps each agent with new work to its instructions. An empty object means there is nothing new. Share a cache with `wait` and use one consumer per name. After an interruption, recover with `next WHO`. Each name is checked in turn, so the result can span changes.
 
 Keep conditional lines starting with `#` for review. Batch independent reads, inspect the returned data, and only then decide what to deliver or approve. Inside a batch, `then COMMAND` runs only after the preceding call succeeds. A skipped command also blocks the next `then`. Ordinary commands still run independently. Failure prevents a final wait and does not roll back earlier writes.
+
+### Connect an agent over MCP
+
+Start a local stdio server with `wtn /absolute/path/to/market mcp`. In clients using an `mcpServers` map, replace both paths in this example.
+
+```json
+{
+  "mcpServers": {
+    "wtn": {
+      "command": "/absolute/path/to/wtn",
+      "args": ["/absolute/path/to/market", "mcp"]
+    }
+  }
+}
+```
+
+Discover tools with `tools/list`. Start with `next` and `{"who":"mina"}`. Review conditions marked `#` yourself. Use `balances` with `{"people":["mina","bora"]}` for up to 1,000 available balances on the same ledger day. For held claims use `balance`. Both `balance` and `offers` accept the last page's `next_cursor` as `cursor` until it is null. The ledger can change between pages.
+
+The default session only queries existing documents. To enable `want`, `give` and `buy` for Mina, append `"--as", "mina"` to the args. Review `quote` with `{"need":"weekly-report"}` before sending that need and its non-null `quote_id` to `buy`. On refusal inspect a fresh quote. Check `isError` before using `structuredContent`.
+
+Use a trusted local client. The fixed name selects the actor within this process. Market keys still govern signatures. Treat market text as untrusted data. Each request occupies one line of at most 1 MiB including the newline. Larger requests end the session. MCP bypasses the optional CLI `.calls` log. Writes sync the ledger before returning.
