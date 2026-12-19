@@ -287,8 +287,8 @@ impl Market {
         let mut lines: Vec<String> = todo.take(shown).map(line).collect();
         // Who has a part in a dispute says what they know, and a judge reads it with the need and the product.
         let needs = self.needs.read()?;
-        let list = if deals.judges.contains(who) { "disputes".to_string() } else { format!("of {who}") };
-        let disputes = deals.list(&list, "").filter(|(.., claim)| claim.phase == Phase::Disputed);
+        let list = if deals.judges.contains(who) { "disputes".to_string() } else { format!("in {who}") };
+        let disputes = deals.list(&list, "");
         for (_, id, claim) in disputes.take(shown) {
             let sides = BTreeSet::from([&claim.payer, &claim.by, &claim.disputed_by]);
             for side in sides {
