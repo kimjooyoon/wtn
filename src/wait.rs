@@ -48,19 +48,25 @@ impl Market {
         }
         let mut ready = std::collections::BTreeMap::new();
         let mut updates = Vec::new();
-        for who in names {
-            let remembered = self.deals.remembered(who);
-            let mut told = remembered.lines().collect();
-            let answer = self.next(who, LOOKED_AT)?;
-            let new = unseen(&answer, &mut told);
-            if !new.is_empty() {
-                ready.insert(who, new.join("\n"));
-                updates.push((
-                    who,
-                    told.into_iter().chain(new.into_iter().filter_map(deed)).collect::<Vec<_>>().join("\n"),
-                ));
-            } else if told.len() != remembered.lines().count() {
-                updates.push((who, told.into_iter().collect::<Vec<_>>().join("\n")));
+        // Bound the number of delivery histories held while borrowing both documents.
+        let mut names = names.into_iter();
+        while names.len() != 0 {
+            let notes: Vec<_> = names.by_ref().take(64).map(|who| (who, self.deals.remembered(who))).collect();
+            let deals = self.deals.read()?;
+            let needs = self.needs.ready(["gaps"])?;
+            for (who, remembered) in notes {
+                let mut told = remembered.lines().collect();
+                let answer = Self::actions(deals, needs, who, LOOKED_AT).join("\n");
+                let new = unseen(&answer, &mut told);
+                if !new.is_empty() {
+                    ready.insert(who, new.join("\n"));
+                    updates.push((
+                        who,
+                        told.into_iter().chain(new.into_iter().filter_map(deed)).collect::<Vec<_>>().join("\n"),
+                    ));
+                } else if told.len() != remembered.lines().count() {
+                    updates.push((who, told.into_iter().collect::<Vec<_>>().join("\n")));
+                }
             }
         }
         // Do not consume notifications if a later lookup fails.
@@ -91,7 +97,10 @@ impl Market {
             // (from before the documents are read, so that what is written meanwhile isn't missed)
             let stamps = (self.needs.stamp()?, self.deals.stamp()?);
             let start = Instant::now();
-            let answer = self.next(who, LOOKED_AT)?;
+            if who.is_empty() {
+                return Err("next needs a name".into());
+            }
+            let answer = Self::actions(self.deals.read()?, self.needs.ready(["gaps"])?, who, LOOKED_AT).join("\n");
             rested = rested.max(start.checked_sub(SAVED).unwrap_or(start)) + (start.elapsed() * REST).min(LONGEST);
             let new = unseen(&answer, &mut told);
             if !new.is_empty() {

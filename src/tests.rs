@@ -1790,3 +1790,18 @@ fn minimum_payable_prices_can_recover_an_affordable_alternative() {
     let mut chain=other.market("product a by bob gives x cost=1\nproduct b by eve takes x gives y cost=1\nproduct direct by cy gives y cost=3\nneed n by ann wants y cost<=3\n",money);
     assert_eq!(chain.ask("buy", "n").unwrap(), "offered n.direct ann 3 cy");
 }
+
+#[test]
+fn poll_skips_gap_advice_across_batches_and_settles_new_products() {
+    let folder = Folder::new("poll-gaps");
+    let mut market = folder.market("need n by z wants x\n", "deposit z 100\n");
+    let names = (0..128).map(|i| format!("a{i} ")).collect::<String>() + "z z";
+    assert!(market.next("z", 1000).unwrap().contains("a product that gives x"));
+    assert_eq!(market.ask("poll", &names).unwrap(), "{}");
+    assert_eq!(market.ask("wait", "z 0").unwrap(), "# nothing new for z");
+    market.ask("add", "product p by bob gives x cost=10").unwrap();
+    market.ask("add", "deposit bob 100").unwrap();
+    let ready: lines::Value = market.ask("poll", &names).unwrap().parse().unwrap();
+    assert_eq!(ready, lines::json!({"z":"buy n # costs 10"}));
+    assert_eq!(market.ask("wait", "z 0").unwrap(), "# nothing new for z");
+}

@@ -340,8 +340,24 @@ impl Market {
             return Err("next needs a name".into());
         }
         let deals = self.deals.read()?;
+        let document = self.needs.ready(["gaps"])?;
+        let mut lines = Self::actions(deals, document, who, shown);
+        for gap in document.gaps(5, 1).missing {
+            let (thing, people) = (gap.thing, gap.people);
+            lines.push(format!(
+                "# a product that gives {thing} would help {people} people; diff STATEMENTS tells what one would change"
+            ));
+        }
+        Ok(if lines.is_empty() {
+            format!("# nothing to do for {who}; `help trade` shows how to start")
+        } else {
+            lines.join("\n")
+        })
+    }
+
+    // Notifications discard the market-wide gap ranking. Keep settlement for needs_of.
+    pub(crate) fn actions(deals: &Ledger, needs: &Document, who: &str, shown: usize) -> Vec<String> {
         let todo = deals::todo(deals, who);
-        let needs = self.needs.read()?;
         let line = |(event, why): (String, String)| -> Vec<String> {
             let id = event.split(' ').nth(1).unwrap_or_default();
             let need = parts(id).0;
@@ -449,14 +465,14 @@ impl Market {
 
         let mut has = has(deals, who);
         let (mut buys, mut waits) = (Vec::new(), Vec::new());
-        let (document, known) = (self.needs.ready(["gaps"])?, Known::default());
+        let known = Known::default();
         // (who does these lines in turn doesn't buy again what they cancel first)
         let cancelled = |line: &String| {
             let id = line.strip_prefix("add cancel ")?.split(' ').next()?;
             Some((deals.find(id)?.by.to_string(), parts(id).1.to_string()))
         };
         let cancelled: HashSet<(String, String)> = lines.iter().filter_map(cancelled).collect();
-        for need in document.needs_of(who, true, usize::MAX).chain(document.needs_of(who, false, WAITING)) {
+        for need in needs.needs_of(who, true, usize::MAX).chain(needs.needs_of(who, false, WAITING)) {
             if buys.len() == shown {
                 break;
             }
@@ -465,7 +481,7 @@ impl Market {
                     waits.push(format!("# {need} has to wait: {why}"));
                 }
             };
-            let offers = match open_offers(document, deals, &need, &known, &cancelled) {
+            let offers = match open_offers(needs, deals, &need, &known, &cancelled) {
                 Ok(offers) => offers,
                 Err(why) => {
                     waiting(&mut waits, why);
@@ -488,18 +504,7 @@ impl Market {
             }
         }
         lines.extend(buys.into_iter().chain(waits));
-
-        for gap in document.gaps(5, 1).missing {
-            let (thing, people) = (gap.thing, gap.people);
-            lines.push(format!(
-                "# a product that gives {thing} would help {people} people; diff STATEMENTS tells what one would change"
-            ));
-        }
-        Ok(if lines.is_empty() {
-            format!("# nothing to do for {who}; `help trade` shows how to start")
-        } else {
-            lines.join("\n")
-        })
+        lines
     }
 }
 
