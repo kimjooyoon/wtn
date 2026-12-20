@@ -39,6 +39,18 @@ const TOOLS: &[Tool] = &[
         false,
     ),
     Tool(
+        "match_paid",
+        "Find open or assigned jobs accepting this maker's paid source by exact proof ID. No text or program execution. Follow next_cursor even on empty pages.",
+        &[
+            ("who", Name),
+            ("source", Name),
+            ("limit", Limit),
+            ("min_earned", MinEarned(1_000_000_000)),
+            ("cursor", Cursor),
+        ],
+        false,
+    ),
+    Tool(
         "match_work",
         "Find jobs accepting this draft without publication. Checks up to 256 candidates, skips programs. Filter by earned units after fees per job. Follow next_cursor even on empty pages.",
         &[
@@ -157,6 +169,12 @@ const TOOLS: &[Tool] = &[
         "buy",
         "Spend only after reviewing the quote for this need. If refused, obtain a fresh quote.",
         &[("need", Name), ("quote_id", Name)],
+        true,
+    ),
+    Tool(
+        "reuse_many",
+        "Deliver a previous paid source to 1–64 selected jobs with the same proof. Requires upgraded readers. Set min_total_earned for the whole batch after fees, excluding free units.",
+        &[("source", Name), ("ids", Names(64)), ("min_total_earned", MinEarned(64_000_000_000))],
         true,
     ),
     Tool(
@@ -309,14 +327,22 @@ impl Tool {
                 args["scan"].as_u64().unwrap_or(256) as usize,
                 0,
             ),
-            "match_work" => match_work(
-                m.deals.read()?,
-                first,
-                arg("text"),
-                arg("cursor"),
-                args["limit"].as_u64().unwrap_or(10) as usize,
-                args["min_earned"].as_u64().unwrap_or(0),
-            ),
+            "match_work" | "match_paid" => {
+                let ledger = m.deals.read()?;
+                if self.0 == "match_work" {
+                    match_work(ledger, first, args, ledger.draft(arg("text"))?)
+                } else {
+                    let source = ledger.find(arg("source")).ok_or("Unknown source")?;
+                    if source.phase != deals::Phase::Paid
+                        || source.by != first
+                        || source.proof.is_empty()
+                        || source.content.is_none()
+                    {
+                        return Err("Source requires a paid proof by this maker".into());
+                    }
+                    match_work(ledger, first, args, |proof| Some(proof == source.proof))
+                }
+            }
             "work" => work(m.deals.read()?, first, args["limit"].as_u64().unwrap_or(10) as usize),
             "previews" | "preview" => {
                 let ledger = m.deals.read()?;
@@ -334,14 +360,7 @@ impl Tool {
                 };
                 if self.0 == "preview" { preview(first) } else { many(&args["ids"], preview) }
             }
-            "give_many" => give_many(
-                m,
-                actor.ok_or("read-only session")?,
-                &args["ids"],
-                arg("text"),
-                args["min_total_earned"].as_u64(),
-                args["reuse"] == true,
-            ),
+            "give_many" | "reuse_many" => give_many(m, actor.ok_or("read-only session")?, args),
             "next" => Ok(json!({"instructions":m.next(first,market::SHOWN)?.lines().collect::<Vec<_>>()})),
             "quotes" | "quote" => {
                 let (doc, ledger) = (m.needs.read()?, m.deals.read()?);
@@ -575,12 +594,12 @@ fn plan_work(
 fn match_work(
     ledger: &deals::Ledger,
     who: &str,
-    text: &str,
-    from: &str,
-    limit: usize,
-    min_earned: u64,
+    args: &Value,
+    mut accepts: impl FnMut(&str) -> Option<bool>,
 ) -> Result<Value, String> {
-    let mut accepts = ledger.draft(text)?;
+    let from = args["cursor"].as_str().unwrap_or_default();
+    let limit = args["limit"].as_u64().unwrap_or(10) as usize;
+    let min_earned = args["min_earned"].as_u64().unwrap_or(0);
     let mut jobs = ledger.proof_candidates(who, from);
     let mut items = Vec::new();
     let (mut scanned, mut programs) = (0, 0);
@@ -612,8 +631,11 @@ fn match_work(
         }
     }
     let next = jobs.next().map(|(place, ..)| place);
-    let result = json!({"day":ledger.day,"who":who,"scanned":scanned,"skipped_programs":programs,"next_cursor":next,
+    let mut result = json!({"day":ledger.day,"who":who,"scanned":scanned,"skipped_programs":programs,"next_cursor":next,
         "items":items,"gross":gross,"fee":fees,"net":gross-fees,"earned":earned});
+    if let Some(source) = args.get("source") {
+        result["source"] = source.clone();
+    }
     if result.to_string().len() > LIMIT / 2 {
         return Err("Match response too large. Reduce limit.".into());
     }
@@ -658,17 +680,14 @@ fn proof_job(ledger: &deals::Ledger, id: &str, who: &str) -> Result<deals::Claim
     Ok(c)
 }
 
-fn give_many(
-    m: &mut Market,
-    who: &str,
-    ids: &Value,
-    text: &str,
-    minimum: Option<u64>,
-    reuse: bool,
-) -> Result<Value, String> {
+fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
     use std::fmt::Write;
+    let ids = &args["ids"];
+    let minimum = args["min_total_earned"].as_u64();
+    let prior = args["source"].as_str();
+    let reuse = args["reuse"] == true;
     let mut events = String::new();
-    let content = market::hex(text);
+    let content = args["text"].as_str().map(market::hex);
     // This read only selects source IDs. Each event validates its source and target under the write lock.
     let snapshot = if reuse { Some(m.deals.read()?) } else { None };
     let mut sources = std::collections::BTreeMap::new();
@@ -678,15 +697,16 @@ fn give_many(
         if !seen.insert(id) {
             return Err("Duplicate job ID".into());
         }
-        let mut event = "prove";
-        let mut body = content.as_str();
-        if let Some(ledger) = snapshot {
-            let source = *sources.entry(proof_job(ledger, id, who)?.proof).or_insert(id);
-            if source != id {
-                event = "reuse";
-                body = source;
-            }
-        }
+        let source = if let Some(ledger) = snapshot {
+            let first = *sources.entry(proof_job(ledger, id, who)?.proof).or_insert(id);
+            (first != id).then_some(first)
+        } else {
+            prior
+        };
+        let (event, body) = match source {
+            Some(source) => ("reuse", source),
+            None => ("prove", content.as_deref().ok_or("Missing draft")?),
+        };
         if events.len() + id.len() + who.len() + body.len() + 9 > LIMIT {
             return Err("Combined deliveries exceed 1 MiB".into());
         }
@@ -708,7 +728,10 @@ fn give_many(
         Ok(())
     })?;
     let mut receipt = json!({"status":"paid","ids":ids,"who":who,"gross":gross,"fee":fee,"net":gross-fee});
-    if minimum.is_some() {
+    if let Some(source) = prior {
+        receipt["source"] = json!(source);
+    }
+    if minimum.is_some() || prior.is_some() {
         receipt["earned"] = json!(earned);
         receipt["free"] = json!(gross - fee - earned);
     }

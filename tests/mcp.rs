@@ -38,9 +38,9 @@ fn session(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>) -> Vec<Value
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 23,
-            Some(&"--sponsor") => 25,
-            _ => 28,
+            None => 24,
+            Some(&"--sponsor") => 26,
+            _ => 30,
         }
     );
     let replies = calls
@@ -490,6 +490,17 @@ fn overlapping_signed_deliveries_pay_only_one_group() {
     assert_eq!(rows[1]["phase"], "paid");
     assert_eq!(rows.iter().filter(|row| row["phase"] == "offered").count(), 1);
     assert_eq!(r[1]["result"]["structuredContent"]["accounts"]["maker"]["earned"], 20);
+    market(&["want", "later", "buyer", "11", "starts ok"]);
+    let later = session(
+        &dir.0,
+        &["--as", "maker"],
+        vec![("reuse_many", json!({"source":"b","ids":["later"],"min_total_earned":10}))],
+    );
+    assert_eq!(later[0]["result"]["structuredContent"]["earned"], 10);
+    let log = fs::read_to_string(dir.0.join("market.deals")).unwrap();
+    assert!(log.lines().last().unwrap().starts_with("reuse later maker b ~"));
+    let read = session(&dir.0, &[], vec![("read", json!({"id":"later"}))]);
+    assert_eq!(read[0]["result"]["structuredContent"]["value"], "ok");
 }
 
 #[test]
@@ -918,4 +929,79 @@ fn compact_delivery_groups_by_proof_and_replays_after_restart() {
         assert_eq!(result["result"]["structuredContent"]["value"], text);
     }
     assert_eq!(results[2]["result"]["structuredContent"]["margin"], 0);
+}
+
+#[test]
+fn paid_source_discovery_and_delivery_preserve_proof_identity_and_the_floor() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-paid-source-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let rule = format!("check-{}", deals::hash(b"has x"));
+    let hash = format!("sha256-{}", deals::hash(b"x"));
+    let mut data = format!(
+        "check 6861732078\ndeposit p 50000\ngrant free 15\ndeposit maker 100\noffer src p 10 {rule}\nprove src maker 78\noffer old p 10 {rule}\nprove old rival 78\noffer mine maker 10 {rule}\noffer private p 10 rival {rule}\noffer a p 11 maker {rule}\noffer b free 15 {rule}\noffer c p 5 {rule}\noffer gone p 6 {rule}\ncancel gone p\n"
+    );
+    for i in 0..256 {
+        data += &format!("offer miss{i} p 50 {hash}\n");
+    }
+    fs::write(&path, &data).unwrap();
+    let find = |source| ("match_paid", json!({"who":"maker","source":source}));
+    let send = |src, ids: Value, n| ("reuse_many", json!({"source":src,"ids":ids,"min_total_earned":n}));
+    let ids = json!(["a", "b"]);
+    let give = send("src", ids.clone(), 10);
+    let run = |opts: &[&str], calls| session(&dir.0, opts, calls);
+    let read = run(&[], vec![find("src"), find("old"), find("a"), find("missing"), give.clone()]);
+    let first = &read[0]["result"]["structuredContent"];
+    assert_eq!(first["scanned"], 256);
+    assert_eq!(first["items"], json!([]));
+    assert!(first["next_cursor"].is_string());
+    assert!(read[1..4].iter().all(|r| r["result"]["isError"] == true));
+    assert_eq!(read[4]["error"]["code"], -32602);
+    let rest =
+        |min| ("match_paid", json!({"who":"maker","source":"src","cursor":first["next_cursor"],"min_earned":min}));
+    let page = run(&["--sponsor", "p"], vec![rest(0), rest(5), give.clone()]);
+    let all = &page[0]["result"]["structuredContent"];
+    assert_eq!(all["source"], "src");
+    assert_eq!(all["items"].as_array().unwrap().len(), 3);
+    assert_eq!(all["earned"], 14);
+    assert!(all["next_cursor"].is_null());
+    let filtered = &page[1]["result"]["structuredContent"]["items"];
+    assert_eq!(filtered.as_array().unwrap().len(), 1);
+    assert_eq!(filtered[0]["id"], "a");
+    assert_eq!(page[2]["error"]["code"], -32602);
+    let maker = &["--as", "maker"][..];
+    let bad = run(
+        maker,
+        vec![
+            send("src", ids.clone(), 11),
+            send("old", ids.clone(), 0),
+            send("a", ids.clone(), 0),
+            send("src", json!(["a", "miss0"]), 0),
+            send("src", json!(["a", "gone"]), 0),
+            send("src", json!(["a", "a"]), 0),
+            send("src", json!(["a", "mine"]), 0),
+            send("src", json!(["a", "private"]), 0),
+            send("src", json!(vec!["a"; 65]), 0),
+            send("src\nday", ids.clone(), 0),
+            ("reuse_many", json!({"source":"src","ids":ids,"text":"x"})),
+            ("reuse_many", json!({"source":"src","ids":ids,"who":"rival"})),
+        ],
+    );
+    assert!(bad[..8].iter().all(|r| r["result"]["isError"] == true));
+    assert!(bad[8..].iter().all(|r| r["error"]["code"] == -32602));
+    assert_eq!(fs::read_to_string(&path).unwrap(), data);
+    let paid = run(maker, vec![give.clone(), give, ("reuse_many", json!({"source":"a","ids":["c"]}))]);
+    assert_eq!(
+        paid[0]["result"]["structuredContent"],
+        json!({"ids":ids,"source":"src","who":"maker","status":"paid","gross":26,"fee":2,"net":24,"free":14,"earned":10})
+    );
+    assert_eq!(paid[1]["result"]["isError"], true);
+    assert_eq!(paid[2]["result"]["structuredContent"]["earned"], 4);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        format!("{data}reuse a maker src\nreuse b maker src\nreuse c maker a\n")
+    );
+    let replay = run(&[], vec![("read", json!({"id":"c"})), find("b")]);
+    assert_eq!(replay[0]["result"]["structuredContent"]["value"], "x");
+    assert_eq!(replay[1]["result"]["structuredContent"]["items"], json!([]));
 }

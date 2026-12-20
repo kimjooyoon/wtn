@@ -77,6 +77,10 @@ In a session started with `--as mina`, call `give_many` with `{"ids":["guide","o
 
 Set `"reuse":true` only after upgrading every ledger reader. The first job per exact proof ID stores and checks the draft. Later jobs in that group sign a `reuse` reference to the paid source. Each job still checks eligibility and pays separately. All copies remain public. The default is false to preserve compatibility with older readers.
 
+To reuse a paid result in a **later batch**, keep its job ID. Call `match_paid` with `{"who":"mina","source":"guide","min_earned":1}` to find eligible orders by exact proof ID. It uses the same paging and per-job earnings filter as `match_work`. It neither loads the draft nor runs programs. An identical program ID can match. Review the orders since a common check may cover different needs.
+
+With upgraded readers, call `reuse_many` as the original maker with `{"source":"guide","ids":["next","another"],"min_total_earned":20}`. No draft is transmitted. Each selected order must remain eligible and use the same proof. The same batch limits and payout floor apply. The receipt includes `source`, `earned` and `free`. A paid reference can serve as the next source. After a lost response use `earnings` on the target IDs to reconcile.
+
 To require at least 20 earned units for the entire batch, use `{"ids":["guide","order"],"text":"hello","min_total_earned":20}`. The optional floor (0–64,000,000,000) counts only earned rewards after each order’s fee. When supplied, the receipt also reports `earned` and `free`. Use one ID to guard a single proof job. Keep the floor when retrying fewer IDs. This guards publication in one call. It cannot reserve rewards, recover production costs or combine guarantees across calls.
 
 The server validates the group under one write lock. A validation failure appends nothing. Success returns `status`, `ids`, `who`, `gross`, `fee` and `net` in ledger units. Each job incurs its own rounded fee. After a lost response, crash or sync error, check `claims` before retrying. Local publication does not imply chain finality.
