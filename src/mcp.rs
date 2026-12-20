@@ -6003,11 +6003,13 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
 
 // A router serves one market. Only advisory, actor-independent results
 // are shared. Buying still replans and checks the reviewed quote.
+type PackedQuote = Result<Box<str>, Box<str>>;
+
 #[derive(Default)]
 struct Quotes {
     needs: String,
     deals: String,
-    entries: std::collections::VecDeque<(String, Result<Value, String>, usize)>,
+    entries: std::collections::VecDeque<(Box<str>, PackedQuote)>,
     bytes: usize,
 }
 
@@ -6019,22 +6021,26 @@ impl Quotes {
             *self = Self { needs, deals, ..Self::default() };
         }
         let mut quote = |id: &str| {
-            if let Some((_, reply, _)) = self.entries.iter().rev().find(|(key, _, _)| key == id) {
-                return reply.clone();
+            if let Some((_, reply)) = self.entries.iter().rev().find(|(key, _)| key.as_ref() == id) {
+                let text = reply.as_ref().map_err(|e| e.to_string())?;
+                let saved: market::Quote = serde_json::from_str(text).expect("internally serialized quote");
+                return Ok(saved.response(id));
             }
-            let reply = market::quote(doc, ledger, id).map(|mut q| {
-                q.as_object_mut().unwrap().remove("buy");
-                q
-            });
-            let size = id.len() + reply.as_ref().map_or_else(String::len, json_bytes);
+            let reply = market::Quote::plan(doc, ledger, id);
+            let packed = reply
+                .as_ref()
+                .map(|q| serde_json::to_string(q).unwrap().into_boxed_str())
+                .map_err(|e| Box::<str>::from(e.as_str()));
+            let size = id.len() + packed.as_deref().unwrap_or_else(|e| e).len();
             if size <= 8192 {
                 while self.bytes + size > 8192 * slots.min(16) || self.entries.len() >= 256 {
-                    self.bytes -= self.entries.pop_front().unwrap().2;
+                    let (key, old) = self.entries.pop_front().unwrap();
+                    self.bytes -= key.len() + old.as_deref().unwrap_or_else(|e| e).len();
                 }
                 self.bytes += size;
-                self.entries.push_back((id.to_owned(), reply.clone(), size));
+                self.entries.push_back((id.into(), packed));
             }
-            reply
+            reply.map(|q| q.response(id))
         };
         if let Some(id) = args["need"].as_str() { quote(id) } else { many(&args["needs"], quote) }
     }
@@ -7617,7 +7623,36 @@ fn router_quotes_share_items_and_expire_on_either_revision() {
         call(1, "quote", json!({"need":format!("unknown{i}")}));
     }
     assert!(cache.entries.len() <= 256 && cache.bytes <= 16384);
-    assert_eq!(cache.bytes, cache.entries.iter().map(|row| row.2).sum::<usize>());
-    assert!(cache.entries.iter().all(|row| row.0 != "n"));
+    assert_eq!(
+        cache.bytes,
+        cache
+            .entries
+            .iter()
+            .map(|(key, value)| key.len() + value.as_deref().unwrap_or_else(|e| e).len())
+            .sum::<usize>()
+    );
+    assert!(cache.entries.iter().all(|row| row.0.as_ref() != "n"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn one_router_slot_keeps_a_full_page_of_small_quotes() {
+    let dir = std::env::temp_dir().join(format!("wtn-compact-page-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let names: Vec<_> = (0..64).map(|i| format!("n{i}")).collect();
+    let mut data = String::from("product pair by cy gives x y cost=3\n");
+    for name in &names {
+        data.push_str(&format!("need {name} by ann wants x y cost<=3\n"));
+    }
+    std::fs::write(dir.join("market.needs"), data).unwrap();
+    std::fs::write(dir.join("market.deals"), "deposit ann 5000\ndeposit cy 5000\n").unwrap();
+    let mut m = Market::connect(dir.to_str().unwrap());
+    let mut cache = Quotes::default();
+    let args = json!({"needs":names});
+    let first = cache.answer(&mut m, &args, 1).unwrap();
+    assert_eq!(cache.entries.len(), 64);
+    assert!(cache.bytes <= 8192);
+    assert_eq!(cache.answer(&mut m, &args, 1).unwrap(), first);
+    assert!(first["items"].as_array().unwrap().iter().all(|q| q["cost"] == 3 && q["quote_id"].is_string()));
     std::fs::remove_dir_all(dir).unwrap();
 }

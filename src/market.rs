@@ -209,7 +209,7 @@ impl Market {
         let statements = order.offers.join("\n");
         self.deals.add_if(&statements, |ledger| {
             let purse = ledger.purse(&deals::Place::Person(order.payer.as_str().into()));
-            if expected.is_some_and(|id| id != order.price.id(&statements, purse)) {
+            if expected.is_some_and(|id| id != order.price.id(&statements, purse.free)) {
                 return Err(format!("offers changed, spending changed or invalid quote: ask `quote {need}` again"));
             }
             order.price.refused(ledger, &order.offers, &order.payer, purse.sum()).map_or(Ok(()), Err)
@@ -563,8 +563,8 @@ struct Price {
 
 impl Price {
     // Bind the free-first allocation to the reviewed offers. Unrelated deposits need not invalidate them.
-    fn id(&self, offers: &str, purse: deals::Purse) -> String {
-        deals::hash(format!("wtn quote v2\n{}\n{offers}", purse.free.min(self.cost)).as_bytes())
+    fn id(&self, offers: &str, free: u64) -> String {
+        deals::hash(format!("wtn quote v2\n{}\n{offers}", free.min(self.cost)).as_bytes())
     }
 
     fn of(offers: &[String]) -> Self {
@@ -624,26 +624,54 @@ impl Order {
     }
 }
 
+// Keep only the inputs to the public response. The need is already
+// the cache key and the reviewed ID is a function of these exact offers.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Quote {
+    payer: String,
+    offers: Vec<String>,
+    cost: u64,
+    stake: u64,
+    balance: u64,
+    free: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refused: Option<String>,
+}
+
+impl Quote {
+    pub(crate) fn plan(document: &Document, deals: &Ledger, need: &str) -> Result<Self, String> {
+        let Order { offers, payer, price } = Order::plan(document, deals, need)?;
+        let purse = deals.purse(&deals::Place::Person(payer.as_str().into()));
+        let balance = purse.sum();
+        let refused = price.refused(deals, &offers, &payer, balance);
+        let warnings: Vec<_> = offers
+            .iter()
+            .filter(|s| s.starts_with("offer "))
+            .map(|s| warnings(deals, s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        Ok(Self { payer, offers, cost: price.cost, stake: price.stake, balance, free: purse.free, warnings, refused })
+    }
+
+    pub(crate) fn response(self, need: &str) -> lines::Value {
+        let Self { payer, offers, cost, stake, balance, free, warnings, refused } = self;
+        let price = Price { cost, stake };
+        let quote_id = refused.is_none().then(|| price.id(&offers.join("\n"), free));
+        let spend = (cost <= balance).then(|| {
+            let free = free.min(cost);
+            lines::json!({"free":free,"earned":cost-free})
+        });
+        lines::json!({"need":need,"payer":payer,"cost":cost,"spend":spend,"stake":stake,"balance":balance,
+            "shortfall":(cost+stake).saturating_sub(balance),"offers":offers,"warnings":warnings,"quote_id":quote_id,"refused":refused})
+    }
+}
+
 pub fn quote(document: &Document, deals: &Ledger, need: &str) -> Result<lines::Value, String> {
-    let Order { offers, payer, price } = Order::plan(document, deals, need)?;
-    let purse = deals.purse(&deals::Place::Person(payer.as_str().into()));
-    let balance = purse.sum();
-    let refused = price.refused(deals, &offers, &payer, balance);
-    let quote_id = refused.is_none().then(|| price.id(&offers.join("\n"), purse));
-    let buy = quote_id.as_ref().map(|id| format!("buy {need} if={id}"));
-    let Price { cost, stake } = price;
-    let spend = (cost <= balance).then(|| {
-        let free = purse.free.min(cost);
-        lines::json!({"free": free, "earned": cost - free})
-    });
-    let warnings: Vec<_> = offers
-        .iter()
-        .filter(|s| s.starts_with("offer "))
-        .map(|s| warnings(deals, s))
-        .filter(|s| !s.is_empty())
-        .collect();
-    Ok(lines::json!({"need":need,"payer":payer,"cost":cost,"spend":spend,"stake":stake,"balance":balance,
-        "shortfall":(cost + stake).saturating_sub(balance),"offers":offers,"warnings":warnings,"buy":buy,"quote_id":quote_id,"refused":refused}))
+    let mut value = Quote::plan(document, deals, need)?.response(need);
+    value["buy"] = lines::json!(value["quote_id"].as_str().map(|id| format!("buy {need} if={id}")));
+    Ok(value)
 }
 
 /// What somebody has that nothing holds.
