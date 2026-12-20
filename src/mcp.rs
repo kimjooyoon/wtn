@@ -274,6 +274,18 @@ const TOOLS: &[Tool] = &[
         false,
     ),
     Tool(
+        "watch_activity",
+        "Replace this session's payer watch. Returns activity with balances for 1–1000 payers in order, including duplicates. Save rows and watch for activity_changes.",
+        &[("payers", Names(1000))],
+        false,
+    ),
+    Tool(
+        "activity_changes",
+        "Poll with the last watch. Replace rows[i] for each [i,row] in changes (zero-based), update day and revision, then save watch. On activity_watch_expired restart watch_activity.",
+        &[("watch", Name)],
+        false,
+    ),
+    Tool(
         "earnings",
         "Reconcile distinct job IDs for a maker. Array up to 256 returns ids_by_status. String or prefix/suffixes up to 32768 returns status codes including missing. Historical net rewards, free and earned split, earned minus one cost. Excludes transfers, dispute proceeds and bond movements.",
         &[("who", Name), ("ids", CompactIds(256)), ("cost", BATCH_TOTAL), ("revision", Revision), SUMMARY],
@@ -803,21 +815,8 @@ impl Tool {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 if args["with_balances"] == true {
                     let payers = args["payers"].as_array().unwrap();
-                    let mut rows = Vec::with_capacity(payers.len());
-                    for payer in payers.iter().filter_map(Value::as_str) {
-                        let mut usage = ledger.usage(payer);
-                        let purse = ledger.purse(&deals::Place::Person(payer.into()));
-                        rows.push(json!([
-                            usage["paid_jobs"].take(),
-                            usage["gross_rewards"].take(),
-                            usage["last_paid_day"].take(),
-                            purse.free,
-                            purse.earned
-                        ]));
-                    }
-                    let mut result = json!({"day":ledger.day,"columns":["paid_jobs","gross_rewards","last_paid_day","free","earned"]});
-                    result["rows"] = Value::Array(rows);
-                    Ok(result)
+                    let rows = payers.iter().filter_map(Value::as_str).map(|p| ledger.activity(p));
+                    Ok(activity_rows(ledger.day, rows))
                 } else {
                     many(&args["payers"], |payer| Ok(ledger.usage(payer)))
                 }
@@ -861,6 +860,22 @@ impl Tool {
             "ledger_head" => {
                 let (ledger, current) = m.deals.read_versioned()?;
                 Ok(json!({"day":ledger.day,"revision":current}))
+            }
+            "watch_activity" => {
+                let (ledger, current) = m.deals.read_versioned()?;
+                let (_, payers) = id_parts(&args["payers"]);
+                let (token, rows) = ledger.watch_activity(&payers, &current);
+                let mut result = activity_rows(ledger.day, rows);
+                result["watch"] = Value::String(token);
+                result["revision"] = Value::String(current);
+                Ok(result)
+            }
+            "activity_changes" => {
+                let (ledger, current) = m.deals.read_versioned()?;
+                let (token, changes) = ledger
+                    .activity_changes(first, &current)
+                    .ok_or("activity_watch_expired: restart watch_activity with the original payers")?;
+                Ok(json!({"day":ledger.day,"revision":current,"watch":token,"changes":changes}))
             }
             "watch_phases" => {
                 let (ledger, current) = m.deals.read_versioned()?;
@@ -1185,6 +1200,12 @@ impl Tool {
         }
         Ok(answer)
     }
+}
+
+fn activity_rows(day: u64, rows: impl IntoIterator<Item = deals::Activity>) -> Value {
+    let mut result = json!({"day":day,"columns":["paid_jobs","gross_rewards","last_paid_day","free","earned"]});
+    result["rows"] = Value::Array(rows.into_iter().map(|row| json!(row)).collect());
+    result
 }
 
 fn snapshot<'a>(m: &'a mut Market, expected: &str, revision: &mut Option<String>) -> Result<&'a deals::Ledger, String> {

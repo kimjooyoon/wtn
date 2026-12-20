@@ -59,6 +59,8 @@ Use a trusted local client. The fixed name selects the actor within this process
 Ask `usage` with `{"payer":"mina"}` for paid jobs, gross rewards before fees and the last day of payment on the local ledger. Transfers and pending work are excluded. For finalized activity and initial test balances see [fixed allocation](CHAIN.md#pin-an-initial-allocation-of-test-points).
 Pass `{"payers":["mina","bora"],"with_balances":true,"revision":"latest"}` to `activity` for paid work and available balances at one revision. Zip each row with `columns` and match it to the payer at the same index, including duplicates. For multiple batches start with `revision:"snapshot"` and reuse the returned revision.
 
+For repeated reads start `watch_activity` with `{"payers":["mina","bora"]}`. Save the same columns and rows as above, plus `watch`. Send only `{"watch":"<last token>"}` to `activity_changes`. For each `[i,row]` in `changes`, replace `rows[i]` (zero-based). Update day, revision and watch even when changes is empty. Only net changes since the previous poll are reported. A new payer watch replaces this session’s previous payer watch and is independent of phase watches. On `activity_watch_expired` restart with the original list (up to 1000 names).
+
 ### Review several orders at once
 
 | MCP tool | Example arguments | Item limit |

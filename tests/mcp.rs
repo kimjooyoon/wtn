@@ -42,9 +42,9 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 35,
-            Some(&"--sponsor") => 37,
-            _ => 43,
+            None => 37,
+            Some(&"--sponsor") => 39,
+            _ => 45,
         }
     );
     let replies = calls
@@ -4473,4 +4473,50 @@ fn activity_joins_balances_in_input_order_at_one_revision() {
         assert_eq!(reply["error"]["code"], -32602);
     }
     assert_eq!(fs::read_to_string(path).unwrap(), initial);
+}
+
+#[test]
+fn activity_watch_preserves_unread_rows_on_bad_requests() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-activity-watch-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    fs::write(&path, "deposit p 500\n").unwrap();
+    let start = ("watch_activity", json!({"payers":["p","unknown","p"]}));
+    let first = session(&dir.0, &[], vec![start.clone()]);
+    let baseline = &first[0]["result"]["structuredContent"];
+    let poll = ("activity_changes", json!({"watch":baseline["watch"]}));
+    let r = session_after(
+        &dir.0,
+        &[],
+        vec![
+            poll.clone(),
+            start,
+            poll.clone(),
+            ("watch_activity", json!({"payers":[]})),
+            ("watch_activity", json!({"payers":vec!["p";1001]})),
+            ("activity_changes", json!({"watch":"wrong"})),
+            ("watch_phases", json!({"ids":["job"]})),
+            poll.clone(),
+            poll,
+        ],
+        |i| {
+            if i == 2 {
+                writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "deposit p 1\nday").unwrap();
+            }
+        },
+    );
+    let page = |i: usize| &r[i]["result"]["structuredContent"];
+    assert_eq!(page(1), baseline);
+    assert_eq!(page(2)["changes"], json!([]));
+    assert_eq!(page(2)["watch"], baseline["watch"]);
+    for i in [3, 4] {
+        assert_eq!(r[i]["error"]["code"], -32602);
+    }
+    for i in [0, 5, 8] {
+        assert!(r[i]["result"]["content"][0]["text"].as_str().unwrap().contains("activity_watch_expired"));
+    }
+    assert_eq!(page(7)["day"], 1);
+    assert_ne!(page(7)["revision"], baseline["revision"]);
+    assert_ne!(page(7)["watch"], baseline["watch"]);
+    assert_eq!(page(7)["changes"], json!([[0, [0, 0, null, 0, 501]], [2, [0, 0, null, 0, 501]]]));
 }
