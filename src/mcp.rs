@@ -19,6 +19,7 @@ enum Kind {
     IfRevision,
     Scan,
     ItemBytes,
+    EventBytes,
     Revision,
     CommitRevision,
     Limit(u64),
@@ -38,6 +39,13 @@ use Kind::*;
 const MAX_COST: u64 = 256_000_000_000;
 const COST: Kind = Cost(MAX_COST);
 const BATCH_TOTAL: Kind = Cost(32_768_000_000_000);
+
+const WITH_EARNINGS: (&str, Kind) = (
+    "with_earnings",
+    Flag(
+        "Return verified earnings in payment order at next_revision. On reuse_exact requires commit_revision. If paid with earnings_error, reconcile without resubmitting.",
+    ),
+);
 
 const COUNTS_ONLY: (&str, Kind) = (
     "counts_only",
@@ -279,15 +287,7 @@ const TOOLS: &[Tool] = &[
     Tool(
         "commit_exact",
         "Publish only the prepared reuse_exact events at their reviewed revision. Supply the preview ticket once in this session. Reconcile with preview IDs and next_revision.",
-        &[
-            ("ticket", Name),
-            (
-                "with_earnings",
-                Flag(
-                    "Return compact earnings in preview order at next_revision. A paid reply with earnings_error requires reconciliation, never automatic resubmission.",
-                ),
-            ),
-        ],
+        &[("ticket", Name), WITH_EARNINGS],
         true,
     ),
     Tool(
@@ -327,7 +327,7 @@ const TOOLS: &[Tool] = &[
             (
                 "compact",
                 Flag(
-                    "Return ids and sources as parallel space-separated strings. Use compact or packed for limit above 256. Rejects the entire batch above 1 MiB of event text.",
+                    "Return ids and sources as parallel space-separated strings. Use compact or packed for limit above 256. Rejects over 1 MiB of event text unless max_event_bytes bounds preparation.",
                 ),
             ),
             (
@@ -339,6 +339,8 @@ const TOOLS: &[Tool] = &[
             ("costs", CompareCosts),
             ("if_revision", IfRevision),
             ("commit_revision", CommitRevision),
+            ("max_event_bytes", EventBytes),
+            WITH_EARNINGS,
         ],
         true,
     ),
@@ -446,6 +448,8 @@ impl Tool {
                 }
                 Revision => json!({"type":"string","pattern":"^(latest|snapshot|(snapshot-)?[0-9a-f]{64})$",
                     "description":"Start with latest to detect changes or snapshot to ignore later appends in this session. Repeat the returned revision verbatim. Restart on ledger_changed or snapshot_expired. Refresh before acting."}),
+                EventBytes => json!({"type":"integer","minimum":1,"maximum":LIMIT,
+                    "description":"With prepare=true, fit the longest ranked prefix within this unsigned event byte budget. Applies to cost comparisons too. Read event_bytes and optional next_event_bytes. With since also set retain=true."}),
                 ItemBytes => json!({"type":"integer","minimum":1,"maximum":LIMIT,
                     "description":"Byte budget for the compact JSON items array only. Try 131072. Omit to require all items."}),
                 Repeat => json!({"type":"integer","minimum":1,"maximum":32768,"default":1,
@@ -478,7 +482,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|ItemBytes|Revision|CommitRevision|IfRevision|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
+            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
     }
 
     fn accepts(&self, args: &mut Value) -> bool {
@@ -490,7 +494,9 @@ impl Tool {
             let resume = args.get("resume").is_some();
             let limit = args["limit"].as_u64().unwrap_or(10);
             let retain = args["retain"] == true;
-            if (retain && !since && args.get("candidates").is_none())
+            if (args.get("max_event_bytes").is_some() && (args["prepare"] != true || (since && !retain)))
+                || (args["with_earnings"] == true && args.get("commit_revision").is_none())
+                || (retain && !since && args.get("candidates").is_none())
                 || (retain && (args["prepare"] != true || limit > 512))
                 || (since && resume)
                 || ((since || resume) && (args["prepare"] != true || args.get("candidates").is_some() || limit > 512))
@@ -537,7 +543,7 @@ impl Tool {
                                     || digest.len() == 64 && digest.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
                             })
                     }
-                    ItemBytes => {
+                    ItemBytes | EventBytes => {
                         args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=LIMIT as u64).contains(&n))
                     }
                     Repeat => {
@@ -867,21 +873,7 @@ impl Tool {
                 }
                 let mut result = json!({"status":"paid","ticket":batch.ticket,"next_revision":next});
                 if args["with_earnings"] == true {
-                    // Publication already succeeded. Never turn a failed receipt read into a failed payment.
-                    let receipt = m.deals.retained(&next).and_then(|state| {
-                        let ledger = state.ok_or("settlement snapshot unavailable")?;
-                        earnings(ledger, who, Jobs::Published(&batch.events), batch.cost)
-                    });
-                    match receipt {
-                        Ok(mut totals) => {
-                            totals["revision"] = Value::String(next);
-                            result["earnings"] = totals;
-                        }
-                        Err(e) => {
-                            result["earnings_error"] =
-                                json!(format!("Paid. Reconcile preview IDs before further action: {e}"))
-                        }
-                    }
+                    attach_earnings(m, &mut result, next, who, &batch.events, batch.cost);
                 }
                 Ok(result)
             }
@@ -967,6 +959,21 @@ fn snapshot<'a>(m: &'a mut Market, expected: &str, revision: &mut Option<String>
     }
     *revision = Some(current);
     Ok(ledger)
+}
+
+fn attach_earnings(m: &mut Market, result: &mut Value, next: String, who: &str, events: &str, cost: i64) {
+    // Publication already succeeded. Never turn a failed receipt read into a failed payment.
+    let receipt = m.deals.retained(&next).and_then(|state| {
+        let ledger = state.ok_or("settlement snapshot unavailable")?;
+        earnings(ledger, who, Jobs::Published(events), cost)
+    });
+    match receipt {
+        Ok(mut totals) => {
+            totals["revision"] = Value::String(next);
+            result["earnings"] = totals;
+        }
+        Err(e) => result["earnings_error"] = json!(format!("Paid. Reconcile preview IDs before further action: {e}")),
+    }
 }
 
 enum Jobs<'a> {
@@ -1760,13 +1767,16 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
         String::new()
     };
     let from_retained = retained.is_some();
+    let budget = args["max_event_bytes"].as_u64().map(|v| v as usize);
+    // At least one byte each for target and source. Include one overflow row.
+    let rank_limit = budget.map_or(limit, |bytes| limit.min(bytes / ("reuse   \n".len() + who.len() + 2) + 1));
     let (scanned, orders): (_, Box<dyn Iterator<Item = ExactOrder>>) = if let Some(set) = retained {
-        (set.ids.len(), Box::new(set.rank(ledger, &revision, who).take(limit).map(ExactOrder::Retained)))
+        (set.ids.len(), Box::new(set.rank(ledger, &revision, who).take(rank_limit).map(ExactOrder::Retained)))
     } else if let Some(added) = &local {
         (
             added.len(),
             Box::new(
-                rank_arrivals(ledger, who, floor, limit, "", added.iter().map(|id| id.as_str()), true)
+                rank_arrivals(ledger, who, floor, rank_limit, "", added.iter().map(|id| id.as_str()), true)
                     .map(ExactOrder::Ranked),
             ),
         )
@@ -1775,18 +1785,18 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
         let suffixes = fields["suffixes"].as_str().unwrap().split(' ');
         (
             suffixes.clone().count(),
-            Box::new(rank_arrivals(ledger, who, floor, limit, prefix, suffixes, true).map(ExactOrder::Ranked)),
+            Box::new(rank_arrivals(ledger, who, floor, rank_limit, prefix, suffixes, true).map(ExactOrder::Ranked)),
         )
     } else if let Some(Value::Array(ids)) = &candidates {
         (
             ids.len(),
             Box::new(
-                rank_arrivals(ledger, who, floor, limit, "", ids.iter().map(|id| id.as_str().unwrap()), true)
+                rank_arrivals(ledger, who, floor, rank_limit, "", ids.iter().map(|id| id.as_str().unwrap()), true)
                     .map(ExactOrder::Ranked),
             ),
         )
     } else {
-        let (scanned, orders) = ledger.ranked_exact(who, floor, limit);
+        let (scanned, orders) = ledger.ranked_exact(who, floor, rank_limit);
         (scanned, Box::new(orders.map(ExactOrder::Ranked)))
     };
     let total = orders.size_hint().1.unwrap_or(limit);
@@ -1794,6 +1804,8 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     let mut count = 0usize;
     let compact = args["compact"] == true;
     let mut event_bytes = 0;
+    let mut ranked_bytes = 0;
+    let mut next_event_bytes = None;
     let mut events = String::new();
     let (mut ids, mut sources) = (Vec::new(), Vec::new());
     let mut shared: Option<lines::Name> = None;
@@ -1817,6 +1829,18 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
             let source = ledger.paid_source(who, claim.proof).ok_or("Retained proof unavailable")?;
             (source, reward)
         };
+        let line_bytes = "reuse   \n".len() + id.len() + who.len() + source.len();
+        if let Some(max) = budget {
+            // All prices select prefixes of the same order. Lower comparison prices
+            // can still reach rows that the selected unit cost excludes.
+            if ranked_bytes + line_bytes > max {
+                if reward > unit {
+                    next_event_bytes = Some(line_bytes);
+                }
+                break;
+            }
+            ranked_bytes += line_bytes;
+        }
         if costs.is_some() {
             totals.push(totals.last().copied().unwrap_or(0u64) + reward);
             // The remaining lower rewards may be useful at another price only.
@@ -1828,8 +1852,7 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
         gross += claim.amount;
         fee += deals::fee(claim.amount);
         earned += reward;
-        // Bound the same ranked prefix in both preview and commit. Never silently drop orders.
-        let line_bytes = "reuse   \n".len() + id.len() + who.len() + source.len();
+        // Without an explicit budget, preserve all-or-nothing overflow rejection.
         event_bytes += line_bytes;
         if event_bytes > LIMIT {
             return Err(format!("Reuse events exceed 1 MiB. Nothing published. Preview again with limit {}.", i));
@@ -1877,6 +1900,12 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     let mut result = json!({"status":"preview","revision":revision,"who":who,"day":day,"scanned":scanned,
         "gross":gross,"fee":fee,"net":gross-fee,"earned":earned,
         "free":gross-fee-earned,"cost":cost,"margin":margin,"eligible":eligible});
+    if budget.is_some() {
+        result["event_bytes"] = json!(event_bytes);
+        if let Some(bytes) = next_event_bytes {
+            result["next_event_bytes"] = json!(bytes);
+        }
+    }
     if packed {
         result["prefix"] = Value::String(prefix);
         result["suffixes"] = Value::String(id_text);
@@ -1927,6 +1956,9 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
         let next = m.deals.add_at(&events, &revision)?;
         result["status"] = json!("paid");
         result["next_revision"] = json!(next);
+        if args["with_earnings"] == true {
+            attach_earnings(m, &mut result, next, who, &events, cost as i64);
+        }
     }
     Ok(result)
 }

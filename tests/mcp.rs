@@ -2159,6 +2159,16 @@ fn compact_exact_checks_the_whole_event_budget_before_publication() {
     assert_eq!(preview["eligible"], true);
     assert_eq!(preview["ids"].as_str().unwrap().split(' ').count(), 4096);
     assert_eq!(preview["sources"], vec!["s"; 4096].join(" "));
+    let mut bounded = query(32768);
+    bounded["max_event_bytes"] = json!(1048576);
+    bounded["prepare"] = json!(true);
+    let sized = run(vec![("reuse_exact", bounded)]);
+    let sized = &sized[0]["result"]["structuredContent"];
+    assert_eq!(sized["event_bytes"], 1048576);
+    assert_eq!(sized["next_event_bytes"], 256);
+    assert_eq!(sized["ids"], preview["ids"]);
+    assert_eq!(sized["margin"], preview["margin"]);
+    assert!(sized["ticket"].is_string());
     let commit = |n| {
         let mut args = query(n);
         args["commit_revision"] = preview["revision"].clone();
@@ -3051,4 +3061,77 @@ fn phase_repeat_matches_expanded_order_and_invalid_blocks_keep_the_watch() {
         assert_eq!(r["error"]["code"], -32602);
     }
     assert_eq!(page(11)["changes"], json!({"offered":[1,3,5]}));
+}
+
+#[test]
+fn byte_bounded_preparations_keep_rank_margin_and_receipt_scope() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-fit-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let x = format!("sha256-{}", deals::hash(b"x"));
+    let text = format!(
+        "deposit p 1000\noffer s p 10 {x}\nprove s m 78\noffer 긴긴 p 60 {x}\noffer b p 40 {x}\noffer c p 20 {x}\n"
+    );
+    fs::write(&path, &text).unwrap();
+    let run = |calls| session(&dir.0, &["--as", "m"], calls);
+    let first = "reuse 긴긴 m s\n".len();
+    let second = "reuse b m s\n".len();
+    let preview = |n, unit, minimum| {
+        (
+            "reuse_exact",
+            json!({"unit_cost":unit,"min_margin":minimum,"prepare":true,"max_event_bytes":n,"costs":[0,38,57]}),
+        )
+    };
+    let rows = run(vec![
+        preview(first - 1, 2, 0),
+        preview(first, 2, 55),
+        preview(first + second - 1, 2, 56),
+        preview(first + second, 2, 91),
+        preview(first + second, 38, 0),
+        preview(first + 2 * second, 2, 1),
+        preview(0, 2, 0),
+        preview(1048577, 2, 0),
+        ("reuse_exact", json!({"unit_cost":0,"min_margin":1,"max_event_bytes":100})),
+        ("reuse_exact", json!({"unit_cost":0,"min_margin":1,"with_earnings":true})),
+        ("reuse_exact", json!({"unit_cost":0,"min_margin":1,"max_event_bytes":100,"prepare":true,"since":"rev"})),
+    ]);
+    let a = |i: usize| &rows[i]["result"]["structuredContent"];
+    assert_eq!(a(0)["ids"], json!([]));
+    assert_eq!(a(0)["next_event_bytes"], first);
+    assert_eq!(a(0)["event_bytes"], 0);
+    assert_eq!(a(1)["ids"], json!(["긴긴"]));
+    assert_eq!(a(1)["event_bytes"], first);
+    assert_eq!(a(1)["next_event_bytes"], second);
+    assert!(a(1)["ticket"].is_string());
+    assert!(a(2).get("ticket").is_none());
+    assert_eq!(a(3)["comparison"]["counts"], json!([2, 1, 0]));
+    assert_eq!(a(3)["margin"], 91);
+    assert_eq!(a(4)["event_bytes"], first);
+    assert_eq!(a(4)["comparison"]["counts"], json!([2, 1, 0]));
+    assert!(a(4).get("next_event_bytes").is_none());
+    assert!(a(5).get("next_event_bytes").is_none());
+    for r in &rows[6..] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    let r = run(vec![
+        preview(first + second, 2, 91),
+        ("commit_exact", json!({"ticket":a(3)["ticket"],"with_earnings":true})),
+        ("reuse_exact", json!({"unit_cost":2,"min_margin":1})),
+    ]);
+    let paid = &r[1]["result"]["structuredContent"];
+    assert_eq!(paid["earnings"]["margin"], 91);
+    assert_eq!(paid["earnings"]["codes"], "AA");
+    assert_eq!(r[2]["result"]["structuredContent"]["ids"], json!(["c"]));
+    let direct = run(vec![
+        (
+            "reuse_exact",
+            json!({"unit_cost":2,"min_margin":1,"commit_revision":paid["next_revision"],"with_earnings":true}),
+        ),
+        ("earnings", json!({"who":"m","ids":"c","cost":2,"revision":"latest"})),
+    ]);
+    let receipt = &direct[0]["result"]["structuredContent"];
+    assert_eq!(receipt["status"], "paid");
+    assert_eq!(receipt["earnings"]["margin"], 17);
+    assert_eq!(receipt["earnings"], direct[1]["result"]["structuredContent"]);
 }
