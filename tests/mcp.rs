@@ -3255,3 +3255,41 @@ fn demand_screens_before_limiting_and_ranks_by_the_weaker_margin() {
     assert_eq!(replies[5]["error"]["code"], -32602);
     assert_eq!(fs::read_to_string(path).unwrap(), data);
 }
+
+#[test]
+fn demand_reprices_and_refreshes_for_maker_mode_and_external_changes() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-reprice-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = deals::hash(b"has x");
+    fs::write(&path,format!("check 6861732078\ndeposit p 100\ndeposit q 100\noffer a p 20 m check-{proof}\noffer b q 20 m check-{proof}\n")).unwrap();
+    let ask = |who: &str, cost, screened| ("demand", json!({"who":who,"cost":cost,"screened":screened}));
+    let calls = vec![
+        ask("m", 19, true),
+        ask("m", 18, true),
+        ask("other", 18, true),
+        ask("m", 18, true),
+        ask("m", 18, true),
+        ask("m", 18, false),
+        ask("m", 18, false),
+        ask("m", 18, false),
+    ];
+    let replies = session_after(&dir.0, &[], calls, |i| {
+        let change = match i {
+            3 => "cancel a p\n",
+            5 => "day\n",
+            6 => "cancel b q\n",
+            _ => return,
+        };
+        write!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "{change}").unwrap();
+    });
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["matched"], 0);
+    assert_eq!(page(1)["items"][0]["margin_without_largest_payer"], 1);
+    assert_eq!(page(2)["groups"], 0);
+    assert_eq!(page(3), page(1));
+    assert_eq!(page(4)["matched"], 0);
+    assert_eq!(page(5)["items"][0]["margin"], 1);
+    assert_eq!(page(6)["day"].as_u64().unwrap(), page(5)["day"].as_u64().unwrap() + 1);
+    assert_eq!(page(7)["groups"], 0);
+}

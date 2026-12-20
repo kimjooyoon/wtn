@@ -61,6 +61,8 @@ const COUNTS_ONLY: (&str, Kind) = (
     ),
 );
 
+const DEMAND_LIMIT: usize = 50;
+
 const TOOLS: &[Tool] = &[
     Tool(
         "demand",
@@ -68,7 +70,7 @@ const TOOLS: &[Tool] = &[
         &[
             ("who", Name),
             ("cost", COST),
-            ("limit", Limit(50)),
+            ("limit", Limit(DEMAND_LIMIT as u64)),
             (
                 "screened",
                 Flag(
@@ -817,24 +819,24 @@ impl Tool {
                 result["accounts"] = accounts;
                 Ok(result)
             }
-            "demand" => plan_work(
-                m.deals.read()?,
-                first,
-                args["cost"].as_i64().unwrap(),
-                "",
-                usize::MAX,
-                args["limit"].as_u64().unwrap_or(10) as usize,
-                args["screened"] == true,
-            ),
-            "plan_work" => plan_work(
-                snapshot(m, arg("revision"), &mut revision)?,
-                first,
-                args["cost"].as_i64().unwrap(),
-                arg("cursor"),
-                args["scan"].as_u64().unwrap_or(256) as usize,
-                0,
-                false,
-            ),
+            "demand" => {
+                let (ledger, current) = m.deals.read_versioned()?;
+                let screened = args["screened"] == true;
+                let rank = match &session.demand {
+                    Some(d) if d.revision == current && d.who == first && d.rank.screened == screened => &d.rank,
+                    _ => {
+                        session.demand = None;
+                        let rank = plan_work(ledger, first, None, screened)?;
+                        &session.demand.insert(Box::new(Demand { revision: current, who: first.into(), rank })).rank
+                    }
+                };
+                rank.page(ledger, first, args["cost"].as_i64().unwrap(), args["limit"].as_u64().unwrap_or(10) as usize)
+            }
+            "plan_work" => {
+                let ledger = snapshot(m, arg("revision"), &mut revision)?;
+                let range = (arg("cursor"), args["scan"].as_u64().unwrap_or(256) as usize);
+                plan_work(ledger, first, Some(range), false)?.page(ledger, first, args["cost"].as_i64().unwrap(), 0)
+            }
             "reuse_top" => reuse_top(
                 snapshot(m, arg("revision"), &mut revision)?,
                 first,
@@ -1108,34 +1110,50 @@ fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64, summar
     Ok(totals)
 }
 
+#[derive(Default)]
+struct Group {
+    orders: usize,
+    assigned_count: usize,
+    assigned: Vec<lines::Name>,
+    open: Vec<lines::Name>,
+    payers: std::collections::BTreeMap<lines::Name, i64>,
+    last: lines::Name,
+    subtotal: i64,
+    accounts: usize,
+    paying: usize,
+    largest: i64,
+    gross: u64,
+    fee: u64,
+    earned: i64,
+    assigned_earned: i64,
+}
+
+struct Demand {
+    revision: String,
+    who: lines::Name,
+    rank: Ranking,
+}
+
+struct Ranking {
+    screened: bool,
+    scanned: usize,
+    skipped: usize,
+    total: usize,
+    next: Option<lines::Name>,
+    rows: Vec<(lines::Name, Group)>,
+    thresholds: Vec<i64>,
+}
+
 fn plan_work(
     ledger: &deals::Ledger,
     who: &str,
-    cost: i64,
-    from: &str,
-    scan: usize,
-    top: usize,
+    range: Option<(&str, usize)>,
     screened: bool,
-) -> Result<Value, String> {
+) -> Result<Ranking, String> {
     use std::collections::BTreeMap;
-    #[derive(Default)]
-    struct Group {
-        orders: usize,
-        assigned_count: usize,
-        assigned: Vec<lines::Name>,
-        open: Vec<lines::Name>,
-        payers: BTreeMap<lines::Name, i64>,
-        last: lines::Name,
-        subtotal: i64,
-        accounts: usize,
-        paying: usize,
-        largest: i64,
-        gross: u64,
-        fee: u64,
-        earned: i64,
-        assigned_earned: i64,
-    }
-    let by_payer = (top != 0).then(|| ledger.payer_proofs(who)).flatten();
+    let summary = range.is_none();
+    let (from, scan) = range.unwrap_or(("", usize::MAX));
+    let by_payer = summary.then(|| ledger.payer_proofs(who)).flatten();
     let streaming = by_payer.is_some();
     let mut jobs: Box<dyn Iterator<Item = _> + '_> = match by_payer {
         Some(all) => Box::new(all.map(|c| (lines::Name::default(), lines::Name::default(), c))),
@@ -1153,7 +1171,7 @@ fn plan_work(
         let g = groups.entry(c.proof).or_default();
         let (charge, payout) = c.reward.split_fee();
         let earned = payout.earned as i64;
-        if top == 0 {
+        if !summary {
             bytes += id.len() + c.payer.len();
             if bytes > LIMIT {
                 return Err("Plan inputs too large. Reduce scan.".into());
@@ -1182,7 +1200,7 @@ fn plan_work(
         };
         if first {
             g.accounts += 1;
-            if top != 0 {
+            if summary {
                 bytes += 16 + len;
             }
         }
@@ -1207,64 +1225,78 @@ fn plan_work(
     let next = jobs.next().map(|(place, ..)| place);
     let mut total = 0usize;
     let mut ranked = Vec::new();
-    for (proof, g) in &groups {
-        let primary = if screened { g.assigned_earned.min(g.earned - g.largest) } else { g.assigned_earned };
-        if screened && (g.paying < 2 || primary <= cost) {
-            if ledger.rules(proof).is_some() {
-                total += 1;
-            } else {
-                skipped += g.orders;
-            }
-            continue;
-        }
-        ranked.push((std::cmp::Reverse((primary, g.earned)), proof, g));
-    }
-    ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    let mut items = Vec::new();
-    let mut matched = 0usize;
-    for (_, proof, g) in ranked {
-        let Some(rules) = ledger.rules(proof) else {
+    for (proof, g) in &mut groups {
+        if ledger.rules(proof).is_none() {
             skipped += g.orders;
             continue;
-        };
-        total += 1;
-        matched += 1;
-        if top != 0 && items.len() == top {
-            continue;
         }
-        let mut item = json!({"proof":proof,"rules":rules,"payers":g.accounts,
+        total += 1;
+        let primary = if screened { g.assigned_earned.min(g.earned - g.largest) } else { g.assigned_earned };
+        if !screened || (g.paying >= 2 && primary > 0) {
+            ranked.push((std::cmp::Reverse((primary, g.earned)), proof, g));
+        }
+    }
+    ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    // One common cost shifts both margins equally. All qualifying rows form a prefix.
+    let thresholds =
+        if screened { ranked.iter().map(|(std::cmp::Reverse((v, _)), ..)| *v).collect() } else { Vec::new() };
+    let rows = ranked
+        .into_iter()
+        .take(if summary { DEMAND_LIMIT } else { scan })
+        .map(|(_, proof, g)| {
+            if summary {
+                // Do not retain payer identities in the session.
+                g.payers.clear();
+                g.last = lines::Name::default();
+            }
+            (proof.clone(), std::mem::take(g))
+        })
+        .collect();
+    Ok(Ranking { screened, scanned, skipped, total, next, rows, thresholds })
+}
+
+impl Ranking {
+    fn page(&self, ledger: &deals::Ledger, who: &str, cost: i64, top: usize) -> Result<Value, String> {
+        let matched = if self.screened { self.thresholds.partition_point(|&v| v > cost) } else { self.total };
+        let n = if top == 0 { matched } else { matched.min(top) };
+        let mut items = Vec::with_capacity(n);
+        for (proof, g) in self.rows.iter().take(n) {
+            let rules = ledger.rules(proof).ok_or("Missing text rules")?;
+            let mut item = json!({"proof":proof,"rules":rules,"payers":g.accounts,
             "gross":g.gross,"fee":g.fee,"net":g.gross-g.fee,"earned":g.earned,
             "margin":g.earned-cost,"assigned_margin":g.assigned_earned-cost,
             "margin_without_largest_payer":g.earned-g.largest-cost});
+            if top == 0 {
+                item["assigned_ids"] = json!(g.assigned);
+                item["open_ids"] = json!(g.open);
+                item["earned_by_payer"] = json!(g.payers);
+            } else {
+                item["assigned"] = json!(g.assigned_count);
+                item["open"] = json!(g.orders - g.assigned_count);
+                item["paying_accounts"] = json!(g.paying);
+            }
+            items.push(item);
+        }
+        let mut page =
+            json!({"day":ledger.day,"who":who,"cost":cost,"scanned":self.scanned,"skipped":self.skipped,"items":items});
         if top == 0 {
-            item["assigned_ids"] = json!(g.assigned);
-            item["open_ids"] = json!(g.open);
-            item["earned_by_payer"] = json!(g.payers);
+            page["next_cursor"] = json!(self.next);
         } else {
-            item["assigned"] = json!(g.assigned_count);
-            item["open"] = json!(g.orders - g.assigned_count);
-            item["paying_accounts"] = json!(g.paying);
+            page["groups"] = json!(self.total);
+            if self.screened {
+                page["matched"] = json!(matched);
+            }
         }
-        items.push(item);
-    }
-    let mut page = json!({"day":ledger.day,"who":who,"cost":cost,"scanned":scanned,"skipped":skipped,"items":items});
-    if top == 0 {
-        page["next_cursor"] = json!(next);
-    } else {
-        page["groups"] = json!(total);
-        if screened {
-            page["matched"] = json!(matched);
+        if page.to_string().len() > LIMIT / 2 {
+            return Err(if top == 0 {
+                "Plan response too large. Reduce scan."
+            } else {
+                "Demand response too large. Reduce limit."
+            }
+            .into());
         }
+        Ok(page)
     }
-    if page.to_string().len() > LIMIT / 2 {
-        return Err(if top == 0 {
-            "Plan response too large. Reduce scan."
-        } else {
-            "Demand response too large. Reduce limit."
-        }
-        .into());
-    }
-    Ok(page)
 }
 
 fn reuse_top(ledger: &deals::Ledger, who: &str, unit_cost: u64, limit: usize) -> Result<Value, String> {
@@ -2244,6 +2276,7 @@ struct Session {
     pending: Option<Prepared>,
     retained: Option<Arrivals>,
     curve: Option<Box<RewardCurve>>,
+    demand: Option<Box<Demand>>,
 }
 
 fn reply(

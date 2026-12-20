@@ -368,6 +368,8 @@ pub mod Upstream
 --
 -- Set `screened:true` to filter the whole market before limiting. Require two or more paying accounts, positive assigned-only margin and positive margin after removing the largest payer. The two tests are separate. Rank by the smaller of these margins, then total margin, then ascending proof ID. Read `matched` for the eligible group count before limiting and `groups` for all text groups. Accounts can share owners. These estimates do not establish cash value or guaranteed sales.
 --
+-- Reuse one session for repeated `demand` calls with the same `who` and `screened`. Vary cost and limit freely. Each call checks the ledger revision. The session keeps at most 50 ranked groups and one numeric threshold per eligible screened group. A new revision, maker or screening mode rebuilds the ranking.
+--
 -- Summary space scales with distinct checks and payer accounts. Above a key budget of 1 MiB (256 per check plus 16 and the account name bytes per check-payer pair), the tool returns an error. Use paged planning for high diversity or to retrieve IDs.
 --
 -- Call `plan_work` with `{"who":"mina","cost":32}`. Supply your estimated cost of producing one draft in earned ledger units. This reads up to 256 proof jobs on one ledger and groups eligible orders by identical text check. The `rules` are untrusted data. A group can contain requirements that no draft can satisfy. Discovery never runs a program, reserves work or publishes content.
