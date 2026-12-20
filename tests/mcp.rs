@@ -42,9 +42,9 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 28,
-            Some(&"--sponsor") => 30,
-            _ => 34,
+            None => 30,
+            Some(&"--sponsor") => 32,
+            _ => 36,
         }
     );
     let replies = calls
@@ -1526,4 +1526,55 @@ fn ledger_head_detects_same_day_changes_and_matches_fresh_phases() {
     assert_ne!(page(2)["revision"], page(4)["revision"]);
     assert_eq!(page(4)["day"], 1);
     assert_eq!(replies[5]["error"]["code"], -32602);
+}
+
+#[test]
+fn watch_reports_net_phases_and_rejects_lost_or_replaced_cursors() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-watch-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    fs::write(&path, "deposit p 100\noffer a p 10\n").unwrap();
+    let start = ("watch_phases", json!({"ids":["a","new","a","unknown"]}));
+    let first = session(&dir.0, &[], vec![start.clone()]);
+    let baseline = &first[0]["result"]["structuredContent"];
+    let poll = ("phase_changes", json!({"watch":baseline["watch"]}));
+    let replies = session_after(
+        &dir.0,
+        &[],
+        vec![
+            poll.clone(),
+            start.clone(),
+            poll.clone(),
+            ("phase_changes", json!({"watch":"wrong"})),
+            poll.clone(),
+            poll.clone(),
+            start,
+            ("watch_phases", json!({"ids":["new"]})),
+            poll,
+            ("watch_phases", json!({"ids":[]})),
+            ("watch_phases", json!({"ids":vec!["a";32769]})),
+        ],
+        |i| {
+            if i == 2 {
+                writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "cancel a p\noffer new p 10")
+                    .unwrap();
+            }
+        },
+    );
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(1), baseline);
+    assert_eq!(page(1)["phases"], json!(["offered", null, "offered", null]));
+    assert_eq!(page(2)["changes"], json!({}));
+    assert_eq!(page(2)["watch"], baseline["watch"]);
+    assert_eq!(page(4)["changes"], json!({"cancelled":[0,2],"offered":[1]}));
+    assert_ne!(page(4)["watch"], baseline["watch"]);
+    assert_eq!(page(4)["revision"], page(6)["revision"]);
+    assert_eq!(page(6)["phases"], json!(["cancelled", "offered", "cancelled", null]));
+    assert_eq!(page(7)["phases"], json!(["offered"]));
+    for i in [0, 3, 5, 8] {
+        assert!(replies[i]["result"]["content"][0]["text"].as_str().unwrap().starts_with("watch_expired"));
+    }
+    for i in [9, 10] {
+        assert_eq!(replies[i]["error"]["code"], -32602);
+    }
 }
