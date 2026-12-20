@@ -2088,16 +2088,16 @@ struct SweepGroup<'a> {
 }
 
 impl<'a> DraftSweep<'a> {
-    fn add(&mut self, id: &str, c: &deals::ClaimView<'a>, compare: bool, cache: &DraftCache) {
+    fn add(&mut self, id: &str, c: &deals::ClaimView<'a>, n: usize, cache: &DraftCache) {
         if !c.proof.starts_with("check-") {
             return;
         }
-        let group = if self.0.len() < 64 {
+        let groups = if n <= 32 { DRAFT_GROUPS } else { 64 };
+        let group = if self.0.len() < groups {
             self.0.entry(c.proof).or_insert_with(|| {
                 if cache.recent.iter().any(|(_, g)| g.proof == c.proof) {
                     return None;
                 }
-                let n = if compare { 128 } else { 64 };
                 Some(SweepGroup { scanned: 0, positive: 0, rank: DraftRank::new(n, n), payers: Default::default() })
             })
         } else if let Some(group) = self.0.get_mut(c.proof) {
@@ -2143,7 +2143,7 @@ impl<'a> DraftSweep<'a> {
                 alternatives: Default::default(),
             });
             let bytes = g.park();
-            if bytes > left || cache.recent.len() == 63 {
+            if bytes > left || cache.recent.len() == DRAFT_GROUPS - 1 {
                 break;
             }
             left -= bytes;
@@ -2151,6 +2151,9 @@ impl<'a> DraftSweep<'a> {
         }
     }
 }
+
+// Small pages can share the same byte budget across more proofs.
+const DRAFT_GROUPS: usize = 128;
 
 #[derive(Default)]
 struct DraftCache {
@@ -2172,7 +2175,7 @@ impl DraftCache {
                 && bytes <= LIMIT
             {
                 let mut total = bytes + self.recent.iter().map(|(n, _)| n).sum::<usize>();
-                while self.recent.len() >= 63 || total > LIMIT {
+                while self.recent.len() >= DRAFT_GROUPS - 1 || total > LIMIT {
                     // Always evicting the oldest misses every group in a
                     // 65-group cycle. Alternate ends so old groups still age out.
                     let removed = if self.evict_oldest { self.recent.pop_front() } else { self.recent.pop_back() };
@@ -2181,12 +2184,7 @@ impl DraftCache {
                 }
                 self.recent.push_back((bytes, old));
             }
-            self.active = next.map(|(_, mut g)| {
-                if g.orders.is_empty() {
-                    g.orders = g.prefix.iter().take(64).cloned().collect();
-                }
-                g
-            });
+            self.active = next.map(|(_, g)| g);
         }
         self.active.as_deref_mut()
     }
@@ -2209,9 +2207,14 @@ struct DraftGroup {
 }
 
 impl DraftGroup {
+    // Uncapped winners can borrow the prefix until a ledger edit requires
+    // changing the two rankings independently.
+    fn winners(&self) -> &[DraftEntry] {
+        if self.orders.is_empty() { &self.prefix[..self.prefix.len().min(64)] } else { &self.orders }
+    }
+
     fn park(&mut self) -> usize {
-        // A positive group always has winners. Use an empty list only when
-        // the unbounded ranking can reproduce them exactly.
+        // The prefix alone is enough for every uncapped page in this case.
         if self.max_per_payer == 64 && self.prefix.len() >= self.positive.min(64) {
             self.orders = Vec::new();
         }
@@ -2280,18 +2283,25 @@ impl DraftGroup {
         who: &str,
         marker: &deals::DemandMarker,
         cap: usize,
+        limit: usize,
     ) -> Option<Vec<&'a str>> {
         use std::cmp::Reverse;
         let mut arrivals = Vec::new();
         let mut refill = self.max_per_payer != cap;
         let mut extended = false;
         if !refill && marker.skipped_since(&self.marker).is_some() {
-            return Some(arrivals);
+            return (!self.orders.is_empty() || self.prefix.len() >= self.positive.min(limit)).then_some(arrivals);
         }
+        // A short page can absorb changes while the proven prefix still
+        // covers this request. Never merge it as a complete set of winners.
+        let short = self.orders.is_empty() && self.prefix.len() < self.positive.min(64);
         let (mut scanned, mut positive) = (self.scanned, self.positive);
         for (id, c) in ledger.demand_edits_since(&self.marker, marker)? {
             if c.proof != self.proof || self.scope == if c.assigned { "open" } else { "assigned" } {
                 continue;
+            }
+            if !short && self.orders.is_empty() && self.positive > 0 {
+                self.orders = self.winners().to_vec();
             }
             let (fee, payout) = c.reward.split_fee();
             let earned = payout.earned;
@@ -2319,8 +2329,9 @@ impl DraftGroup {
                         choices.add(id, fee.sum(), payout, &c.payer, c.assigned, 64);
                         extended = true;
                     }
-                    if self.orders.len() < 64
-                        || self.orders.last().is_some_and(|(Reverse((cutoff, ..)), ..)| earned >= *cutoff)
+                    if !short
+                        && (self.orders.len() < 64
+                            || self.orders.last().is_some_and(|(Reverse((cutoff, ..)), ..)| earned >= *cutoff))
                     {
                         arrivals.push(id);
                     }
@@ -2336,6 +2347,7 @@ impl DraftGroup {
                 positive = positive.checked_sub(usize::from(earned != 0))?;
             }
         }
+        refill |= short && self.prefix.len() < positive.min(limit);
         if extended && let Some(choices) = self.alternatives.get_mut() {
             choices.reduce(64);
             refill = true;
@@ -2544,7 +2556,7 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
         let marker = ledger.demand_marker(who);
         // Marker identity includes the maker and ledger. Digest and own orders cannot enter this group.
         if let Some(g) = session.draft.select(proof, scope)
-            && let Some(arrivals) = g.refresh(ledger, who, &marker, max_per_payer)
+            && let Some(arrivals) = g.refresh(ledger, who, &marker, max_per_payer, limit)
         {
             if !arrivals.is_empty() {
                 let winners = g.orders.iter().map(|(Reverse((_, Reverse(id), _, _)), ..)| id.as_str());
@@ -2599,7 +2611,7 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                             return true;
                         }
                         if let Some(batch) = &mut sweep {
-                            batch.add(id, c, compare, &session.draft);
+                            batch.add(id, c, if compare { 128 } else { limit }, &session.draft);
                         }
                         false
                     })
@@ -2658,7 +2670,7 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                 }
             }
             let prefix = prefix.sorted();
-            let orders = if max_per_payer < 64 { rank.sorted() } else { prefix.iter().take(64).cloned().collect() };
+            let orders = if max_per_payer < 64 { rank.sorted() } else { Vec::new() };
             session.draft.active = Some(Box::new(DraftGroup {
                 maker_bytes: who.len(),
                 marker,
@@ -2689,7 +2701,8 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                 group.compare(ledger, who, limit)
             });
         }
-        &group.orders[..eligible.min(limit).min(group.orders.len())]
+        let winners = group.winners();
+        &winners[..eligible.min(limit).min(winners.len())]
     } else {
         let (prefix, mut ids) = id_parts(input);
         ids.sort_unstable();
@@ -4131,7 +4144,8 @@ fn rotating_one_group_beyond_capacity_still_reuses_rankings() {
     let mut cache = DraftCache::default();
     let marker = deals::Ledger::default().demand_marker("m");
     let mut hits = 0;
-    for i in (0..65).cycle().take(130) {
+    let count = DRAFT_GROUPS + 1;
+    for i in (0..count).cycle().take(2 * count) {
         let proof = format!("check-{i}");
         if cache.select(&proof, "open").is_some() {
             hits += 1;
@@ -4151,13 +4165,13 @@ fn rotating_one_group_beyond_capacity_still_reuses_rankings() {
                 alternatives: Default::default(),
             }));
         }
-        assert_eq!(cache.active.as_ref().unwrap().orders.len(), 1);
-        assert!(cache.recent.len() <= 63 && cache.recent.iter().map(|x| x.0).sum::<usize>() <= LIMIT);
+        assert_eq!(cache.active.as_ref().unwrap().winners().len(), 1);
+        assert!(cache.recent.len() < DRAFT_GROUPS && cache.recent.iter().map(|x| x.0).sum::<usize>() <= LIMIT);
     }
-    assert!(hits >= 63);
+    assert!(hits >= DRAFT_GROUPS - 1);
     cache.active.as_mut().unwrap().maker_bytes = LIMIT;
     assert!(cache.select("new", "open").is_none());
-    assert!(cache.select("check-64", "open").is_none());
+    assert!(cache.select(&format!("check-{DRAFT_GROUPS}"), "open").is_none());
 }
 
 #[test]
@@ -4198,5 +4212,50 @@ fn swept_groups_match_fresh_drafts_and_never_keep_partial_long_ids() {
     assert_eq!(check(&mut market, &mut session, 3, 64)["ids"][0], "best");
     assert_eq!(check(&mut market, &mut session, 4, 64)["ids"][0], long);
     check(&mut market, &mut session, 5, 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn short_draft_pages_survive_edits_and_expand_without_missing_winners() {
+    let dir = std::env::temp_dir().join(format!("wtn-draft-pages-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let mut data = String::from("deposit p 1000000\ndeposit q 1000000\n");
+    let proofs: Vec<_> = (0..8)
+        .map(|i| {
+            let rule = format!("has text{i}");
+            data += &format!("check {}\n", lines::to_hex(rule.as_bytes()));
+            format!("check-{}", deals::hash(rule.as_bytes()))
+        })
+        .collect();
+    for i in 0..4096 {
+        data += &format!("offer j{i} p 10 m {}\n", proofs[i % 8]);
+    }
+    std::fs::write(&path, data).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut session = Session::default();
+    let mut check = |s: &mut Session, i: usize, limit: usize, cap: usize| {
+        let ledger = market.deals.read().unwrap();
+        let args = json!({"ids":{"scope":"assigned","proof":proofs[i]},"text":format!("text{i}"),"cost":1,"limit":limit,"max_per_payer":cap});
+        let result = draft_plan(ledger, "m", &args, s).unwrap();
+        assert_eq!(result, draft_plan(ledger, "m", &args, &mut Session::default()).unwrap());
+        result
+    };
+    for i in 0..3 {
+        check(&mut session, i, 1, 64);
+    }
+    assert_eq!(session.draft.recent.iter().filter(|(_, g)| g.prefix.len() == 1 && g.orders.is_empty()).count(), 5);
+    check(&mut session, 3, 1, 64);
+    assert!(session.draft.active.as_ref().unwrap().orders.is_empty());
+    let mut out = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(out, "offer best q 50 m {}", proofs[3]).unwrap();
+    assert_eq!(check(&mut session, 3, 1, 64)["ids"], json!(["best"]));
+    check(&mut session, 4, 1, 64);
+    assert_eq!(session.draft.active.as_ref().unwrap().prefix.len(), 1);
+    writeln!(out, "cancel best q").unwrap();
+    check(&mut session, 3, 1, 64);
+    assert_eq!(check(&mut session, 4, 64, 64)["ids"].as_array().unwrap().len(), 64);
+    check(&mut session, 5, 3, 1);
+    check(&mut session, 6, 8, 64);
     std::fs::remove_dir_all(dir).unwrap();
 }
