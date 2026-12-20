@@ -1539,28 +1539,6 @@ impl Tool {
             "want_many" | "want_groups" => want_many(m, actor.ok_or("read-only session")?, args),
             "give_many" | "reuse_many" => give_many(m, actor.ok_or("read-only session")?, args),
             "next" => Ok(json!({"instructions":m.next(first,market::SHOWN)?.lines().collect::<Vec<_>>()})),
-            "quotes" | "quote" => {
-                let (doc, needs) = m.needs.read_versioned()?;
-                let (ledger, deals) = m.deals.read_versioned()?;
-                // Quotes are advisory. Purchases always replan against live state.
-                if let Some(last) = &session.quote
-                    && last.needs == needs
-                    && last.deals == deals
-                    && last.args == *args
-                {
-                    return last.reply.clone();
-                }
-                let quote = |id: &str| {
-                    let mut q = market::quote(doc, ledger, id)?;
-                    q.as_object_mut().unwrap().remove("buy");
-                    Ok(q)
-                };
-                let reply = if self.0 == "quote" { quote(first) } else { many(&args["needs"], quote) };
-                // Keep at most one small request and response per session.
-                session.quote = (json_bytes(args) + reply.as_ref().map_or_else(String::len, json_bytes) <= 8192)
-                    .then(|| Box::new(LastQuote { needs, deals, args: args.clone(), reply: reply.clone() }));
-                reply
-            }
             "buy" => m.buy(first, Some(arg("quote_id")), actor).map(|s| json!({"receipt":s})),
             "give" | "want" => {
                 let who = actor.ok_or("read-only session")?;
@@ -6023,16 +6001,47 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-struct LastQuote {
+// A router serves one market. Only advisory, actor-independent results
+// are shared. Buying still replans and checks the reviewed quote.
+#[derive(Default)]
+struct Quotes {
     needs: String,
     deals: String,
-    args: Value,
-    reply: Result<Value, String>,
+    entries: std::collections::VecDeque<(String, Result<Value, String>, usize)>,
+    bytes: usize,
+}
+
+impl Quotes {
+    fn answer(&mut self, m: &mut Market, args: &Value, slots: usize) -> Result<Value, String> {
+        let (doc, needs) = m.needs.read_versioned()?;
+        let (ledger, deals) = m.deals.read_versioned()?;
+        if self.needs != needs || self.deals != deals {
+            *self = Self { needs, deals, ..Self::default() };
+        }
+        let mut quote = |id: &str| {
+            if let Some((_, reply, _)) = self.entries.iter().rev().find(|(key, _, _)| key == id) {
+                return reply.clone();
+            }
+            let reply = market::quote(doc, ledger, id).map(|mut q| {
+                q.as_object_mut().unwrap().remove("buy");
+                q
+            });
+            let size = id.len() + reply.as_ref().map_or_else(String::len, json_bytes);
+            if size <= 8192 {
+                while self.bytes + size > 8192 * slots.min(16) || self.entries.len() >= 256 {
+                    self.bytes -= self.entries.pop_front().unwrap().2;
+                }
+                self.bytes += size;
+                self.entries.push_back((id.to_owned(), reply.clone(), size));
+            }
+            reply
+        };
+        if let Some(id) = args["need"].as_str() { quote(id) } else { many(&args["needs"], quote) }
+    }
 }
 
 #[derive(Default)]
 struct Session {
-    quote: Option<Box<LastQuote>>,
     ready: bool,
     slot: Option<u8>,
     reset_watches: bool,
@@ -6105,6 +6114,7 @@ fn reply(
     actor: Option<&str>,
     sponsor: bool,
     sessions: &mut [Session],
+    quotes: &mut Quotes,
     mut request: Value,
 ) -> Option<Value> {
     let mut params = request.get_mut("params").map(Value::take).unwrap_or_default();
@@ -6162,6 +6172,8 @@ fn reply(
             }
             let response = if tool.0 == "phase_alerts" {
                 phase_alerts(m, sessions, args)
+            } else if matches!(tool.0, "quote" | "quotes") {
+                quotes.answer(m, args, sessions.len())
             } else {
                 let (left, rest) = sessions.split_at_mut(slot);
                 let (current, right) = rest.split_first_mut().unwrap();
@@ -6236,6 +6248,7 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
     let mut sessions: Vec<_> =
         (0..count).map(|i| Session { slot: (count > 1).then_some(i as u8), ..Session::default() }).collect();
     let mut line = Vec::new();
+    let mut quotes = Quotes::default();
     let mut previous_large = false;
     loop {
         use io::Read;
@@ -6267,7 +6280,7 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
         }
         previous_large = large;
         let response = match request {
-            Ok(request) => reply(&mut m, actor, sponsor, &mut sessions, request),
+            Ok(request) => reply(&mut m, actor, sponsor, &mut sessions, &mut quotes, request),
             Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
         };
         if let Some(response) = response {
@@ -6314,7 +6327,7 @@ fn structured_only_applies_to_one_successful_call() {
     let mut call = |flag: Value, name: &str, args: Value| {
         let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,
             "params":{"name":name,"arguments":args,"_meta":{"io.github.kimjooyoon/structuredOnly":flag}}});
-        reply(&mut market, None, false, std::slice::from_mut(&mut session), request).unwrap()["result"].take()
+        reply(&mut market, None, false, std::slice::from_mut(&mut session), &mut Quotes::default(), request).unwrap()["result"].take()
     };
     let compact = call(json!(true), "ledger_head", json!({}));
     assert_eq!(compact["content"], json!([]));
@@ -7348,7 +7361,7 @@ fn shared_summary_keeps_ticket_terms_and_revision_local() {
         std::array::from_fn(|i| Session { ready: true, slot: Some(i as u8), ..Session::default() });
     let mut ask = |sessions: &mut [Session], i: usize, args: Value| {
         let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"reuse_exact","arguments":args,"_meta":{"io.github.kimjooyoon/session":i}}});
-        let mut response = reply(&mut m, Some("m"), false, sessions, request).unwrap();
+        let mut response = reply(&mut m, Some("m"), false, sessions, &mut Quotes::default(), request).unwrap();
         response["result"].take()
     };
     let args = json!({"prepare":true,"summary":true,"unit_cost":1,"min_margin":1});
@@ -7434,7 +7447,7 @@ fn shared_summary_declined_previews_never_authorize_a_payment() {
     let mut ask = |sessions: &mut [Session], slot: usize, unit: u64, minimum: u64| {
         let args = json!({"prepare":true,"summary":true,"limit":1,"unit_cost":unit,"min_margin":minimum});
         let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"reuse_exact","arguments":args,"_meta":{"io.github.kimjooyoon/session":slot}}});
-        reply(&mut m, Some("m"), false, sessions, request).unwrap()["result"]["structuredContent"].take()
+        reply(&mut m, Some("m"), false, sessions, &mut Quotes::default(), request).unwrap()["result"]["structuredContent"].take()
     };
     let empty = ask(&mut sessions, 0, 0, 1);
     let zero = ask(&mut sessions, 1, 0, 0);
@@ -7519,7 +7532,7 @@ fn shared_summary_shorter_tickets_match_fresh_selection_and_hash_only_their_even
     let mut ask = |sessions: &mut [Session], slot: usize, limit: usize| {
         let args = json!({"prepare":true,"summary":true,"limit":limit,"unit_cost":slot+1,"min_margin":1,"max_event_bytes":1048576});
         let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"reuse_exact","arguments":args,"_meta":{"io.github.kimjooyoon/session":slot}}});
-        reply(&mut m, Some("m"), false, sessions, request).unwrap()["result"]["structuredContent"].take()
+        reply(&mut m, Some("m"), false, sessions, &mut Quotes::default(), request).unwrap()["result"]["structuredContent"].take()
     };
     let long = ask(&mut sessions, 0, 1300);
     assert_eq!(long["count"], 1300);
@@ -7568,5 +7581,43 @@ fn shared_summary_rising_limits_approve_only_the_requested_events() {
             }
         }
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn router_quotes_share_items_and_expire_on_either_revision() {
+    let dir = std::env::temp_dir().join(format!("wtn-quote-router-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let catalog = dir.join("market.needs");
+    let ledger = dir.join("market.deals");
+    let products = "product p by bob gives x cost=3\nneed n by ann wants x\n";
+    let money = "deposit bob 200\ndeposit ann 100\n";
+    std::fs::write(&catalog, products).unwrap();
+    std::fs::write(&ledger, money).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions: [Session; 2] =
+        std::array::from_fn(|i| Session { ready: true, slot: Some(i as u8), ..Session::default() });
+    let mut cache = Quotes::default();
+    let mut call = |slot: usize, tool: &str, args: Value| {
+        let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":tool,"arguments":args,"_meta":{"io.github.kimjooyoon/session":slot}}});
+        let mut result = reply(&mut market, None, false, &mut sessions, &mut cache, request).unwrap();
+        (result["result"]["structuredContent"].take(), cache.entries.len())
+    };
+    let (first, count) = call(0, "quotes", json!({"needs":["n","missing","n"]}));
+    assert_eq!(count, 2);
+    assert_eq!(first["items"][0], first["items"][2]);
+    assert_eq!(call(1, "quote", json!({"need":"n"})), (first["items"][0].clone(), 2));
+    std::fs::write(&ledger, format!("{money}deposit ann 1\n")).unwrap();
+    let (changed, count) = call(1, "quote", json!({"need":"n"}));
+    assert_eq!(count, 1);
+    assert_eq!(changed["balance"], 101);
+    std::fs::write(&catalog, format!("{products}product q by bob gives x cost=2\n")).unwrap();
+    assert_eq!(call(0, "quote", json!({"need":"n"})).0["cost"], 2);
+    for i in 0..300 {
+        call(1, "quote", json!({"need":format!("unknown{i}")}));
+    }
+    assert!(cache.entries.len() <= 256 && cache.bytes <= 16384);
+    assert_eq!(cache.bytes, cache.entries.iter().map(|row| row.2).sum::<usize>());
+    assert!(cache.entries.iter().all(|row| row.0 != "n"));
     std::fs::remove_dir_all(dir).unwrap();
 }
