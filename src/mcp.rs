@@ -606,19 +606,8 @@ impl Tool {
             }
             "offers" if args["ids_only"] == true => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
-                let mut ids = String::new();
-                let mut next = None;
-                for (i, (place, id)) in ledger.offer_ids(arg("cursor")).enumerate() {
-                    // Names never need JSON escaping. Reserve space for the next MCP request envelope.
-                    if i == 32768 || ids.len() + id.len() + usize::from(i > 0) > LIMIT - 4096 {
-                        next = Some(place);
-                        break;
-                    }
-                    if i > 0 {
-                        ids.push(' ');
-                    }
-                    ids.push_str(&id);
-                }
+                // Reserve space for the next MCP request envelope.
+                let (ids, next) = ledger.offer_page(arg("cursor"), 32768, LIMIT - 4096);
                 let mut page = json!({"next_cursor":next});
                 page["ids"] = Value::String(ids);
                 Ok(page)
