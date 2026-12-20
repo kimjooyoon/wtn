@@ -363,6 +363,12 @@ const TOOLS: &[Tool] = &[
         false,
     ),
     Tool(
+        "phase_alerts",
+        "Router only. Inspect all initialized slots at one deals revision without consuming changes. pending lists slot numbers with net phase changes. inactive lists initialized slots without a phase watch. Poll only pending slots with their own phase_changes or reuse_exact tokens.",
+        &[],
+        false,
+    ),
+    Tool(
         "watch_phases",
         "Replace this session's one watch. Returns phases (codes for string or prefixed IDs) in input order and a watch token for phase_changes. Up to 32768 IDs within 1 MiB.",
         &[("ids", CompactIds(32768)), COUNTS_ONLY, WITH_COUNTS, ("repeat", Repeat)],
@@ -5349,6 +5355,26 @@ impl Session {
     }
 }
 
+fn phase_alerts(m: &mut Market, sessions: &[Session]) -> Result<Value, String> {
+    let (ledger, revision) = m.deals.read_versioned()?;
+    let alerts = ledger.phase_alerts();
+    let mut pending = Vec::new();
+    let mut inactive = Vec::new();
+    for (slot, session) in sessions.iter().enumerate() {
+        if !session.ready {
+            continue;
+        }
+        // An initialize invalidates the old watch before the next watch_view
+        // physically removes it from the shared ledger.
+        match alerts[slot].filter(|_| !session.reset_watches) {
+            Some(true) => pending.push(slot),
+            Some(false) => {}
+            None => inactive.push(slot),
+        }
+    }
+    Ok(json!({"day":ledger.day,"revision":revision,"pending":pending,"inactive":inactive}))
+}
+
 fn reply(
     m: &mut Market,
     actor: Option<&str>,
@@ -5366,7 +5392,8 @@ fn reply(
         return Some(error(&Value::Null, -32600, "Invalid request"));
     }
     request.get("id")?;
-    let session = if sessions.len() == 1 {
+    let multiplex = sessions.len() > 1;
+    let session = if !multiplex {
         &mut sessions[0]
     } else {
         let Some(index) =
@@ -5377,6 +5404,7 @@ fn reply(
         &mut sessions[index as usize]
     };
     let tools = TOOLS.iter().filter(|t| match t.0 {
+        "phase_alerts" => multiplex,
         "review_reward" | "reward_demand" => sponsor,
         _ => !t.3 || (actor.is_some() && !sponsor),
     });
@@ -5406,7 +5434,9 @@ fn reply(
                     &format!("Invalid arguments for {}. Expected {}", tool.0, tool.schema(actor)["inputSchema"]),
                 ));
             }
-            match tool.run(m, actor, args, session) {
+            let response =
+                if tool.0 == "phase_alerts" { phase_alerts(m, sessions) } else { tool.run(m, actor, args, session) };
+            match response {
                 Ok(value) => {
                     let mut result = if structured_only {
                         json!({"content":[]})
