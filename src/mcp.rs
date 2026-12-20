@@ -355,7 +355,13 @@ impl Tool {
                 let (ledger, current) = m.deals.read_versioned()?;
                 let ids: Vec<_> = args["ids"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
                 let (watch, phases) = ledger.watch_phases(&ids, &current);
-                Ok(json!({"day":ledger.day,"revision":current,"watch":watch,"phases":phases}))
+                drop(ids);
+                for (item, phase) in args["ids"].as_array_mut().unwrap().iter_mut().zip(phases) {
+                    set_phase(item, phase);
+                }
+                let mut result = json!({"day":ledger.day,"revision":current,"watch":watch});
+                result["phases"] = args["ids"].take();
+                Ok(result)
             }
             "phase_changes" => {
                 let (ledger, current) = m.deals.read_versioned()?;
@@ -368,13 +374,8 @@ impl Tool {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 // The validated IDs are consumed in order. Reuse both the array and its strings.
                 for item in args["ids"].as_array_mut().unwrap() {
-                    let Value::String(id) = item else { unreachable!() };
-                    if let Some(claim) = ledger.find(id) {
-                        id.clear();
-                        id.push_str(claim.phase_name());
-                    } else {
-                        *item = Value::Null;
-                    }
+                    let phase = ledger.find(item.as_str().unwrap()).map(|claim| claim.phase_name());
+                    set_phase(item, phase);
                 }
                 let mut result = json!({"day":ledger.day});
                 result["phases"] = args["ids"].take();
@@ -938,6 +939,16 @@ fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
         receipt["free"] = json!(gross - fee - earned);
     }
     Ok(receipt)
+}
+
+fn set_phase(item: &mut Value, phase: Option<&str>) {
+    let Value::String(id) = item else { unreachable!() };
+    if let Some(label) = phase {
+        id.clear();
+        id.push_str(label);
+    } else {
+        *item = Value::Null;
+    }
 }
 
 fn many(ids: &Value, mut query: impl FnMut(&str) -> Result<Value, String>) -> Result<Value, String> {
