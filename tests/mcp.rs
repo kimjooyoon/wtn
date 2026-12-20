@@ -42,9 +42,9 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 27,
-            Some(&"--sponsor") => 29,
-            _ => 33,
+            None => 28,
+            Some(&"--sponsor") => 30,
+            _ => 34,
         }
     );
     let replies = calls
@@ -1496,4 +1496,34 @@ fn phases_match_claims_including_doubt_duplicates_and_missing_ids() {
     assert_eq!(r[1]["result"]["structuredContent"]["phases"], json!(["offered"]));
     assert!(r[2]["result"]["content"][0]["text"].as_str().unwrap().starts_with("ledger_changed"));
     assert_eq!(r[3]["result"]["structuredContent"]["phases"], json!(["cancelled"]));
+}
+
+#[test]
+fn ledger_head_detects_same_day_changes_and_matches_fresh_phases() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-head-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    fs::write(&path, "deposit payer 100\noffer a payer 10\n").unwrap();
+    let head = ("ledger_head", json!({}));
+    let poll = ("phases", json!({"ids":["a","missing","a"],"revision":"latest"}));
+    let replies = session_after(
+        &dir.0,
+        &[],
+        vec![poll.clone(), head.clone(), head.clone(), poll, head, ("ledger_head", json!({"ids":["a"]}))],
+        |i| match i {
+            1 => writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "cancel a payer").unwrap(),
+            3 => writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "day").unwrap(),
+            _ => {}
+        },
+    );
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["phases"], json!(["offered", null, "offered"]));
+    assert_eq!(page(3)["phases"], json!(["cancelled", null, "cancelled"]));
+    for (i, j) in [(1, 0), (2, 3)] {
+        assert_eq!(page(i), &json!({"day":0,"revision":page(j)["revision"]}));
+    }
+    assert_ne!(page(1)["revision"], page(2)["revision"]);
+    assert_ne!(page(2)["revision"], page(4)["revision"]);
+    assert_eq!(page(4)["day"], 1);
+    assert_eq!(replies[5]["error"]["code"], -32602);
 }

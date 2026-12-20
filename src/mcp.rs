@@ -150,6 +150,12 @@ const TOOLS: &[Tool] = &[
         &[("needs", Names(64))],
         false,
     ),
+    Tool(
+        "ledger_head",
+        "Get the current deals day and revision. Reuse a cached ledger query only for the same inputs and matching latest revision in this session. Refreshes the session snapshot.",
+        &[],
+        false,
+    ),
     Tool("audit", "Check conservation of issued tokens.", &[], false),
     Tool(
         "offers",
@@ -302,7 +308,7 @@ impl Tool {
             })
     }
 
-    fn run(&self, m: &mut Market, actor: Option<&str>, args: &Value) -> Result<Value, String> {
+    fn run(&self, m: &mut Market, actor: Option<&str>, args: &mut Value) -> Result<Value, String> {
         let arg = |key: &str| args[key].as_str().unwrap_or_default();
         let first = self.2.first().map_or("", |p| arg(p.0));
         let mut revision = None;
@@ -329,15 +335,25 @@ impl Tool {
                 many(&args["payers"], |payer| Ok(ledger.usage(payer)))
             }
             "earnings" => earnings(m.deals.read()?, first, &args["ids"], args["cost"].as_i64().unwrap()),
+            "ledger_head" => {
+                let (ledger, current) = m.deals.read_versioned()?;
+                Ok(json!({"day":ledger.day,"revision":current}))
+            }
             "phases" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
-                let phases: Vec<_> = args["ids"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|id| ledger.find(id.as_str().unwrap()).map(|c| c.phase_name()))
-                    .collect();
-                Ok(json!({"day":ledger.day,"phases":phases}))
+                // The validated IDs are consumed in order. Reuse both the array and its strings.
+                for item in args["ids"].as_array_mut().unwrap() {
+                    let Value::String(id) = item else { unreachable!() };
+                    if let Some(claim) = ledger.find(id) {
+                        id.clear();
+                        id.push_str(claim.phase_name());
+                    } else {
+                        *item = Value::Null;
+                    }
+                }
+                let mut result = json!({"day":ledger.day});
+                result["phases"] = args["ids"].take();
+                Ok(result)
             }
             "reads" | "claims" | "claim" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
@@ -987,7 +1003,8 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-fn reply(m: &mut Market, actor: Option<&str>, sponsor: bool, ready: &mut bool, request: Value) -> Option<Value> {
+fn reply(m: &mut Market, actor: Option<&str>, sponsor: bool, ready: &mut bool, mut request: Value) -> Option<Value> {
+    let mut params = request.get_mut("params").map(Value::take).unwrap_or_default();
     let id = &request["id"];
     let method = request["method"].as_str();
     if request["jsonrpc"] != "2.0"
@@ -997,7 +1014,6 @@ fn reply(m: &mut Market, actor: Option<&str>, sponsor: bool, ready: &mut bool, r
         return Some(error(&Value::Null, -32600, "Invalid request"));
     }
     request.get("id")?;
-    let params = &request["params"];
     let tools = TOOLS.iter().filter(|t| match t.0 {
         "review_reward" | "reward_demand" => sponsor,
         _ => !t.3 || (actor.is_some() && !sponsor),
@@ -1014,8 +1030,8 @@ fn reply(m: &mut Market, actor: Option<&str>, sponsor: bool, ready: &mut bool, r
             let Some(tool) = tools.into_iter().find(|t| params["name"] == t.0) else {
                 return Some(error(id, -32602, "Tool unavailable in this session. Use tools/list"));
             };
-            let empty = json!({});
-            let args = params.get("arguments").unwrap_or(&empty);
+            let mut empty = json!({});
+            let args = params.get_mut("arguments").unwrap_or(&mut empty);
             if !tool.accepts(args) {
                 return Some(error(
                     id,
