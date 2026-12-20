@@ -2138,3 +2138,55 @@ fn compact_earnings_boundaries_and_ledger_versions() {
         assert_eq!(r["error"]["code"], -32602);
     }
 }
+
+#[test]
+fn compact_exact_checks_the_whole_event_budget_before_publication() {
+    use std::fmt::Write as _;
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-budget-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let x = format!("sha256-{}", deals::hash(b"x"));
+    let mut text = format!("deposit p 1000000\noffer s p 10 {x}\nprove s m 78\n");
+    // Each unsigned event takes 256 bytes including its newline.
+    for n in 0..4097 {
+        writeln!(text, "offer {n:0245} p 20 {x}").unwrap();
+    }
+    fs::write(&path, &text).unwrap();
+    let run = |calls| session(&dir.0, &["--as", "m"], calls);
+    let query = |limit: usize| json!({"compact":true,"limit":limit,"unit_cost":2,"min_margin":69632});
+    let preview = run(vec![("reuse_exact", query(4096))])[0]["result"]["structuredContent"].clone();
+    assert_eq!(preview["margin"], 69632);
+    assert_eq!(preview["eligible"], true);
+    assert_eq!(preview["ids"].as_str().unwrap().split(' ').count(), 4096);
+    assert_eq!(preview["sources"], vec!["s"; 4096].join(" "));
+    let commit = |n| {
+        let mut args = query(n);
+        args["commit_revision"] = preview["revision"].clone();
+        ("reuse_exact", args)
+    };
+    let mut high = commit(4096);
+    high.1["min_margin"] = json!(69633);
+    let rejected = run(vec![("reuse_exact", query(4097)), commit(4097), high, ("reuse_exact", query(32769))]);
+    for r in &rejected[..2] {
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("limit 4096"));
+    }
+    assert_eq!(rejected[2]["result"]["isError"], true);
+    assert_eq!(rejected[3]["error"]["code"], -32602);
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    let replies = run(vec![
+        commit(4096),
+        commit(4096),
+        ("earnings", json!({"who":"m","ids":preview["ids"],"cost":preview["cost"]})),
+        ("reuse_exact", query(1)),
+    ]);
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["status"], "paid");
+    assert_eq!(page(0)["ids"], preview["ids"]);
+    assert_eq!(page(0)["sources"], preview["sources"]);
+    assert_eq!(replies[1]["result"]["isError"], true);
+    assert_eq!(page(2)["codes"], "A".repeat(4096));
+    assert_eq!(page(2)["legend"]["A"], "paid");
+    assert_eq!(page(2)["margin"], preview["margin"]);
+    assert_eq!(page(3)["ids"], format!("{:0245}", 4096));
+    assert_eq!(fs::metadata(&path).unwrap().len() as usize, text.len() + 1024 * 1024);
+}

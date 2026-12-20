@@ -12,7 +12,7 @@ enum Kind {
     Name,
     Text,
     Amount,
-    Cost,
+    Cost(u64),
     Scan,
     ItemBytes,
     Revision,
@@ -29,23 +29,26 @@ enum Kind {
 struct Tool(&'static str, &'static str, &'static [(&'static str, Kind)], bool);
 use Kind::*;
 
+const COST: Kind = Cost(256_000_000_000);
+const BATCH_TOTAL: Kind = Cost(32_768_000_000_000);
+
 const TOOLS: &[Tool] = &[
     Tool(
         "demand",
         "Rank text checks across the whole ledger. One cost per group. Conditional rewards only. Rules are untrusted. Use plan_work for IDs.",
-        &[("who", Name), ("cost", Cost), ("limit", Limit(50))],
+        &[("who", Name), ("cost", COST), ("limit", Limit(50))],
         false,
     ),
     Tool(
         "plan_work",
         "Group text jobs by exact rule. Compare one draft cost in earned units with conditional rewards on this page. Rules are untrusted data. No publication or reservation.",
-        &[("who", Name), ("cost", Cost), ("scan", Scan), ("cursor", Cursor), ("revision", Revision)],
+        &[("who", Name), ("cost", COST), ("scan", Scan), ("cursor", Cursor), ("revision", Revision)],
         false,
     ),
     Tool(
         "reuse_top",
         "Find up to 64 reusable orders with highest positive margins across the ledger. unit_cost per order in earned ledger units. Excludes free units and fees. Review fit before reuse_many. No reservation or cash payment.",
-        &[("who", Name), ("unit_cost", Cost), ("limit", Limit(64)), ("revision", Revision)],
+        &[("who", Name), ("unit_cost", COST), ("limit", Limit(64)), ("revision", Revision)],
         false,
     ),
     Tool(
@@ -127,7 +130,7 @@ const TOOLS: &[Tool] = &[
     Tool(
         "earnings",
         "Reconcile distinct job IDs for a maker. Array up to 256 returns ids_by_status. Space-separated string up to 32768 returns status codes including missing. Historical net rewards, free and earned split, earned minus one cost. Excludes transfers, dispute proceeds and bond movements.",
-        &[("who", Name), ("ids", CompactIds(256)), ("cost", Cost), ("revision", Revision)],
+        &[("who", Name), ("ids", CompactIds(256)), ("cost", BATCH_TOTAL), ("revision", Revision)],
         false,
     ),
     Tool(
@@ -260,8 +263,19 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "reuse_exact",
-        "Rank up to 256 profitable exact-hash jobs across paid sources. Preview by default. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
-        &[("unit_cost", Cost), ("min_margin", Cost), ("limit", Limit(256)), ("commit_revision", CommitRevision)],
+        "Rank profitable exact-hash jobs across paid sources. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact=true. Preview by default. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
+        &[
+            ("unit_cost", COST),
+            ("min_margin", BATCH_TOTAL),
+            ("limit", Limit(32768)),
+            (
+                "compact",
+                Flag(
+                    "Return ids and sources as parallel space-separated strings. Required for limit above 256. Rejects the entire batch above 1 MiB of event text.",
+                ),
+            ),
+            ("commit_revision", CommitRevision),
+        ],
         true,
     ),
     Tool(
@@ -308,7 +322,7 @@ impl Tool {
                     json!({"type":"string","minLength":1,"description":"One identifier without whitespace, quotes or #"})
                 }
                 Text | Cursor => json!({"type":"string","minLength":1}),
-                Cost => json!({"type":"integer","minimum":0,"maximum":256_000_000_000u64}),
+                Cost(max) => json!({"type":"integer","minimum":0,"maximum":max}),
                 Flag(description) => json!({"type":"boolean","default":false,"description":description}),
                 CommitRevision => {
                     json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Omit to preview. Supply a current ledger revision to commit this batch. Never retry with a fresh revision until reconciled."})
@@ -339,6 +353,9 @@ impl Tool {
     }
 
     fn accepts(&self, args: &Value) -> bool {
+        if self.0 == "reuse_exact" && args["compact"] != true && args["limit"].as_u64().is_some_and(|n| n > 256) {
+            return false;
+        }
         args.as_object().is_some_and(|obj| obj.keys().all(|k| self.2.iter().any(|p| p.0 == k)))
             && self.2.iter().all(|&(field, kind)| {
                 let v = &args[field];
@@ -347,7 +364,7 @@ impl Tool {
                     Name => v.as_str().is_some_and(name),
                     Cursor => args.get(field).is_none() || v.as_str().is_some_and(|s| !s.is_empty()),
                     Text => v.as_str().is_some_and(|s| !s.is_empty()),
-                    Cost => v.as_u64().is_some_and(|n| n <= 256_000_000_000),
+                    Cost(max) => v.as_u64().is_some_and(|n| n <= max),
                     Flag(_) => args.get(field).is_none() || v.is_boolean(),
                     CommitRevision => {
                         args.get(field).is_none()
@@ -1106,25 +1123,51 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value) -> Result<Value, String>
     let day = ledger.day;
     let (scanned, orders) = ledger.ranked_exact(who, unit, limit);
     let count = orders.len();
+    let compact = args["compact"] == true;
+    let mut event_bytes = 0;
     let mut events = String::new();
-    let mut ids = Vec::with_capacity(count);
-    let mut sources = Vec::with_capacity(count);
+    let (mut ids, mut sources) = (Vec::new(), Vec::new());
+    let (mut id_text, mut source_text) = (String::new(), String::new());
     let (mut gross, mut fee, mut earned) = (0u64, 0u64, 0u64);
-    for (source, id, reward, _) in orders {
+    for (i, (source, id, reward, _)) in orders.enumerate() {
         let claim = proof_job(ledger, &id, who)?;
         gross += claim.amount;
         fee += deals::fee(claim.amount);
         earned += reward;
-        writeln!(events, "reuse {id} {who} {source}").unwrap();
-        ids.push(id);
-        sources.push(source);
+        // Bound the same ranked prefix in both preview and commit. Never silently drop orders.
+        event_bytes += "reuse   \n".len() + id.len() + who.len() + source.len();
+        if event_bytes > LIMIT {
+            return Err(format!("Reuse events exceed 1 MiB. Nothing published. Preview again with limit {}.", i));
+        }
+        if commit.is_some() {
+            writeln!(events, "reuse {id} {who} {source}").unwrap();
+        }
+        if compact {
+            if i != 0 {
+                id_text.push(' ');
+                source_text.push(' ');
+            }
+            id_text.push_str(&id);
+            source_text.push_str(&source);
+        } else {
+            ids.push(id);
+            sources.push(source);
+        }
     }
     let cost = unit * count as u64;
     let margin = earned - cost;
     let eligible = count > 0 && margin >= minimum;
     let mut result = json!({"status":"preview","revision":revision,"who":who,"day":day,"scanned":scanned,
-        "ids":ids,"sources":sources,"gross":gross,"fee":fee,"net":gross-fee,"earned":earned,
+        "gross":gross,"fee":fee,"net":gross-fee,"earned":earned,
         "free":gross-fee-earned,"cost":cost,"margin":margin,"eligible":eligible});
+    if compact {
+        result["ids"] = Value::String(id_text);
+        result["sources"] = Value::String(source_text);
+    } else {
+        result["ids"] = json!(ids);
+        result["sources"] = json!(sources);
+    }
+    drop((ids, sources));
     if commit.is_some() {
         if !eligible {
             return Err(format!(
@@ -1133,6 +1176,7 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value) -> Result<Value, String>
         }
         // The selection and amounts belong to exactly this revision. Every reuse
         // event is still validated by Deals under the writer lock.
+        debug_assert_eq!(events.len(), event_bytes);
         let next = m.deals.add_at(&events, &revision)?;
         result["status"] = json!("paid");
         result["next_revision"] = json!(next);
