@@ -164,6 +164,10 @@ For a consistent handoff, request `"revision":"latest"` on `demand` and pass the
 
 To avoid transferring IDs, read `demand` without `include_ids` and pass the selected item's proof in `draft_plan` as `"ids":{"proof":"check-…","scope":"assigned"}`. Use the full check ID. Choose `assigned` for jobs assigned to this maker, `open` for public jobs or `both`. The group is evaluated at the plan's revision, including new arrivals and excluding cancellations and own orders. The explicit 32,768 ID cap does not apply. `scanned` counts group members before checking the draft and payout. An empty group selects nothing. Use explicit IDs for a fixed set.
 
+Set `payer_summary:true` on `draft_plan` to check the selected IDs after limiting. `assigned_without_largest` sums assigned earned units after fees excluding the highest contributing assigned account. `assigned_margin_without_largest` subtracts the draft cost once. One account may fund several orders. A smaller selection can fail a screen that passed for the whole group. The summary does not change ranking or reserve orders.
+
+On `give_many` and `reuse_many`, set `min_assigned_without_largest` to require that many earned units under the same exclusion before publication. For a strictly positive remaining margin at cost 18, require 19. Public orders and free units do not count toward this floor. Public orders in the batch are still delivered if the floor passes. The receipt echoes `assigned_without_largest`. Use `min_total_earned` alongside it to enforce both conditions.
+
 Review the IDs and margin before publishing. For a nonempty approved selection, pass the IDs and unchanged text to `give_many` as the same maker, with the planned `earned` as `min_total_earned`. This read reserves nothing. Delivery rechecks the orders and payout floor. Do not count repeated publication of a draft as independent production costs.
 
 Call `match_work` with `{"who":"mina","text":"hello","min_earned":1,"limit":10}`. This local read checks text rules and content digests without publishing or reserving the draft. No program runs. Use explicit `preview` for program checks. Judged work is outside this search.

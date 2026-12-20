@@ -3871,3 +3871,52 @@ fn assigned_screen_excludes_public_rewards_before_dropping_the_largest_payer() {
     assert_eq!(page(4)["items"][0]["proof"], x);
     assert_eq!(replies[5]["error"]["code"], -32602);
 }
+
+#[test]
+fn selected_payer_floor_rechecks_the_batch_and_keeps_open_scope_visible() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-payer-floor-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let data = format!(
+        "deposit a 500\ndeposit b 100\ndeposit c 500\ncheck 6861732078\noffer one a 100 m {proof}\noffer two a 100 m {proof}\noffer small b 20 m {proof}\noffer public c 300 {proof}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let query = |scope, limit| {
+        (
+            "draft_plan",
+            json!({"who":"m","text":"x","ids":{"proof":proof,"scope":scope},"limit":limit,"cost":18,"payer_summary":true}),
+        )
+    };
+    let give = |ids: Value, floor| ("give_many", json!({"ids":ids,"text":"x","min_assigned_without_largest":floor}));
+    let all = json!(["one", "two", "small", "public"]);
+    let r = session(
+        &dir.0,
+        &["--as", "m"],
+        vec![
+            ("demand", json!({"who":"m","cost":18,"assigned_only":true,"screened":true})),
+            query("open", 4),
+            query("both", 4),
+            query("assigned", 2),
+            query("assigned", 3),
+            give(json!(["one", "two", "public"]), 1),
+            give(all.clone(), 20),
+        ],
+    );
+    let page = |i: usize| &r[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["matched"], 1);
+    assert_eq!(page(1)["ids"], json!(["public"]));
+    assert_eq!(page(2)["scanned"], 4);
+    assert_eq!(page(2)["assigned_without_largest"], 19);
+    assert_eq!(page(3)["assigned_margin_without_largest"], -18);
+    assert_eq!(page(4)["assigned_margin_without_largest"], 1);
+    for reply in &r[5..] {
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("min_assigned_without_largest"));
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), data);
+    let paid = session(&dir.0, &["--as", "m"], vec![give(all, 19)]);
+    let receipt = &paid[0]["result"]["structuredContent"];
+    assert_eq!(receipt["assigned_without_largest"], 19);
+    assert_eq!(receipt["earned"], 494);
+}

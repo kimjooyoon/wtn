@@ -140,6 +140,12 @@ const TOOLS: &[Tool] = &[
             ("text", Text),
             ("ids", CompactIds(32768)),
             ("cost", COST),
+            (
+                "payer_summary",
+                Flag(
+                    "Report assigned earned units after removing the largest assigned payer from the selected IDs, and the margin after cost.",
+                ),
+            ),
             ("limit", Limit(64)),
             ("revision", Revision),
         ],
@@ -400,7 +406,12 @@ const TOOLS: &[Tool] = &[
     Tool(
         "reuse_many",
         "Deliver a previous paid source to 1–64 selected jobs with the same proof. Requires upgraded readers. Set min_total_earned for the whole batch after fees, excluding free units.",
-        &[("source", Name), ("ids", Names(64)), ("min_total_earned", MinEarned(64_000_000_000))],
+        &[
+            ("source", Name),
+            ("ids", Names(64)),
+            ("min_total_earned", MinEarned(64_000_000_000)),
+            ("min_assigned_without_largest", MinEarned(64_000_000_000)),
+        ],
         true,
     ),
     Tool(
@@ -410,6 +421,7 @@ const TOOLS: &[Tool] = &[
             ("ids", Names(64)),
             ("text", Text),
             ("min_total_earned", MinEarned(64_000_000_000)),
+            ("min_assigned_without_largest", MinEarned(64_000_000_000)),
             ("reuse", Flag("Store one public copy per proof ID. Requires upgraded readers.")),
         ],
         true,
@@ -531,6 +543,11 @@ impl Tool {
                     }
                 }
             }
+        }
+        if matches!(self.0, "give_many" | "reuse_many") {
+            props["min_assigned_without_largest"]["description"] = json!(
+                "Minimum earned units after fees on assigned orders excluding the largest assigned payer, checked before writing. Public orders may still be delivered."
+            );
         }
         if self.0 == "draft_plan" {
             props["ids"]["oneOf"].as_array_mut().unwrap().push(json!({
@@ -2002,7 +2019,7 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
             let cached = session
                 .demand
                 .as_ref()
-                .filter(|d| marker.skipped_since(&d.marker).is_some())
+                .filter(|d| (!d.rank.assigned_only || scope == "assigned") && marker.skipped_since(&d.marker).is_some())
                 .and_then(|d| d.rank.rows.iter().find(|(p, _)| p == proof).map(|(_, g)| g));
             let mut positive = 0;
             for assigned in [false, true] {
@@ -2076,9 +2093,35 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
             id
         })
         .collect();
-    Ok(json!({"who":who,"day":ledger.day,"ids":chosen,"scanned":scanned,"eligible":eligible,
+    let mut result = json!({"who":who,"day":ledger.day,"ids":chosen,"scanned":scanned,"eligible":eligible,
         "skipped_programs":programs,"gross":earned+fee+free,"fee":fee,"free":free,"earned":earned,
-        "cost":cost,"margin":earned as i64-cost}))
+        "cost":cost,"margin":earned as i64-cost});
+    if args["payer_summary"] == true {
+        let mut assigned = AssignedPayout::default();
+        for id in chosen {
+            let c = proof_job(ledger, id, who)?;
+            assigned.add(&c, c.reward.split_fee().1.earned);
+        }
+        let remaining = assigned.without_largest();
+        result["assigned_without_largest"] = json!(remaining);
+        result["assigned_margin_without_largest"] = json!(remaining as i64 - cost);
+    }
+    Ok(result)
+}
+
+#[derive(Default)]
+struct AssignedPayout<'a>(std::collections::BTreeMap<&'a str, u64>);
+
+impl<'a> AssignedPayout<'a> {
+    fn add(&mut self, c: &deals::ClaimView<'a>, earned: u64) {
+        if !c.by.is_empty() {
+            *self.0.entry(c.payer).or_default() += earned;
+        }
+    }
+
+    fn without_largest(&self) -> u64 {
+        self.0.values().sum::<u64>() - self.0.values().max().copied().unwrap_or(0)
+    }
 }
 
 fn match_work(
@@ -2738,6 +2781,8 @@ fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
     use std::fmt::Write;
     let ids = &args["ids"];
     let minimum = args["min_total_earned"].as_u64();
+    let payer_floor = args["min_assigned_without_largest"].as_u64();
+    let mut remaining = 0;
     let prior = args["source"].as_str();
     let reuse = args["reuse"] == true;
     let mut events = String::new();
@@ -2767,12 +2812,22 @@ fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
         writeln!(events, "{event} {id} {who} {body}").unwrap();
     }
     m.deals.add_if(&events, |ledger| {
+        let mut assigned = AssignedPayout::default();
         for id in seen {
             let c = proof_job(ledger, id, who)?;
             let (charge, payout) = c.reward.split_fee();
             gross += c.amount;
             fee += charge.sum();
             earned += payout.earned;
+            if payer_floor.is_some() {
+                assigned.add(&c, payout.earned);
+            }
+        }
+        if let Some(floor) = payer_floor {
+            remaining = assigned.without_largest();
+            if remaining < floor {
+                return Err(format!("Assigned earnings without largest payer {remaining} below min_assigned_without_largest {floor}. Nothing published."));
+            }
         }
         if let Some(floor) = minimum
             && earned < floor
@@ -2785,7 +2840,10 @@ fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
     if let Some(source) = prior {
         receipt["source"] = json!(source);
     }
-    if minimum.is_some() || prior.is_some() {
+    if payer_floor.is_some() {
+        receipt["assigned_without_largest"] = json!(remaining);
+    }
+    if minimum.is_some() || prior.is_some() || payer_floor.is_some() {
         receipt["earned"] = json!(earned);
         receipt["free"] = json!(gross - fee - earned);
     }
