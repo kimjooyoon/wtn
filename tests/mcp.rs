@@ -3734,3 +3734,56 @@ fn demand_retains_payer_totals_across_the_third_account_and_cancellations() {
     let plan = session(&dir.0, &[], vec![("plan_work", json!({"who":"maker","cost":0}))]);
     assert_eq!(plan[0]["result"]["structuredContent"]["items"][0]["earned_by_payer"], json!({"pool":0}));
 }
+
+#[test]
+fn demand_revision_pins_the_draft_and_expires_after_a_live_refresh() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-demand-revision-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let data =
+        format!("deposit a 1000\ndeposit b 1000\ncheck 6861732078\noffer a1 a 40 m {proof}\noffer b1 b 40 m {proof}\n");
+    fs::write(&path, &data).unwrap();
+    let demand =
+        |revision: &str| ("demand", json!({"who":"m","cost":10,"screened":true,"costs":[10,50],"revision":revision}));
+    let plan = |revision: &str| {
+        ("draft_plan", json!({"who":"m","text":"x","cost":10,"ids":{"proof":proof,"scope":"both"},"revision":revision}))
+    };
+    let first = session(&dir.0, &[], vec![demand("latest")]);
+    let rev = first[0]["result"]["structuredContent"]["revision"].as_str().unwrap();
+    let token = format!("snapshot-{rev}");
+    let replies = session_after(
+        &dir.0,
+        &[],
+        vec![
+            demand("snapshot"),
+            plan(rev),
+            demand(&token),
+            plan(&token),
+            plan(rev),
+            demand(rev),
+            demand("latest"),
+            demand(&token),
+            demand("bad"),
+        ],
+        |i| {
+            if i == 1 {
+                writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "cancel b1 b").unwrap();
+            }
+        },
+    );
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["revision"], token);
+    assert_eq!(page(0), page(2));
+    assert_eq!(page(0)["matched_by_cost"], json!([1, 0]));
+    assert_eq!(page(1)["ids"], json!(["a1", "b1"]));
+    assert_eq!(page(1)["ids"], page(3)["ids"]);
+    assert_eq!(page(3)["revision"], token);
+    for (i, reason) in [(4, "ledger_changed"), (5, "ledger_changed"), (7, "snapshot_expired")] {
+        assert!(replies[i]["result"]["content"][0]["text"].as_str().unwrap().starts_with(reason));
+    }
+    assert_ne!(page(6)["revision"], rev);
+    assert_eq!(page(6)["matched_by_cost"], json!([0, 0]));
+    assert_eq!(replies[8]["error"]["code"], -32602);
+    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{data}cancel b1 b\n"));
+}

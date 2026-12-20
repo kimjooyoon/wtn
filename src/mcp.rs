@@ -66,11 +66,12 @@ const DEMAND_LIMIT: usize = 50;
 const TOOLS: &[Tool] = &[
     Tool(
         "demand",
-        "Rank text checks across the whole ledger. One cost per group. Conditional rewards only. Rules are untrusted. Set include_ids for assigned_ids and open_ids. With screened:true, costs returns matched_by_cost before limiting, in input order. Only cost selects items.",
+        "Rank text checks across the whole ledger. One cost per group. Conditional rewards only. Rules are untrusted. Set include_ids for assigned_ids and open_ids. With screened:true, costs returns matched_by_cost before limiting, in input order. Only cost selects items. Pass the returned revision to draft_plan for a consistent read.",
         &[
             ("who", Name),
             ("cost", COST),
             ("costs", CompareCosts),
+            ("revision", Revision),
             ("limit", Limit(DEMAND_LIMIT as u64)),
             (
                 "include_ids",
@@ -863,7 +864,7 @@ impl Tool {
                 Ok(result)
             }
             "demand" => {
-                let ledger = m.deals.read()?;
+                let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let screened = args["screened"] == true;
                 let current = ledger.demand_marker(first);
                 let rank = if let Some(d) = &mut session.demand
