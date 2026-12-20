@@ -1465,6 +1465,24 @@ struct RewardCurve {
 }
 
 impl RewardCurve {
+    // Insert a single earned amount into the descending prefix without retaining IDs.
+    fn insert(&mut self, earned: u64) {
+        if earned <= self.floor {
+            return;
+        }
+        let (position, sum) = profitable_prefix(&self.totals, earned);
+        if position == self.limit {
+            return;
+        }
+        if self.totals.len() == self.limit {
+            self.totals.pop();
+        }
+        for total in &mut self.totals[position..] {
+            *total += earned;
+        }
+        self.totals.insert(position, sum + earned);
+    }
+
     fn covers(&self, floor: u64, limit: usize) -> bool {
         // A full requested prefix already contains the best rewards at any lower cost.
         // Otherwise we need proof the previous search exhausted this price range.
@@ -1491,6 +1509,18 @@ fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &
         None
     };
     let marker = ledger.exact_marker(who);
+    // A fixed set may exclude new arrivals. Only the market curve can merge these payouts.
+    if resume.is_none()
+        && let Some(curve) = session.curve.as_mut()
+        && curve.resume.is_none()
+        && curve.marker != marker
+        && let Some(additions) = ledger.exact_additions_since(&curve.marker)
+    {
+        for earned in additions {
+            curve.insert(earned);
+        }
+        curve.marker = marker.clone();
+    }
     if !session
         .curve
         .as_ref()
@@ -2239,4 +2269,33 @@ fn retained_prefix_stays_shared_across_repricing_and_rebuilds() {
     ledger.add(0, &format!("offer {prefix}1 p 40 {proof}")).unwrap();
     assert_eq!(rank(&mut set, &ledger, "two"), [format!("{prefix}1"), format!("{prefix}2")]);
     assert_eq!(set.ids, ["1", "1가", "2"]);
+}
+
+#[test]
+fn incremental_rewards_match_fresh_prefixes_with_ties_and_changing_prices() {
+    let marker = deals::Ledger::default().exact_marker("maker");
+    for floor in [0, 5, 20, 99] {
+        for limit in [1, 2, 10, 512] {
+            let mut curve = RewardCurve { marker: marker.clone(), resume: None, floor, limit, totals: vec![] };
+            let mut rewards = Vec::new();
+            for i in 0..530 {
+                let value = (i * 37) % 101;
+                curve.insert(value);
+                rewards.push(value);
+                rewards.sort_unstable_by(|a, b| b.cmp(a));
+                for price in [0, 5, 20, 42, 100] {
+                    for k in [1, limit, 512] {
+                        if !curve.covers(price, k) {
+                            continue;
+                        }
+                        let active: Vec<_> = rewards.iter().take(k).copied().take_while(|&v| v > price).collect();
+                        assert_eq!(
+                            profitable_prefix(&curve.totals[..k.min(curve.totals.len())], price),
+                            (active.len(), active.iter().sum())
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
