@@ -5774,3 +5774,48 @@ fn earnings_range_rechecks_the_view_and_only_reuses_matching_totals() {
     assert_eq!(page(9)["codes"], format!("A{}", "B".repeat(255)));
     assert!(replies[10]["result"]["content"][0]["text"].as_str().unwrap().contains("snapshot_expired"));
 }
+
+#[test]
+fn earnings_ranges_match_full_scans_through_edits_overflow_and_replacement() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-edited-receipt-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let base = "deposit p 10000\ndeposit m 1000\n";
+    fs::write(&path, base).unwrap();
+    let range = json!({"prefix":"주","first":"99","count":256,"step":2,"grow":true});
+    let ids = (99..611).step_by(2).map(|n| format!("주{n}")).collect::<Vec<_>>().join(" ");
+    let mut calls = vec![("watch_phases", json!({"ids":range,"counts_only":true}))];
+    for cost in 0..7 {
+        for input in [range.clone(), json!(ids)] {
+            calls.push(("earnings", json!({"who":"m","ids":input,"cost":cost,"revision":"latest","summary":true})));
+        }
+    }
+    let replies = session_after(&dir.0, &[], calls, |i| {
+        if i == 12 {
+            fs::write(&path, format!("{base}offer 주99 p 99\n")).unwrap();
+            return;
+        }
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        match i {
+            2 => writeln!(f, "offer 주99 p 20\nclaim 주99 m\noffer 주101 p 10 other\noffer 주100 p 10").unwrap(),
+            4 => writeln!(f, "accept 주99 p\noffer 주103 p 20\nclaim 주103 m\naccept 주103 p").unwrap(),
+            6 => writeln!(f, "day").unwrap(),
+            8 => {
+                for n in (105..235).step_by(2) {
+                    writeln!(f, "offer 주{n} p 10").unwrap();
+                }
+            }
+            10 => writeln!(f, "claim 주105 m\naccept 주105 p").unwrap(),
+            _ => {}
+        }
+    });
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    for i in (1..15).step_by(2) {
+        assert!(page(i).is_object(), "{:?}", replies[i]);
+        assert_eq!(page(i), page(i + 1));
+    }
+    assert_eq!(page(5)["counts"]["paid"], 2);
+    assert_eq!(page(7)["day"], 1);
+    assert_eq!(page(11)["counts"]["paid"], 3);
+    assert_eq!(page(13)["counts"], json!({"offered":1,"missing":255}));
+}

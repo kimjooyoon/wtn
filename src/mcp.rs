@@ -1023,19 +1023,11 @@ impl Tool {
                 let ids = &args["ids"];
                 let cost = args["cost"].as_i64().unwrap();
                 let summary = args["summary"] == true;
-                let expected = arg("revision");
+                let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 if summary && ids.get("count").and_then(Value::as_u64).is_some_and(|n| n >= 256) {
-                    // Always resolve the requested view first, including stale/expired token checks.
-                    let mut version = None;
-                    let ledger = snapshot(m, if expected.is_empty() { "latest" } else { expected }, &mut version)?;
-                    let version = version.unwrap();
-                    let totals = RangeReceipt::read(&mut session.receipt, ledger, &version, first, ids, cost)?;
-                    if !expected.is_empty() {
-                        revision = Some(version);
-                    }
-                    Ok(totals)
+                    RangeReceipt::read(&mut session.receipt, ledger, first, ids, cost)
                 } else {
-                    earnings(snapshot(m, expected, &mut revision)?, first, Jobs::Input(ids), cost, summary)
+                    earnings(ledger, first, Jobs::Input(ids), cost, summary)
                 }
             }
             "offer_changes" => {
@@ -1564,35 +1556,80 @@ fn attach_earnings(result: &mut Value, next: &str, events: &str, summary: bool, 
     }
 }
 
-// One bounded range descriptor and aggregate per session. Never retain ID lists or status codes.
+// One aggregate per session. The ledger tracks edits, never a second copy of the range.
 struct RangeReceipt {
-    version: String,
+    marker: deals::ClaimMarker,
     ids: Value,
-    totals: Value,
+    who: String,
+    amounts: Earnings,
+    counts: std::collections::BTreeMap<&'static str, usize>,
 }
 
 impl RangeReceipt {
     fn read(
         slot: &mut Option<Box<Self>>,
         ledger: &deals::Ledger,
-        version: &str,
         who: &str,
         ids: &Value,
         cost: i64,
     ) -> Result<Value, String> {
+        let mut read = ledger.claim_views();
         if let Some(last) = slot
-            && last.version == version
             && last.ids == *ids
-            && last.totals["who"] == who
+            && last.who == who
+            && let Some(changes) = ledger.claim_changes(&mut last.marker)
         {
-            let mut totals = last.totals.clone();
-            totals["cost"] = json!(cost);
-            totals["margin"] = json!(totals["earned"].as_i64().unwrap() - cost);
-            return Ok(totals);
+            // A closed claim is immutable. Only a newly paid ID can change amounts.
+            for (id, before) in changes {
+                let old = before.map_or("missing", |(phase, by)| claim_label(phase, &by, who));
+                let new = last.amounts.record(read(&id), who);
+                if old != new {
+                    let Some(count) = last.counts.get_mut(old) else { return Self::scan(slot, ledger, who, ids, cost) };
+                    *count -= 1;
+                    if *count == 0 {
+                        last.counts.remove(old);
+                    }
+                    *last.counts.entry(new).or_default() += 1;
+                }
+            }
+            return Ok(last.result(ledger.day, cost));
         }
-        let totals = earnings(ledger, who, Jobs::Input(ids), cost, true)?;
-        *slot = Some(Box::new(Self { version: version.into(), ids: ids.clone(), totals: totals.clone() }));
-        Ok(totals)
+        Self::scan(slot, ledger, who, ids, cost)
+    }
+
+    fn scan(
+        slot: &mut Option<Box<Self>>,
+        ledger: &deals::Ledger,
+        who: &str,
+        ids: &Value,
+        cost: i64,
+    ) -> Result<Value, String> {
+        let Some((prefix, width, JobNumbers::Range(numbers))) = job_range(ids) else {
+            return Err("Invalid job range".into());
+        };
+        let marker = ledger.track_claims(prefix, width, numbers).ok_or("Empty job range")?;
+        let mut receipt = Self {
+            marker,
+            ids: ids.clone(),
+            who: who.into(),
+            amounts: Earnings::default(),
+            counts: Default::default(),
+        };
+        let (_, mut jobs) = distinct_job_ids(ids)?;
+        let mut read = ledger.claim_views();
+        while let Some(id) = jobs.next() {
+            *receipt.counts.entry(receipt.amounts.record(read(id), who)).or_default() += 1;
+        }
+        let result = receipt.result(ledger.day, cost);
+        *slot = Some(Box::new(receipt));
+        Ok(result)
+    }
+
+    fn result(&self, day: u64, cost: i64) -> Value {
+        let mut totals = self.amounts.totals(&self.who, day, cost);
+        totals["count"] = self.ids["count"].clone();
+        totals["counts"] = json!(self.counts);
+        totals
     }
 }
 
@@ -1619,31 +1656,57 @@ fn receipt_labels(result: &mut Value, summary: bool, labels: impl Iterator<Item 
     }
 }
 
-fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64, summary: bool) -> Result<Value, String> {
+fn claim_label(phase: deals::Phase, by: &str, who: &str) -> &'static str {
     use deals::Phase;
-    let (mut gross, mut earned, mut free) = (0u64, 0u64, 0u64);
-    let mut read = ledger.claim_views();
-    let mut status = |id: &str| match read(id) {
-        None => "missing",
-        Some(c) => match c.phase {
-            Phase::Given => "transfer",
-            _ if !c.by.is_empty() && c.by != who => "other_maker",
-            Phase::Paid => {
-                let net = c.payout().unwrap();
-                gross += c.amount;
-                earned += net.earned;
-                free += net.free;
-                if net.sum() == 0 { "zero_net" } else { "paid" }
+    match phase {
+        Phase::Given => "transfer",
+        _ if !by.is_empty() && by != who => "other_maker",
+        Phase::Paid => "paid",
+        Phase::Offered => "offered",
+        Phase::Open => "open",
+        Phase::Disputed => "disputed",
+        Phase::Refuted => "refuted",
+        Phase::Lapsed => "lapsed",
+        Phase::Cancelled => "cancelled",
+        Phase::Ignored => "ignored",
+    }
+}
+
+#[derive(Default)]
+struct Earnings {
+    gross: u64,
+    earned: u64,
+    free: u64,
+}
+
+impl Earnings {
+    fn record(&mut self, claim: Option<deals::ClaimView<'_>>, who: &str) -> &'static str {
+        let Some(c) = claim else { return "missing" };
+        let label = claim_label(c.phase, c.by, who);
+        if label == "paid" {
+            let net = c.payout().unwrap();
+            self.gross += c.amount;
+            self.earned += net.earned;
+            self.free += net.free;
+            if net.sum() == 0 {
+                return "zero_net";
             }
-            Phase::Offered => "offered",
-            Phase::Open => "open",
-            Phase::Disputed => "disputed",
-            Phase::Refuted => "refuted",
-            Phase::Lapsed => "lapsed",
-            Phase::Cancelled => "cancelled",
-            Phase::Ignored => "ignored",
-        },
-    };
+        }
+        label
+    }
+
+    fn totals(&self, who: &str, day: u64, cost: i64) -> Value {
+        let Self { gross, earned, free } = *self;
+        let net = earned + free;
+        json!({"who":who,"day":day,"gross":gross,"fee":gross-net,
+            "net":net,"free":free,"earned":earned,"cost":cost,"margin":earned as i64-cost})
+    }
+}
+
+fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64, summary: bool) -> Result<Value, String> {
+    let mut amounts = Earnings::default();
+    let mut read = ledger.claim_views();
+    let mut status = |id: &str| amounts.record(read(id), who);
     let mut result = json!({});
     match jobs {
         Jobs::Published(events) => {
@@ -1675,9 +1738,7 @@ fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64, summar
             }
         }
     }
-    let net = earned + free;
-    let mut totals = json!({"who":who,"day":ledger.day,"gross":gross,"fee":gross-net,
-        "net":net,"free":free,"earned":earned,"cost":cost,"margin":earned as i64-cost});
+    let mut totals = amounts.totals(who, ledger.day, cost);
     totals.as_object_mut().unwrap().append(result.as_object_mut().unwrap());
     Ok(totals)
 }
