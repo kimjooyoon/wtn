@@ -2085,12 +2085,12 @@ struct DraftGroup {
     // An unbroken prefix before payer limits. If 64 orders remain after
     // applying a new cap, no omitted order can improve the result.
     prefix: Vec<DraftEntry>,
-    alternatives: std::cell::OnceCell<Box<[DraftEntry]>>,
+    alternatives: std::cell::OnceCell<DraftChoices>,
 }
 
 impl DraftGroup {
     fn select_prefix(&self, cap: usize, positive: usize) -> Option<Vec<DraftEntry>> {
-        if let Some(rows) = self.alternatives.get() {
+        if let Some(DraftChoices(rows)) = self.alternatives.get() {
             return Some(pick_cap(rows, cap, 64));
         }
         let complete = positive == self.prefix.len();
@@ -2141,6 +2141,7 @@ impl DraftGroup {
         use std::cmp::Reverse;
         let mut arrivals = Vec::new();
         let mut refill = self.max_per_payer != cap;
+        let mut extended = false;
         if !refill && marker.skipped_since(&self.marker).is_some() {
             return Some(arrivals);
         }
@@ -2149,7 +2150,6 @@ impl DraftGroup {
             if c.proof != self.proof || self.scope == if c.assigned { "open" } else { "assigned" } {
                 continue;
             }
-            self.alternatives.take();
             let (fee, payout) = c.reward.split_fee();
             let earned = payout.earned;
             if earned > 0 && !self.prefix.is_empty() {
@@ -2170,6 +2170,10 @@ impl DraftGroup {
                 scanned += 1;
                 if earned != 0 {
                     positive += 1;
+                    if let Some(choices) = self.alternatives.get_mut() {
+                        choices.add(id, fee.sum(), payout, &c.payer, c.assigned, 64);
+                        extended = true;
+                    }
                     if self.orders.len() < 64
                         || self.orders.last().is_some_and(|(Reverse((cutoff, ..)), ..)| earned >= *cutoff)
                     {
@@ -2177,13 +2181,22 @@ impl DraftGroup {
                     }
                 }
             } else {
-                refill |= self.orders.iter().any(|(Reverse((_, Reverse(old), _, _)), ..)| old == id);
+                let removed = |(Reverse((_, Reverse(old), _, _)), ..): &DraftEntry| old == id;
+                // Only removal of a retained candidate can expose an omitted job.
+                if self.alternatives.get().is_some_and(|choices| choices.0.iter().any(removed)) {
+                    self.alternatives.take();
+                }
+                refill |= self.orders.iter().any(removed);
                 scanned = scanned.checked_sub(1)?;
                 positive = positive.checked_sub(usize::from(earned != 0))?;
             }
         }
+        if extended && let Some(choices) = self.alternatives.get_mut() {
+            choices.reduce(64);
+            refill = true;
+        }
         if refill {
-            // Both sources already include all competitive arrivals.
+            // The selected source already includes all competitive arrivals.
             self.orders = self.select_prefix(cap, positive).or_else(|| self.refill(ledger, who, cap))?;
             self.max_per_payer = cap;
             arrivals.clear();
@@ -2311,13 +2324,13 @@ impl DraftGroup {
                 return result;
             }
         }
-        let rows = self.alternatives.get_or_init(|| self.collect_alternatives(ledger, who));
+        let DraftChoices(rows) = self.alternatives.get_or_init(|| self.collect_alternatives(ledger, who));
         DraftChoices::compare(Cow::Borrowed(rows), limit)
     }
 
     // Reduce at the maximum page size so all smaller limits can reuse
     // these same candidates. At most sum(floor(64/j)) = 280 survive.
-    fn collect_alternatives(&self, ledger: &deals::Ledger, who: &str) -> Box<[DraftEntry]> {
+    fn collect_alternatives(&self, ledger: &deals::Ledger, who: &str) -> DraftChoices {
         let public = self.scope != "assigned";
         let assigned = self.scope != "open";
         let mut choices = DraftChoices::default();
@@ -2343,7 +2356,8 @@ impl DraftGroup {
             }
         }
         choices.reduce(64);
-        choices.0.into_boxed_slice()
+        choices.0.shrink_to_fit();
+        choices
     }
 }
 

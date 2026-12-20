@@ -4267,3 +4267,41 @@ fn draft_alternatives_cover_larger_pages_until_the_group_changes() {
     assert_eq!(page(4)["payer_comparison"]["earned"][0], 171);
     assert_eq!(page(4)["ids"], json!(["j0000", "new"]));
 }
+
+#[test]
+fn draft_live_caps_include_low_new_payers_and_replace_cancelled_winners() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-live-caps-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let mut data = String::from("check 6861732078\ndeposit a 100000\ndeposit b 1000\ndeposit c 1000\n");
+    for i in 0..300 {
+        data += &format!("offer j{i:03} a 100 m {proof}\n");
+    }
+    fs::write(&path, data).unwrap();
+    let plan = |cap| {
+        (
+            "draft_plan",
+            json!({"who":"m","text":"x","cost":0,"ids":{"proof":proof,"scope":"both"},"limit":64,"max_per_payer":cap,"compare_payers":true}),
+        )
+    };
+    let changes = [
+        format!("offer low b 60 m {proof}\n"),
+        format!("cancel j299 a\noffer higher c 80 {proof}\n"),
+        format!("offer fast a 200 m {proof}\ncancel fast a\ncancel j000 a\n"),
+        "cancel low b\n".into(),
+    ];
+    let replies = session_after(&dir.0, &[], vec![plan(64), plan(64), plan(1), plan(64), plan(1)], |i| {
+        if let Some(change) = changes.get(i) {
+            fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(change.as_bytes()).unwrap();
+        }
+    });
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["payer_comparison"]["earned"][0], 95);
+    assert_eq!(page(1)["payer_comparison"]["earned"][0], 152);
+    assert_eq!(page(1)["ids"], page(0)["ids"]);
+    assert_eq!(page(2)["ids"], json!(["j000", "higher", "low"]));
+    assert_eq!(page(2)["payer_comparison"]["assigned_without_largest"][0], 57);
+    assert_eq!(page(3)["ids"][63], "j064");
+    assert_eq!(page(4)["ids"], json!(["j001", "higher"]));
+}
