@@ -3994,3 +3994,45 @@ fn rising_draft_rewards_keep_the_lowest_tied_id_across_blocks() {
         assert_eq!(page["ids"], json!(&["job-1020", "job-1021", "job-1022", "job-1023"][..n]));
     }
 }
+
+#[test]
+fn draft_edits_rerank_capped_payers_and_restore_omitted_jobs_on_exit() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-draft-edits-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let data = format!(
+        "deposit a 500\ndeposit b 500\ndeposit c 500\ncheck 6861732078\noffer a0 a 20 m {proof}\noffer b0 b 40 {proof}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let plan = (
+        "draft_plan",
+        json!({"who":"m","text":"x","cost":1,"ids":{"proof":proof,"scope":"both"},"max_per_payer":1,"payer_summary":true}),
+    );
+    let edits = [
+        format!("offer a1 a 100 {proof}\noffer c0 c 60 m {proof}\n"),
+        format!("offer c1 c 120 m {proof}\ncancel c1 c\noffer b1 b 10 {proof}\n"),
+        "cancel a1 a\n".to_owned(),
+        format!("cancel b1 b\noffer a2 a 20 m {proof}\n"),
+    ];
+    let replies = session_after(&dir.0, &[], vec![plan; 5], |i| {
+        if let Some(delta) = edits.get(i) {
+            fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(delta.as_bytes()).unwrap();
+        }
+    });
+    for (i, (expected, count, remaining)) in [
+        (json!(["b0", "a0"]), 2, 0),
+        (json!(["a1", "c0", "b0"]), 4, 0),
+        (json!(["a1", "c0", "b0"]), 5, 0),
+        (json!(["c0", "b0", "a0"]), 4, 19),
+        (json!(["c0", "b0", "a0"]), 4, 19),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let page = &replies[i]["result"]["structuredContent"];
+        assert_eq!(page["ids"], expected);
+        assert_eq!(page["eligible"], count);
+        assert_eq!(page["assigned_without_largest"], remaining);
+    }
+}

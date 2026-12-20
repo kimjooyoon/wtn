@@ -1991,6 +1991,46 @@ struct DraftGroup {
     orders: Vec<DraftOrder>,
 }
 
+impl DraftGroup {
+    // Under per-payer limits, an insertion can only displace a winner.
+    // Removing a winner may expose an omitted runner-up, so rebuild then.
+    fn refresh<'a>(&mut self, ledger: &'a deals::Ledger, marker: &deals::DemandMarker) -> Option<Vec<&'a str>> {
+        use std::cmp::Reverse;
+        let mut arrivals = Vec::new();
+        if marker.skipped_since(&self.marker).is_some() {
+            return Some(arrivals);
+        }
+        let (mut scanned, mut positive) = (self.scanned, self.positive);
+        for (id, c) in ledger.demand_edits_since(&self.marker, marker)? {
+            if c.proof != self.proof || self.scope == if c.assigned { "open" } else { "assigned" } {
+                continue;
+            }
+            let earned = c.reward.split_fee().1.earned;
+            if c.added {
+                scanned += 1;
+                if earned != 0 {
+                    positive += 1;
+                    if self.orders.len() < 64
+                        || self.orders.last().is_some_and(|Reverse((cutoff, ..))| earned >= *cutoff)
+                    {
+                        arrivals.push(id);
+                    }
+                }
+            } else {
+                if self.orders.iter().any(|Reverse((_, Reverse(old), _, _))| old == id) {
+                    return None;
+                }
+                scanned = scanned.checked_sub(1)?;
+                positive = positive.checked_sub(usize::from(earned != 0))?;
+            }
+        }
+        self.marker = marker.clone();
+        self.scanned = scanned;
+        self.positive = positive;
+        Some(arrivals)
+    }
+}
+
 fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Session) -> Result<Value, String> {
     use std::cmp::Reverse;
     let mut accepts = ledger.draft(args["text"].as_str().unwrap())?;
@@ -2034,12 +2074,23 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
         let scope = input["scope"].as_str().unwrap();
         let marker = ledger.demand_marker(who);
         // Marker identity includes the maker and ledger. Digest and own orders cannot enter this group.
-        let group = if let Some(g) = session.draft.as_deref()
+        let group = if let Some(g) = session.draft.as_deref_mut()
             && g.proof == proof
             && g.scope == scope
             && g.max_per_payer == max_per_payer
-            && marker.skipped_since(&g.marker).is_some()
+            && let Some(arrivals) = g.refresh(ledger, &marker)
         {
+            if !arrivals.is_empty() {
+                let winners = g.orders.iter().map(|Reverse((_, Reverse(id), _, _))| id.as_str());
+                for id in winners.chain(arrivals) {
+                    // An arrival can also leave before the next poll. IDs are never reused.
+                    if let Some(c) = available_offer(ledger, id, who) {
+                        let (fee, payout) = c.reward.split_fee();
+                        rank(id, fee.sum(), payout, c.payer);
+                    }
+                }
+                g.orders = ranked(best);
+            }
             g
         } else {
             let cached = session
