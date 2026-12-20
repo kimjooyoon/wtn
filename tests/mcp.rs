@@ -2500,3 +2500,54 @@ fn retained_rank_matches_explicit_ids_when_cost_limit_or_revision_changes() {
     assert_eq!(replies[4]["result"]["structuredContent"]["ids"], json!(["z", "a"]));
     assert_eq!(replies[18]["result"]["structuredContent"]["ids"], json!(["a", "b", "d"]));
 }
+
+#[test]
+fn only_a_paid_retained_batch_advances_the_ranked_prefix() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-paid-prefix-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let x = format!("sha256-{}", deals::hash(b"x"));
+    let before = format!("deposit p 5000\noffer src p 10 {x}\nprove src m 78\n");
+    let delta = format!("offer a p 10 {x}\noffer b p 40 {x}\noffer c p 40 {x}\noffer d p 20 {x}\n");
+    let start = ("offer_changes", json!({}));
+    fs::write(&path, &before).unwrap();
+    let rev = session(&dir.0, &[], vec![start.clone()])[0]["result"]["structuredContent"]["revision"].clone();
+    let poll =
+        ("reuse_exact", json!({"since":rev,"retain":true,"prepare":true,"limit":2,"unit_cost":30,"min_margin":1}));
+    let run = |calls| {
+        fs::write(&path, &before).unwrap();
+        session_after(&dir.0, &["--as", "m"], calls, |i| {
+            if i == 0 {
+                write!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "{delta}").unwrap();
+            }
+        })
+    };
+    let initial = run(vec![start.clone(), poll.clone()]);
+    let first = &initial[1]["result"]["structuredContent"];
+    assert_eq!(first["ids"], json!(["b", "c"]));
+    let resume = |cost| {
+        ("reuse_exact", json!({"resume":first["resume"],"prepare":true,"limit":4,"unit_cost":cost,"min_margin":1}))
+    };
+    let pay = ("commit_exact", json!({"ticket":first["ticket"]}));
+    let mut calls =
+        vec![start, poll, ("commit_exact", json!({"ticket":"wrong"})), pay.clone(), pay, resume(19), resume(0)];
+    let second = run(calls.clone());
+    let remaining = &second[6]["result"]["structuredContent"];
+    assert_eq!(remaining["ids"], json!(["d", "a"]));
+    calls.push(("commit_exact", json!({"ticket":remaining["ticket"]})));
+    calls.push(resume(0));
+    let result = run(calls);
+    for i in [2, 4] {
+        assert_eq!(result[i]["result"]["isError"], true);
+    }
+    for i in [3, 7] {
+        assert_eq!(result[i]["result"]["structuredContent"]["status"], "paid");
+    }
+    for i in [5, 8] {
+        assert_eq!(result[i]["result"]["structuredContent"]["ids"], json!([]));
+    }
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        format!("{before}{delta}reuse b m src\nreuse c m src\nreuse d m src\nreuse a m src\n")
+    );
+}

@@ -693,6 +693,15 @@ impl Tool {
                 let who = actor.ok_or("read-only session")?;
                 let batch = session.pending.take().unwrap();
                 let next = m.deals.add_at(&batch.events, &batch.revision)?;
+                // Only this revision-checked reuse batch can advance its own ranked prefix.
+                // Reuse pays the selected jobs without introducing a new original proof.
+                if batch.retained_count > 0
+                    && let Some(set) = &mut session.retained
+                    && set.revision == batch.revision
+                {
+                    set.paid += batch.retained_count;
+                    next.clone_into(&mut set.revision);
+                }
                 let mut result = json!({"status":"paid","ticket":batch.ticket,"next_revision":next});
                 if args["with_earnings"] == true {
                     // Publication already succeeded. Never turn a failed receipt read into a failed payment.
@@ -1015,7 +1024,7 @@ fn reusable_arrivals(
     limit: usize,
     added: &std::collections::BTreeSet<lines::Name>,
 ) -> Value {
-    reuse_summary(ledger.day, who, unit, added.len(), rank_arrivals(ledger, who, unit, limit, added, false, None))
+    reuse_summary(ledger.day, who, unit, added.len(), rank_arrivals(ledger, who, unit, limit, added, false))
 }
 
 type ReuseOrder = (lines::Name, lines::Name, u64, bool);
@@ -1027,7 +1036,6 @@ fn rank_arrivals<'a, I: IntoIterator<Item = &'a lines::Name>>(
     limit: usize,
     added: I,
     exact: bool,
-    positions: Option<&mut Vec<usize>>,
 ) -> impl ExactSizeIterator<Item = ReuseOrder> + use<'a, I> {
     use std::cmp::Reverse;
     let mut best = std::collections::BinaryHeap::new();
@@ -1049,12 +1057,9 @@ fn rank_arrivals<'a, I: IntoIterator<Item = &'a lines::Name>>(
             }
         }
     }
-    let ranked = best.into_sorted_vec();
-    if let Some(indices) = positions {
-        indices.clear();
-        indices.extend(ranked.iter().map(|Reverse((_, _, Reverse(i), ..))| *i));
-    }
-    ranked.into_iter().map(|Reverse((earned, _, _, id, src, assigned))| (src, id.clone(), earned, assigned))
+    best.into_sorted_vec()
+        .into_iter()
+        .map(|Reverse((earned, _, _, id, src, assigned))| (src, id.clone(), earned, assigned))
 }
 
 fn reuse_summary(
@@ -1224,9 +1229,9 @@ struct Arrivals {
     token: String,
     ids: Vec<lines::Name>,
     revision: String,
-    unit: u64,
-    limit: usize,
-    positions: Vec<usize>,
+    // Gross and earned amounts are fixed while offered. The original index breaks ties by ID.
+    ranked: Vec<(std::cmp::Reverse<u64>, std::cmp::Reverse<u64>, usize)>,
+    paid: usize,
 }
 
 impl Arrivals {
@@ -1238,21 +1243,32 @@ impl Arrivals {
         unit: u64,
         limit: usize,
     ) -> Box<dyn ExactSizeIterator<Item = ReuseOrder> + 'a> {
-        // A session has one maker. Raising a uniform cost only cuts off a suffix.
-        // Never replace the wider prefix on a hit. A changed ledger must start over.
-        if self.revision == revision && unit >= self.unit && (limit <= self.limit || self.positions.len() < self.limit)
-        {
-            let ids = self.positions.iter().take(limit).map(|&i| &self.ids[i]);
-            return Box::new(rank_arrivals(ledger, who, unit, limit, ids, true, None));
+        use std::cmp::Reverse;
+        if self.revision != revision {
+            self.paid = 0;
+            self.ranked.clear();
+            for (i, id) in self.ids.iter().enumerate() {
+                let Ok(c) = proof_job(ledger, id, who) else { continue };
+                let earned = c.reward.split_fee().1.earned;
+                if earned > 0 && c.proof.starts_with("sha256-") && ledger.paid_source(who, &c.proof).is_some() {
+                    self.ranked.push((Reverse(earned), Reverse(c.amount), i));
+                }
+            }
+            self.ranked.sort_unstable();
+            revision.clone_into(&mut self.revision);
         }
-        revision.clone_into(&mut self.revision);
-        self.unit = unit;
-        self.limit = limit;
-        Box::new(rank_arrivals(ledger, who, unit, limit, &self.ids, true, Some(&mut self.positions)))
+        // A uniform cost only cuts off a suffix. Recheck every selected job and its source.
+        let ids = self.ranked[self.paid..]
+            .iter()
+            .take(limit)
+            .take_while(move |(Reverse(earned), ..)| *earned > unit)
+            .map(|&(_, _, i)| &self.ids[i]);
+        Box::new(rank_arrivals(ledger, who, unit, limit, ids, true))
     }
 }
 
 struct Prepared {
+    retained_count: usize,
     cost: i64,
     ticket: String,
     revision: String,
@@ -1307,10 +1323,11 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value, session: &mut Session) -
         });
         None
     };
+    let from_retained = retained.is_some();
     let (scanned, orders): (_, Box<dyn ExactSizeIterator<Item = ReuseOrder>>) = if let Some(set) = retained {
         (set.ids.len(), set.rank(ledger, &revision, who, unit, limit))
     } else if let Some(candidates) = &local {
-        (candidates.len(), Box::new(rank_arrivals(ledger, who, unit, limit, candidates, true, None)))
+        (candidates.len(), Box::new(rank_arrivals(ledger, who, unit, limit, candidates, true)))
     } else {
         let (scanned, orders) = ledger.ranked_exact(who, unit, limit);
         (scanned, Box::new(orders))
@@ -1370,7 +1387,13 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value, session: &mut Session) -
         let ticket = deals::hash(binding.as_bytes());
         debug_assert_eq!(events.len(), event_bytes);
         result["ticket"] = json!(ticket);
-        session.pending = Some(Prepared { ticket, revision, events, cost: cost as i64 });
+        session.pending = Some(Prepared {
+            retained_count: if from_retained { count } else { 0 },
+            ticket,
+            revision,
+            events,
+            cost: cost as i64,
+        });
         return Ok(result);
     }
     if commit.is_some() {
