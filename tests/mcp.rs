@@ -2793,3 +2793,57 @@ fn shared_prefix_orders_are_literal_bounded_and_match_array_tickets() {
     }
     assert_eq!(fs::read_to_string(&path).unwrap(), data);
 }
+
+#[test]
+fn packed_orders_round_trip_shared_and_mixed_sources_without_changing_the_ticket() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-packed-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let x = format!("sha256-{}", deals::hash(b"x"));
+    let y = format!("sha256-{}", deals::hash(b"y"));
+    let data = format!(
+        "deposit p 5000\noffer src p 10 {x}\nprove src m 78\noffer alt p 10 {y}\nprove alt m 79\noffer 건-a p 60 {x}\noffer 건-ab p 50 {x}\noffer 건-나 p 40 {y}\noffer 건-1 p 30 {x}\noffer 건-10 p 500 {y}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let query = |limit, unit| {
+        (
+            "reuse_exact",
+            json!({"packed":true,"retain":true,"prepare":true,"unit_cost":unit,"min_margin":0,"costs":[0,100],"limit":limit,"candidates":{"prefix":"건-","suffixes":"1 나 ab a"}}),
+        )
+    };
+    let run = |calls| session(&dir.0, &["--as", "m"], calls);
+    let mut plain = query(512, 0);
+    plain.1.as_object_mut().unwrap().remove("packed");
+    plain.1["compact"] = json!(true);
+    let mut invalid = query(512, 0);
+    invalid.1["compact"] = json!(true);
+    let r = run(vec![plain, query(512, 0), query(2, 0), query(10, 100), invalid]);
+    let result = |i: usize| &r[i]["result"]["structuredContent"];
+    assert_eq!(result(0)["ids"], "건-a 건-ab 건-나 건-1");
+    assert_eq!(result(1)["suffixes"], "a ab 나 1");
+    assert_eq!(result(1)["prefix"], "건-");
+    assert_eq!(result(1)["sources"], "src src alt src");
+    assert!(result(1).get("ids").is_none() && result(1).get("source").is_none());
+    for key in ["ticket", "resume", "comparison", "margin", "earned"] {
+        assert!(!result(0)[key].is_null());
+        assert_eq!(result(0)[key], result(1)[key]);
+    }
+    assert_eq!(result(2)["source"], "src");
+    assert!(result(2).get("sources").is_none());
+    assert_eq!(result(3)["suffixes"], "");
+    assert_eq!(result(3)["sources"], "");
+    assert!(result(3).get("ticket").is_none());
+    assert_eq!(r[4]["error"]["code"], -32602);
+    let more = run(vec![
+        query(2, 0),
+        (
+            "reuse_exact",
+            json!({"resume":result(2)["resume"],"prepare":true,"packed":true,"unit_cost":0,"min_margin":0,"limit":512,"costs":[0,100]}),
+        ),
+        ("commit_exact", json!({"ticket":result(0)["ticket"],"with_earnings":true})),
+    ]);
+    let resumed = &more[1]["result"]["structuredContent"];
+    assert_eq!(resumed["prefix"], "건-");
+    assert_eq!(resumed["suffixes"], result(1)["suffixes"]);
+    assert_eq!(more[2]["result"]["structuredContent"]["status"], "paid");
+}

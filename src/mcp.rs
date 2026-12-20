@@ -295,7 +295,7 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "reuse_exact",
-        "Rank profitable exact-hash jobs across paid sources. Optionally compare 1–256 costs in comparison at the same revision and scope (limit up to 512). Only unit_cost selects the preview and ticket. if_revision rejects stale previews. Both options exclude commit_revision. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact=true. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. Alternatively pass resume from a retained poll to reprice only that set at the latest revision with prepare=true. Both modes exclude candidates and cap limit at 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
+        "Rank profitable exact-hash jobs across paid sources. Optionally compare 1–256 costs in comparison at the same revision and scope (limit up to 512). Only unit_cost selects the preview and ticket. if_revision rejects stale previews. Both options exclude commit_revision. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact=true or packed=true. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. Alternatively pass resume from a retained poll to reprice only that set at the latest revision with prepare=true. Both modes exclude candidates and cap limit at 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
         &[
             ("unit_cost", COST),
             ("min_margin", BATCH_TOTAL),
@@ -318,7 +318,13 @@ const TOOLS: &[Tool] = &[
             (
                 "compact",
                 Flag(
-                    "Return ids and sources as parallel space-separated strings. Required for limit above 256. Rejects the entire batch above 1 MiB of event text.",
+                    "Return ids and sources as parallel space-separated strings. Use compact or packed for limit above 256. Rejects the entire batch above 1 MiB of event text.",
+                ),
+            ),
+            (
+                "packed",
+                Flag(
+                    "Exclusive with compact. Split suffixes on ASCII spaces (empty means none), prepend prefix to each, then pair with source for all or split sources in order. Reuses the candidate prefix when available.",
                 ),
             ),
             ("costs", CompareCosts),
@@ -463,7 +469,8 @@ impl Tool {
                 || (args.get("costs").is_some() && limit > 512)
                 || ((args["prepare"] == true || args.get("costs").is_some() || args.get("if_revision").is_some())
                     && args.get("commit_revision").is_some())
-                || (args["compact"] != true && limit > 256)
+                || (args["compact"] == true && args["packed"] == true)
+                || (args["compact"] != true && args["packed"] != true && limit > 256)
             {
                 return false;
             }
@@ -1594,6 +1601,18 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     } else {
         None
     };
+    let packed = args["packed"] == true;
+    // Only a literal candidate prefix is guaranteed to apply to every selected ID.
+    let prefix = if packed {
+        retained
+            .as_ref()
+            .map(|set| set.prefix.as_str())
+            .or_else(|| candidates.as_ref()?.get("prefix")?.as_str())
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        String::new()
+    };
     let from_retained = retained.is_some();
     let (scanned, orders): (_, Box<dyn Iterator<Item = ExactOrder>>) = if let Some(set) = retained {
         (set.ids.len(), Box::new(set.rank(ledger, &revision, who).take(limit).map(ExactOrder::Retained)))
@@ -1631,6 +1650,7 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     let mut event_bytes = 0;
     let mut events = String::new();
     let (mut ids, mut sources) = (Vec::new(), Vec::new());
+    let mut shared: Option<lines::Name> = None;
     let (mut id_text, mut source_text) = (String::new(), String::new());
     let (mut gross, mut fee, mut earned) = (0u64, 0u64, 0u64);
     let mut buffer = lines::Name::default();
@@ -1672,15 +1692,33 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
             reserve_record(&mut events, line_bytes, i, total);
             writeln!(events, "reuse {id} {who} {source}").unwrap();
         }
-        if compact {
-            // Include the separator even for the first word so equal widths grow by whole records.
-            reserve_record(&mut id_text, id.len() + 1, i, total);
-            reserve_record(&mut source_text, source.len() + 1, i, total);
+        if compact || packed {
+            // Events and ticket hashes above always use full names.
+            let suffix = &id[prefix.len()..];
+            reserve_record(&mut id_text, suffix.len() + 1, i, total);
             if i != 0 {
                 id_text.push(' ');
+            }
+            id_text.push_str(suffix);
+            if packed && i == 0 {
+                shared = Some(source);
+                continue;
+            }
+            if let Some(first) = &shared {
+                if *first == source {
+                    continue;
+                }
+                // Materialize earlier sources only when a different source appears.
+                source_text.reserve_exact(i * (first.len() + 1));
+                for _ in 0..i {
+                    source_text.push_str(first);
+                    source_text.push(' ');
+                }
+                shared = None;
+            } else if i != 0 {
                 source_text.push(' ');
             }
-            id_text.push_str(&id);
+            reserve_record(&mut source_text, source.len() + 1, i, total);
             source_text.push_str(&source);
         } else {
             ids.push(Value::String(id.into_owned().into_string()));
@@ -1693,7 +1731,15 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     let mut result = json!({"status":"preview","revision":revision,"who":who,"day":day,"scanned":scanned,
         "gross":gross,"fee":fee,"net":gross-fee,"earned":earned,
         "free":gross-fee-earned,"cost":cost,"margin":margin,"eligible":eligible});
-    if compact {
+    if packed {
+        result["prefix"] = Value::String(prefix);
+        result["suffixes"] = Value::String(id_text);
+        if let Some(source) = shared {
+            result["source"] = Value::String(source.into_string());
+        } else {
+            result["sources"] = Value::String(source_text);
+        }
+    } else if compact {
         result["ids"] = Value::String(id_text);
         result["sources"] = Value::String(source_text);
     } else {
