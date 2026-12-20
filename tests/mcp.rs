@@ -42,9 +42,9 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 34,
-            Some(&"--sponsor") => 36,
-            _ => 42,
+            None => 35,
+            Some(&"--sponsor") => 37,
+            _ => 43,
         }
     );
     let replies = calls
@@ -4340,4 +4340,51 @@ fn draft_covered_prefix_still_finds_a_payer_below_every_full_page() {
     assert_eq!(page(1)["payer_comparison"]["earned"][31], 64 * 95);
     assert_eq!(page(2)["ids"], json!(["j001", "j002", "low"]));
     assert_eq!(page(3)["ids"], json!(["j001", "j002"]));
+}
+
+#[test]
+fn alternative_drafts_share_one_read_and_preserve_order() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-plans-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let proof = format!("check-{}", deals::hash(b"starts he"));
+    let data = format!("deposit p 1000\ncheck 737461727473206865\noffer a p 10 m {proof}\noffer b p 20 {proof}\n");
+    let path = dir.0.join("market.deals");
+    fs::write(&path, &data).unwrap();
+    let a = json!({"ids":["a"],"text":"hello","cost":2,"payer_summary":true});
+    let b = json!({"ids":{"scope":"both","proof":proof},"text":"hey","cost":3,"compare_payers":true,"limit":2});
+    let single = |mut v: Value| {
+        v["who"] = json!("m");
+        ("draft_plan", v)
+    };
+    let batch = |plans: Value| ("draft_plans", json!({"plans":plans,"who":"m","revision":"latest"}));
+    let replies = session(
+        &dir.0,
+        &[],
+        vec![
+            single(a.clone()),
+            single(b.clone()),
+            batch(json!([b, a, b])),
+            batch(json!(vec![&a; 128])),
+            batch(json!([a,{"ids":["a","a"],"text":"hi","cost":2}])),
+            ("draft_plans", json!({"plans":[a],"who":"m","revision":"0".repeat(64)})),
+            batch(json!([])),
+            batch(json!(vec![&a; 129])),
+            batch(json!([a,{"who":"x","ids":"a","text":"hello","cost":1}])),
+            batch(json!([{"revision":"latest","ids":"a","text":"hello","cost":1}])),
+            batch(json!([{"ids":"a","text":"hello","cost":1,"limit":0}])),
+        ],
+    );
+    let read = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert!(read(2)["revision"].is_string(), "{replies:?}");
+    assert_eq!(read(2)["items"], json!([read(1), read(0), read(1)]));
+    assert_eq!(read(3)["items"], json!(vec![read(0); 128]));
+    for (i, msg) in [(4, "plans[1]"), (5, "ledger_changed")] {
+        assert_eq!(replies[i]["result"]["isError"], true);
+        assert!(replies[i].to_string().contains(msg));
+        assert!(read(i)["items"].is_null());
+    }
+    for r in &replies[6..] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), data);
 }

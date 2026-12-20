@@ -16,6 +16,7 @@ enum Kind {
     Cost(u64),
     Costs,
     CompareCosts,
+    Drafts,
     IfRevision,
     Scan,
     ItemBytes,
@@ -62,6 +63,42 @@ const COUNTS_ONLY: (&str, Kind) = (
 );
 
 const DEMAND_LIMIT: usize = 50;
+
+const DRAFT_PLAN: Tool = Tool(
+    "draft_plan",
+    "Check a draft against distinct IDs or a live demand proof group without transferring IDs. Rank up to 64 accepted jobs by positive earned payout after fees, then ascending ID. Subtract cost once. Skip programs. No publication or reservation.",
+    &[
+        ("who", Name),
+        ("text", Text),
+        ("ids", CompactIds(32768)),
+        ("cost", COST),
+        (
+            "payer_summary",
+            Flag(
+                "Report assigned earned units after removing the largest assigned payer from the selected IDs, and the margin after cost.",
+            ),
+        ),
+        ("limit", Limit(64)),
+        ("max_per_payer", Limit(64)),
+        ("min_total_earned", MinEarned(64_000_000_000)),
+        ("min_assigned_without_largest", MinEarned(64_000_000_000)),
+        (
+            "compare_payers",
+            Flag(
+                "In payer_comparison, counts, earned and assigned_without_largest follow caps 1 through limit in order. Without floors, max_per_payer selects IDs.",
+            ),
+        ),
+        ("revision", Revision),
+    ],
+    false,
+);
+
+const MAX_PLANS: usize = 128;
+
+fn draft_item() -> Tool {
+    let [("who", _), fields @ .., ("revision", _)] = DRAFT_PLAN.2 else { unreachable!() };
+    Tool(DRAFT_PLAN.0, "", fields, false)
+}
 
 const TOOLS: &[Tool] = &[
     Tool(
@@ -132,32 +169,11 @@ const TOOLS: &[Tool] = &[
         ],
         false,
     ),
+    DRAFT_PLAN,
     Tool(
-        "draft_plan",
-        "Check a draft against distinct IDs or a live demand proof group without transferring IDs. Rank up to 64 accepted jobs by positive earned payout after fees, then ascending ID. Subtract cost once. Skip programs. No publication or reservation.",
-        &[
-            ("who", Name),
-            ("text", Text),
-            ("ids", CompactIds(32768)),
-            ("cost", COST),
-            (
-                "payer_summary",
-                Flag(
-                    "Report assigned earned units after removing the largest assigned payer from the selected IDs, and the margin after cost.",
-                ),
-            ),
-            ("limit", Limit(64)),
-            ("max_per_payer", Limit(64)),
-            ("min_total_earned", MinEarned(64_000_000_000)),
-            ("min_assigned_without_largest", MinEarned(64_000_000_000)),
-            (
-                "compare_payers",
-                Flag(
-                    "In payer_comparison, counts, earned and assigned_without_largest follow caps 1 through limit in order. Without floors, max_per_payer selects IDs.",
-                ),
-            ),
-            ("revision", Revision),
-        ],
+        "draft_plans",
+        "Check independent draft_plan alternatives at one ledger state. Returns items in input order. IDs can overlap. Do not sum payouts. No publication or reservation.",
+        &[("who", Name), ("plans", Drafts), ("revision", Revision)],
         false,
     ),
     Tool(
@@ -506,6 +522,8 @@ impl Tool {
         let mut props = json!({});
         for &(field, kind) in self.2 {
             props[field] = match kind {
+                Drafts => json!({"type":"array","minItems":1,"maxItems":MAX_PLANS,
+                    "items":draft_item().schema(None)["inputSchema"]}),
                 Name | OptionalName => {
                     json!({"type":"string","minLength":1,"description":"One identifier without whitespace, quotes or #"})
                 }
@@ -624,10 +642,18 @@ impl Tool {
                 return false;
             }
         }
+        self.valid_fields(args)
+    }
+
+    fn valid_fields(&self, args: &Value) -> bool {
         args.as_object().is_some_and(|obj| obj.keys().all(|k| self.2.iter().any(|p| p.0 == k)))
             && self.2.iter().all(|&(field, kind)| {
                 let v = &args[field];
                 match kind {
+                    Drafts => v.as_array().is_some_and(|plans| {
+                        let item = draft_item();
+                        (1..=MAX_PLANS).contains(&plans.len()) && plans.iter().all(|p| item.valid_fields(p))
+                    }),
                     Candidates => true, // checked and ordered above
                     OptionalName => args.get(field).is_none() || v.as_str().is_some_and(name),
                     Name => v.as_str().is_some_and(name),
@@ -945,6 +971,22 @@ impl Tool {
                 args["min_earned"].as_u64().unwrap_or(0),
             ),
             "draft_plan" => draft_plan(snapshot(m, arg("revision"), &mut revision)?, first, args, session),
+            "draft_plans" => {
+                let ledger = snapshot(m, arg("revision"), &mut revision)?;
+                let plans = args["plans"].as_array().unwrap();
+                let mut items = Vec::with_capacity(plans.len());
+                let mut remaining = LIMIT / 2 - 128;
+                for (i, plan) in plans.iter().enumerate() {
+                    let item = draft_plan(ledger, first, plan, session).map_err(|e| format!("plans[{i}]: {e}"))?;
+                    remaining = remaining
+                        .checked_sub(item.to_string().len() + 1)
+                        .ok_or("Draft response too large. Reduce limits or split plans.")?;
+                    items.push(item);
+                }
+                let mut result = json!({});
+                result["items"] = Value::Array(items);
+                Ok(result)
+            }
             "match_work" | "match_paid" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 if self.0 == "match_work" {
