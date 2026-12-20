@@ -38,9 +38,9 @@ fn session(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>) -> Vec<Value
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 25,
-            Some(&"--sponsor") => 27,
-            _ => 31,
+            None => 26,
+            Some(&"--sponsor") => 28,
+            _ => 32,
         }
     );
     let replies = calls
@@ -1126,4 +1126,79 @@ fn reuse_plan_resumes_at_the_first_unreturned_order_across_groups() {
     let b = run(json!({"who":"m","cursor":a["next_cursor"]}));
     assert_eq!(b["items"], json!([{"source":"a","ids":["j64"],"earned":9,"assigned":0}]));
     assert!(b["next_cursor"].is_null());
+}
+
+#[test]
+fn reads_share_only_the_original_line_in_this_response() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-reads-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let rule = format!("check-{}", deals::hash(b"has x"));
+    let bytes = deals::hash(&[255, 254]);
+    let data = format!(
+        "check 6861732078\ndeposit p 500\noffer a p 10 {rule}\nprove a maker 78\noffer b p 10 {rule}\nprove b maker 7878\noffer copy p 10 {rule}\nreuse copy maker a\noffer again p 10 {rule}\nreuse again maker copy\noffer c p 10 sha256-{bytes}\nprove c maker fffe\noffer open p 10 {rule}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let read = |ids| ("reads", json!({"ids":ids}));
+    let replies = session(
+        &dir.0,
+        &[],
+        vec![
+            read(vec!["missing", "copy", "a", "open", "b", "again", "c", "b"]),
+            read(vec!["a"; 256]),
+            read(vec!["a"; 257]),
+            read(vec![]),
+            read(vec!["bad id"]),
+            read(vec!["again", "a"]),
+            ("read", json!({"id":"c"})),
+        ],
+    );
+    let items = |i: usize| &replies[i]["result"]["structuredContent"]["items"];
+    let first = items(0);
+    assert_eq!(first.as_array().unwrap().len(), 8);
+    assert!(first[0]["error"].is_string() && first[3]["error"].is_string());
+    assert_eq!(first[1], "x");
+    assert_eq!(first[2], 1);
+    assert_eq!(first[4], "xx");
+    assert_eq!(first[5], 1);
+    assert_eq!(first[6], "fffe");
+    assert_eq!(first[6], replies[6]["result"]["structuredContent"]["value"]);
+    assert_eq!(first[7], 4);
+    assert_eq!(items(1)[0], "x");
+    assert_eq!(items(1)[255], 0);
+    for reply in &replies[2..5] {
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+    assert_eq!(items(5), &json!(["x", 0]));
+    assert_eq!(fs::read_to_string(path).unwrap(), data);
+}
+
+#[test]
+fn reads_limit_counts_escaped_text_and_recovers_without_partial_results() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-read-limit-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let proof = deals::hash(&[0; 4096]);
+    let digits = "00".repeat(4096);
+    let ids = (0..43).map(|i| format!("j{i}")).collect::<Vec<_>>();
+    let mut data = String::from("deposit p 500\n");
+    for id in &ids {
+        data += &format!("offer {id} p 10 sha256-{proof}\nprove {id} maker {digits}\n");
+    }
+    data += "offer zero p 10 sha256-";
+    data += &deals::hash(b"0");
+    data += "\nprove zero maker 30\n";
+    fs::write(dir.0.join("market.deals"), data).unwrap();
+    let replies =
+        session(&dir.0, &[], vec![("reads", json!({"ids":ids})), ("reads", json!({"ids":["zero","zero","j0","j1"]}))]);
+    let failed = &replies[0]["result"];
+    assert_eq!(failed["isError"], true);
+    assert!(failed.get("structuredContent").is_none());
+    assert!(failed["content"][0]["text"].as_str().unwrap().contains("1 MiB"));
+    let result = &replies[1]["result"];
+    let items = &result["structuredContent"]["items"];
+    assert_eq!(items, &json!(["0", 0, "\0".repeat(4096), "\0".repeat(4096)]));
+    assert_eq!(
+        serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap(),
+        result["structuredContent"]
+    );
 }
