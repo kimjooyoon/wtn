@@ -3978,31 +3978,92 @@ fn proof_job<'a>(ledger: &'a deals::Ledger, id: &str, who: &str) -> Result<deals
     Ok(c)
 }
 
+enum RetainedIds {
+    Names(Vec<lines::Name>),
+    Range { first: u32, step: u32, count: usize, width: usize },
+    Numbers { values: Box<[u32]>, width: usize },
+}
+
+impl Default for RetainedIds {
+    fn default() -> Self {
+        Self::Names(Vec::new())
+    }
+}
+
+impl RetainedIds {
+    fn len(&self) -> usize {
+        match self {
+            Self::Names(ids) => ids.len(),
+            Self::Range { count, .. } => *count,
+            Self::Numbers { values, .. } => values.len(),
+        }
+    }
+
+    fn get<'a>(&'a self, prefix: &'a str, i: usize) -> RetainedId<'a> {
+        match self {
+            Self::Names(ids) => RetainedId::Name(prefix, &ids[i]),
+            Self::Range { first, step, width, .. } => RetainedId::Number(prefix, first + step * i as u32, *width),
+            Self::Numbers { values, width } => RetainedId::Number(prefix, values[i], *width),
+        }
+    }
+
+    fn numbers(first: &str, step: i64, ranks: Vec<usize>) -> Self {
+        let width = first.len();
+        let start = first.parse::<i64>().unwrap();
+        // Decimal watches have at most nine digits. Their ranks are increasing.
+        let number = |i: usize| u32::try_from(start + step * i as i64).unwrap();
+        let low = number(ranks[0]);
+        let high = number(*ranks.last().unwrap());
+        let digits = |v: u32| width.max(v.max(1).ilog10() as usize + 1);
+        if digits(low) != digits(high) {
+            // Padded numbers that grow can sort differently from their numeric order.
+            let mut ids: Vec<_> =
+                ranks.into_iter().map(|i| lines::name!("{:0width$}", number(i), width = width)).collect();
+            ids.sort_unstable();
+            return Self::Names(ids);
+        }
+        let stride = ranks.get(1).map_or(0, |&i| number(i) - low);
+        if ranks.windows(2).all(|w| number(w[1]) - number(w[0]) == stride) {
+            Self::Range { first: low, step: stride, count: ranks.len(), width }
+        } else {
+            Self::Numbers { values: ranks.into_iter().map(number).collect(), width }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Arrivals {
     token: String,
     prefix: String,
-    ids: Vec<lines::Name>,
+    ids: RetainedIds,
     revision: String,
     marker: Option<deals::ExactMarker>,
-    // Watched sets have at most 32768 IDs. Store their sorted positions across calls.
     ranked: Vec<u16>,
     paid: usize,
+    // Some(reverse) when every ID qualifies in forward or reverse order.
+    sequential: Option<bool>,
 }
 
-struct RetainedId<'a> {
-    prefix: &'a str,
-    suffix: &'a lines::Name,
+enum RetainedId<'a> {
+    Name(&'a str, &'a lines::Name),
+    Number(&'a str, u32, usize),
 }
 
 impl<'a> RetainedId<'a> {
     fn resolve(self, buffer: &'a mut lines::Name) -> &'a lines::Name {
-        if self.prefix.is_empty() {
-            return self.suffix;
-        }
+        use std::fmt::Write;
         buffer.clear();
-        buffer.push_str(self.prefix);
-        buffer.push_str(self.suffix);
+        match self {
+            Self::Name("", suffix) => return suffix,
+            Self::Name(prefix, suffix) => {
+                buffer.push_str(prefix);
+                buffer.push_str(suffix);
+            }
+            Self::Number(prefix, n, width) => {
+                buffer.push_str(prefix);
+                write!(buffer, "{n:0width$}").unwrap();
+            }
+        }
         buffer
     }
 }
@@ -4020,18 +4081,10 @@ impl Arrivals {
                         tail.insert(0, last);
                     }
                 }
-                (prefix, tails.into_iter().map(lines::Name::from).collect())
+                (prefix, RetainedIds::Names(tails.into_iter().map(lines::Name::from).collect()))
             }
             deals::PhaseIds::Numbers { prefix, first, step, ranks } => {
-                let width = first.len();
-                let start = first.parse::<i64>().unwrap();
-                let mut ids: Vec<_> = ranks
-                    .into_iter()
-                    .map(|rank| lines::name!("{:0width$}", start + step * rank as i64, width = width))
-                    .collect();
-                // Reward ties are resolved lexically even when padding grows.
-                ids.sort_unstable();
-                (prefix, ids)
+                (prefix, RetainedIds::numbers(&first, step, ranks))
             }
         };
         Self { token, prefix, ids, ..Self::default() }
@@ -4039,18 +4092,25 @@ impl Arrivals {
 
     fn rank(&mut self, ledger: &deals::Ledger, revision: &str, who: &str) -> impl Iterator<Item = RetainedId<'_>> {
         use std::cmp::Reverse;
-        // An unrelated append still changes the ticket revision, even when the rank is reusable.
         let marker = ledger.exact_marker(who);
         if self.revision != revision && self.marker.as_ref() != Some(&marker) {
             let mut keys = Vec::new();
             let mut sources = [("", false); 4];
-            let mut buffer = self.prefix.clone();
-            for (i, id) in self.ids.iter().enumerate() {
-                let Some(c) = available_offer(ledger, lookup_id(&mut buffer, &self.prefix, id), who) else { continue };
+            let mut buffer = lines::Name::default();
+            for i in 0..self.ids.len() {
+                let id = self.ids.get(&self.prefix, i).resolve(&mut buffer);
+                let Some(c) = available_offer(ledger, id, who) else { continue };
                 let earned = c.reward.split_fee().1.earned;
                 if earned == 0 || !c.proof.starts_with("sha256-") {
                     continue;
                 }
+                // Deals caps every order at one billion. Input positions are in
+                // lexical order and fit in u16 even for a full 32768-position watch.
+                let key = (
+                    Reverse(u32::try_from(earned).unwrap()),
+                    Reverse(u32::try_from(c.amount).unwrap()),
+                    u16::try_from(i).unwrap(),
+                );
                 // Hits and misses expire together at the end of this maker's scan.
                 let paid = sources.iter().find(|p| p.0 == c.proof).map(|p| p.1).unwrap_or_else(|| {
                     let paid = ledger.paid_source(who, c.proof).is_some();
@@ -4061,18 +4121,42 @@ impl Arrivals {
                 if !paid {
                     continue;
                 }
-                keys.push((Reverse(earned), Reverse(c.amount), u16::try_from(i).expect("bounded retained set")));
+                keys.push(key);
             }
             keys.sort_unstable();
-            self.ranked.clear();
-            self.ranked.extend(keys.into_iter().map(|(_, _, i)| i));
+            self.sequential = None;
+            if keys.len() == self.ids.len() {
+                let reverse = keys.first().is_some_and(|k| k.2 != 0);
+                if keys
+                    .iter()
+                    .enumerate()
+                    .all(|(i, k)| usize::from(k.2) == if reverse { keys.len() - 1 - i } else { i })
+                {
+                    self.sequential = Some(reverse);
+                }
+            }
+            if self.sequential.is_some() {
+                self.ranked = Vec::new();
+            } else {
+                self.ranked.clear();
+                self.ranked.extend(keys.into_iter().map(|(_, _, i)| i));
+            }
             self.paid = 0;
         }
         self.marker = Some(marker);
         if self.revision != revision {
             revision.clone_into(&mut self.revision);
         }
-        self.ranked[self.paid..].iter().map(|&i| RetainedId { prefix: &self.prefix, suffix: &self.ids[usize::from(i)] })
+        let len = if self.sequential.is_some() { self.ids.len() } else { self.ranked.len() };
+        let set = &*self;
+        (set.paid..len).map(move |pos| {
+            let index = match set.sequential {
+                Some(false) => pos,
+                Some(true) => len - 1 - pos,
+                None => usize::from(set.ranked[pos]),
+            };
+            set.ids.get(&set.prefix, index)
+        })
     }
 }
 
@@ -4324,7 +4408,11 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
         if args["retain"] == true {
             let token = deals::hash(format!("arrivals {since} {revision}").as_bytes());
             resume = Some(token.clone());
-            Some(session.retained.insert(Arrivals { token, ids: added.into_iter().collect(), ..Arrivals::default() }))
+            Some(session.retained.insert(Arrivals {
+                token,
+                ids: RetainedIds::Names(added.into_iter().collect()),
+                ..Arrivals::default()
+            }))
         } else {
             local = Some(added);
             None
@@ -4359,7 +4447,7 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
         }
         let token = lines::to_hex(&key.finalize());
         resume = Some(token.clone());
-        Some(session.retained.insert(Arrivals { token, prefix, ids, ..Arrivals::default() }))
+        Some(session.retained.insert(Arrivals { token, prefix, ids: RetainedIds::Names(ids), ..Arrivals::default() }))
     } else {
         None
     };
@@ -5300,7 +5388,8 @@ fn retained_rank_keeps_the_last_position_and_rebuilds_after_cancellation() {
         let id = format!("j{i:04}");
         let amount = if i == 1023 { 999_000_000 } else { 20 };
         ledger.add(0, &format!("offer {id} p {amount} {proof}")).unwrap();
-        arrivals.ids.push(id.into());
+        let RetainedIds::Names(ids) = &mut arrivals.ids else { unreachable!() };
+        ids.push(id.into());
     }
     let names = arrivals
         .rank(&ledger, "one", "m")
@@ -5343,8 +5432,11 @@ fn retained_prefix_stays_shared_across_repricing_and_rebuilds() {
     for event in ["deposit p 1000", &format!("offer src p 10 {proof}"), "prove src m 78"] {
         ledger.add(0, event).unwrap();
     }
-    let mut set =
-        Arrivals { prefix: prefix.clone(), ids: vec!["1".into(), "1가".into(), "2".into()], ..Default::default() };
+    let mut set = Arrivals {
+        prefix: prefix.clone(),
+        ids: RetainedIds::Names(vec!["1".into(), "1가".into(), "2".into()]),
+        ..Default::default()
+    };
     for suffix in ["1가", "2"] {
         ledger.add(0, &format!("offer {prefix}{suffix} p 20 {proof}")).unwrap();
     }
@@ -5357,7 +5449,8 @@ fn retained_prefix_stays_shared_across_repricing_and_rebuilds() {
     ledger.add(0, &format!("cancel {prefix}1가 p")).unwrap();
     ledger.add(0, &format!("offer {prefix}1 p 40 {proof}")).unwrap();
     assert_eq!(rank(&mut set, &ledger, "two"), [format!("{prefix}1"), format!("{prefix}2")]);
-    assert_eq!(set.ids, ["1", "1가", "2"]);
+    let RetainedIds::Names(ids) = set.ids else { panic!() };
+    assert_eq!(ids, ["1", "1가", "2"]);
 }
 
 #[test]
@@ -6191,4 +6284,64 @@ fn bitmap_round_trips_scattered_positions_and_never_enlarges_compact_json() {
     let bits = change_runs((0..128).filter(|i| matches!(i % 16, 0 | 7 | 9)).map(|i| i + 5).collect(), 133, 1, true);
     assert_eq!(bits, json!({"start":5,"hex":"8102".repeat(8)}));
     assert_eq!(change_runs(vec![0, 32767], 32768, 1, true), json!([0, 32767]));
+}
+
+#[test]
+fn retained_numeric_storage_preserves_padding_and_lexical_ties() {
+    for (first, step, ranks) in [
+        ("00001", 2, vec![0, 7, 14, 21]),
+        ("00001", 7, vec![0, 7, 14, 30]),
+        ("098", 1, vec![1, 2, 7, 9999]),
+        ("999999999", 1, vec![0]),
+        ("0", 1, vec![1, 9, 10, 11]),
+        ("000000000", 1, vec![0, 4, 999999999]),
+    ] {
+        let mut expected = ranks
+            .iter()
+            .map(|&rank| {
+                format!("고객-{:0width$}", first.parse::<i64>().unwrap() + rank as i64 * step, width = first.len())
+            })
+            .collect::<Vec<_>>();
+        expected.sort();
+        let ids = RetainedIds::numbers(first, step, ranks);
+        let mut buffer = lines::Name::default();
+        let actual = (0..ids.len()).map(|i| ids.get("고객-", i).resolve(&mut buffer).to_string()).collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn retained_rank_matches_full_sort_and_preserves_deep_pages() {
+    let mut ledger = deals::Ledger::default();
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    for line in ["deposit p 1000000000", &format!("offer src p 10 {proof}"), "prove src m 78"] {
+        ledger.add(0, line).unwrap();
+    }
+    let mut set = Arrivals::watched(
+        deals::PhaseIds::Numbers { prefix: "j".into(), first: "0000".into(), step: 1, ranks: (0..4097).collect() },
+        String::new(),
+    );
+    let mut expected = Vec::new();
+    for i in 0..4097usize {
+        let value = if i == 4096 { 800000000 } else { 10 + (i * 7919) % 97 };
+        ledger.add(0, &format!("offer j{i:04} p {value} {proof}")).unwrap();
+        let c = ledger.active_claim(&format!("j{i:04}")).unwrap();
+        expected.push((std::cmp::Reverse(c.reward.split_fee().1.earned), std::cmp::Reverse(c.amount), i as u16));
+    }
+    expected.sort_unstable();
+    let mut expected: Vec<_> = expected.into_iter().map(|x| x.2).collect();
+    assert_eq!(set.rank(&ledger, "a", "m").count(), expected.len());
+    assert_eq!(set.ranked, expected);
+    ledger.add(0, "cancel j4096 p").unwrap();
+    expected.remove(0);
+    assert_eq!(set.rank(&ledger, "b", "m").count(), expected.len());
+    assert_eq!(set.ranked, expected);
+    for &i in &expected[..10] {
+        ledger.add(0, &format!("reuse j{i:04} m src")).unwrap();
+    }
+    set.paid = 10;
+    set.revision = "c".into();
+    assert_eq!(set.rank(&ledger, "c", "m").count(), expected.len() - 10);
+    assert_eq!(set.ranked, expected);
+    assert_eq!(set.paid, 10);
 }
