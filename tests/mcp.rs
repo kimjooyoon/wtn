@@ -5446,3 +5446,69 @@ fn by_id_packed_mixed_phases_keep_padding_counts_and_cursor() {
     assert_eq!(result["counts"], json!({"missing":500,"offered":6,"cancelled":6}));
     assert_ne!(result["watch"], token);
 }
+
+#[test]
+fn gap_ids_match_explicit_jobs_across_queries_watches_and_exact_candidates() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-gap-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    fs::write(dir.0.join("market.deals"),format!("deposit p 5000\noffer src p 10 {proof}\nprove src m 78\noffer 일-98 p 30 {proof}\noffer 일-105 p 30 {proof}\noffer 일-99 p 90 {proof}\n")).unwrap();
+    let gaps = json!({"prefix":"일-","first":"98","gaps":"2 5"});
+    let mut calls = Vec::new();
+    for ids in [gaps.clone(), json!("일-98 일-100 일-105")] {
+        let plan = json!({"ids":ids,"text":"x","cost":2});
+        calls.extend([
+            ("phases", json!({"ids":ids,"repeat":2})),
+            ("watch_phases", json!({"ids":ids,"repeat":2,"with_counts":true})),
+            ("earnings", json!({"who":"m","ids":ids,"cost":0})),
+            ("draft_plan", json!({"who":"m","ids":ids,"text":"x","cost":2})),
+            ("draft_plans", json!({"who":"m","plans":[plan]})),
+        ]);
+    }
+    let replies = session(&dir.0, &[], calls);
+    for i in 0..5 {
+        assert!(replies[i]["result"]["structuredContent"].is_object(), "{:?}", replies[i]);
+        assert_eq!(replies[i]["result"], replies[i + 5]["result"]);
+    }
+    let preview =
+        |ids| ("reuse_exact", json!({"unit_cost":1,"min_margin":0,"prepare":true,"retain":true,"candidates":ids}));
+    let bad = json!({"prefix":"x","first":"0","gaps":"1 ".repeat(1023)+"1"});
+    let replies = session(
+        &dir.0,
+        &["--as", "m"],
+        vec![preview(gaps), preview(json!(["일-105", "일-98", "일-100"])), preview(bad)],
+    );
+    assert!(replies[0]["result"]["structuredContent"]["ticket"].is_string(), "{:?}", replies[0]);
+    assert_eq!(replies[0]["result"], replies[1]["result"]);
+    assert_eq!(replies[2]["error"]["code"], -32602);
+}
+
+#[test]
+fn gap_ids_reject_noncanonical_gaps_overflow_and_excess_repeats_before_replacing_watch() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-gap-bad-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    fs::write(dir.0.join("market.deals"), "deposit p 1000\n").unwrap();
+    let start = ("watch_phases", json!({"ids":{"prefix":"k","first":"00","gaps":"1 3"},"counts_only":true}));
+    let token = session(&dir.0, &[], vec![start.clone()])[0]["result"]["structuredContent"]["watch"].clone();
+    let mut calls = vec![start];
+    for gaps in ["", " 1", "1 ", "1  2", "1\t2", "1 0", "01", "+1", "-1", "１", "1.0", "1000000000", "999999999"] {
+        calls.push(("watch_phases", json!({"ids":{"prefix":"k","first":"1","gaps":gaps}})));
+    }
+    for ids in [
+        json!({"prefix":"p","first":"9","gaps":"1","step":2}),
+        json!({"prefix":"p","first":"9","gaps":"1","count":2}),
+        json!({"prefix":"p","first":"9","gaps":"1","grow":true}),
+        json!({"prefix":"p","first":"9","gaps":1}),
+        json!({"prefix":"q".repeat(499),"first":"9","gaps":"1"}),
+        json!({"prefix":"","first":"0","gaps":"1 ".repeat(32767)+"1"}),
+    ] {
+        calls.push(("watch_phases", json!({"ids":ids})));
+    }
+    calls.push(("watch_phases", json!({"ids":{"prefix":"k","first":"0","gaps":"2"},"repeat":16385})));
+    calls.push(("phase_changes", json!({"watch":token,"by_id":true})));
+    let replies = session(&dir.0, &[], calls);
+    for reply in &replies[1..replies.len() - 1] {
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    assert_eq!(replies.last().unwrap()["result"]["structuredContent"]["watch"], token);
+}

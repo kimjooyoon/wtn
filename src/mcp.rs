@@ -642,6 +642,22 @@ fn compact_ids(value: &Value) -> Option<(&str, &str)> {
 
 // Both encodings must produce the same order for reward ties and resume tokens.
 fn normalize_candidates(value: &mut Value, retain: bool) -> bool {
+    // Reuse canonical lexical ordering for tickets even across digit boundaries.
+    if value.get("first").is_some() {
+        use std::fmt::Write;
+        let Some((prefix, width, numbers)) = job_range(value) else { return false };
+        if numbers.len() > 1024 {
+            return false;
+        }
+        let mut suffixes = String::new();
+        for n in numbers {
+            if !suffixes.is_empty() {
+                suffixes.push(' ');
+            }
+            write!(suffixes, "{n:0width$}").unwrap();
+        }
+        *value = json!({"prefix":prefix,"suffixes":suffixes});
+    }
     if let Value::Object(fields) = value {
         let (Some(prefix), Some(text)) =
             (fields.get("prefix").and_then(Value::as_str), fields.get("suffixes").and_then(Value::as_str))
@@ -761,14 +777,22 @@ impl Tool {
                 "description":"Use a demand proof ID. Select all matching offers at this read, including new arrivals."
             }));
         }
-        if matches!(self.0, "earnings" | "draft_plan" | "phases" | "watch_phases") {
-            props["ids"]["oneOf"].as_array_mut().unwrap().push(json!({
+        if matches!(self.0, "earnings" | "draft_plan" | "phases" | "watch_phases" | "reuse_exact") {
+            let (field, max) = if self.0 == "reuse_exact" { ("candidates", 1024) } else { ("ids", 32768) };
+            let forms = props[field]["oneOf"].as_array_mut().unwrap();
+            forms.push(json!({
                 "type":"object","required":["prefix","first","count"],"additionalProperties":false,
                 "properties":{"prefix":{"type":"string"},"first":{"type":"string","pattern":"^[0-9]{1,9}$"},
-                    "count":{"type":"integer","minimum":1,"maximum":32768},
+                    "count":{"type":"integer","minimum":1,"maximum":max},
                     "step":{"type":"integer","minimum":1,"maximum":999999999,"default":1},
                     "grow":{"type":"boolean","default":false}},
                 "description":"prefix + (first + i*step), i from 0. Width of first, grow allows up to 9 digits. Max 500 bytes per ID. Codes in order."
+            }));
+            forms.push(json!({
+                "type":"object","required":["prefix","first","gaps"],"additionalProperties":false,
+                "properties":{"prefix":{"type":"string"},"first":{"type":"string","pattern":"^[0-9]{1,9}$"},
+                    "gaps":{"type":"string","pattern":"^[1-9][0-9]{0,8}( [1-9][0-9]{0,8})*$"}},
+                "description":format!("Packed changes. Emit first, then add positive gaps in order. Keep at least first's width. Max {max} IDs, 9 digits and 500 bytes each.")
             }));
         }
         let description =
@@ -1039,11 +1063,17 @@ impl Tool {
                 let mut encoded = None;
                 let (watch, counts) = if let Some((prefix, digits, numbers)) = job_range(&args["ids"]) {
                     encoded = (!totals).then(|| PhaseCodes::new(numbers.len()));
-                    ledger.watch_numbered_phases(prefix, digits, numbers, &current, repeat, |label| {
+                    let emit = |label| {
                         if let Some(codes) = &mut encoded {
                             codes.push(label);
                         }
-                    })
+                    };
+                    match numbers {
+                        JobNumbers::Range(seq) => {
+                            ledger.watch_numbered_phases(prefix, digits, seq, &current, repeat, emit)
+                        }
+                        gaps => ledger.watch_sparse_phases(prefix, digits, gaps.collect(), &current, repeat, emit),
+                    }
                 } else {
                     let (prefix, ids) = id_parts(&args["ids"]);
                     ledger.watch_repeated_phases(prefix, &ids, &current, repeat, (!totals).then_some(&mut phases))
@@ -2353,21 +2383,46 @@ fn id_parts(ids: &Value) -> (&str, Vec<&str>) {
     }
 }
 
-type JobNumbers = std::iter::StepBy<std::ops::Range<u32>>;
+// Read validated gap lists without materializing an array of IDs. Only a
+// persistent watch collects the numbers, for indexed future updates.
+enum JobNumbers<'a> {
+    Range(std::iter::StepBy<std::ops::Range<u32>>),
+    Gaps { value: u32, rest: std::str::Split<'a, char>, left: usize },
+}
 
-fn job_range(value: &Value) -> Option<(&str, usize, JobNumbers)> {
+impl Iterator for JobNumbers<'_> {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            Self::Range(seq) => seq.next(),
+            Self::Gaps { value, rest, left } => {
+                if *left == 0 {
+                    return None;
+                }
+                let current = *value;
+                *left -= 1;
+                if *left > 0 {
+                    *value += rest.next()?.parse::<u32>().ok()?;
+                }
+                Some(current)
+            }
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = match self {
+            Self::Range(seq) => seq.len(),
+            Self::Gaps { left, .. } => *left,
+        };
+        (n, Some(n))
+    }
+}
+impl ExactSizeIterator for JobNumbers<'_> {}
+
+fn job_range(value: &Value) -> Option<(&str, usize, JobNumbers<'_>)> {
     let fields = value.as_object()?;
     let first = fields.get("first")?.as_str()?;
     let prefix = fields.get("prefix")?.as_str()?;
-    let count = fields.get("count")?.as_u64()?;
-    if fields.len() != 3 + usize::from(fields.contains_key("step")) + usize::from(fields.contains_key("grow")) {
-        return None;
-    }
-    let step = fields.get("step").map_or(Some(1), Value::as_u64)?;
-    let grow = fields.get("grow").map_or(Some(false), Value::as_bool)?;
-    if !(1..=32768).contains(&count)
-        || !(1..=999_999_999).contains(&step)
-        || !(1..=9).contains(&first.len())
+    if !(1..=9).contains(&first.len())
         || !first.bytes().all(|b| b.is_ascii_digit())
         || prefix.len() + first.len() > lines::events::LONG_NAME
         || (!prefix.is_empty() && !name(prefix))
@@ -2375,12 +2430,42 @@ fn job_range(value: &Value) -> Option<(&str, usize, JobNumbers)> {
         return None;
     }
     let start = first.parse::<u32>().ok()?;
+    let available = (lines::events::LONG_NAME - prefix.len()).min(9);
+    if let Some(gaps) = fields.get("gaps") {
+        if fields.len() != 3 {
+            return None;
+        }
+        let rest = gaps.as_str()?.split(' ');
+        let mut left = 1;
+        let mut last = start;
+        let bound = 10u32.pow(available as u32);
+        for gap in rest.clone() {
+            if left >= 32768 || gap.len() > 9 || !matches!(gap.as_bytes().first(), Some(b'1'..=b'9')) {
+                return None;
+            }
+            last += gap.parse::<u32>().ok()?;
+            if last >= bound {
+                return None;
+            }
+            left += 1;
+        }
+        return Some((prefix, first.len(), JobNumbers::Gaps { value: start, rest, left }));
+    }
+    let count = fields.get("count")?.as_u64()?;
+    if fields.len() != 3 + usize::from(fields.contains_key("step")) + usize::from(fields.contains_key("grow")) {
+        return None;
+    }
+    let step = fields.get("step").map_or(Some(1), Value::as_u64)?;
+    let grow = fields.get("grow").map_or(Some(false), Value::as_bool)?;
+    if !(1..=32768).contains(&count) || !(1..=999_999_999).contains(&step) {
+        return None;
+    }
     let last = u64::from(start) + (count - 1) * step;
-    let width = if grow { (lines::events::LONG_NAME - prefix.len()).min(9) } else { first.len() };
+    let width = if grow { available } else { first.len() };
     if last >= 10u64.pow(width as u32) {
         return None;
     }
-    Some((prefix, first.len(), (start..last as u32 + 1).step_by(step as usize)))
+    Some((prefix, first.len(), JobNumbers::Range((start..last as u32 + 1).step_by(step as usize))))
 }
 
 fn compact_jobs(value: &Value) -> Option<(&str, JobIds<'_>)> {
@@ -2395,7 +2480,7 @@ const JOB_WORDS: usize = 1024;
 
 enum JobIds<'a> {
     Borrowed(Box<dyn Iterator<Item = &'a str> + 'a>),
-    Sequence { id: String, start: usize, width: usize, numbers: JobNumbers, present: Option<Box<[u64]>> },
+    Sequence { id: String, start: usize, width: usize, numbers: JobNumbers<'a>, present: Option<Box<[u64]>> },
 }
 
 impl JobIds<'_> {
@@ -2464,7 +2549,13 @@ fn job_sequence(text: &str) -> Option<JobIds<'_>> {
         return None;
     }
     let present = (span != count).then(|| Box::<[u64]>::from(&*seen));
-    Some(JobIds::Sequence { id: first.into(), start, width, numbers: (low..high + 1).step_by(1), present })
+    Some(JobIds::Sequence {
+        id: first.into(),
+        start,
+        width,
+        numbers: JobNumbers::Range((low..high + 1).step_by(1)),
+        present,
+    })
 }
 
 // Only compare bytes while sorting. All boundaries come from the validated
