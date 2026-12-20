@@ -1029,29 +1029,28 @@ fn reusable_arrivals(
 
 type ReuseOrder = (lines::Name, lines::Name, u64, bool);
 
-fn rank_arrivals<'a, I: IntoIterator<Item = &'a lines::Name>>(
+fn rank_arrivals<'a>(
     ledger: &deals::Ledger,
     who: &str,
     unit: u64,
     limit: usize,
-    added: I,
+    added: &'a std::collections::BTreeSet<lines::Name>,
     exact: bool,
-) -> impl ExactSizeIterator<Item = ReuseOrder> + use<'a, I> {
+) -> impl ExactSizeIterator<Item = ReuseOrder> + 'a {
     use std::cmp::Reverse;
     let mut best = std::collections::BinaryHeap::new();
-    for (index, id) in added.into_iter().enumerate() {
+    for id in added {
         let Ok(c) = proof_job(ledger, id, who) else { continue };
         let earned = c.reward.split_fee().1.earned;
         if earned <= unit || (exact && !c.proof.starts_with("sha256-")) {
             continue;
         }
-        // Match reuse_top ties by gross reward then ascending ID. Inputs preserve ID order within each tie.
-        if best.len() == limit && best.peek().is_some_and(|Reverse((e, g, _, _, _, _))| (earned, c.amount) <= (*e, *g))
-        {
+        // Match reuse_top ties by gross reward then ascending ID. Arrivals already follow ID order.
+        if best.len() == limit && best.peek().is_some_and(|Reverse((e, g, _, _, _))| (earned, c.amount) <= (*e, *g)) {
             continue;
         }
         if let Some(source) = ledger.paid_source(who, &c.proof) {
-            best.push(Reverse((earned, c.amount, Reverse(index), id, source, !c.by.is_empty())));
+            best.push(Reverse((earned, c.amount, Reverse(id), source, !c.by.is_empty())));
             if best.len() > limit {
                 best.pop();
             }
@@ -1059,7 +1058,7 @@ fn rank_arrivals<'a, I: IntoIterator<Item = &'a lines::Name>>(
     }
     best.into_sorted_vec()
         .into_iter()
-        .map(|Reverse((earned, _, _, id, src, assigned))| (src, id.clone(), earned, assigned))
+        .map(|Reverse((earned, _, Reverse(id), src, assigned))| (src, id.clone(), earned, assigned))
 }
 
 fn reuse_summary(
@@ -1229,42 +1228,36 @@ struct Arrivals {
     token: String,
     ids: Vec<lines::Name>,
     revision: String,
-    // Gross and earned amounts are fixed while offered. The original index breaks ties by ID.
-    ranked: Vec<(std::cmp::Reverse<u64>, std::cmp::Reverse<u64>, usize)>,
+    // Offer watches hold at most 1024 IDs. Keep only their sorted positions across calls.
+    ranked: Vec<u16>,
     paid: usize,
 }
 
 impl Arrivals {
-    fn rank<'a>(
-        &'a mut self,
-        ledger: &deals::Ledger,
-        revision: &str,
-        who: &str,
-        unit: u64,
-        limit: usize,
-    ) -> Box<dyn ExactSizeIterator<Item = ReuseOrder> + 'a> {
+    fn rank(&mut self, ledger: &deals::Ledger, revision: &str, who: &str) -> impl Iterator<Item = &lines::Name> {
         use std::cmp::Reverse;
         if self.revision != revision {
-            self.paid = 0;
-            self.ranked.clear();
+            let mut keys = Vec::new();
             for (i, id) in self.ids.iter().enumerate() {
                 let Ok(c) = proof_job(ledger, id, who) else { continue };
                 let earned = c.reward.split_fee().1.earned;
                 if earned > 0 && c.proof.starts_with("sha256-") && ledger.paid_source(who, &c.proof).is_some() {
-                    self.ranked.push((Reverse(earned), Reverse(c.amount), i));
+                    keys.push((Reverse(earned), Reverse(c.amount), u16::try_from(i).expect("bounded offer watch")));
                 }
             }
-            self.ranked.sort_unstable();
+            keys.sort_unstable();
+            self.ranked.clear();
+            self.ranked.extend(keys.into_iter().map(|(_, _, i)| i));
+            self.paid = 0;
             revision.clone_into(&mut self.revision);
         }
-        // A uniform cost only cuts off a suffix. Recheck every selected job and its source.
-        let ids = self.ranked[self.paid..]
-            .iter()
-            .take(limit)
-            .take_while(move |(Reverse(earned), ..)| *earned > unit)
-            .map(|&(_, _, i)| &self.ids[i]);
-        Box::new(rank_arrivals(ledger, who, unit, limit, ids, true))
+        self.ranked[self.paid..].iter().map(|&i| &self.ids[usize::from(i)])
     }
+}
+
+enum ExactOrder<'a> {
+    Retained(&'a lines::Name),
+    Ranked(ReuseOrder),
 }
 
 struct Prepared {
@@ -1324,23 +1317,40 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value, session: &mut Session) -
         None
     };
     let from_retained = retained.is_some();
-    let (scanned, orders): (_, Box<dyn ExactSizeIterator<Item = ReuseOrder>>) = if let Some(set) = retained {
-        (set.ids.len(), set.rank(ledger, &revision, who, unit, limit))
+    let (scanned, orders): (_, Box<dyn Iterator<Item = ExactOrder>>) = if let Some(set) = retained {
+        (set.ids.len(), Box::new(set.rank(ledger, &revision, who).take(limit).map(ExactOrder::Retained)))
     } else if let Some(candidates) = &local {
-        (candidates.len(), Box::new(rank_arrivals(ledger, who, unit, limit, candidates, true)))
+        (candidates.len(), Box::new(rank_arrivals(ledger, who, unit, limit, candidates, true).map(ExactOrder::Ranked)))
     } else {
         let (scanned, orders) = ledger.ranked_exact(who, unit, limit);
-        (scanned, Box::new(orders))
+        (scanned, Box::new(orders.map(ExactOrder::Ranked)))
     };
-    let count = orders.len();
+    let mut count = 0usize;
     let compact = args["compact"] == true;
     let mut event_bytes = 0;
     let mut events = String::new();
     let (mut ids, mut sources) = (Vec::new(), Vec::new());
     let (mut id_text, mut source_text) = (String::new(), String::new());
     let (mut gross, mut fee, mut earned) = (0u64, 0u64, 0u64);
-    for (i, (source, id, reward, _)) in orders.enumerate() {
+    for (i, order) in orders.enumerate() {
+        use std::borrow::Cow;
+        let (id, known) = match order {
+            ExactOrder::Retained(id) => (Cow::Borrowed(id), None),
+            ExactOrder::Ranked((source, id, reward, _)) => (Cow::Owned(id), Some((source, reward))),
+        };
         let claim = proof_job(ledger, &id, who)?;
+        let (source, reward) = if let Some(known) = known {
+            known
+        } else {
+            let reward = claim.reward.split_fee().1.earned;
+            // The same unit cost applies to the entire descending reward order.
+            if reward <= unit {
+                break;
+            }
+            let source = ledger.paid_source(who, &claim.proof).ok_or("Retained proof unavailable")?;
+            (source, reward)
+        };
+        count += 1;
         gross += claim.amount;
         fee += deals::fee(claim.amount);
         earned += reward;
@@ -1360,7 +1370,7 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value, session: &mut Session) -
             id_text.push_str(&id);
             source_text.push_str(&source);
         } else {
-            ids.push(id);
+            ids.push(id.into_owned());
             sources.push(source);
         }
     }
@@ -1738,4 +1748,30 @@ fn structured_only_applies_to_one_successful_call() {
     assert_eq!(error["isError"], true);
     assert!(error["content"][0]["text"].as_str().unwrap().starts_with("watch_expired"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn retained_rank_keeps_the_last_position_and_rebuilds_after_cancellation() {
+    let mut ledger = deals::Ledger::default();
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    for event in ["deposit p 1000000000", &format!("offer src p 10 {proof}"), "prove src m 78"] {
+        ledger.add(0, event).unwrap();
+    }
+    let mut arrivals = Arrivals::default();
+    for i in 0..1024 {
+        let id = format!("j{i:04}");
+        let amount = if i == 1023 { 999_000_000 } else { 20 };
+        ledger.add(0, &format!("offer {id} p {amount} {proof}")).unwrap();
+        arrivals.ids.push(id.into());
+    }
+    let names = arrivals.rank(&ledger, "one", "m").map(|id| id.as_str()).collect::<Vec<_>>();
+    assert_eq!(names.len(), 1024);
+    assert_eq!(&names[..3], &["j1023", "j0000", "j0001"]);
+    assert_eq!(std::mem::size_of_val(arrivals.ranked.as_slice()), 2048);
+    arrivals.paid = 1023;
+    assert_eq!(arrivals.rank(&ledger, "one", "m").next().unwrap(), "j1022");
+    ledger.add(0, "cancel j1023 p").unwrap();
+    let mut ranked = arrivals.rank(&ledger, "two", "m");
+    assert_eq!(ranked.next().unwrap(), "j0000");
+    assert_eq!(ranked.count(), 1022);
 }
