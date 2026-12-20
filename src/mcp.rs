@@ -126,6 +126,19 @@ const TOOLS: &[Tool] = &[
         false,
     ),
     Tool(
+        "draft_plan",
+        "Check a draft against distinct candidate IDs. Rank up to 64 accepted jobs by positive earned payout after fees, then ascending ID. Subtract cost once. Skip programs. No publication or reservation.",
+        &[
+            ("who", Name),
+            ("text", Text),
+            ("ids", CompactIds(32768)),
+            ("cost", COST),
+            ("limit", Limit(64)),
+            ("revision", Revision),
+        ],
+        false,
+    ),
+    Tool(
         "match_work",
         "Find jobs accepting this draft without publication. Checks up to 256 candidates, skips programs. Filter by earned units after fees per job. Follow next_cursor even on empty pages.",
         &[
@@ -502,10 +515,10 @@ impl Tool {
                     let array =
                         json!({"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":max});
                     if matches!(kind, CompactIds(_)) {
-                        json!({"oneOf":[array,{"type":"string","minLength":1,"description":"Join up to 32768 IDs with single ASCII spaces. Read legend[codes[i]] for each ID using this reply’s legend. Missing IDs map to null for phases and to missing for earnings."},
+                        json!({"oneOf":[array,{"type":"string","minLength":1,"description":"Join up to 32768 IDs with single ASCII spaces. For coded replies read legend[codes[i]]. Missing IDs map to null for phases and to missing for earnings."},
                         {"type":"object","required":["prefix","suffixes"],"additionalProperties":false,
                         "properties":{"prefix":{"type":"string"},"suffixes":{"type":"string","minLength":1}},
-                        "description":"Pass prefix and nonempty suffixes from packed reuse_exact. Up to 32768 suffixes separated by single ASCII spaces, 500 bytes per full ID. Read legend[codes[i]] in input order."}]})
+                        "description":"Pass prefix and nonempty suffixes from packed reuse_exact. Up to 32768 suffixes separated by single ASCII spaces, 500 bytes per full ID. For coded replies read legend[codes[i]] in input order."}]})
                     } else {
                         array
                     }
@@ -704,11 +717,7 @@ impl Tool {
             }
             "watch_phases" => {
                 let (ledger, current) = m.deals.read_versioned()?;
-                let (prefix, ids): (&str, Vec<_>) = if let Some((prefix, text)) = compact_ids(&args["ids"]) {
-                    (prefix, text.split(' ').collect())
-                } else {
-                    ("", args["ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect())
-                };
+                let (prefix, ids) = id_parts(&args["ids"]);
                 let repeat = args["repeat"].as_u64().unwrap_or(1) as usize;
                 let totals = args["counts_only"] == true;
                 let mut phases = Vec::new();
@@ -872,6 +881,7 @@ impl Tool {
                 arg("cursor"),
                 args["min_earned"].as_u64().unwrap_or(0),
             ),
+            "draft_plan" => draft_plan(snapshot(m, arg("revision"), &mut revision)?, first, args),
             "match_work" | "match_paid" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 if self.0 == "match_work" {
@@ -1715,6 +1725,61 @@ fn reuse_plan(ledger: &deals::Ledger, who: &str, from: &str, minimum: u64) -> Re
     items.sort_by_key(|b| std::cmp::Reverse(b.earned));
     let next = jobs.next().map(|(place, ..)| place);
     Ok(json!({"day":ledger.day,"who":who,"scanned":scanned,"matched":matched,"items":items,"next_cursor":next}))
+}
+
+fn id_parts(ids: &Value) -> (&str, Vec<&str>) {
+    if let Some((prefix, text)) = compact_ids(ids) {
+        (prefix, text.split(' ').collect())
+    } else {
+        ("", ids.as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect())
+    }
+}
+
+fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value) -> Result<Value, String> {
+    use std::cmp::Reverse;
+    let mut accepts = ledger.draft(args["text"].as_str().unwrap())?;
+    let cost = args["cost"].as_i64().unwrap();
+    let limit = args["limit"].as_u64().unwrap_or(10) as usize;
+    let (prefix, mut ids) = id_parts(&args["ids"]);
+    ids.sort_unstable();
+    if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err("Duplicate job ID".into());
+    }
+    let mut buffer = prefix.to_owned();
+    let mut best = std::collections::BinaryHeap::with_capacity(limit + 1);
+    let (mut eligible, mut programs) = (0, 0);
+    for &suffix in &ids {
+        let Some(c) = available_offer(ledger, lookup_id(&mut buffer, prefix, suffix), who) else { continue };
+        let (fee, payout) = c.reward.split_fee();
+        if payout.earned == 0 || c.proof.is_empty() {
+            continue;
+        }
+        match accepts(c.proof) {
+            Some(true) => {
+                eligible += 1;
+                best.push(Reverse((payout.earned, Reverse(suffix), fee.sum(), payout.free)));
+                if best.len() > limit {
+                    best.pop();
+                }
+            }
+            None => programs += 1,
+            Some(false) => {}
+        }
+    }
+    let (mut earned, mut fee, mut free) = (0u64, 0u64, 0u64);
+    let chosen: Vec<_> = best
+        .into_sorted_vec()
+        .into_iter()
+        .map(|Reverse((e, Reverse(id), charge, f))| {
+            earned += e;
+            fee += charge;
+            free += f;
+            lookup_id(&mut buffer, prefix, id).to_owned()
+        })
+        .collect();
+    Ok(json!({"who":who,"day":ledger.day,"ids":chosen,"scanned":ids.len(),"eligible":eligible,
+        "skipped_programs":programs,"gross":earned+fee+free,"fee":fee,"free":free,"earned":earned,
+        "cost":cost,"margin":earned as i64-cost}))
 }
 
 fn match_work(

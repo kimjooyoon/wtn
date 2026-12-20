@@ -353,6 +353,10 @@ pub mod Upstream
 --@doc README.md 58
 -- ### Find buyers for an existing draft
 --
+-- For known candidates call `draft_plan` with `{"who":"mina","ids":["guide","order"],"text":"hello","cost":12,"limit":64}`. Supply 1–32768 distinct IDs as an array, a space-separated string or a packed prefix and suffixes from demand. Optional revision works as in match_work. This read skips unavailable, self-funded, judged and zero-earned offers. It checks digests and text rules locally, counting skipped programs among remaining candidates. No program runs. `eligible` counts accepted jobs before limiting. `ids` ranks the top 1–64 (default 10) by earned payout after fees, breaking ties by ascending ID. `margin` subtracts one production cost from selected earned units, excluding free units. Even a negative margin returns the selection.
+--
+-- Review the IDs and margin before publishing. For a nonempty approved selection, pass the IDs and unchanged text to `give_many` as the same maker, with the planned `earned` as `min_total_earned`. This read reserves nothing. Delivery rechecks the orders and payout floor. Do not count repeated publication of a draft as independent production costs.
+--
 -- Call `match_work` with `{"who":"mina","text":"hello","min_earned":1,"limit":10}`. This local read checks text rules and content digests without publishing or reserving the draft. No program runs. Use explicit `preview` for program checks. Judged work is outside this search.
 --
 -- Each page scans up to 256 public and maker-assigned proof jobs, including the maker's own public requests in the scan count. Results exclude self-orders and come in descending gross reward order, then by ID. `min_earned` is the minimum earned portion after fees per job (default 0). `limit` caps matches (1–50, default 10). `skipped_programs` counts program jobs left after maker and earnings filters.

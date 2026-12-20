@@ -42,9 +42,9 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 33,
-            Some(&"--sponsor") => 35,
-            _ => 41,
+            None => 34,
+            Some(&"--sponsor") => 36,
+            _ => 42,
         }
     );
     let replies = calls
@@ -3544,4 +3544,56 @@ fn screened_costs_count_beyond_the_page_at_one_ledger_state() {
         assert_eq!(r["error"]["code"], -32602);
     }
     assert_eq!(fs::read_to_string(path).unwrap(), data);
+}
+
+#[test]
+fn draft_plan_ranks_earned_units_and_rechecks_before_delivery() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-draft-plan-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("sha256-{}", deals::hash(b"hello"));
+    let rule = format!("check-{}", deals::hash(b"starts he"));
+    let initial = format!(
+        "deposit p 1000\ndeposit m 100\ngrant pool 500\ncheck 737461727473206865\noffer j3 p 20 {proof}\noffer j2 p 20 m {rule}\noffer j1 p 10 {proof}\noffer j4 pool 300 {proof}\noffer j5 m 50 {proof}\noffer j6 p 40 other {proof}\noffer j7 p 20\noffer j8 p 100 sha256-{}\n",
+        deals::hash(b"other")
+    );
+    fs::write(&path, &initial).unwrap();
+    let plan = |ids: Value| ("draft_plan", json!({"who":"m","ids":ids,"cost":39,"text":"hello","limit":2}));
+    let replies = session(
+        &dir.0,
+        &[],
+        vec![
+            plan(json!({"prefix":"j","suffixes":"9 8 7 6 5 4 3 2 1"})),
+            plan(json!("j1 j2 j3 j4 j5 j6 j7 j8 j9")),
+            plan(json!(["j3", "j1", "j2", "j4", "j5", "j6", "j7", "j8", "j9"])),
+            plan(json!("j2 j2")),
+            plan(json!(["j1", "j1"])),
+            plan(json!([])),
+            plan(json!("j7 j8")),
+        ],
+    );
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0), page(1));
+    assert_eq!(page(0), page(2));
+    assert_eq!(page(0)["ids"], json!(["j2", "j3"]));
+    assert_eq!(page(0)["eligible"], 3);
+    assert_eq!(page(0)["margin"], -1);
+    assert_eq!(page(0)["earned"], 38);
+    assert_eq!(page(0)["fee"], 2);
+    assert_eq!(page(0)["free"], 0);
+    assert_eq!(page(0)["scanned"], 9);
+    assert_eq!(page(6)["ids"], json!([]));
+    assert_eq!(page(6)["margin"], -39);
+    for r in &replies[3..5] {
+        assert_eq!(r["result"]["isError"], true);
+    }
+    assert_eq!(replies[5]["error"]["code"], -32602);
+    assert_eq!(fs::read_to_string(&path).unwrap(), initial);
+    let give = ("give_many", json!({"ids":page(0)["ids"],"text":"hello","min_total_earned":page(0)["earned"]}));
+    let paid = session(&dir.0, &["--as", "m"], vec![give.clone(), give, plan(json!("j1 j2 j3"))]);
+    for key in ["earned", "fee", "gross", "free"] {
+        assert_eq!(paid[0]["result"]["structuredContent"][key], page(0)[key]);
+    }
+    assert_eq!(paid[1]["result"]["isError"], true);
+    assert_eq!(paid[2]["result"]["structuredContent"]["ids"], json!(["j1"]));
 }
