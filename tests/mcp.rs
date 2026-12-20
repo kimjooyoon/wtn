@@ -3968,3 +3968,29 @@ fn draft_payer_cap_is_global_and_applies_before_limit() {
     }
     assert_eq!(fs::read_to_string(path).unwrap(), data);
 }
+
+#[test]
+fn rising_draft_rewards_keep_the_lowest_tied_id_across_blocks() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-rising-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let mut data = "deposit a 1000000\ndeposit b 1000000\ncheck 6861732078\n".to_owned();
+    for i in 0..1025 {
+        let payer = if i % 2 == 0 { "a" } else { "b" };
+        let reward = 10 + (i / 5).min(204);
+        data.push_str(&format!("offer job-{i:04} {payer} {reward} m {proof}\n"));
+    }
+    fs::write(dir.0.join("market.deals"), data).unwrap();
+    let plan = |cap| {
+        (
+            "draft_plan",
+            json!({"who":"m","text":"x","cost":0,"ids":{"proof":proof,"scope":"both"},"max_per_payer":cap,"limit":4}),
+        )
+    };
+    let r = session(&dir.0, &[], vec![plan(1), plan(2)]);
+    for (i, n) in [2, 4].into_iter().enumerate() {
+        let page = &r[i]["result"]["structuredContent"];
+        assert_eq!(page["eligible"], 1025);
+        assert_eq!(page["ids"], json!(&["job-1020", "job-1021", "job-1022", "job-1023"][..n]));
+    }
+}

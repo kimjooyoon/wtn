@@ -2062,9 +2062,22 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
             let sides = [public, assigned];
             let matches = counts.map(|n| (0..2).filter(|&i| sides[i]).map(|i| n[i]).sum());
             if let Some(rows) = ledger.dense_offers(who, public, assigned, matches) {
-                for (id, c) in rows {
-                    if c.proof == proof {
-                        consider(id, c.reward, c.payer);
+                // Prices may increase with ID. Start at the higher-paying end of
+                // each block to reduce replacements without changing the tie break.
+                const BLOCK: usize = 512;
+                let mut matches = rows.filter(|(_, c)| c.proof == proof).map(|(id, c)| (id, c.reward, c.payer));
+                let mut block = Vec::with_capacity(BLOCK);
+                loop {
+                    block.extend(matches.by_ref().take(BLOCK));
+                    let done = block.len() < BLOCK;
+                    if block.first().zip(block.last()).is_some_and(|(a, b)| a.1.earned < b.1.earned) {
+                        block.reverse();
+                    }
+                    for (id, reward, payer) in block.drain(..) {
+                        consider(id, reward, payer);
+                    }
+                    if done {
+                        break;
                     }
                 }
             } else {
