@@ -5967,3 +5967,59 @@ fn offer_changes_share_one_ranking_across_prices_and_validate_before_consuming()
         })
     );
 }
+
+#[test]
+fn exact_policy_prepares_only_the_first_best_eligible_terms() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-policy-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let h = format!("sha256-{}", deals::hash(b"x"));
+    let data = format!(
+        "deposit p 5000\noffer src p 10 {h}\nprove src m 78\noffer a p 30 {h}\noffer b p 20 {h}\noffer c p 10 {h}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let run = |calls| session(&dir.0, &["--as", "m"], calls);
+    let args = json!({"prepare":true,"unit_cost":[0,19,9,9,28],"min_margin":[57,9,29,0,0]});
+    let first = run(vec![
+        ("reuse_exact", json!({"prepare":true,"unit_cost":9,"min_margin":29})),
+        ("reuse_exact", args.clone()),
+        ("reuse_exact", json!({"prepare":true,"unit_cost":[0,28],"min_margin":[57,0]})),
+    ]);
+    let winner = &first[1]["result"]["structuredContent"];
+    assert_eq!(winner["policy_index"], 2, "{first:?}");
+    assert_eq!(winner["comparison"]["margins"], json!([56, 9, 29, 29, 0]));
+    assert_eq!(winner["comparison"]["eligible"], json!([false, true, true, true, false]));
+    assert_eq!(winner["ids"], json!(["a", "b"]));
+    assert_eq!(winner["ticket"], first[0]["result"]["structuredContent"]["ticket"]);
+    let rejected = &first[2]["result"]["structuredContent"];
+    assert_eq!(rejected["eligible"], false);
+    assert!(rejected.get("ticket").is_none());
+    assert_eq!(fs::read_to_string(&path).unwrap(), data);
+    let mut calls = vec![("reuse_exact", args.clone())];
+    for (field, value) in [
+        ("prepare", json!(false)),
+        ("min_margin", json!(0)),
+        ("unit_cost", json!([0])),
+        ("min_margin", json!([0, 0, -1, 0, 0])),
+        ("costs", json!([1])),
+        ("limit", json!(513)),
+        ("commit_revision", winner["revision"].clone()),
+    ] {
+        let mut invalid = args.clone();
+        invalid[field] = value;
+        calls.push(("reuse_exact", invalid));
+    }
+    for n in [0, 257] {
+        calls.push(("reuse_exact", json!({"prepare":true,"unit_cost":vec![0;n],"min_margin":vec![0;n]})));
+    }
+    let pay = ("commit_exact", json!({"ticket":winner["ticket"],"with_earnings":true}));
+    calls.extend([pay.clone(), pay]);
+    let result = run(calls);
+    let end = result.len() - 2;
+    for r in &result[1..end] {
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+    }
+    assert_eq!(result[end]["result"]["structuredContent"]["earnings"]["margin"], 29, "{:?}", result[end]);
+    assert_eq!(result[end + 1]["result"]["isError"], true);
+    assert_eq!(fs::read_to_string(path).unwrap(), format!("{data}reuse a m src\nreuse b m src\n"));
+}

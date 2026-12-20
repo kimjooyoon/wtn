@@ -562,7 +562,7 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "reuse_exact",
-        "Rank profitable exact-hash jobs across paid sources. Optionally compare 1–256 costs in comparison at the same revision and scope (limit up to 512). Only unit_cost selects the preview and ticket. if_revision rejects stale previews. Both options exclude commit_revision. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact, packed or summary. Choose only one. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. Alternatively pass resume from a retained poll to reprice only that set at the latest revision with prepare=true. Both exclude candidates. With watch, resume or retain, limits above 512 require max_event_bytes and no costs. Unretained since caps at 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
+        "Rank profitable exact-hash jobs across paid sources. Optionally compare 1–256 costs in comparison at the same revision and scope (limit up to 512). With scalar unit_cost only that cost selects the preview and ticket. To prepare the highest eligible margin instead, pass aligned unit_cost and min_margin arrays (1-256, first wins ties, prepare=true, limit up to 512, no costs). Review policy_index and the single ticket before commit_exact. if_revision rejects stale previews. Both options exclude commit_revision. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact, packed or summary. Choose only one. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. Alternatively pass resume from a retained poll to reprice only that set at the latest revision with prepare=true. Both exclude candidates. With watch, resume or retain, limits above 512 require max_event_bytes and no costs. Unretained since caps at 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
         &[
             ("unit_cost", COST),
             ("min_margin", BATCH_TOTAL),
@@ -734,6 +734,10 @@ impl Tool {
                 Text | Cursor => json!({"type":"string","minLength":1}),
                 Costs | CompareCosts => json!({"type":"array","minItems":1,"maxItems":256,
                     "items":{"type":"integer","minimum":0,"maximum":MAX_COST}}),
+                Cost(max) if self.0 == "reuse_exact" => json!({"oneOf":[
+                    {"type":"integer","minimum":0,"maximum":max},
+                    {"type":"array","minItems":1,"maxItems":256,"items":{"type":"integer","minimum":0,"maximum":max}}
+                ]}),
                 Cost(max) => json!({"type":"integer","minimum":0,"maximum":max}),
                 Flag(description) => json!({"type":"boolean","default":false,"description":description}),
                 IfRevision => {
@@ -884,6 +888,13 @@ impl Tool {
             let resume = args.get("resume").is_some();
             let limit = args["limit"].as_u64().unwrap_or(10);
             let retain = args["retain"] == true;
+            let units = args["unit_cost"].as_array();
+            let minima = args["min_margin"].as_array();
+            if units.map(Vec::len) != minima.map(Vec::len)
+                || (units.is_some() && (args["prepare"] != true || args.get("costs").is_some() || limit > 512))
+            {
+                return false;
+            }
             let formats = ["compact", "packed", "summary"].iter().filter(|&&field| args[field] == true).count();
             if (args.get("max_event_bytes").is_some() && (args["prepare"] != true || (since && !retain)))
                 || (args["with_earnings"] == true && args.get("commit_revision").is_none())
@@ -941,6 +952,9 @@ impl Tool {
                     CompareCosts if args.get(field).is_none() => true,
                     Costs | CompareCosts => v.as_array().is_some_and(|a| {
                         (1..=256).contains(&a.len()) && a.iter().all(|x| x.as_u64().is_some_and(|n| n <= MAX_COST))
+                    }),
+                    Cost(max) if self.0 == "reuse_exact" && v.is_array() => v.as_array().is_some_and(|xs| {
+                        (1..=256).contains(&xs.len()) && xs.iter().all(|x| x.as_u64().is_some_and(|n| n <= max))
                     }),
                     Cost(max) => v.as_u64().is_some_and(|n| n <= max),
                     Flag(_) => args.get(field).is_none() || v.is_boolean(),
@@ -4555,10 +4569,53 @@ fn reserve_record(text: &mut String, bytes: usize, index: usize, total: usize) {
     }
 }
 
+// All policies select prefixes of the same ranked stream. Keep one overflow
+// row so the selected preview can still report its next event byte budget.
+fn policy_orders<'a>(
+    orders: impl Iterator<Item = ExactOrder<'a>>,
+    ledger: &deals::Ledger,
+    who: &str,
+    floor: u64,
+    budget: Option<usize>,
+) -> Result<(Vec<ReuseOrder>, Vec<u64>), String> {
+    let mut ranked = Vec::new();
+    let mut totals = Vec::new();
+    let mut buffer = lines::Name::default();
+    let mut bytes = 0;
+    let mut earned = 0;
+    for order in orders {
+        let row = match order {
+            ExactOrder::Ranked(row) => row,
+            ExactOrder::Retained(key) => {
+                let id = key.resolve(&mut buffer);
+                let claim = proof_job(ledger, id, who)?;
+                let reward = claim.reward.split_fee().1.earned;
+                if reward <= floor {
+                    break;
+                }
+                let source = ledger.paid_source(who, claim.proof).ok_or("Retained proof unavailable")?;
+                (source, id.clone(), reward, !claim.by.is_empty())
+            }
+        };
+        bytes += "reuse   \n".len() + row.1.len() + who.len() + row.0.len();
+        earned += row.2;
+        ranked.push(row);
+        if budget.is_some_and(|max| bytes > max) {
+            break;
+        }
+        totals.push(earned);
+    }
+    Ok((ranked, totals))
+}
+
 fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Session) -> Result<Value, String> {
     use std::fmt::Write;
-    let unit = args["unit_cost"].as_u64().unwrap();
-    let minimum = args["min_margin"].as_u64().unwrap();
+    let policies = args["unit_cost"].as_array().cloned();
+    let mut unit = policies.as_ref().map_or_else(
+        || args["unit_cost"].as_u64().unwrap(),
+        |xs| xs.iter().map(|v| v.as_u64().unwrap()).min().unwrap(),
+    );
+    let mut minimum = args["min_margin"].as_u64().unwrap_or_default();
     let limit = args["limit"].as_u64().unwrap_or(10) as usize;
     let costs = args.get_mut("costs").map(|v| {
         let Value::Array(costs) = v.take() else { unreachable!() };
@@ -4692,6 +4749,25 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     } else {
         let (scanned, orders) = ledger.ranked_exact(who, floor, rank_limit);
         (scanned, Box::new(orders.map(ExactOrder::Ranked)))
+    };
+    let mut selection = None;
+    let orders: Box<dyn Iterator<Item = ExactOrder>> = if let Some(units) = policies {
+        let (ranked, totals) = policy_orders(orders, ledger, who, floor, budget)?;
+        let minima = &args["min_margin"];
+        let mut comparison = json!({"limit":limit});
+        compare_costs(&mut comparison, units, &totals, |i| minima[i].as_u64().unwrap());
+        // If every policy misses its floor, show the best rejected preview.
+        let index = (0..minima.as_array().unwrap().len())
+            .max_by_key(|&i| {
+                (comparison["eligible"][i] == true, comparison["margins"][i].as_u64().unwrap(), std::cmp::Reverse(i))
+            })
+            .unwrap();
+        unit = args["unit_cost"][index].as_u64().unwrap();
+        minimum = minima[index].as_u64().unwrap();
+        selection = Some((index, comparison));
+        Box::new(ranked.into_iter().take_while(|row| row.2 > unit).map(ExactOrder::Ranked))
+    } else {
+        orders
     };
     let total = orders.size_hint().1.unwrap_or(limit);
     let mut totals = if costs.is_some() { Vec::with_capacity(total) } else { Vec::new() };
@@ -4839,6 +4915,12 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     if let Some(costs) = costs {
         let mut comparison = json!({"limit":limit,"min_margin":minimum});
         compare_costs(&mut comparison, costs, &totals, |_| minimum);
+        result["comparison"] = comparison;
+    }
+    if let Some((index, comparison)) = selection {
+        result["policy_index"] = json!(index);
+        result["unit_cost"] = json!(unit);
+        result["min_margin"] = json!(minimum);
         result["comparison"] = comparison;
     }
     if let Some(delta) = poll {
