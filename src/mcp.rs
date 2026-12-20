@@ -896,9 +896,7 @@ impl Tool {
                 arg("cursor"),
                 args["min_earned"].as_u64().unwrap_or(0),
             ),
-            "draft_plan" => {
-                draft_plan(snapshot(m, arg("revision"), &mut revision)?, first, args, session.demand.as_deref())
-            }
+            "draft_plan" => draft_plan(snapshot(m, arg("revision"), &mut revision)?, first, args, session),
             "match_work" | "match_paid" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 if self.0 == "match_work" {
@@ -1752,74 +1750,119 @@ fn id_parts(ids: &Value) -> (&str, Vec<&str>) {
     }
 }
 
-fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, demand: Option<&Demand>) -> Result<Value, String> {
+// The list holds at most one delivery. No draft text or acceptance result survives a call.
+type DraftOrder = std::cmp::Reverse<(u64, std::cmp::Reverse<lines::Name>, u64, u64)>;
+
+struct DraftGroup {
+    marker: deals::DemandMarker,
+    proof: lines::Name,
+    scope: lines::Name,
+    scanned: usize,
+    positive: usize,
+    orders: Vec<DraftOrder>,
+}
+
+fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Session) -> Result<Value, String> {
     use std::cmp::Reverse;
     let mut accepts = ledger.draft(args["text"].as_str().unwrap())?;
     let cost = args["cost"].as_i64().unwrap();
     let limit = args["limit"].as_u64().unwrap_or(10) as usize;
-    let mut best = std::collections::BinaryHeap::<Reverse<(u64, Reverse<lines::Name>, u64, u64)>>::with_capacity(limit);
-    let (mut scanned, mut eligible, mut programs) = (0usize, 0usize, 0usize);
-    let mut consider = |id: &str| {
-        scanned += 1;
-        let Some(c) = available_offer(ledger, id, who) else { return };
-        let (fee, payout) = c.reward.split_fee();
-        if payout.earned == 0 || c.proof.is_empty() {
-            return;
-        }
-        match accepts(c.proof) {
-            Some(true) => {
-                eligible += 1;
-                if best.len() == limit {
-                    let Reverse((e, Reverse(last), _, _)) = best.peek().unwrap();
-                    if payout.earned < *e || (payout.earned == *e && id >= last.as_str()) {
-                        return;
-                    }
-                    best.pop();
-                }
-                best.push(Reverse((payout.earned, Reverse(lines::Name::from(id)), fee.sum(), payout.free)));
-            }
-            None => programs += 1,
-            Some(false) => {}
-        }
-    };
     let input = &args["ids"];
-    if let Some(proof) = input["proof"].as_str() {
+    let capacity = if input.get("proof").is_some() { 64 } else { limit };
+    let mut best = std::collections::BinaryHeap::<DraftOrder>::new();
+    let mut rank = |id: &str, fee: u64, payout: deals::Purse| {
+        if best.len() == capacity {
+            let Reverse((e, Reverse(last), _, _)) = best.peek().unwrap();
+            if payout.earned < *e || (payout.earned == *e && id >= last.as_str()) {
+                return;
+            }
+            best.pop();
+        }
+        best.push(Reverse((payout.earned, Reverse(lines::Name::from(id)), fee, payout.free)));
+    };
+    let (mut scanned, mut eligible, mut programs) = (0usize, 0usize, 0usize);
+    let explicit;
+    let orders: &[DraftOrder] = if let Some(proof) = input["proof"].as_str() {
         let scope = input["scope"].as_str().unwrap();
-        // Bounds from another maker, snapshot or changed group must never limit the scan.
-        let cached = demand.and_then(|d| {
-            let marker = ledger.demand_marker(who);
-            let (_, mut changes) = ledger.demand_totals_since(&d.marker, &marker)?;
-            if changes.next().is_some() {
-                return None;
+        let marker = ledger.demand_marker(who);
+        // Marker identity includes the maker and ledger. Digest and own orders cannot enter this group.
+        let group = if let Some(g) = session.draft.as_deref()
+            && g.proof == proof
+            && g.scope == scope
+            && marker.skipped_since(&g.marker).is_some()
+        {
+            g
+        } else {
+            let cached = session
+                .demand
+                .as_ref()
+                .filter(|d| marker.skipped_since(&d.marker).is_some())
+                .and_then(|d| d.rank.rows.iter().find(|(p, _)| p == proof).map(|(_, g)| g));
+            let mut positive = 0;
+            for assigned in [false, true] {
+                if (assigned && scope == "open") || (!assigned && scope == "assigned") {
+                    continue;
+                }
+                let count = cached
+                    .map_or(usize::MAX, |g| if assigned { g.assigned_count } else { g.orders - g.assigned_count });
+                let offers = ledger.proof_rewards(who, assigned, cached.map_or(u64::MAX, |g| g.most));
+                for (id, _, reward) in offers.filter(|(_, key, _)| *key == proof).take(count) {
+                    scanned += 1;
+                    let (fee, payout) = reward.split_fee();
+                    if payout.earned > 0 {
+                        positive += 1;
+                        rank(&id, fee.sum(), payout);
+                    }
+                }
             }
-            d.rank.rows.iter().find(|(p, _)| p == proof).map(|(_, g)| g)
-        });
-        for assigned in [false, true] {
-            if (assigned && scope == "open") || (!assigned && scope == "assigned") {
-                continue;
-            }
-            let count =
-                cached.map_or(usize::MAX, |g| if assigned { g.assigned_count } else { g.orders - g.assigned_count });
-            let offers = ledger.proof_ids(who, assigned, cached.map_or(u64::MAX, |g| g.most));
-            for (id, _) in offers.filter(|(_, key)| *key == proof).take(count) {
-                consider(&id);
+            session.draft.insert(Box::new(DraftGroup {
+                marker,
+                proof: proof.into(),
+                scope: scope.into(),
+                scanned,
+                positive,
+                orders: best.into_sorted_vec(),
+            }))
+        };
+        scanned = group.scanned;
+        if group.positive > 0 {
+            match accepts(proof) {
+                Some(true) => eligible = group.positive,
+                None => programs = group.positive,
+                Some(false) => {}
             }
         }
+        &group.orders[..eligible.min(limit)]
     } else {
         let (prefix, mut ids) = id_parts(input);
         ids.sort_unstable();
         if ids.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err("Duplicate job ID".into());
         }
+        scanned = ids.len();
         let mut buffer = prefix.to_owned();
         for suffix in ids {
-            consider(lookup_id(&mut buffer, prefix, suffix));
+            let id = lookup_id(&mut buffer, prefix, suffix);
+            let Some(c) = available_offer(ledger, id, who) else { continue };
+            let (fee, payout) = c.reward.split_fee();
+            if payout.earned == 0 || c.proof.is_empty() {
+                continue;
+            }
+            match accepts(c.proof) {
+                Some(true) => {
+                    eligible += 1;
+                    rank(id, fee.sum(), payout);
+                }
+                None => programs += 1,
+                Some(false) => {}
+            }
         }
-    }
+        explicit = best.into_sorted_vec();
+        &explicit
+    };
     let (mut earned, mut fee, mut free) = (0u64, 0u64, 0u64);
-    let chosen: Vec<_> = best
-        .into_sorted_vec()
-        .into_iter()
+    let chosen: Vec<_> = orders
+        .iter()
         .map(|Reverse((e, Reverse(id), charge, f))| {
             earned += e;
             fee += charge;
@@ -2678,6 +2721,7 @@ struct Session {
     retained: Option<Arrivals>,
     curve: Option<Box<RewardCurve>>,
     demand: Option<Box<Demand>>,
+    draft: Option<Box<DraftGroup>>,
 }
 
 fn reply(

@@ -3645,3 +3645,57 @@ fn draft_groups_follow_the_requested_maker_scope_and_revision() {
     }
     assert_eq!(fs::read_to_string(path).unwrap(), data);
 }
+
+#[test]
+fn repeated_group_plans_recheck_each_draft_and_replace_equal_rewards() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-draft-repeat-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("check-{}", deals::hash(b"starts he"));
+    let mut data =
+        format!("deposit p 100000\ngrant pool 1000\ncheck 737461727473206865\noffer zero pool 100 {proof}\n");
+    for i in 0..80 {
+        data += &format!("offer job{i:02} p 20 {proof}\n");
+    }
+    fs::write(&path, &data).unwrap();
+    let plan = |text, limit, cost| {
+        (
+            "draft_plan",
+            json!({"who":"maker","ids":{"proof":proof,"scope":"open"},"text":text,"limit":limit,"cost":cost}),
+        )
+    };
+    let replies = session_after(
+        &dir.0,
+        &[],
+        vec![
+            plan("miss", 1, 1),
+            plan("hello", 64, 10),
+            plan("miss", 64, 15),
+            plan("he", 1, 20),
+            plan("he", 2, 20),
+            plan("hello", 64, 0),
+        ],
+        |i| {
+            if i == 3 {
+                let delta = format!("cancel job00 p\noffer first p 20 {proof}\n");
+                fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(delta.as_bytes()).unwrap();
+                data += &delta;
+            }
+        },
+    );
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    for i in [0, 2] {
+        assert_eq!(page(i)["scanned"], 81);
+        assert_eq!(page(i)["ids"], json!([]));
+        assert_eq!(page(i)["eligible"], 0);
+    }
+    assert_eq!(page(1)["eligible"], 80);
+    assert_eq!(page(1)["margin"], 64 * 19 - 10);
+    assert_eq!(page(1)["ids"][63], "job63");
+    assert_eq!(page(3)["ids"], json!(["job00"]));
+    assert_eq!(page(3)["margin"], -1);
+    assert_eq!(page(4)["ids"], json!(["first", "job01"]));
+    assert_eq!(page(5)["ids"][0], "first");
+    assert_eq!(page(5)["ids"][63], "job63");
+    assert_eq!(fs::read_to_string(path).unwrap(), data);
+}
