@@ -1019,13 +1019,25 @@ impl Tool {
                     many(&args["payers"], |payer| Ok(ledger.usage(payer)))
                 }
             }
-            "earnings" => earnings(
-                snapshot(m, arg("revision"), &mut revision)?,
-                first,
-                Jobs::Input(&args["ids"]),
-                args["cost"].as_i64().unwrap(),
-                args["summary"] == true,
-            ),
+            "earnings" => {
+                let ids = &args["ids"];
+                let cost = args["cost"].as_i64().unwrap();
+                let summary = args["summary"] == true;
+                let expected = arg("revision");
+                if summary && ids.get("count").and_then(Value::as_u64).is_some_and(|n| n >= 256) {
+                    // Always resolve the requested view first, including stale/expired token checks.
+                    let mut version = None;
+                    let ledger = snapshot(m, if expected.is_empty() { "latest" } else { expected }, &mut version)?;
+                    let version = version.unwrap();
+                    let totals = RangeReceipt::read(&mut session.receipt, ledger, &version, first, ids, cost)?;
+                    if !expected.is_empty() {
+                        revision = Some(version);
+                    }
+                    Ok(totals)
+                } else {
+                    earnings(snapshot(m, expected, &mut revision)?, first, Jobs::Input(ids), cost, summary)
+                }
+            }
             "offer_changes" => {
                 let maker = args["who"].as_str();
                 if let Some(who) = maker {
@@ -1549,6 +1561,38 @@ fn attach_earnings(result: &mut Value, next: &str, events: &str, summary: bool, 
             result["earnings"] = totals;
         }
         Err(e) => result["earnings_error"] = json!(format!("Paid. Reconcile preview IDs before further action: {e}")),
+    }
+}
+
+// One bounded range descriptor and aggregate per session. Never retain ID lists or status codes.
+struct RangeReceipt {
+    version: String,
+    ids: Value,
+    totals: Value,
+}
+
+impl RangeReceipt {
+    fn read(
+        slot: &mut Option<Box<Self>>,
+        ledger: &deals::Ledger,
+        version: &str,
+        who: &str,
+        ids: &Value,
+        cost: i64,
+    ) -> Result<Value, String> {
+        if let Some(last) = slot
+            && last.version == version
+            && last.ids == *ids
+            && last.totals["who"] == who
+        {
+            let mut totals = last.totals.clone();
+            totals["cost"] = json!(cost);
+            totals["margin"] = json!(totals["earned"].as_i64().unwrap() - cost);
+            return Ok(totals);
+        }
+        let totals = earnings(ledger, who, Jobs::Input(ids), cost, true)?;
+        *slot = Some(Box::new(Self { version: version.into(), ids: ids.clone(), totals: totals.clone() }));
+        Ok(totals)
     }
 }
 
@@ -5222,6 +5266,7 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
 struct Session {
     ready: bool,
     pending: Option<Prepared>,
+    receipt: Option<Box<RangeReceipt>>,
     retained: Option<Arrivals>,
     curve: Option<Box<RewardCurve>>,
     demand: Option<Box<Demand>>,

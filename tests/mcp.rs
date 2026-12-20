@@ -5719,3 +5719,58 @@ fn retained_watch_above_512_requires_a_budget_and_preserves_the_unpaid_tail() {
     assert_eq!(text.matches("reuse ").count(), 513);
     assert!(text.ends_with("reuse j512 m src\n"));
 }
+
+#[test]
+fn earnings_range_rechecks_the_view_and_only_reuses_matching_totals() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-range-receipt-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    fs::write(&path, "deposit p 100\ndeposit m 100\noffer a001 p 20\nclaim a001 m\n").unwrap();
+    let call = |who: &str, cost: i64, first: &str, rev: &str| {
+        let mut args = json!({"who":who,"ids":{"prefix":"a","first":first,"count":256},"cost":cost,"summary":true});
+        if !rev.is_empty() {
+            args["revision"] = json!(rev);
+        }
+        ("earnings", args)
+    };
+    let initial = session(&dir.0, &[], vec![call("m", 0, "001", "latest")]);
+    let rev = initial[0]["result"]["structuredContent"]["revision"].as_str().unwrap();
+    let token = format!("snapshot-{rev}");
+    let replies = session_after(
+        &dir.0,
+        &[],
+        vec![
+            call("m", 0, "001", "snapshot"),
+            call("m", 9, "001", &token),
+            call("m", 0, "001", rev),
+            call("m", 0, "001", "latest"),
+            call("m", 3, "001", ""),
+            call("m", 0, "001", "latest"),
+            call("p", 0, "001", "latest"),
+            call("m", 0, "002", "latest"),
+            call("m", 0, "001", "latest"),
+            ("earnings", json!({"who":"m","ids":{"prefix":"a","first":"001","count":256},"cost":0})),
+            call("m", 0, "001", &token),
+        ],
+        |i| {
+            if i == 0 {
+                writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "accept a001 p").unwrap();
+            }
+        },
+    );
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["counts"], json!({"open":1,"missing":255}));
+    assert_eq!(page(1)["counts"], page(0)["counts"]);
+    assert_eq!(page(1)["margin"], -9);
+    assert!(replies[2]["result"]["content"][0]["text"].as_str().unwrap().contains("ledger_changed"));
+    assert_eq!(page(3)["counts"], json!({"paid":1,"missing":255}));
+    assert_eq!(page(4)["margin"], 16);
+    assert_eq!(page(4)["cost"], 3);
+    assert!(page(4).get("revision").is_none());
+    assert_eq!(page(5), page(3));
+    assert_eq!(page(6)["counts"]["other_maker"], 1);
+    assert_eq!(page(7)["counts"]["missing"], 256);
+    assert_eq!(page(8), page(3));
+    assert_eq!(page(9)["codes"], format!("A{}", "B".repeat(255)));
+    assert!(replies[10]["result"]["content"][0]["text"].as_str().unwrap().contains("snapshot_expired"));
+}
