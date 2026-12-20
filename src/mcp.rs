@@ -984,6 +984,7 @@ impl Tool {
             "draft_plans" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let plans = args["plans"].as_array().unwrap();
+                session.draft.prepare(ledger, first, plans);
                 if args["best_only"] == true {
                     let mut best = Value::Null;
                     let mut index = Value::Null;
@@ -2157,6 +2158,12 @@ struct SweepGroup<'a> {
     payers: std::collections::HashSet<&'a str>,
 }
 
+impl SweepGroup<'_> {
+    fn new(n: usize) -> Self {
+        Self { scanned: 0, positive: 0, rank: DraftRank::new(n, n), payers: Default::default() }
+    }
+}
+
 impl<'a> DraftSweep<'a> {
     fn add(&mut self, id: &str, c: &deals::ClaimView<'a>, n: usize, cache: &DraftCache) {
         if !c.proof.starts_with("check-") {
@@ -2169,13 +2176,17 @@ impl<'a> DraftSweep<'a> {
                 if cache.recent.iter().any(|(_, g)| g.proof == c.proof) {
                     return None;
                 }
-                Some(SweepGroup { scanned: 0, positive: 0, rank: DraftRank::new(n, n), payers: Default::default() })
+                Some(SweepGroup::new(n))
             })
         } else if let Some(group) = self.0.get_mut(c.proof) {
             group
         } else {
             return;
         };
+        Self::collect(group, id, c);
+    }
+
+    fn collect(group: &mut Option<SweepGroup<'a>>, id: &str, c: &deals::ClaimView<'a>) {
         // Keep speculative IDs and payers inline, even during the scan.
         if id.len() > size_of::<lines::Name>() || c.payer.len() > size_of::<lines::Name>() {
             *group = None;
@@ -2193,11 +2204,11 @@ impl<'a> DraftSweep<'a> {
         }
     }
 
-    fn save(self, cache: &mut DraftCache, marker: &deals::DemandMarker, who: &str, scope: &str) {
+    fn save(self, cache: &mut DraftCache, marker: &deals::DemandMarker, who: &str, scope: &str, first: Option<&str>) {
         let mut left = LIMIT - cache.recent.iter().map(|(n, _)| n).sum::<usize>();
         for (proof, group) in self.0 {
             let Some(SweepGroup { scanned, positive, rank, payers }) = group else { continue };
-            if positive == 0 {
+            if positive == 0 && first.is_none() {
                 continue;
             }
             let mut g = Box::new(DraftGroup {
@@ -2213,9 +2224,13 @@ impl<'a> DraftSweep<'a> {
                 payer_bound: if payers.len() < 64 { payers.len() } else { usize::MAX },
                 alternatives: Default::default(),
             });
+            if first == Some(proof) {
+                cache.active = Some(g);
+                continue;
+            }
             let bytes = g.park();
             if bytes > left || cache.recent.len() == DRAFT_GROUPS - 1 {
-                break;
+                continue;
             }
             left -= bytes;
             cache.recent.push_front((bytes, g));
@@ -2235,6 +2250,44 @@ struct DraftCache {
 }
 
 impl DraftCache {
+    // Cold batches tell us which proofs to rank before we touch any offers.
+    // Repeated proofs share the largest requested page, even for different texts.
+    fn prepare(&mut self, ledger: &deals::Ledger, who: &str, plans: &[Value]) {
+        if plans.len() < 2 || self.active.is_some() || !self.recent.is_empty() {
+            return;
+        }
+        let Some(scope) = plans[0]["ids"]["scope"].as_str() else { return };
+        let mut sweep = DraftSweep::default();
+        for plan in plans {
+            let Some(proof) = plan["ids"]["proof"].as_str() else { return };
+            if plan["ids"]["scope"] != scope || plan["max_per_payer"].as_u64().unwrap_or(64) != 64 {
+                return;
+            }
+            let n = if plan["compare_payers"] == true
+                || plan.get("min_total_earned").is_some()
+                || plan.get("min_assigned_without_largest").is_some()
+            {
+                128
+            } else {
+                plan["limit"].as_u64().unwrap_or(10) as usize
+            };
+            let group = sweep.0.entry(proof).or_default();
+            if group.as_ref().is_none_or(|g| g.rank.capacity < n) {
+                *group = Some(SweepGroup::new(n));
+            }
+        }
+        if sweep.0.len() < 2 || sweep.0.values().flatten().map(|g| g.rank.capacity).sum::<usize>() > SWEEP_SLOTS {
+            return;
+        }
+        let Some(rows) = ledger.dense_offers(who, scope != "assigned", scope != "open", None) else { return };
+        for (id, c) in rows {
+            if let Some(group) = sweep.0.get_mut(c.proof) {
+                DraftSweep::collect(group, id, &c);
+            }
+        }
+        sweep.save(self, &ledger.demand_marker(who), who, scope, plans[0]["ids"]["proof"].as_str());
+    }
+
     // Charge groups on the way out, after any changes to their candidates.
     // The active group stays outside this budget, as for a single proof.
     fn select(&mut self, proof: &str, scope: &str) -> Option<&mut DraftGroup> {
@@ -2728,7 +2781,7 @@ fn draft_above(
                     }
                 }
                 if let Some(batch) = sweep {
-                    batch.save(&mut session.draft, &marker, who, scope);
+                    batch.save(&mut session.draft, &marker, who, scope, None);
                 }
                 if track_payers && payers.len() < 64 {
                     payer_bound = payers.len();
@@ -4376,6 +4429,58 @@ fn full_sweep_covers_page_boundaries_and_respects_the_cache_budget() {
                 assert!(cached.iter().map(|x| x.0).sum::<usize>() <= LIMIT);
             }
         }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cold_batch_only_seeds_requested_proofs_at_their_largest_page() {
+    let dir = std::env::temp_dir().join(format!("wtn-cold-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut data = String::from("deposit p 1000000\n");
+    let mut plans = Vec::new();
+    for i in 0..160 {
+        let rule = format!("has term{i}");
+        let proof = format!("check-{}", deals::hash(rule.as_bytes()));
+        data += &format!("check {}\n", lines::to_hex(rule.as_bytes()));
+        if i != 159 {
+            for j in 0..32 {
+                data += &format!("offer j{i}-{j:02} p 20 m {proof}\n");
+            }
+        }
+        if i % 2 == 1 {
+            plans.push(json!({"text":format!("term{i}"),"ids":{"scope":"assigned","proof":proof},"limit":1,"cost":5}));
+        }
+    }
+    let mut larger = plans[0].clone();
+    larger["limit"] = json!(17);
+    plans.push(larger);
+    std::fs::write(dir.join("market.deals"), data).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let ledger = market.deals.read().unwrap();
+    let mut s = Session::default();
+    s.draft.prepare(ledger, "m", &plans);
+    assert_eq!(s.draft.active.as_ref().unwrap().prefix.len(), 17);
+    assert_eq!(s.draft.recent.len(), 79);
+    assert_eq!(s.draft.recent.iter().map(|(_, g)| g.prefix.len()).sum::<usize>(), 78);
+    for plan in &plans {
+        let got = draft_plan(ledger, "m", plan, &mut s).unwrap();
+        assert_eq!(got, draft_plan(ledger, "m", plan, &mut Session::default()).unwrap());
+    }
+    for field in ["scope", "cap", "compare"] {
+        let mut mixed = plans.clone();
+        match field {
+            "scope" => mixed[1]["ids"]["scope"] = json!("open"),
+            "cap" => mixed[1]["max_per_payer"] = json!(2),
+            _ => {
+                for plan in &mut mixed {
+                    plan["compare_payers"] = json!(true);
+                }
+            }
+        }
+        let mut cache = DraftCache::default();
+        cache.prepare(ledger, "m", &mixed);
+        assert!(cache.active.is_none() && cache.recent.is_empty());
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
