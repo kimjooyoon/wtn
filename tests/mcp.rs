@@ -6148,3 +6148,49 @@ fn shared_summary_prefix_commit_pays_only_the_shorter_ticket_once() {
     }
     assert_eq!(fs::read_to_string(path).unwrap(), data);
 }
+
+#[test]
+fn repeated_quotes_follow_both_documents_and_preserve_request_order() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-price-view-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let needs = dir.0.join("market.needs");
+    let deals = dir.0.join("market.deals");
+    let initial = "product a by bob gives x cost=1\nproduct b by bob gives y cost=1\nneed n by ann wants x y cost<=3\n";
+    let money = "deposit ann 100\ndeposit bob 100\n";
+    fs::write(&needs, initial).unwrap();
+    fs::write(&deals, money).unwrap();
+    let q = ("quote", json!({"need":"n"}));
+    let batch = ("quotes", json!({"needs":["n","missing"]}));
+    let replies = session_after(
+        &dir.0,
+        &[],
+        vec![
+            q.clone(),
+            q.clone(),
+            q.clone(),
+            q.clone(),
+            q.clone(),
+            batch.clone(),
+            batch,
+            ("quotes", json!({"needs":["missing","n"]})),
+            q,
+        ],
+        |i| match i {
+            1 => fs::write(&needs, format!("{initial}product pair by bob gives x y cost=3\n")).unwrap(),
+            3 => fs::write(&deals, format!("{money}deposit ann 10\n")).unwrap(),
+            7 => fs::write(&needs, format!("{initial}product pair by bob gives x y cost=3\nretract pair by bob\n"))
+                .unwrap(),
+            _ => {}
+        },
+    );
+    let result = |i: usize| &replies[i]["result"];
+    assert_eq!(result(0)["isError"], true);
+    assert_eq!(result(0), result(1));
+    assert_eq!(result(2)["structuredContent"]["cost"], 3);
+    assert_eq!(result(2), result(3));
+    assert_eq!(result(4)["structuredContent"]["balance"], 110);
+    assert_eq!(result(5), result(6));
+    assert_eq!(result(5)["structuredContent"]["items"][0], result(4)["structuredContent"]);
+    assert_eq!(result(7)["structuredContent"]["items"][1], result(4)["structuredContent"]);
+    assert_eq!(result(8)["isError"], true);
+}

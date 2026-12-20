@@ -1540,13 +1540,26 @@ impl Tool {
             "give_many" | "reuse_many" => give_many(m, actor.ok_or("read-only session")?, args),
             "next" => Ok(json!({"instructions":m.next(first,market::SHOWN)?.lines().collect::<Vec<_>>()})),
             "quotes" | "quote" => {
-                let (doc, ledger) = (m.needs.read()?, m.deals.read()?);
+                let (doc, needs) = m.needs.read_versioned()?;
+                let (ledger, deals) = m.deals.read_versioned()?;
+                // Quotes are advisory. Purchases always replan against live state.
+                if let Some(last) = &session.quote
+                    && last.needs == needs
+                    && last.deals == deals
+                    && last.args == *args
+                {
+                    return last.reply.clone();
+                }
                 let quote = |id: &str| {
                     let mut q = market::quote(doc, ledger, id)?;
                     q.as_object_mut().unwrap().remove("buy");
                     Ok(q)
                 };
-                if self.0 == "quote" { quote(first) } else { many(&args["needs"], quote) }
+                let reply = if self.0 == "quote" { quote(first) } else { many(&args["needs"], quote) };
+                // Keep at most one small request and response per session.
+                session.quote = (json_bytes(args) + reply.as_ref().map_or_else(String::len, json_bytes) <= 8192)
+                    .then(|| Box::new(LastQuote { needs, deals, args: args.clone(), reply: reply.clone() }));
+                reply
             }
             "buy" => m.buy(first, Some(arg("quote_id")), actor).map(|s| json!({"receipt":s})),
             "give" | "want" => {
@@ -6010,8 +6023,16 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
+struct LastQuote {
+    needs: String,
+    deals: String,
+    args: Value,
+    reply: Result<Value, String>,
+}
+
 #[derive(Default)]
 struct Session {
+    quote: Option<Box<LastQuote>>,
     ready: bool,
     slot: Option<u8>,
     reset_watches: bool,
