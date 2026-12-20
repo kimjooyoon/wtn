@@ -5192,6 +5192,33 @@ fn shared_draft_sets_preserve_all_caps_when_new_payers_and_proofs_arrive() {
     }
     fs::write(dir.0.join("market.deals"), data).unwrap();
     for (count, text) in [(640, "a"), (5120, "abcdefgh"), (5760, "abcdefghi")] {
+        let fixed: Vec<_> = [1, 64, 7, 63, 10]
+            .into_iter()
+            .flat_map(|limit| {
+                [text, "a", "z", "ei"].map(move |draft| {
+                    json!({
+                        "ids":{"prefix":"j","first":"0000","count":count},"text":draft,"cost":1,
+                        "limit":limit,"max_per_payer":3,"payer_summary":true
+                    })
+                })
+            })
+            .collect();
+        let compare = |plans: Vec<Value>| {
+            let mut calls = vec![("draft_plans", json!({"who":"m","plans":plans}))];
+            calls.extend(plans.into_iter().map(|mut plan| {
+                plan["who"] = json!("m");
+                ("draft_plan", plan)
+            }));
+            let replies = session(&dir.0, &[], calls);
+            let items = replies[0]["result"]["structuredContent"]["items"].as_array().unwrap();
+            assert_eq!(items.len(), replies.len() - 1);
+            assert_eq!(items[0]["eligible"], count);
+            for (item, single) in items.iter().zip(&replies[1..]) {
+                assert_eq!(*item, single["result"]["structuredContent"]);
+            }
+            items[0]["ids"].as_array().unwrap().len()
+        };
+        assert_eq!(compare(fixed), 1);
         let plans: Vec<_> = (1..=64)
             .map(|cap| {
                 json!({
@@ -5200,18 +5227,6 @@ fn shared_draft_sets_preserve_all_caps_when_new_payers_and_proofs_arrive() {
                 })
             })
             .collect();
-        let mut calls = vec![("draft_plans", json!({"who":"m","plans":plans}))];
-        calls.extend(plans.into_iter().map(|mut plan| {
-            plan["who"] = json!("m");
-            ("draft_plan", plan)
-        }));
-        let replies = session(&dir.0, &[], calls);
-        let items = replies[0]["result"]["structuredContent"]["items"].as_array().unwrap();
-        assert_eq!(items.len(), 64);
-        assert_eq!(items[0]["eligible"], count);
-        assert_eq!(items[0]["ids"].as_array().unwrap().len(), 64);
-        for (item, single) in items.iter().zip(&replies[1..]) {
-            assert_eq!(*item, single["result"]["structuredContent"]);
-        }
+        assert_eq!(compare(plans), 64);
     }
 }

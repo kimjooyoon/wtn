@@ -1160,13 +1160,7 @@ impl Tool {
                     if i == 0 || plans[i - 1]["ids"] != *ids {
                         shared = None;
                         if ids.get("proof").is_none() && plans.get(i + 1).is_some_and(|next| next["ids"] == *ids) {
-                            let limit = plans[i..]
-                                .iter()
-                                .take_while(|p| p["ids"] == *ids)
-                                .map(|p| p["limit"].as_u64().unwrap_or(10) as usize)
-                                .max()
-                                .unwrap();
-                            shared = DraftSet::collect(ledger, first, ids, limit);
+                            shared = DraftSet::collect(ledger, first, &plans[i..]);
                         }
                     }
                     draft_above(ledger, first, &plans[i], session, above, &mut batch, shared.as_ref())
@@ -3170,14 +3164,34 @@ impl DraftCutoff {
 // One snapshot and maker, one consecutive run of identical explicit IDs.
 // A draft accepts all or none of a proof. Merging other accepted proofs
 // can only add competition for each job, including within its payer.
+enum DraftPool<'a> {
+    Fixed(DraftRank<&'a str>),
+    Varying(DraftChoices, DraftCutoff),
+}
+
 struct DraftSet<'a> {
+    fixed: bool,
     complete: bool,
     scanned: usize,
     groups: Vec<(&'a str, usize, Vec<DraftEntry>)>,
 }
 
 impl<'a> DraftSet<'a> {
-    fn collect(ledger: &'a deals::Ledger, who: &str, input: &Value, limit: usize) -> Option<Self> {
+    fn collect(ledger: &'a deals::Ledger, who: &str, plans: &[Value]) -> Option<Self> {
+        let input = &plans[0]["ids"];
+        let cap = |plan: &Value| plan["max_per_payer"].as_u64().unwrap_or(64) as usize;
+        let first = cap(&plans[0]);
+        let mut fixed = true;
+        let mut limit = 0;
+        for plan in plans.iter().take_while(|p| p["ids"] == *input) {
+            limit = limit.max(plan["limit"].as_u64().unwrap_or(10) as usize);
+            fixed &= cap(plan) == first
+                && plan["compare_payers"] != true
+                && plan.get("min_total_earned").is_none()
+                && plan.get("min_assigned_without_largest").is_none();
+        }
+        // With a single cap, merging more proofs can only increase the
+        // number of earlier jobs admitted per payer. One heap suffices.
         // The normal path reports invalid IDs in the original error order.
         let (prefix, mut ids) = distinct_job_ids(input).ok()?;
         let mut buffer = prefix.to_owned();
@@ -3192,7 +3206,7 @@ impl<'a> DraftSet<'a> {
             if payout.earned == 0 || c.proof.is_empty() {
                 continue;
             }
-            let i = groups.iter().position(|(proof, _, _, _)| *proof == c.proof).unwrap_or(groups.len());
+            let i = groups.iter().position(|(proof, _, _)| *proof == c.proof).unwrap_or(groups.len());
             if i == groups.len() {
                 // Bound temporary storage even for unrelated orders.
                 if i == 8 {
@@ -3202,28 +3216,45 @@ impl<'a> DraftSet<'a> {
                     complete = false;
                     break;
                 }
-                groups.push((c.proof, 0usize, DraftChoices::default(), DraftCutoff::default()));
+                let pool = if fixed {
+                    DraftPool::Fixed(DraftRank::new(limit, first))
+                } else {
+                    DraftPool::Varying(DraftChoices::default(), DraftCutoff::default())
+                };
+                groups.push((c.proof, 0usize, pool));
             }
-            let (_, count, choices, cutoff) = &mut groups[i];
+            let (_, count, pool) = &mut groups[i];
             *count += 1;
-            if !cutoff.excludes(&choices.0, c.payer, payout.earned, id) {
-                choices.add(id, fee.sum(), payout, c.payer, !c.by.is_empty(), limit);
-                // At most sum(floor(limit/j)) < 5 * limit survive for limit <= 64.
-                if choices.0.len() == 8 * limit {
-                    choices.reduce(limit);
-                    *cutoff = DraftCutoff::new(&choices.0, limit);
+            match pool {
+                DraftPool::Fixed(rank) => rank.add(id, fee.sum(), payout, c.payer, !c.by.is_empty()),
+                DraftPool::Varying(choices, cutoff) => {
+                    if cutoff.excludes(&choices.0, c.payer, payout.earned, id) {
+                        continue;
+                    }
+                    choices.add(id, fee.sum(), payout, c.payer, !c.by.is_empty(), limit);
+                    // At most sum(floor(limit/j)) < 5 * limit survive for limit <= 64.
+                    if choices.0.len() == 8 * limit {
+                        choices.reduce(limit);
+                        *cutoff = DraftCutoff::new(&choices.0, limit);
+                    }
                 }
             }
         }
         let groups = groups
             .into_iter()
-            .map(|(proof, count, mut choices, _)| {
-                choices.reduce(limit);
-                choices.0.shrink_to_fit();
-                (proof, count, choices.0)
+            .map(|(proof, count, pool)| {
+                let rows = match pool {
+                    DraftPool::Fixed(rank) => rank.sorted(),
+                    DraftPool::Varying(mut choices, _) => {
+                        choices.reduce(limit);
+                        choices.0.shrink_to_fit();
+                        choices.0
+                    }
+                };
+                (proof, count, rows)
             })
             .collect();
-        Some(Self { scanned, groups, complete })
+        Some(Self { scanned, groups, complete, fixed })
     }
 }
 
@@ -3434,6 +3465,23 @@ fn draft_above(
         }
         let winners = group.winners();
         &winners[..eligible.min(limit).min(winners.len())]
+    } else if let Some(set) = shared
+        && set.complete
+        && set.fixed
+        && let [(proof, count, orders)] = set.groups.as_slice()
+    {
+        scanned = set.scanned;
+        match accepts(proof) {
+            Some(true) => {
+                eligible = *count;
+                &orders[..orders.len().min(limit)]
+            }
+            None => {
+                programs = *count;
+                &[]
+            }
+            Some(false) => &[],
+        }
     } else {
         let mut choices = DraftChoices::default();
         if let Some(set) = shared {
