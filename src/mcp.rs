@@ -2955,10 +2955,6 @@ impl PayerComparison<'_> {
     }
 }
 
-// The j-th job of a payer can only enter a delivery if fewer than
-// floor(limit / j) other payers already have j better jobs. At that
-// point those jobs and its own j-1 predecessors would fill the delivery.
-// Inserting more orders never makes a discarded job competitive again.
 #[derive(Default)]
 struct DraftChoices(Vec<DraftEntry>);
 
@@ -2972,18 +2968,7 @@ impl DraftChoices {
     }
 
     fn reduce(&mut self, limit: usize) {
-        let mut seen = std::collections::HashMap::new();
-        let mut ranks = [0usize; 64];
-        self.0.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        self.0.retain(|(_, payer, _)| {
-            let j = seen.entry(payer.clone()).or_insert(0usize);
-            *j += 1;
-            if *j > limit {
-                return false;
-            }
-            ranks[*j - 1] += 1;
-            ranks[*j - 1] <= limit / *j
-        });
+        DraftCutoff::default().reduce(&mut self.0, limit);
     }
 
     fn compare(rows: Cow<'_, [DraftEntry]>, limit: usize) -> PayerComparison<'_> {
@@ -3116,9 +3101,10 @@ impl DraftGroup {
     }
 }
 
-// Find the smallest cap k that fills a page. Jobs worse than this
-// prefix lose at every cap >= k. If their payer already has k-1 jobs
-// in the prefix, they cannot enter at any smaller cap either.
+// Keep the union of the winning pages for caps 1..=limit. With j
+// earlier jobs from this payer, the next job needs cap j+1 or higher.
+// If that page is full, every larger cap is full too. Adding orders
+// can only increase the number of earlier jobs admitted at each cap.
 #[derive(Default)]
 struct DraftCutoff {
     end: usize,
@@ -3127,29 +3113,51 @@ struct DraftCutoff {
 }
 
 impl DraftCutoff {
-    fn new(rows: &[DraftEntry], limit: usize) -> Self {
-        let mut seen = std::collections::HashMap::new();
-        let mut ranks = [0; 64];
-        for (i, (_, payer, _)) in rows.iter().enumerate() {
-            let count = seen.entry(payer.clone()).or_insert(0usize);
-            ranks[*count] += 1;
-            *count += 1;
-            if seen.len() == limit {
-                return Self { end: i + 1, ..Self::default() };
+    fn reduce(&mut self, rows: &mut Vec<DraftEntry>, limit: usize) {
+        self.seen.clear();
+        let mut counts = [0u8; 64];
+        let mut open = limit;
+        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        rows.retain(|(_, payer, _)| {
+            if open == 0 {
+                return false;
             }
-        }
-        // ranks[j] is the number of additional jobs admitted at cap j+1.
-        let mut total = 0;
-        let prior = ranks
-            .iter()
-            .position(|n| {
-                total += n;
-                total >= limit
-            })
-            .unwrap();
-        Self { end: rows.len(), prior, seen }
+            let prior = self.seen.entry(payer.clone()).or_default();
+            if *prior >= open {
+                return false;
+            }
+            for n in &mut counts[*prior..open] {
+                *n += 1;
+            }
+            *prior += 1;
+            while open != 0 && counts[open - 1] as usize == limit {
+                open -= 1;
+            }
+            true
+        });
+        self.end = rows.len();
+        self.prior = open;
     }
 
+    fn consider(
+        &mut self,
+        choices: &mut DraftChoices,
+        limit: usize,
+        id: &str,
+        c: &deals::ClaimView<'_>,
+        fee: u64,
+        payout: deals::Purse,
+    ) {
+        if !self.excludes(&choices.0, c.payer, payout.earned, id) {
+            choices.add(id, fee, payout, c.payer, !c.by.is_empty(), limit);
+            if choices.0.len() == self.end + limit {
+                self.reduce(&mut choices.0, limit);
+            }
+        }
+    }
+
+    // A worse job cannot win at a full cap, or at a smaller cap
+    // already exhausted by this payer in the retained prefix.
     fn excludes(&self, rows: &[DraftEntry], payer: &str, earned: u64, id: &str) -> bool {
         use std::cmp::Reverse;
         if self.end == 0 {
@@ -3170,7 +3178,9 @@ enum DraftPool<'a> {
 }
 
 struct DraftSet<'a> {
-    fixed: bool,
+    // A single proof needs only the ordinal within its payer to apply
+    // any cap. Fixed caps are already enforced by the heap.
+    ordinals: Vec<u8>,
     complete: bool,
     scanned: usize,
     groups: Vec<(&'a str, usize, Vec<DraftEntry>)>,
@@ -3228,33 +3238,38 @@ impl<'a> DraftSet<'a> {
             match pool {
                 DraftPool::Fixed(rank) => rank.add(id, fee.sum(), payout, c.payer, !c.by.is_empty()),
                 DraftPool::Varying(choices, cutoff) => {
-                    if cutoff.excludes(&choices.0, c.payer, payout.earned, id) {
-                        continue;
-                    }
-                    choices.add(id, fee.sum(), payout, c.payer, !c.by.is_empty(), limit);
-                    // At most sum(floor(limit/j)) < 5 * limit survive for limit <= 64.
-                    if choices.0.len() == 8 * limit {
-                        choices.reduce(limit);
-                        *cutoff = DraftCutoff::new(&choices.0, limit);
-                    }
+                    cutoff.consider(choices, limit, id, &c, fee.sum(), payout);
                 }
             }
         }
+        let single = complete && groups.len() == 1;
+        let mut ordinals = Vec::new();
         let groups = groups
             .into_iter()
             .map(|(proof, count, pool)| {
                 let rows = match pool {
                     DraftPool::Fixed(rank) => rank.sorted(),
-                    DraftPool::Varying(mut choices, _) => {
-                        choices.reduce(limit);
+                    DraftPool::Varying(mut choices, mut cutoff) => {
+                        if choices.0.len() != cutoff.end {
+                            cutoff.reduce(&mut choices.0, limit);
+                        }
                         choices.0.shrink_to_fit();
+                        if single {
+                            // Reuse the final counts instead of building a map per draft.
+                            ordinals.resize(choices.0.len(), 0);
+                            for (j, (_, payer, _)) in ordinals.iter_mut().zip(&choices.0).rev() {
+                                let n = cutoff.seen.get_mut(payer).unwrap();
+                                *j = *n as u8;
+                                *n -= 1;
+                            }
+                        }
                         choices.0
                     }
                 };
                 (proof, count, rows)
             })
             .collect();
-        Some(Self { scanned, groups, complete, fixed })
+        Some(Self { scanned, groups, complete, ordinals })
     }
 }
 
@@ -3287,6 +3302,7 @@ fn draft_above(
     let mut comparison = None;
     let mut samples = PayerSamples::new();
     let explicit;
+    let mut ordinals: &[u8] = &[];
     let orders: &[DraftEntry] = if let Some(proof) = input["proof"].as_str() {
         let scope = input["scope"].as_str().unwrap();
         let marker = ledger.demand_marker(who);
@@ -3467,21 +3483,25 @@ fn draft_above(
         &winners[..eligible.min(limit).min(winners.len())]
     } else if let Some(set) = shared
         && set.complete
-        && set.fixed
         && let [(proof, count, orders)] = set.groups.as_slice()
     {
         scanned = set.scanned;
-        match accepts(proof) {
+        let rows: &[DraftEntry] = match accepts(proof) {
             Some(true) => {
                 eligible = *count;
-                &orders[..orders.len().min(limit)]
+                orders
             }
             None => {
                 programs = *count;
                 &[]
             }
             Some(false) => &[],
+        };
+        if compare {
+            comparison = Some(DraftChoices::compare(Cow::Borrowed(rows), limit));
         }
+        ordinals = &set.ordinals;
+        rows
     } else {
         let mut choices = DraftChoices::default();
         if let Some(set) = shared {
@@ -3490,7 +3510,7 @@ fn draft_above(
                 match accepts(proof) {
                     Some(true) => {
                         eligible += count;
-                        if !set.complete && !choose {
+                        if !set.complete && !compare {
                             for (Reverse((earned, Reverse(id), fee, free)), payer, assigned) in orders {
                                 rank.add(
                                     id.as_str(),
@@ -3525,6 +3545,10 @@ fn draft_above(
             for _ in 0..scanned {
                 ids.next();
             }
+            let mut cutoff = DraftCutoff::default();
+            if compare && choices.0.len() >= limit {
+                cutoff.reduce(&mut choices.0, limit);
+            }
             let mut buffer = prefix.to_owned();
             while let Some(suffix) = ids.next() {
                 scanned += 1;
@@ -3538,9 +3562,8 @@ fn draft_above(
                     Some(true) => {
                         eligible += 1;
                         if compare {
-                            choices.add(id, fee.sum(), payout, c.payer, !c.by.is_empty(), limit);
-                        }
-                        if !choose {
+                            cutoff.consider(&mut choices, limit, id, &c, fee.sum(), payout);
+                        } else {
                             rank.add(id, fee.sum(), payout, c.payer, !c.by.is_empty());
                         }
                     }
@@ -3549,10 +3572,14 @@ fn draft_above(
                 }
             }
             drop(ids);
-            explicit = rank.sorted();
-            if compare {
-                comparison = Some(choices.finish(limit));
-            }
+            explicit = if compare {
+                let values = choices.finish(limit);
+                let rows = if choose { Vec::new() } else { pick_cap(&values.rows, max_per_payer, limit) };
+                comparison = Some(values);
+                rows
+            } else {
+                rank.sorted()
+            };
         }
         &explicit
     };
@@ -3561,13 +3588,27 @@ fn draft_above(
     let orders = if choose {
         let values = comparison.as_ref().unwrap();
         selected = values.choose(max_per_payer, minimum.unwrap_or(0), remaining.unwrap_or(0));
-        chosen_orders = selected.map(|cap| pick_cap(&values.rows, cap, limit)).unwrap_or_default();
-        &chosen_orders[..]
+        match selected {
+            None => &[][..],
+            Some(_) if !ordinals.is_empty() => orders,
+            Some(cap) => {
+                chosen_orders = pick_cap(&values.rows, cap, limit);
+                &chosen_orders[..]
+            }
+        }
     } else {
         orders
     };
+    let cap = selected.unwrap_or(max_per_payer) as u8;
+    let page = || {
+        orders
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| (ordinals.is_empty() || ordinals[i] <= cap).then_some(row))
+            .take(limit)
+    };
     let (mut earned, mut fee, mut free) = (0u64, 0u64, 0u64);
-    for (Reverse((e, _, charge, f)), ..) in orders {
+    for (Reverse((e, _, charge, f)), ..) in page() {
         earned += e;
         fee += charge;
         free += f;
@@ -3576,10 +3617,12 @@ fn draft_above(
     if margin <= above {
         return Ok(None);
     }
-    let chosen: Vec<_> = orders.iter().map(|(Reverse((_, Reverse(id), ..)), ..)| id).collect();
-    let mut result = json!({"who":who,"day":ledger.day,"ids":chosen,"scanned":scanned,"eligible":eligible,
+    let mut chosen = Vec::with_capacity(orders.len().min(limit));
+    chosen.extend(page().map(|(Reverse((_, Reverse(id), ..)), ..)| Value::String(id.to_string())));
+    let mut result = json!({"who":who,"day":ledger.day,"scanned":scanned,"eligible":eligible,
         "skipped_programs":programs,"gross":earned+fee+free,"fee":fee,"free":free,"earned":earned,
         "cost":cost,"margin":margin});
+    result["ids"] = Value::Array(chosen);
     if args["compare_payers"] == true {
         result["payer_comparison"] = json!(comparison);
     }
@@ -3591,7 +3634,7 @@ fn draft_above(
     }
     if choose || args["payer_summary"] == true {
         let mut assigned = AssignedPayout::default();
-        for (Reverse((earned, ..)), payer, by_maker) in orders {
+        for (Reverse((earned, ..)), payer, by_maker) in page() {
             assigned.add(payer, *by_maker, *earned);
         }
         let remaining = assigned.without_largest();
@@ -5490,5 +5533,41 @@ fn decimal_jobs_preserve_variable_width_names_and_long_utf8_boundaries() {
         }
         assert!(ids.next().is_none());
         assert!(distinct_job_ids(&json!(format!("z {long} x {long}"))).is_err());
+    }
+}
+
+#[test]
+fn shared_draft_sets_keep_exactly_the_union_of_winners_across_caps() {
+    use std::cmp::Reverse;
+    for limit in [1, 2, 3, 7, 10, 31, 63, 64] {
+        for payers in [1, 3, 9, 64, 512] {
+            let mut all = Vec::new();
+            let mut kept = Vec::new();
+            let mut cutoff = DraftCutoff::default();
+            for i in 0..1800 {
+                let id = format!("j{:04}", (i * 719) % 1801);
+                let payer = format!("long-계정-with-an-external-name-{}", if i < 200 { 0 } else { i % payers });
+                let earned = 1 + ((i * 11 + i / 99) % 17) as u64;
+                let row: DraftEntry =
+                    (Reverse((earned, Reverse(id.as_str().into()), 1, 0)), payer.as_str().into(), i % 3 == 0);
+                all.push(row.clone());
+                if !cutoff.excludes(&kept, &payer, earned, &id) {
+                    kept.push(row);
+                    if kept.len() == cutoff.end + limit {
+                        cutoff.reduce(&mut kept, limit);
+                    }
+                }
+            }
+            cutoff.reduce(&mut kept, limit);
+            all.sort_unstable();
+            let mut union = std::collections::BTreeSet::new();
+            for cap in 1..=limit {
+                let winners = pick_cap(&all, cap, limit);
+                assert_eq!(pick_cap(&kept, cap, limit), winners);
+                union.extend(winners);
+            }
+            assert_eq!(kept, union.into_iter().collect::<Vec<_>>());
+            assert!(cutoff.seen.len() <= limit);
+        }
     }
 }
