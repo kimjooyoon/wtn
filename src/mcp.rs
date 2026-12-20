@@ -1272,6 +1272,14 @@ struct Ranking {
     rows: Vec<(lines::Name, Group)>,
     thresholds: Vec<i64>,
     incremental: bool,
+    tail: Option<DemandTail>,
+}
+
+// The best discarded group and the key budget of all discarded groups.
+struct DemandTail {
+    score: (i64, i64),
+    proof: lines::Name,
+    bytes: usize,
 }
 
 fn plan_work(
@@ -1383,22 +1391,7 @@ fn plan_work(
     let next = jobs.next().map(|(place, ..)| place);
     // Keep payer counts only on dense, bounded markets. Streaming scans
     // deliberately discarded payer identities and cannot undo a withdrawal.
-    let mut incremental = summary
-        && !streaming
-        && scanned >= 256
-        && fits_demand_cache(rows.len(), rows.iter().map(|(_, g)| g.accounts).sum(), bytes);
-    drop(index);
-    // Only paged replies and incremental updates need owned per-payer details.
-    if !summary || incremental {
-        for ((_, group), pairs) in rows.iter_mut().zip(&local) {
-            for &(payer, pair) in pairs {
-                if pair.1 != 0 {
-                    group.payers.insert(payer.into(), pair);
-                }
-            }
-        }
-    }
-    drop(local);
+    let mut incremental = summary && !streaming && scanned >= 256;
     rows.retain(|(proof, g)| {
         if ledger.rules(proof).is_some() {
             return true;
@@ -1407,15 +1400,53 @@ fn plan_work(
         skipped += g.orders;
         false
     });
-    let mut rank =
-        Ranking { screened, scanned, skipped, total: rows.len(), next, rows, thresholds: Vec::new(), incremental };
+    let mut rank = Ranking {
+        screened,
+        scanned,
+        skipped,
+        total: rows.len(),
+        next,
+        rows,
+        thresholds: Vec::new(),
+        incremental,
+        tail: None,
+    };
     rank.sort();
-    if summary && !incremental {
-        rank.rows.truncate(DEMAND_LIMIT);
-        for (_, g) in &mut rank.rows {
-            g.payers.clear();
+    let partial = summary
+        && !(incremental && fits_demand_cache(rank.total, rank.rows.iter().map(|(_, g)| g.accounts).sum(), bytes));
+    if partial {
+        if incremental && let Some((proof, g)) = rank.rows.get(DEMAND_LIMIT) {
+            rank.tail = Some(DemandTail { score: g.score(screened), proof: proof.clone(), bytes });
+        } else {
+            rank.incremental = false;
         }
+        rank.rows.truncate(DEMAND_LIMIT);
         rank.rows.shrink_to_fit();
+    }
+    // Copy only the retained payer names after sorting. The scan index still
+    // maps each proof to its original pair of borrowed subtotals.
+    if !summary || rank.incremental {
+        for (proof, group) in &mut rank.rows {
+            for (payer, pair) in local[index[proof.as_str()]] {
+                if pair.1 != 0 {
+                    group.payers.insert(payer.into(), pair);
+                }
+            }
+        }
+    }
+    if partial {
+        let (pairs, kept) = rank.budget();
+        if !fits_demand_cache(rank.rows.len(), pairs, kept) {
+            rank.incremental = false;
+        }
+        if !rank.incremental {
+            rank.tail = None;
+            for (_, g) in &mut rank.rows {
+                g.payers.clear();
+            }
+        } else if let Some(tail) = &mut rank.tail {
+            tail.bytes -= kept;
+        }
     }
     Ok(rank)
 }
@@ -1433,6 +1464,10 @@ impl Group {
         } else {
             self.assigned_earned.min(self.earned - self.largest)
         }
+    }
+
+    fn score(&self, screened: bool) -> (i64, i64) {
+        (self.primary(screened), self.earned)
     }
 
     fn update(&mut self, c: &deals::DemandChange, orders: isize) -> Option<()> {
@@ -1464,12 +1499,21 @@ impl Group {
 }
 
 impl Ranking {
+    fn budget(&self) -> (usize, usize) {
+        let pairs = self.rows.iter().map(|(_, g)| g.accounts).sum::<usize>();
+        let names = self.rows.iter().flat_map(|(_, g)| g.payers.keys()).map(|p| p.len()).sum::<usize>();
+        (pairs, self.rows.len() * 256 + pairs * 16 + names)
+    }
+
     fn sort(&mut self) {
-        let key = |g: &Group| std::cmp::Reverse((g.primary(self.screened), g.earned));
+        let key = |g: &Group| std::cmp::Reverse(g.score(self.screened));
         self.rows.sort_unstable_by(|(a, x), (b, y)| key(x).cmp(&key(y)).then_with(|| a.cmp(b)));
         if self.screened {
-            self.thresholds.clear();
-            self.thresholds.extend(self.rows.iter().map(|(_, g)| g.primary(true)));
+            // A partial refresh changes only the prefix. Keep the rest for matched_by_cost.
+            self.thresholds.resize(self.total, 0);
+            for (value, (_, g)) in self.thresholds.iter_mut().zip(&self.rows) {
+                *value = g.primary(true);
+            }
         }
     }
 
@@ -1491,7 +1535,7 @@ impl Ranking {
             let i = match self.rows.iter().position(|(proof, _)| proof == c.proof) {
                 Some(i) => i,
                 None => {
-                    if !c.added {
+                    if !c.added || self.tail.is_some() {
                         return None;
                     }
                     ledger.rules(&c.proof)?;
@@ -1505,18 +1549,31 @@ impl Ranking {
             self.rows[i].1.ids = OrderIds::default();
             self.rows[i].1.update(c, orders)?;
             if self.rows[i].1.orders == 0 {
+                if self.tail.is_some() {
+                    return None;
+                }
                 self.rows.swap_remove(i);
             }
             changed = true;
         }
         if changed {
-            self.total = self.rows.len();
-            let pairs = self.rows.iter().map(|(_, g)| g.accounts).sum::<usize>();
-            let names = self.rows.iter().flat_map(|(_, g)| g.payers.keys()).map(|p| p.len()).sum::<usize>();
-            if !fits_demand_cache(self.total, pairs, self.total * 256 + pairs * 16 + names) {
+            let (pairs, bytes) = self.budget();
+            if !fits_demand_cache(self.rows.len(), pairs, bytes) {
                 return None;
             }
+            if self.tail.is_none() {
+                self.total = self.rows.len();
+            }
             self.sort();
+            if let Some(tail) = &self.tail {
+                let (proof, last) = self.rows.last()?;
+                let score = last.score(self.screened);
+                // No discarded group changed. Crossing the boundary, even on
+                // a proof-ID tie break, requires a fresh global ranking.
+                if bytes + tail.bytes > LIMIT || score < tail.score || (score == tail.score && proof > &tail.proof) {
+                    return None;
+                }
+            }
             for (_, g) in self.rows.iter_mut().skip(DEMAND_LIMIT) {
                 g.ids = OrderIds::default();
             }
@@ -3133,4 +3190,49 @@ fn packed_demand_keeps_nonempty_suffixes_at_unicode_boundaries() {
         assert_eq!(OrderIds::render(&list, names.len(), false).unwrap(), json!(names));
         assert!(OrderIds::render(&list, 2, true).is_err());
     }
+}
+
+#[test]
+fn large_demand_refresh_preserves_all_thresholds_and_detects_a_tied_boundary() {
+    let dir = std::env::temp_dir().join(format!("wtn-demand-tail-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let mut data = String::from("deposit a 100000\ndeposit b 100000\n");
+    let mut proofs = Vec::new();
+    for i in 0..641 {
+        let rule = format!("has item{i}");
+        let proof = format!("check-{}", deals::hash(rule.as_bytes()));
+        data += &format!("check {}\noffer a{i} a 20 m {proof}\noffer b{i} b 20 m {proof}\n", market::hex(&rule));
+        proofs.push(proof);
+    }
+    proofs.sort();
+    data += &format!("offer bonus a 20 m {}\n", proofs[640]);
+    std::fs::write(&path, data).unwrap();
+    let mut m = Market::connect(dir.to_str().unwrap());
+    let ledger = m.deals.read().unwrap();
+    let mut before = ledger.demand_marker("m");
+    let mut rank = plan_work(ledger, "m", None, true).unwrap();
+    assert_eq!(rank.rows.len(), 50);
+    assert_eq!(rank.tail.as_ref().unwrap().proof, proofs[49]);
+    let args = json!({"cost":0,"costs":[0,18,19,38],"include_ids":true});
+    assert_eq!(rank.page(ledger, "m", &args, 50).unwrap()["matched_by_cost"], json!([641, 641, 0, 0]));
+    let append =
+        |event: &str| writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "{event}").unwrap();
+    for event in [format!("offer extra b 20 m {}", proofs[640]), "cancel extra b".into()] {
+        append(&event);
+        let ledger = m.deals.read().unwrap();
+        let marker = ledger.demand_marker("m");
+        rank.refresh(ledger, &before, &marker).unwrap();
+        before = marker;
+        let mut fresh = plan_work(ledger, "m", None, true).unwrap();
+        assert_eq!(rank.thresholds.len(), 641);
+        assert_eq!(rank.thresholds, fresh.thresholds);
+        assert_eq!(rank.page(ledger, "m", &args, 50).unwrap(), fresh.page(ledger, "m", &args, 50).unwrap());
+    }
+    append("cancel bonus a");
+    let ledger = m.deals.read().unwrap();
+    assert!(rank.refresh(ledger, &before, &ledger.demand_marker("m")).is_none());
+    let fresh = plan_work(ledger, "m", None, true).unwrap();
+    assert_eq!(fresh.rows[49].0, proofs[49]);
+    std::fs::remove_dir_all(dir).unwrap();
 }
