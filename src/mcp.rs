@@ -186,6 +186,12 @@ const TOOLS: &[Tool] = &[
     ),
     Tool("audit", "Check conservation of issued tokens.", &[], false),
     Tool(
+        "offer_changes",
+        "Omit since to start or reset tracking of outstanding offer IDs. Then pass the last revision as since to get net added and removed ID arrays. One watch per session. On offer_watch_expired restart and rebuild from offers.",
+        &[("since", OptionalName)],
+        false,
+    ),
+    Tool(
         "offers",
         "Outstanding offers, highest rewards first. Pass next_cursor as cursor to continue.",
         &[
@@ -396,6 +402,13 @@ impl Tool {
                 many(&args["payers"], |payer| Ok(ledger.usage(payer)))
             }
             "earnings" => earnings(m.deals.read()?, first, &args["ids"], args["cost"].as_i64().unwrap()),
+            "offer_changes" => {
+                let (ledger, current) = m.deals.read_versioned()?;
+                let (added, removed) = ledger
+                    .offer_changes(args["since"].as_str(), &current)
+                    .ok_or("offer_watch_expired: restart offer_changes without since and rebuild from offers")?;
+                Ok(json!({"revision":current,"added":added,"removed":removed}))
+            }
             "offers" if args["ids_only"] == true => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let mut ids = String::new();

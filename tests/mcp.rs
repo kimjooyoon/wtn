@@ -42,9 +42,9 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 31,
-            Some(&"--sponsor") => 33,
-            _ => 38,
+            None => 32,
+            Some(&"--sponsor") => 34,
+            _ => 39,
         }
     );
     let replies = calls
@@ -1989,4 +1989,52 @@ fn offer_id_pages_bound_watch_count_and_detect_drift() {
     fs::write(&path, ledger).unwrap();
     let stale = session(&dir.0, &[], vec![next]);
     assert!(stale[0]["result"]["content"][0]["text"].as_str().unwrap().contains("ledger_changed"));
+}
+
+#[test]
+fn offer_changes_reconcile_snapshot_appends_and_reject_lost_sessions() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-offer-changes-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    fs::write(&path, "deposit p 100000\noffer old p 10\n").unwrap();
+    let start = ("offer_changes", json!({}));
+    let initial = session(&dir.0, &[], vec![start.clone()]);
+    let rev = &initial[0]["result"]["structuredContent"]["revision"];
+    let poll = ("offer_changes", json!({"since":rev}));
+    let out = session_after(
+        &dir.0,
+        &[],
+        vec![
+            poll.clone(),
+            start.clone(),
+            ("offers", json!({"ids_only":true,"revision":format!("snapshot-{}",rev.as_str().unwrap())})),
+            ("watch_phases", json!({"ids":"old"})),
+            ("offer_changes", json!({"since":"wrong"})),
+            poll.clone(),
+            poll,
+            ("offer_changes", json!({"since":null})),
+            start,
+        ],
+        |i| {
+            if i == 1 {
+                writeln!(
+                    fs::OpenOptions::new().append(true).open(&path).unwrap(),
+                    "offer 한글 p 20\ncancel old p\noffer gone p 10\ncancel gone p\noffer new p 5"
+                )
+                .unwrap();
+            }
+        },
+    );
+    let page = |i: usize| &out[i]["result"]["structuredContent"];
+    assert_eq!(page(1), &json!({"revision":rev,"added":[],"removed":[]}));
+    assert_eq!(page(2)["ids"], "old");
+    assert_eq!(page(5)["added"], json!(["new", "한글"]));
+    assert_eq!(page(5)["removed"], json!(["old"]));
+    assert_eq!(page(5)["revision"], page(3)["revision"]);
+    for i in [0, 4, 6] {
+        assert!(out[i]["result"]["content"][0]["text"].as_str().unwrap().contains("offer_watch_expired"));
+    }
+    assert_eq!(out[7]["error"]["code"], -32602);
+    assert_eq!(page(8)["added"], json!([]));
+    assert_eq!(page(8)["revision"], page(5)["revision"]);
 }
