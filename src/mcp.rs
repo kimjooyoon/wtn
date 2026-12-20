@@ -1483,6 +1483,24 @@ impl RewardCurve {
         self.totals.insert(position, sum + earned);
     }
 
+    fn remove(&mut self, earned: u64) {
+        let (position, sum) = profitable_prefix(&self.totals, earned);
+        if self.totals.get(position) != Some(&(sum + earned)) {
+            return;
+        }
+        // A full prefix may have omitted ties. After removing one copy, never
+        // claim completeness below the old last payout without a fresh search.
+        if self.totals.len() == self.limit {
+            let last = self.totals[self.limit - 1];
+            let previous = if self.limit == 1 { 0 } else { self.totals[self.limit - 2] };
+            self.floor = self.floor.max(last - previous);
+        }
+        self.totals.remove(position);
+        for total in &mut self.totals[position..] {
+            *total -= earned;
+        }
+    }
+
     fn covers(&self, floor: u64, limit: usize) -> bool {
         // A full requested prefix already contains the best rewards at any lower cost.
         // Otherwise we need proof the previous search exhausted this price range.
@@ -1509,15 +1527,24 @@ fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &
         None
     };
     let marker = ledger.exact_marker(who);
-    // A fixed set may exclude new arrivals. Only the market curve can merge these payouts.
+    let mut search_limit = limit;
+    // Only the market curve can apply changes without knowing individual IDs.
     if resume.is_none()
         && let Some(curve) = session.curve.as_mut()
         && curve.resume.is_none()
         && curve.marker != marker
-        && let Some(additions) = ledger.exact_additions_since(&curve.marker)
+        && let Some(changes) = ledger.exact_changes_since(&curve.marker)
     {
-        for earned in additions {
-            curve.insert(earned);
+        let covered = curve.covers(floor, limit);
+        for change in changes {
+            match change {
+                deals::ExactChange::Added(v) => curve.insert(u64::from(v)),
+                deals::ExactChange::Removed(v) => curve.remove(u64::from(v)),
+            }
+        }
+        if covered && !curve.covers(floor, limit) {
+            // Only pay for a small reserve after exits actually exhaust the known prefix.
+            search_limit += 16;
         }
         curve.marker = marker.clone();
     }
@@ -1539,14 +1566,20 @@ fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &
             }
             rewards
         } else {
-            ledger.exact_rewards(who, floor, limit).collect()
+            ledger.exact_rewards(who, floor, search_limit).collect()
         };
         let mut sum = 0;
         for reward in &mut totals {
             sum += *reward;
             *reward = sum;
         }
-        session.curve = Some(Box::new(RewardCurve { marker, resume: resume.map(str::to_owned), floor, limit, totals }));
+        session.curve = Some(Box::new(RewardCurve {
+            marker,
+            resume: resume.map(str::to_owned),
+            floor,
+            limit: search_limit,
+            totals,
+        }));
     }
     let totals = &session.curve.as_ref().unwrap().totals;
     let totals = &totals[..limit.min(totals.len())];
@@ -2293,6 +2326,40 @@ fn incremental_rewards_match_fresh_prefixes_with_ties_and_changing_prices() {
                             profitable_prefix(&curve.totals[..k.min(curve.totals.len())], price),
                             (active.len(), active.iter().sum())
                         );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn removing_tied_and_displaced_rewards_never_exposes_an_unknown_tail() {
+    let marker = deals::Ledger::default().exact_marker("m");
+    for limit in 1..=8 {
+        for floor in 0..=5 {
+            let mut curve = RewardCurve { marker: marker.clone(), resume: None, floor, limit, totals: vec![] };
+            let mut all = vec![];
+            for i in 0..300 {
+                if i % 5 < 3 || all.is_empty() {
+                    let reward = (i * 13 % 9) as u64;
+                    curve.insert(reward);
+                    all.push(reward);
+                } else {
+                    let index = if i % 5 == 3 { 0 } else { (i * 17) % all.len() };
+                    curve.remove(all.remove(index));
+                }
+                all.sort_unstable_by(|a, b| b.cmp(a));
+                for price in 0..=9 {
+                    for k in 1..=10 {
+                        if curve.covers(price, k) {
+                            let expected = all
+                                .iter()
+                                .take(k)
+                                .take_while(|&&p| p > price)
+                                .fold((0, 0), |(n, s), &p| (n + 1, s + p));
+                            assert_eq!(profitable_prefix(&curve.totals[..k.min(curve.totals.len())], price), expected);
+                        }
                     }
                 }
             }
