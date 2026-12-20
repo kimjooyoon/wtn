@@ -2085,6 +2085,7 @@ struct DraftGroup {
     // An unbroken prefix before payer limits. If 64 orders remain after
     // applying a new cap, no omitted order can improve the result.
     prefix: Vec<DraftEntry>,
+    payer_bound: usize,
     alternatives: std::cell::OnceCell<DraftChoices>,
 }
 
@@ -2170,6 +2171,8 @@ impl DraftGroup {
                 scanned += 1;
                 if earned != 0 {
                     positive += 1;
+                    // A new payer can enter even below the current prefix.
+                    self.payer_bound = self.payer_bound.saturating_add(1);
                     if let Some(choices) = self.alternatives.get_mut() {
                         choices.add(id, fee.sum(), payout, &c.payer, c.assigned, 64);
                         extended = true;
@@ -2333,9 +2336,24 @@ impl DraftGroup {
     fn collect_alternatives(&self, ledger: &deals::Ledger, who: &str) -> DraftChoices {
         let public = self.scope != "assigned";
         let assigned = self.scope != "open";
+        // If cap k fills the page from this prefix, so does every larger
+        // cap. A payer with k-1 prefix jobs is also covered at smaller caps.
+        let mut covered = std::collections::HashMap::new();
         let mut choices = DraftChoices::default();
+        if self.prefix.len() >= 64 {
+            let page = DraftChoices::compare(Cow::Borrowed(&self.prefix), 64);
+            let needed = page.counts.iter().position(|&n| n == 64).unwrap();
+            for (_, payer, _) in &self.prefix {
+                *covered.entry(payer.as_str()).or_insert(0usize) += 1;
+            }
+            covered.retain(|_, n| *n >= needed);
+            if covered.len() == self.payer_bound {
+                return DraftChoices(self.prefix.clone());
+            }
+            choices.0.extend(self.prefix.iter().filter(|(_, payer, _)| covered.contains_key(payer.as_str())).cloned());
+        }
         let mut consider = |id: &str, c: deals::ClaimView<'_>| {
-            if c.proof == self.proof {
+            if c.proof == self.proof && !covered.contains_key(c.payer) {
                 let (fee, payout) = c.reward.split_fee();
                 if payout.earned > 0 {
                     choices.add(id, fee.sum(), payout, c.payer, !c.by.is_empty(), 64);
@@ -2416,12 +2434,17 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
             let counts = cached.map(|g| [g.orders - g.assigned_count, g.assigned_count]);
             let sides = [public, assigned];
             let matches = counts.map(|n| (0..2).filter(|&i| sides[i]).map(|i| n[i]).sum());
+            let mut payer_bound = usize::MAX;
             if let Some(rows) = ledger.dense_offers(who, public, assigned, matches) {
+                let mut payers = std::collections::HashSet::new();
                 // Prices may increase with ID. Start at the higher-paying end of
                 // each block to reduce replacements without changing the tie break.
                 const BLOCK: usize = 512;
                 let mut matches = rows.filter(|(_, c)| c.proof == proof).map(|(id, c)| {
                     let (fee, payout) = count_reward(c.reward);
+                    if compare && payers.len() < 64 && payout.earned > 0 {
+                        payers.insert(c.payer);
+                    }
                     (id, payout, fee, c.payer, !c.by.is_empty())
                 });
                 let mut block = Vec::with_capacity(BLOCK);
@@ -2446,6 +2469,9 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                     if done {
                         break;
                     }
+                }
+                if compare && payers.len() < 64 {
+                    payer_bound = payers.len();
                 }
             } else {
                 for (i, enabled) in sides.into_iter().enumerate() {
@@ -2476,6 +2502,7 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                 max_per_payer,
                 orders,
                 prefix,
+                payer_bound,
                 alternatives: Default::default(),
             }));
         }

@@ -4305,3 +4305,39 @@ fn draft_live_caps_include_low_new_payers_and_replace_cancelled_winners() {
     assert_eq!(page(3)["ids"][63], "j064");
     assert_eq!(page(4)["ids"], json!(["j001", "higher"]));
 }
+
+#[test]
+fn draft_covered_prefix_still_finds_a_payer_below_every_full_page() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-covered-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let mut data = String::from("check 6861732078\ndeposit a 100000\ndeposit b 100000\ndeposit c 1000\n");
+    for i in 0..300 {
+        let payer = if i % 2 == 0 { "a" } else { "b" };
+        data += &format!("offer j{i:03} {payer} 100 m {proof}\n");
+    }
+    fs::write(&path, data).unwrap();
+    let plan = |limit| {
+        (
+            "draft_plan",
+            json!({"who":"m","text":"x","cost":0,"ids":{"proof":proof,"scope":"both"},"limit":limit,"max_per_payer":1,"compare_payers":true}),
+        )
+    };
+    let replies = session_after(&dir.0, &[], vec![plan(2), plan(64), plan(64), plan(64)], |i| {
+        let edit = match i {
+            0 => format!("offer low c 60 m {proof}\n"),
+            1 => "cancel j000 a\n".into(),
+            2 => "cancel low c\n".into(),
+            _ => return,
+        };
+        fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(edit.as_bytes()).unwrap();
+    });
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["ids"], json!(["j000", "j001"]));
+    assert_eq!(page(1)["ids"], json!(["j000", "j001", "low"]));
+    assert_eq!(page(1)["payer_comparison"]["earned"][30], 62 * 95 + 57);
+    assert_eq!(page(1)["payer_comparison"]["earned"][31], 64 * 95);
+    assert_eq!(page(2)["ids"], json!(["j001", "j002", "low"]));
+    assert_eq!(page(3)["ids"], json!(["j001", "j002"]));
+}
