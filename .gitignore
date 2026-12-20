@@ -4,3 +4,4 @@
 /bazel-*
 *.private
 /.claude/worktrees/
+.DS_Store
