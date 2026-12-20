@@ -2074,6 +2074,84 @@ impl<'a> DraftRank<'a> {
     }
 }
 
+// A third distinct proof on the same side suggests a sweep. Collect the
+// first page of other proofs while reading those rows anyway. Never start
+// a group partway through the walk or keep a partial ranking.
+#[derive(Default)]
+struct DraftSweep<'a>(std::collections::HashMap<&'a str, Option<SweepGroup<'a>>>);
+
+struct SweepGroup<'a> {
+    scanned: usize,
+    positive: usize,
+    rank: DraftRank<'a>,
+    payers: std::collections::HashSet<&'a str>,
+}
+
+impl<'a> DraftSweep<'a> {
+    fn add(&mut self, id: &str, c: &deals::ClaimView<'a>, compare: bool, cache: &DraftCache) {
+        if !c.proof.starts_with("check-") {
+            return;
+        }
+        let group = if self.0.len() < 64 {
+            self.0.entry(c.proof).or_insert_with(|| {
+                if cache.recent.iter().any(|(_, g)| g.proof == c.proof) {
+                    return None;
+                }
+                let n = if compare { 128 } else { 64 };
+                Some(SweepGroup { scanned: 0, positive: 0, rank: DraftRank::new(n, n), payers: Default::default() })
+            })
+        } else if let Some(group) = self.0.get_mut(c.proof) {
+            group
+        } else {
+            return;
+        };
+        // Keep speculative IDs and payers inline, even during the scan.
+        if id.len() > size_of::<lines::Name>() || c.payer.len() > size_of::<lines::Name>() {
+            *group = None;
+        }
+        if let Some(SweepGroup { scanned, positive, rank, payers }) = group {
+            *scanned += 1;
+            let (fee, payout) = c.reward.split_fee();
+            if payout.earned > 0 {
+                *positive += 1;
+                if payers.len() < 64 {
+                    payers.insert(c.payer);
+                }
+                rank.add(id, fee.sum(), payout, c.payer, !c.by.is_empty());
+            }
+        }
+    }
+
+    fn save(self, cache: &mut DraftCache, marker: &deals::DemandMarker, who: &str, scope: &str) {
+        let mut left = LIMIT - cache.recent.iter().map(|(n, _)| n).sum::<usize>();
+        for (proof, group) in self.0 {
+            let Some(SweepGroup { scanned, positive, rank, payers }) = group else { continue };
+            if positive == 0 {
+                continue;
+            }
+            let mut g = Box::new(DraftGroup {
+                maker_bytes: who.len(),
+                marker: marker.clone(),
+                proof: proof.into(),
+                scope: scope.into(),
+                scanned,
+                positive,
+                max_per_payer: 64,
+                orders: Vec::new(),
+                prefix: rank.sorted(),
+                payer_bound: if payers.len() < 64 { payers.len() } else { usize::MAX },
+                alternatives: Default::default(),
+            });
+            let bytes = g.park();
+            if bytes > left || cache.recent.len() == 63 {
+                break;
+            }
+            left -= bytes;
+            cache.recent.push_front((bytes, g));
+        }
+    }
+}
+
 #[derive(Default)]
 struct DraftCache {
     evict_oldest: bool,
@@ -2503,17 +2581,35 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                 // A parked group can return with payer comparison enabled.
                 // Remember small payer sets while the rows are already in hand.
                 let track_payers = compare || !session.draft.recent.is_empty();
+                let mut sweep = (max_per_payer == 64
+                    && session.draft.recent.len() == 2
+                    && session
+                        .draft
+                        .recent
+                        .iter()
+                        .all(|(_, g)| g.scope == scope && marker.skipped_since(&g.marker).is_some()))
+                .then(DraftSweep::default);
                 let mut payers = std::collections::HashSet::new();
                 // Prices may increase with ID. Start at the higher-paying end of
                 // each block to reduce replacements without changing the tie break.
                 const BLOCK: usize = 512;
-                let mut matches = rows.filter(|(_, c)| c.proof == proof).map(|(id, c)| {
-                    let (fee, payout) = count_reward(c.reward);
-                    if track_payers && payers.len() < 64 && payout.earned > 0 {
-                        payers.insert(c.payer);
-                    }
-                    (id, payout, fee, c.payer, !c.by.is_empty())
-                });
+                let mut matches = rows
+                    .filter(|(id, c)| {
+                        if c.proof == proof {
+                            return true;
+                        }
+                        if let Some(batch) = &mut sweep {
+                            batch.add(id, c, compare, &session.draft);
+                        }
+                        false
+                    })
+                    .map(|(id, c)| {
+                        let (fee, payout) = count_reward(c.reward);
+                        if track_payers && payers.len() < 64 && payout.earned > 0 {
+                            payers.insert(c.payer);
+                        }
+                        (id, payout, fee, c.payer, !c.by.is_empty())
+                    });
                 let mut block = Vec::with_capacity(BLOCK);
                 loop {
                     // Both cutoffs can only rise during this scan. Count every
@@ -2536,6 +2632,9 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                     if done {
                         break;
                     }
+                }
+                if let Some(batch) = sweep {
+                    batch.save(&mut session.draft, &marker, who, scope);
                 }
                 if track_payers && payers.len() < 64 {
                     payer_bound = payers.len();
@@ -4059,4 +4158,45 @@ fn rotating_one_group_beyond_capacity_still_reuses_rankings() {
     cache.active.as_mut().unwrap().maker_bytes = LIMIT;
     assert!(cache.select("new", "open").is_none());
     assert!(cache.select("check-64", "open").is_none());
+}
+
+#[test]
+fn swept_groups_match_fresh_drafts_and_never_keep_partial_long_ids() {
+    let dir = std::env::temp_dir().join(format!("wtn-sweep-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let mut data = String::from("deposit p 1000000\ndeposit q 1000000\n");
+    let mut proofs = vec![];
+    for i in 0..6 {
+        let rule = format!("has text{i}");
+        data += &format!("check {}\n", lines::to_hex(rule.as_bytes()));
+        proofs.push(format!("check-{}", deals::hash(rule.as_bytes())));
+    }
+    for i in 0..1200 {
+        let payer = if i % 5 == 0 { "p" } else { "q" };
+        data += &format!("offer j{i} {payer} {} m {}\n", 10 + i % 31, proofs[i % 6]);
+    }
+    let long = "복".repeat(30);
+    data += &format!("offer {long} p 500 m {}\n", proofs[4]);
+    std::fs::write(&path, data).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut session = Session::default();
+    let check = |m: &mut Market, s: &mut Session, i: usize, cap: usize| {
+        let ledger = m.deals.read().unwrap();
+        let args = json!({"ids":{"scope":"assigned","proof":proofs[i]},"text":format!("text{i}"),"cost":1,"limit":64,"max_per_payer":cap,"compare_payers":true});
+        let got = draft_plan(ledger, "m", &args, s).unwrap();
+        assert_eq!(got, draft_plan(ledger, "m", &args, &mut Session::default()).unwrap());
+        got
+    };
+    for i in 0..3 {
+        check(&mut market, &mut session, i, 64);
+    }
+    let kept = |i: usize| session.draft.recent.iter().any(|(_, g)| g.proof == proofs[i]);
+    assert!(kept(3) && !kept(4) && kept(5));
+    let mut out = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(out, "cancel j3 q\noffer best p 200 m {}", proofs[3]).unwrap();
+    assert_eq!(check(&mut market, &mut session, 3, 64)["ids"][0], "best");
+    assert_eq!(check(&mut market, &mut session, 4, 64)["ids"][0], long);
+    check(&mut market, &mut session, 5, 1);
+    std::fs::remove_dir_all(dir).unwrap();
 }
