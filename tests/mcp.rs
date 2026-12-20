@@ -5037,3 +5037,46 @@ fn decimal_ranges_match_explicit_ids_and_enforce_width_and_repeat_limits() {
     }
     assert_eq!(fs::read_to_string(dir.0.join("market.deals")).unwrap(), data);
 }
+
+#[test]
+fn decimal_steps_count_only_selected_jobs_and_reject_invalid_endpoints() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-step-jobs-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let data = format!(
+        "deposit p 1000\ncheck 6861732078\noffer j098 p 30 m {proof}\noffer j099 p 80 m {proof}\noffer j100 p 30 m {proof}\nprove j100 m 78\n"
+    );
+    fs::write(dir.0.join("market.deals"), &data).unwrap();
+    let range = json!({"prefix":"j","first":"098","count":3,"step":2});
+    let mut calls = Vec::new();
+    for ids in [&range, &json!("j098 j100 j102")] {
+        let plan = json!({"ids":ids,"text":"x","cost":2});
+        calls.extend([
+            ("phases", json!({"ids":ids,"repeat":10922,"counts_only":true})),
+            ("phases", json!({"ids":ids,"repeat":2})),
+            ("earnings", json!({"who":"m","cost":0,"ids":ids})),
+            ("draft_plan", json!({"who":"m","ids":ids,"text":"x","cost":2})),
+            ("draft_plans", json!({"who":"m","plans":[plan],"best_only":true})),
+        ]);
+    }
+    calls.push(("phases", json!({"ids":{"prefix":"","first":"000000000","step":999999999,"count":2}})));
+    calls.push(("phases", json!({"ids":range,"repeat":10923})));
+    for step in [json!(0), json!(-1), json!(null), json!("2"), json!(1.5), json!(451), json!(u64::MAX)] {
+        calls.push(("phases", json!({"ids":{"prefix":"j","first":"098","step":step,"count":3}})));
+    }
+    calls.push(("phases", json!({"ids":{"prefix":"","first":"0","step":1000000000,"count":1}})));
+    calls.push(("phases", json!({"ids":{"prefix":"","first":"000000000","step":999999999,"count":32768}})));
+    let replies = session(&dir.0, &[], calls);
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    for i in 0..5 {
+        assert!(page(i).is_object());
+        assert_eq!(page(i), page(i + 5));
+    }
+    assert_eq!(page(0)["counts"]["missing"], 10922);
+    assert_eq!(page(3)["ids"], json!(["j098"]));
+    assert_eq!(page(10)["codes"], "AA");
+    for reply in &replies[11..] {
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    assert_eq!(fs::read_to_string(dir.0.join("market.deals")).unwrap(), data);
+}
