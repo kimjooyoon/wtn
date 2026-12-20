@@ -3120,6 +3120,7 @@ impl DraftGroup {
 // Within a (proof, payer) pair every draft accepts all or none. The 65th
 // order cannot enter a page of 64 under any payer cap, even on ties.
 struct DraftSet<'a> {
+    complete: bool,
     scanned: usize,
     groups: Vec<(&'a str, usize, Vec<DraftEntry>)>,
 }
@@ -3131,6 +3132,7 @@ impl<'a> DraftSet<'a> {
         let mut buffer = prefix.to_owned();
         let mut scanned = 0;
         let mut groups = Vec::new();
+        let mut complete = true;
         while let Some(suffix) = ids.next() {
             scanned += 1;
             let id = lookup_id(&mut buffer, prefix, suffix);
@@ -3144,7 +3146,11 @@ impl<'a> DraftSet<'a> {
             if i == groups.len() {
                 // Bound temporary storage even for unrelated orders.
                 if i == 8 {
-                    return None;
+                    // Keep the prefix even when a new group first appears
+                    // at the very end. Replay this order with the suffix.
+                    scanned -= 1;
+                    complete = false;
+                    break;
                 }
                 groups.push((key, 0usize, DraftRank::<&str>::new(64, 64)));
             }
@@ -3153,7 +3159,7 @@ impl<'a> DraftSet<'a> {
             rank.add(id, fee.sum(), payout, c.payer, !c.by.is_empty());
         }
         let groups = groups.into_iter().map(|((proof, _), count, rank)| (proof, count, rank.sorted())).collect();
-        Some(Self { scanned, groups })
+        Some(Self { scanned, groups, complete })
     }
 }
 
@@ -3364,57 +3370,77 @@ fn draft_above(
         }
         let winners = group.winners();
         &winners[..eligible.min(limit).min(winners.len())]
-    } else if let Some(set) = shared {
-        scanned = set.scanned;
-        let mut rows = Vec::new();
-        for (proof, count, orders) in &set.groups {
-            match accepts(proof) {
-                Some(true) => {
-                    eligible += count;
-                    let take = if compare { limit } else { limit.min(max_per_payer) };
-                    rows.extend_from_slice(&orders[..orders.len().min(take)]);
-                }
-                None => programs += count,
-                Some(false) => {}
-            }
-        }
-        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        explicit = if choose { Vec::new() } else { pick_cap(&rows, max_per_payer, limit) };
-        if compare {
-            comparison = Some(DraftChoices::compare(Cow::Owned(rows), limit));
-        }
-        &explicit
     } else {
-        let (prefix, mut ids) = distinct_job_ids(input)?;
         let mut choices = DraftChoices::default();
-        let mut buffer = prefix.to_owned();
-        while let Some(suffix) = ids.next() {
-            scanned += 1;
-            let id = lookup_id(&mut buffer, prefix, suffix);
-            let Some(c) = available_offer(ledger, id, who) else { continue };
-            let (fee, payout) = c.reward.split_fee();
-            if payout.earned == 0 || c.proof.is_empty() {
-                continue;
-            }
-            match accepts(c.proof) {
-                Some(true) => {
-                    eligible += 1;
-                    if compare {
-                        choices.add(id, fee.sum(), payout, c.payer, !c.by.is_empty(), limit);
+        if let Some(set) = shared {
+            scanned = set.scanned;
+            for (proof, count, orders) in &set.groups {
+                match accepts(proof) {
+                    Some(true) => {
+                        eligible += count;
+                        let take = if compare { limit } else { limit.min(max_per_payer) };
+                        let page = &orders[..orders.len().min(take)];
+                        if !set.complete && !choose {
+                            for (Reverse((earned, Reverse(id), fee, free)), payer, assigned) in page {
+                                rank.add(
+                                    id.as_str(),
+                                    *fee,
+                                    deals::Purse { earned: *earned, free: *free },
+                                    payer.as_str(),
+                                    *assigned,
+                                );
+                            }
+                        }
+                        if compare || set.complete {
+                            choices.0.extend_from_slice(page);
+                        }
                     }
-                    if !choose {
-                        rank.add(id, fee.sum(), payout, c.payer, !c.by.is_empty());
-                    }
+                    None => programs += count,
+                    Some(false) => {}
                 }
-                None => programs += 1,
-                Some(false) => {}
             }
         }
-        drop(ids);
-        if compare {
-            comparison = Some(choices.finish(limit));
+        if shared.is_some_and(|set| set.complete) {
+            let mut rows = choices.0;
+            rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            explicit = if choose { Vec::new() } else { pick_cap(&rows, max_per_payer, limit) };
+            if compare {
+                comparison = Some(DraftChoices::compare(Cow::Owned(rows), limit));
+            }
+        } else {
+            let (prefix, mut ids) = distinct_job_ids(input)?;
+            for _ in 0..scanned {
+                ids.next();
+            }
+            let mut buffer = prefix.to_owned();
+            while let Some(suffix) = ids.next() {
+                scanned += 1;
+                let id = lookup_id(&mut buffer, prefix, suffix);
+                let Some(c) = available_offer(ledger, id, who) else { continue };
+                let (fee, payout) = c.reward.split_fee();
+                if payout.earned == 0 || c.proof.is_empty() {
+                    continue;
+                }
+                match accepts(c.proof) {
+                    Some(true) => {
+                        eligible += 1;
+                        if compare {
+                            choices.add(id, fee.sum(), payout, c.payer, !c.by.is_empty(), limit);
+                        }
+                        if !choose {
+                            rank.add(id, fee.sum(), payout, c.payer, !c.by.is_empty());
+                        }
+                    }
+                    None => programs += 1,
+                    Some(false) => {}
+                }
+            }
+            drop(ids);
+            explicit = rank.sorted();
+            if compare {
+                comparison = Some(choices.finish(limit));
+            }
         }
-        explicit = rank.sorted();
         &explicit
     };
     let mut selected = None;
