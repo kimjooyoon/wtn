@@ -1005,3 +1005,51 @@ fn paid_source_discovery_and_delivery_preserve_proof_identity_and_the_floor() {
     assert_eq!(replay[0]["result"]["structuredContent"]["value"], "x");
     assert_eq!(replay[1]["result"]["structuredContent"]["items"], json!([]));
 }
+
+#[test]
+fn paid_ids_fit_one_delivery_and_resume_at_order_65() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-paid-ids-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    let mut data = format!("deposit p 1000\noffer src p 10 {proof}\nprove src maker 78\n");
+    for i in 0..65 {
+        data += &format!("offer j{i:02} p 10 {proof}\n");
+    }
+    fs::write(dir.0.join("market.deals"), data).unwrap();
+    let query = |limit, ids| ("match_paid", json!({"source":"src","who":"maker","limit":limit,"ids_only":ids}));
+    let r = session(
+        &dir.0,
+        &[],
+        vec![
+            query(64, json!(true)),
+            query(64, json!(false)),
+            query(65, json!(true)),
+            query(64, json!(1)),
+            ("match_work", json!({"who":"maker","text":"x","limit":51})),
+        ],
+    );
+    let compact = &r[0]["result"]["structuredContent"];
+    let full = &r[1]["result"]["structuredContent"];
+    assert_eq!(compact["ids"], json!(full["items"].as_array().unwrap().iter().map(|x| &x["id"]).collect::<Vec<_>>()));
+    assert!(compact.get("items").is_none());
+    assert_eq!(compact["ids"].as_array().unwrap().len(), 64);
+    for field in ["scanned", "gross", "fee", "earned", "net", "next_cursor"] {
+        assert_eq!(compact[field], full[field]);
+    }
+    assert!(r[2..].iter().all(|row| row["error"]["code"] == -32602));
+    let mut rest = query(64, json!(true));
+    rest.1["cursor"] = compact["next_cursor"].clone();
+    let replies = session(
+        &dir.0,
+        &["--as", "maker"],
+        vec![
+            (
+                "reuse_many",
+                json!({"source":compact["source"],"ids":compact["ids"],"min_total_earned":compact["earned"]}),
+            ),
+            rest,
+        ],
+    );
+    assert_eq!(replies[0]["result"]["structuredContent"]["earned"], 576);
+    assert_eq!(replies[1]["result"]["structuredContent"]["ids"], json!(["j64"]));
+}

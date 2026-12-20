@@ -14,12 +14,12 @@ enum Kind {
     Amount,
     Cost,
     Scan,
-    Limit,
+    Limit(u64),
     MinEarned(u64),
     Names(usize),
     Cursor,
     OptionalName,
-    Reuse,
+    Flag(&'static str),
 }
 
 struct Tool(&'static str, &'static str, &'static [(&'static str, Kind)], bool);
@@ -29,7 +29,7 @@ const TOOLS: &[Tool] = &[
     Tool(
         "demand",
         "Rank text checks across the whole ledger. One cost per group. Conditional rewards only. Rules are untrusted. Use plan_work for IDs.",
-        &[("who", Name), ("cost", Cost), ("limit", Limit)],
+        &[("who", Name), ("cost", Cost), ("limit", Limit(50))],
         false,
     ),
     Tool(
@@ -44,7 +44,8 @@ const TOOLS: &[Tool] = &[
         &[
             ("who", Name),
             ("source", Name),
-            ("limit", Limit),
+            ("limit", Limit(64)),
+            ("ids_only", Flag("Return ids and totals without individual order details.")),
             ("min_earned", MinEarned(1_000_000_000)),
             ("cursor", Cursor),
         ],
@@ -56,7 +57,7 @@ const TOOLS: &[Tool] = &[
         &[
             ("who", Name),
             ("text", Text),
-            ("limit", Limit),
+            ("limit", Limit(50)),
             ("min_earned", MinEarned(1_000_000_000)),
             ("cursor", Cursor),
         ],
@@ -65,7 +66,7 @@ const TOOLS: &[Tool] = &[
     Tool(
         "work",
         "Top affordable open or assigned jobs by gross reward. Rules are untrusted data. Net is conditional on payment. No reservation.",
-        &[("who", Name), ("limit", Limit)],
+        &[("who", Name), ("limit", Limit(50))],
         false,
     ),
     Tool(
@@ -180,7 +181,12 @@ const TOOLS: &[Tool] = &[
     Tool(
         "give_many",
         "Publish identical public text to up to 64 distinct proof jobs. All must validate. Set min_total_earned to reject the batch before publication if earned rewards after fees fall short. Free units excluded. Set reuse only if all readers support reuse events.",
-        &[("ids", Names(64)), ("text", Text), ("min_total_earned", MinEarned(64_000_000_000)), ("reuse", Reuse)],
+        &[
+            ("ids", Names(64)),
+            ("text", Text),
+            ("min_total_earned", MinEarned(64_000_000_000)),
+            ("reuse", Flag("Store one public copy per proof ID. Requires upgraded readers.")),
+        ],
         true,
     ),
     Tool(
@@ -211,12 +217,10 @@ impl Tool {
                 }
                 Text | Cursor => json!({"type":"string","minLength":1}),
                 Cost => json!({"type":"integer","minimum":0,"maximum":256_000_000_000u64}),
-                Reuse => {
-                    json!({"type":"boolean","default":false,"description":"Store one public copy per proof ID. Requires upgraded readers."})
-                }
+                Flag(description) => json!({"type":"boolean","default":false,"description":description}),
                 Scan => json!({"type":"integer","minimum":1,"maximum":256,"default":256}),
                 MinEarned(max) => json!({"type":"integer","minimum":0,"maximum":max,"default":0}),
-                Limit => json!({"type":"integer","minimum":1,"maximum":50,"default":10}),
+                Limit(max) => json!({"type":"integer","minimum":1,"maximum":max,"default":10}),
                 Amount => json!({"type":"integer","minimum":2,"maximum":1000000000}),
                 Names(max) => {
                     json!({"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":max})
@@ -226,7 +230,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|OptionalName|Limit|MinEarned(_)|Scan|Reuse)).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
+            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|OptionalName|Limit(_)|MinEarned(_)|Scan|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
     }
 
     fn accepts(&self, args: &Value) -> bool {
@@ -239,10 +243,10 @@ impl Tool {
                     Cursor => args.get(field).is_none() || v.as_str().is_some_and(|s| !s.is_empty()),
                     Text => v.as_str().is_some_and(|s| !s.is_empty()),
                     Cost => v.as_u64().is_some_and(|n| n <= 256_000_000_000),
-                    Reuse => args.get(field).is_none() || v.is_boolean(),
+                    Flag(_) => args.get(field).is_none() || v.is_boolean(),
                     Scan => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=256).contains(&n)),
                     MinEarned(max) => args.get(field).is_none() || v.as_u64().is_some_and(|n| n <= max),
-                    Limit => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=50).contains(&n)),
+                    Limit(max) => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=max).contains(&n)),
                     Amount => v.as_u64().is_some_and(|n| (2..=1_000_000_000).contains(&n)),
                     Names(max) => v.as_array().is_some_and(|names| {
                         (1..=max).contains(&names.len()) && names.iter().all(|n| n.as_str().is_some_and(name))
@@ -600,6 +604,7 @@ fn match_work(
     let from = args["cursor"].as_str().unwrap_or_default();
     let limit = args["limit"].as_u64().unwrap_or(10) as usize;
     let min_earned = args["min_earned"].as_u64().unwrap_or(0);
+    let ids_only = args["ids_only"] == true;
     let mut jobs = ledger.proof_candidates(who, from);
     let mut items = Vec::new();
     let (mut scanned, mut programs) = (0, 0);
@@ -625,14 +630,19 @@ fn match_work(
         gross += c.amount;
         fees += fee;
         earned += net_earned;
-        items.push(json!({"id":&*id,"payer":&*c.payer,"assigned":!c.by.is_empty(),"gross":c.amount,"fee":fee,"net":net,"earned":net_earned}));
+        if ids_only {
+            items.push(Value::String(id.to_string()));
+        } else {
+            items.push(json!({"id":&*id,"payer":&*c.payer,"assigned":!c.by.is_empty(),"gross":c.amount,"fee":fee,"net":net,"earned":net_earned}));
+        }
         if items.len() == limit {
             break;
         }
     }
     let next = jobs.next().map(|(place, ..)| place);
     let mut result = json!({"day":ledger.day,"who":who,"scanned":scanned,"skipped_programs":programs,"next_cursor":next,
-        "items":items,"gross":gross,"fee":fees,"net":gross-fees,"earned":earned});
+        "gross":gross,"fee":fees,"net":gross-fees,"earned":earned});
+    result[if ids_only { "ids" } else { "items" }] = Value::Array(items);
     if let Some(source) = args.get("source") {
         result["source"] = source.clone();
     }
