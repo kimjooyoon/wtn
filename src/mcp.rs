@@ -1316,7 +1316,7 @@ impl Ranking {
         previous: &deals::DemandMarker,
         current: &deals::DemandMarker,
     ) -> Option<()> {
-        let (delta, changes) = ledger.demand_runs_since(previous, current)?;
+        let (delta, changes) = ledger.demand_totals_since(previous, current)?;
         self.scanned = self.scanned.checked_add_signed(delta)?;
         self.skipped = self.skipped.checked_add_signed(delta)?;
         let mut changed = false;

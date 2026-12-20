@@ -3350,20 +3350,29 @@ fn demand_matches_fresh_scans_after_payer_turnover_and_history_gaps() {
     for i in 0..512 {
         data += &format!("offer j{i} a 10 m {x}\n");
     }
-    let steps = [
-        format!("offer b1 b 100 m {x}\noffer b2 b 10 {x}\noffer gift pool 100 m {x}\n"),
-        format!("cancel b1 b\noffer y1 a 60 m {y}\noffer y2 b 60 m {y}\n"),
-        "cancel b2 b\ncancel y1 a\ncancel y2 b\n".into(),
-        (0..64).map(|i| format!("cancel j{i} a\n")).collect(),
-        (64..129).map(|i| format!("cancel j{i} a\n")).collect(),
-        (0..1024).map(|i| format!("offer run{i} b 21 m {x}\n")).collect(),
-        (1024..1153).map(|i| format!("offer run{i} b 21 m {x}\n")).collect(),
-        (0..1153).map(|i| format!("cancel run{i} b\n")).collect(),
-        (0..256).map(|i| format!("offer mix{i} b {} m {x}\n", 20 + i % 2)).collect(),
-        (256..513).map(|i| format!("offer mix{i} b {} m {x}\n", 20 + i % 2)).collect(),
-        format!("offer back b 100 m {x}\n"),
-        "season\n".into(),
-    ];
+    let steps =
+        [
+            format!("offer b1 b 100 m {x}\noffer b2 b 10 {x}\noffer gift pool 100 m {x}\n"),
+            format!("cancel b1 b\noffer y1 a 60 m {y}\noffer y2 b 60 m {y}\n"),
+            "cancel b2 b\ncancel y1 a\ncancel y2 b\n".into(),
+            (0..64).map(|i| format!("cancel j{i} a\n")).collect(),
+            (64..129).map(|i| format!("cancel j{i} a\n")).collect(),
+            (0..1024).map(|i| format!("offer run{i} b 21 m {x}\n")).collect(),
+            (1024..1153).map(|i| format!("offer run{i} b 21 m {x}\n")).collect(),
+            (0..1153).map(|i| format!("cancel run{i} b\n")).collect(),
+            (0..256).map(|i| format!("offer mix{i} b {} m {x}\n", 20 + i % 2)).collect(),
+            (256..513).map(|i| format!("offer mix{i} b {} m {x}\n", 20 + i % 2)).collect(),
+            (0..513).map(|i| format!("cancel mix{i} b\n")).collect(),
+            (0..513)
+                .map(|i| {
+                    if i % 2 == 0 { format!("offer pair{i} a 21 m {x}\n") } else { format!("offer pair{i} b 41 {y}\n") }
+                })
+                .collect(),
+            (0..513).map(|i| format!("cancel pair{i} {}\n", if i % 2 == 0 { "a" } else { "b" })).collect(),
+            (0..257).map(|i| format!("offer fallback{i} b {} m {x}\n", 20 + i % 3)).collect(),
+            format!("offer back b 100 m {x}\n"),
+            "season\n".into(),
+        ];
     for screened in [true, false] {
         fs::write(&path, &data).unwrap();
         let query = ("demand", json!({"who":"m","cost":2,"screened":screened}));
