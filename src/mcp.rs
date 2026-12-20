@@ -42,6 +42,12 @@ const TOOLS: &[Tool] = &[
         false,
     ),
     Tool(
+        "reuse_top",
+        "Find up to 64 reusable orders with highest positive margins across the ledger. unit_cost per order in earned ledger units. Excludes free units and fees. Review fit before reuse_many. No reservation or cash payment.",
+        &[("who", Name), ("unit_cost", Cost), ("limit", Limit(64)), ("revision", Revision)],
+        false,
+    ),
+    Tool(
         "reuse_plan",
         "Find jobs for a maker's previous results without a source ID. Returns the latest original per exact proof and eligible IDs. Review fit before reuse_many. Follow next_cursor even on empty pages.",
         &[("who", Name), ("min_earned", MinEarned(1_000_000_000)), ("cursor", Cursor), ("revision", Revision)],
@@ -483,6 +489,12 @@ impl Tool {
                 args["scan"].as_u64().unwrap_or(256) as usize,
                 0,
             ),
+            "reuse_top" => reuse_top(
+                snapshot(m, arg("revision"), &mut revision)?,
+                first,
+                args["unit_cost"].as_u64().unwrap(),
+                args["limit"].as_u64().unwrap_or(10) as usize,
+            ),
             "reuse_plan" => reuse_plan(
                 snapshot(m, arg("revision"), &mut revision)?,
                 first,
@@ -783,6 +795,60 @@ fn plan_work(
         .into());
     }
     Ok(page)
+}
+
+fn reuse_top(ledger: &deals::Ledger, who: &str, unit_cost: u64, limit: usize) -> Result<Value, String> {
+    use std::cmp::Reverse;
+    use std::collections::{BTreeMap, BinaryHeap};
+    // The indexes merge by descending face value. Even an entirely earned offer
+    // cannot beat this bound. Equal payouts keep the earlier candidate.
+    let mut best = BinaryHeap::new();
+    let mut floor = unit_cost;
+    let mut last = None;
+    let mut scanned = 0usize;
+    for (_, id, c) in ledger.proof_candidates(who, "") {
+        scanned += 1;
+        if c.amount - deals::fee(c.amount) <= floor {
+            break;
+        }
+        let earned = c.reward.split_fee().1.earned;
+        if c.payer == who || earned <= floor {
+            continue;
+        }
+        if last.as_ref().is_none_or(|(proof, _)| proof != c.proof) {
+            let source = ledger.paid_source(who, &c.proof);
+            last = Some((c.proof, source));
+        }
+        let Some((_, Some(source))) = &last else { continue };
+        best.push(Reverse((earned, Reverse(scanned), source.clone(), id, !c.by.is_empty())));
+        if best.len() > limit {
+            best.pop();
+        }
+        if best.len() == limit {
+            let Reverse((lowest, ..)) = best.peek().unwrap();
+            floor = *lowest;
+        }
+    }
+    let matched = best.len();
+    let mut total = 0u64;
+    let mut batches = BTreeMap::new();
+    for Reverse((earned, _, source, id, assigned)) in best.into_sorted_vec() {
+        let (ids, sum, count) = batches.entry(source).or_insert_with(|| (Vec::new(), 0u64, 0usize));
+        ids.push(id);
+        *sum += earned;
+        *count += usize::from(assigned);
+        total += earned;
+    }
+    let mut items: Vec<_> = batches
+        .into_iter()
+        .map(|(source, (ids, earned, assigned))| {
+            let margin = earned - unit_cost * ids.len() as u64;
+            json!({"source":source,"ids":ids,"assigned":assigned,"earned":earned,"margin":margin})
+        })
+        .collect();
+    items.sort_by_key(|b| Reverse(b["margin"].as_u64()));
+    Ok(json!({"who":who,"day":ledger.day,"scanned":scanned,"matched":matched,"items":items,
+        "unit_cost":unit_cost,"earned":total,"margin":total-unit_cost*matched as u64}))
 }
 
 fn reuse_plan(ledger: &deals::Ledger, who: &str, from: &str, minimum: u64) -> Result<Value, String> {

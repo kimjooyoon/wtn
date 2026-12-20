@@ -42,9 +42,9 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 30,
-            Some(&"--sponsor") => 32,
-            _ => 36,
+            None => 31,
+            Some(&"--sponsor") => 33,
+            _ => 37,
         }
     );
     let replies = calls
@@ -1096,7 +1096,19 @@ fn reuse_plan_finds_originals_and_returns_only_eligible_targets_without_a_source
     assert_eq!(get(1)["items"][0]["ids"], json!(["public", "assigned"]));
     assert_eq!(get(2)["items"], json!([get(0)["items"][1]]));
     assert_eq!(fs::read_to_string(&path).unwrap(), data);
-    let group = &get(1)["items"][0];
+    let ranked = session(&dir.0, &[], vec![("reuse_top", json!({"who":"maker","unit_cost":9,"revision":"latest"}))]);
+    let top = &ranked[0]["result"]["structuredContent"];
+    assert_eq!(top["matched"], 3);
+    assert_eq!(top["margin"], 30);
+    assert_eq!(
+        top["items"],
+        json!([
+            {"source":"file","ids":["next"],"assigned":0,"earned":28,"margin":19},
+            {"source":"b","ids":["public","assigned"],"assigned":1,"earned":29,"margin":11}
+        ])
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), data);
+    let group = &top["items"][1];
     let paid = session(
         &dir.0,
         &["--as", "maker"],
@@ -1665,4 +1677,36 @@ fn phase_ranges_share_a_cursor_with_flat_updates_and_keep_sparse_groups_flat() {
     assert_eq!(a["changes"]["cancelled"].as_array().unwrap().len(), 32765);
     assert_eq!(b["changes"], json!({"cancelled":{"ranges":[[0,5],[6,7],[8,10],[11,32768]]},"open":[5,7]}));
     assert_eq!(compact[3]["result"]["isError"], true);
+}
+
+#[test]
+fn reuse_top_ranks_earned_units_and_keeps_earliest_ties() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-top-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let hash = format!("sha256-{}", deals::hash(b"x"));
+    let data = format!(
+        "deposit p 1000\ndeposit maker 20\ngrant pool 90\ndeposit pool 10\noffer src p 10 {hash}\nprove src maker 78\noffer mixed pool 100 {hash}\noffer better p 30 maker {hash}\noffer a p 20 {hash}\noffer b p 20 {hash}\noffer low p 10 {hash}\n"
+    );
+    fs::write(dir.0.join("market.deals"), data).unwrap();
+    let replies = session(
+        &dir.0,
+        &[],
+        vec![
+            ("reuse_top", json!({"who":"maker","unit_cost":9,"limit":2})),
+            ("reuse_top", json!({"who":"maker","unit_cost":28})),
+            ("reuse_top", json!({"who":"maker","unit_cost":0,"limit":65})),
+            ("reuse_top", json!({"who":"maker"})),
+            ("reuse_top", json!({"who":"maker","unit_cost":-1})),
+            ("reuse_top", json!({"who":"maker","unit_cost":9})),
+        ],
+    );
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["items"],
+        json!([{"source":"src","ids":["better","a"],"earned":47,"margin":29,"assigned":1}])
+    );
+    assert_eq!(replies[1]["result"]["structuredContent"]["matched"], 0);
+    for r in &replies[2..5] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    assert_eq!(replies[5]["result"]["structuredContent"]["matched"], 4);
 }
