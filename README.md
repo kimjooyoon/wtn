@@ -74,6 +74,8 @@ Use `claims` with `{"ids":["guide","order"],"include_text":true}` for status, pa
 
 To limit memory, try `reads` with `{"ids":["guide","order"],"max_bytes":131072}`. This caps the compact UTF-8 JSON array `items`, including escaping, separators and brackets. The MCP envelope and text copy cost extra. If `next_index` is an integer, resolve references on this page, then send the remaining `ids[next_index:]` with the same budget. Stop at null. Each page starts fresh and can see later ledger events. If the first item cannot fit, the error gives the required bytes. Increase the budget up to 1048576 or use `read` or `claim` for that ID. Omit `max_bytes` for all-or-error behavior.
 
+For consistent multi-page reads, pass `"revision":"latest"` on the first call. Send the returned `revision` unchanged on subsequent calls, together with the cursor or remaining IDs. This works across `claims`, `reads`, `offers`, `balance`, `plan_work`, `reuse_plan`, `match_paid` and `match_work` on the same ledger. If the tool reports `ledger_changed`, discard the partial set and restart from the beginning. Even an unrelated completed ledger event changes the revision. The check detects changes without locking future pages or reserving jobs. Omit it for live results.
+
 Each call reads the ledger once. The returned `items` follow input order, including duplicates. An item with `error` and `id` failed individually. Split a group if its combined items exceed 1 MiB. Quotes read the needs document separately, share no budget and reserve nothing. Check each `refused` and `quote_id` before buying. To check usage in a CLI snapshot, include `usage mina` on its own line.
 
 ### Deliver one public draft to several proof jobs

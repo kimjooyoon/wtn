@@ -1318,3 +1318,62 @@ fn claims_can_pair_status_and_delivery_on_one_page() {
     assert_eq!(page(1)["next_index"], Value::Null);
     assert_eq!(fs::read_to_string(path).unwrap(), data);
 }
+
+#[test]
+fn ledger_pages_share_a_revision_and_refuse_stale_continuations() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-revision-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = deals::hash(b"x");
+    let data = format!(
+        "deposit p 100\noffer a p 10 sha256-{proof}\nprove a maker 78\noffer b p 10 sha256-{proof}\noffer c p 10 sha256-{proof}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let queries = |revision: &str| {
+        vec![
+            ("claims", json!({"ids":["a"],"include_text":true,"revision":revision})),
+            ("reads", json!({"ids":["a","a"],"max_bytes":5,"revision":revision})),
+            ("balance", json!({"who":"p","revision":revision})),
+            ("offers", json!({"revision":revision})),
+            ("plan_work", json!({"who":"maker","cost":0,"scan":1,"revision":revision})),
+            ("reuse_plan", json!({"who":"maker","revision":revision})),
+            ("match_work", json!({"who":"maker","text":"x","limit":1,"revision":revision})),
+            ("match_paid", json!({"who":"maker","source":"a","limit":1,"revision":revision})),
+        ]
+    };
+    let first = session(&dir.0, &[], queries("latest"));
+    let rev = first[0]["result"]["structuredContent"]["revision"].as_str().unwrap();
+    assert_eq!(rev.len(), 64);
+    for r in &first {
+        assert_eq!(r["result"]["structuredContent"]["revision"], rev);
+    }
+    assert_eq!(first[1]["result"]["structuredContent"]["next_index"], 1);
+    assert_eq!(session(&dir.0, &[], queries(rev)), first);
+    let cursor = &first[7]["result"]["structuredContent"]["next_cursor"];
+    assert!(cursor.is_string());
+    let next = ("match_paid", json!({"who":"maker","source":"a","limit":1,"cursor":cursor,"revision":rev}));
+    let second = session(&dir.0, &[], vec![next.clone()]);
+    assert_eq!(second[0]["result"]["structuredContent"]["revision"], rev);
+    fs::write(&path, format!("{data}day\n")).unwrap();
+    let mut calls = queries(rev);
+    calls.extend([
+        next,
+        ("offers", json!({"revision":"latest"})),
+        ("offers", json!({})),
+        ("offers", json!({"revision":"bad"})),
+        ("offers", json!({"revision":null})),
+    ]);
+    let changed = session(&dir.0, &[], calls);
+    for r in &changed[..9] {
+        let result = &r["result"];
+        assert_eq!(result["isError"], true);
+        assert!(result.get("structuredContent").is_none());
+        assert!(result["content"][0]["text"].as_str().unwrap().starts_with("ledger_changed"));
+    }
+    let latest = &changed[9]["result"]["structuredContent"]["revision"];
+    assert!(latest.is_string() && latest != rev);
+    assert!(changed[10]["result"]["structuredContent"].get("revision").is_none());
+    for r in &changed[11..] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+}
