@@ -4401,9 +4401,18 @@ impl Arrivals {
     }
 }
 
+// Whole-market rankings already contain the gross amount and scan position.
+type ExactRow = (lines::Name, lines::Name, u64, Option<(u64, usize)>);
+
 enum ExactOrder<'a> {
     Retained(RetainedId<'a>),
-    Ranked(ReuseOrder),
+    Ranked(ExactRow),
+}
+
+impl ExactOrder<'_> {
+    fn candidate((source, id, reward, _): ReuseOrder) -> Self {
+        Self::Ranked((source, id, reward, None))
+    }
 }
 
 struct RetainedBatch {
@@ -4427,7 +4436,7 @@ struct Prepared {
 struct BatchEvents {
     text: String,
     hash: String,
-    prefixes: std::cell::OnceCell<Box<PrefixIndex>>,
+    prefixes: Option<Box<PrefixIndex>>,
 }
 
 // A run contains consecutive scan positions with equal rewards and event
@@ -4445,61 +4454,65 @@ struct PrefixRun {
 struct PrefixIndex {
     revision: String,
     runs: Vec<PrefixRun>,
-    hashes: Vec<sha2::Sha256>,
+    hashes: std::cell::OnceCell<Vec<sha2::Sha256>>,
+}
+
+impl PrefixIndex {
+    fn new(revision: &str) -> Self {
+        Self { revision: revision.to_owned(), runs: Vec::new(), hashes: Default::default() }
+    }
+
+    fn record(&mut self, i: usize, scanned: usize, amount: u64, earned: u64, width: usize) {
+        let last = self.runs.last();
+        // A mixed payout can reorder the price scan. Never resume beyond
+        // a gap, even when the following matches are fully earned again.
+        let charge = deals::fee(amount);
+        if last.map_or(0, |r| r.count) != i || earned != amount - charge {
+            return;
+        }
+        let end = last.map_or(0, |r| r.end) + width;
+        let gross = last.map_or(0, |r| r.gross) + amount;
+        let fee = last.map_or(0, |r| r.fee) + charge;
+        let row = PrefixRun { count: i + 1, scanned, end, width, amount, gross, fee };
+        if let Some(r) = self.runs.last_mut()
+            && r.scanned + 1 == scanned
+            && r.width == width
+            && r.amount == amount
+        {
+            *r = row;
+        } else if self.runs.len() < 256 {
+            self.runs.push(row);
+        }
+    }
 }
 
 impl BatchEvents {
     const BLOCK: usize = 16384;
 
-    fn index(&self, ledger: &deals::Ledger, who: &str, revision: &str) -> &PrefixIndex {
-        use sha2::{Digest, Sha256};
-        self.prefixes.get_or_init(|| {
-            let mut runs: Vec<PrefixRun> = Vec::new();
-            let mut candidates = ledger.proof_views(who, "").take(131072).enumerate();
-            let (mut end, mut gross, mut fee) = (0, 0, 0);
-            for (i, line) in self.text.split_inclusive('\n').enumerate() {
-                let Some(id) = line.split(' ').nth(1) else { break };
-                let Some((pos, (_, _, claim))) = candidates.find(|(_, (_, key, _))| key.as_str() == id) else { break };
-                let charge = deals::fee(claim.amount);
-                // Mixed funding can reorder payouts relative to the price index.
-                if claim.reward.split_fee().1.earned != claim.amount - charge {
-                    break;
-                }
-                let width = line.len();
-                let scanned = pos + 1;
-                if runs.last().is_some_and(|r| r.scanned + 1 == scanned && r.width == width && r.amount == claim.amount)
-                {
-                    runs.pop();
-                } else if runs.len() == 256 {
-                    break;
-                }
-                end += width;
-                gross += claim.amount;
-                fee += charge;
-                runs.push(PrefixRun { count: i + 1, scanned, end, width, amount: claim.amount, gross, fee });
-            }
-            let mut hash = Sha256::new();
-            let hashes = self.text.as_bytes()[..end]
-                .as_chunks::<{ Self::BLOCK }>()
-                .0
-                .iter()
-                .map(|block| {
-                    hash.update(block);
-                    hash.clone()
-                })
-                .collect();
-            Box::new(PrefixIndex { revision: revision.to_owned(), runs, hashes })
-        })
-    }
-
     fn digest(&self, end: usize) -> Cow<'_, str> {
-        use sha2::Digest;
+        use sha2::{Digest, Sha256};
         if end == self.text.len() {
             return Cow::Borrowed(&self.hash);
         }
         let blocks = end / Self::BLOCK;
-        let mut hash =
-            if blocks == 0 { sha2::Sha256::new() } else { self.prefixes.get().unwrap().hashes[blocks - 1].clone() };
+        let mut hash = if blocks == 0 {
+            Sha256::new()
+        } else {
+            let index = self.prefixes.as_ref().unwrap();
+            let hashes = index.hashes.get_or_init(|| {
+                let mut hash = Sha256::new();
+                self.text.as_bytes()[..index.runs.last().unwrap().end]
+                    .as_chunks::<{ Self::BLOCK }>()
+                    .0
+                    .iter()
+                    .map(|block| {
+                        hash.update(block);
+                        hash.clone()
+                    })
+                    .collect()
+            });
+            hashes[blocks - 1].clone()
+        };
         hash.update(&self.text.as_bytes()[blocks * Self::BLOCK..end]);
         Cow::Owned(lines::to_hex(&hash.finalize()))
     }
@@ -4509,16 +4522,24 @@ impl BatchEvents {
     // After a rising sequence, bound speculation by both the current
     // request and the maximum number of session slots. Never issue a
     // ticket here: a verified prefix must still prove the requested cut.
-    fn ahead(ledger: &deals::Ledger, who: &str, unit: u64, limit: usize, budget: Option<usize>) -> Option<Self> {
+    fn ahead(
+        ledger: &deals::Ledger,
+        who: &str,
+        revision: &str,
+        unit: u64,
+        limit: usize,
+        budget: Option<usize>,
+    ) -> Option<Self> {
         use std::fmt::Write;
         let cap = (limit + limit.min(256)).min(32768);
-        let (scanned, orders) = ledger.ranked_exact(who, unit, cap);
+        let (scanned, orders) = ledger.exact_matches(who, unit, cap);
         if orders.len() <= limit || scanned > orders.len() * 4 {
             return None;
         }
         let mut text = String::new();
         let total = orders.len();
-        for (i, (source, id, _, _)) in orders.enumerate() {
+        let mut index = PrefixIndex::new(revision);
+        for (i, deals::ExactMatch { source, id, earned, amount, scanned }) in orders.enumerate() {
             let width = "reuse   \n".len() + id.len() + who.len() + source.len();
             if text.len() + width > budget.unwrap_or(LIMIT).min(LIMIT) {
                 if i <= limit {
@@ -4526,22 +4547,21 @@ impl BatchEvents {
                 }
                 break;
             }
+            index.record(i, scanned, amount, earned, width);
             reserve_record(&mut text, width, i, total);
             writeln!(text, "reuse {id} {who} {source}").unwrap();
         }
-        Some(Self { hash: deals::hash(text.as_bytes()), text, prefixes: Default::default() })
+        Some(Self { hash: deals::hash(text.as_bytes()), text, prefixes: Some(Box::new(index)) })
     }
 
     fn prefix(
         &self,
-        ledger: &deals::Ledger,
-        who: &str,
         revision: &str,
         limit: usize,
         budget: Option<usize>,
         (unit, minimum): (u64, u64),
     ) -> Option<(Rc<BatchSummary>, usize)> {
-        let index = self.index(ledger, who, revision);
+        let index = self.prefixes.as_ref()?;
         // The same event text may be interned across ledger revisions.
         if index.revision != revision {
             return None;
@@ -4904,7 +4924,7 @@ fn policy_orders<'a>(
     who: &str,
     floor: u64,
     budget: Option<usize>,
-) -> Result<(Vec<ReuseOrder>, Vec<u64>), String> {
+) -> Result<(Vec<ExactRow>, Vec<u64>), String> {
     let mut ranked = Vec::new();
     let mut totals = Vec::new();
     let mut buffer = lines::Name::default();
@@ -4921,7 +4941,7 @@ fn policy_orders<'a>(
                     break;
                 }
                 let source = ledger.paid_source(who, claim.proof).ok_or("Retained proof unavailable")?;
-                (source, id.clone(), reward, !claim.by.is_empty())
+                (source, id.clone(), reward, None)
             }
         };
         bytes += "reuse   \n".len() + row.1.len() + who.len() + row.0.len();
@@ -5102,8 +5122,7 @@ fn reuse_exact(
                 && summary.totals.count >= 32
                 && summary.totals.scanned <= summary.totals.count * 4
                 && (rank_limit < summary.totals.count || batch.end < batch.events.text.len())
-                && let Some((shorter, end)) =
-                    batch.events.prefix(ledger, who, &revision, rank_limit, budget, (unit, minimum))
+                && let Some((shorter, end)) = batch.events.prefix(&revision, rank_limit, budget, (unit, minimum))
             {
                 (shorter, end, (0, unit, minimum))
             } else {
@@ -5132,8 +5151,8 @@ fn reuse_exact(
             && rising.is_power_of_two()
             && saved.is_none()
             && (32..32768).contains(&rank_limit)
-            && let Some(events) = BatchEvents::ahead(ledger, who, unit, rank_limit, budget)
-            && let Some((summary, end)) = events.prefix(ledger, who, &revision, rank_limit, budget, (unit, minimum))
+            && let Some(events) = BatchEvents::ahead(ledger, who, &revision, unit, rank_limit, budget)
+            && let Some((summary, end)) = events.prefix(&revision, rank_limit, budget, (unit, minimum))
         {
             return Ok(prepare_summary(Rc::new(events), summary, end, (0, unit, minimum)));
         }
@@ -5233,7 +5252,7 @@ fn reuse_exact(
             added.len(),
             Box::new(
                 rank_arrivals(ledger, who, floor, rank_limit, "", added.iter().map(|id| id.as_str()), true)
-                    .map(ExactOrder::Ranked),
+                    .map(ExactOrder::candidate),
             ),
         )
     } else if let Some(Value::Object(fields)) = &candidates {
@@ -5241,19 +5260,19 @@ fn reuse_exact(
         let suffixes = fields["suffixes"].as_str().unwrap().split(' ');
         (
             suffixes.clone().count(),
-            Box::new(rank_arrivals(ledger, who, floor, rank_limit, prefix, suffixes, true).map(ExactOrder::Ranked)),
+            Box::new(rank_arrivals(ledger, who, floor, rank_limit, prefix, suffixes, true).map(ExactOrder::candidate)),
         )
     } else if let Some(Value::Array(ids)) = &candidates {
         (
             ids.len(),
             Box::new(
                 rank_arrivals(ledger, who, floor, rank_limit, "", ids.iter().map(|id| id.as_str().unwrap()), true)
-                    .map(ExactOrder::Ranked),
+                    .map(ExactOrder::candidate),
             ),
         )
     } else {
-        let (scanned, orders) = ledger.ranked_exact(who, floor, rank_limit);
-        (scanned, Box::new(orders.map(ExactOrder::Ranked)))
+        let (scanned, orders) = ledger.exact_matches(who, floor, rank_limit);
+        (scanned, Box::new(orders.map(|m| ExactOrder::Ranked((m.source, m.id, m.earned, Some((m.amount, m.scanned)))))))
     };
     let mut selection = None;
     let mut comparison = None;
@@ -5301,33 +5320,38 @@ fn reuse_exact(
     // two most recently resolved deliveries for repeated or alternating proofs.
     let mut sources_by_proof = [("", lines::Name::default()), ("", lines::Name::default())];
     let mut next_source = 0;
+    let mut prefixes = (reusable && total >= 32 && scanned <= total * 4).then(|| Box::new(PrefixIndex::new(&revision)));
     for (i, order) in orders.enumerate() {
-        let (id, known) = match order {
-            ExactOrder::Retained(id) => (Cow::Borrowed(id.resolve(&mut buffer)), None),
-            ExactOrder::Ranked((source, id, reward, _)) => (Cow::Owned(id), Some((source, reward))),
-        };
-        let claim = proof_job(ledger, &id, who)?;
-        let (source, reward) = if let Some((source, reward)) = known {
-            (Cow::Owned(source), reward)
-        } else {
-            let reward = claim.reward.split_fee().1.earned;
-            // The same unit cost applies to the entire descending reward order.
-            if reward <= floor {
-                break;
+        let (id, source, reward, amount, position) = match order {
+            ExactOrder::Ranked((source, id, reward, detail)) => {
+                let (amount, position) = match detail {
+                    Some(pair) => pair,
+                    None => (proof_job(ledger, &id, who)?.amount, 0),
+                };
+                (Cow::Owned(id), Cow::Owned(source), reward, amount, position)
             }
-            // proof_job rejects empty proofs, so unused slots cannot match.
-            let index = if sources_by_proof[0].0 == claim.proof {
-                0
-            } else if sources_by_proof[1].0 == claim.proof {
-                1
-            } else {
-                let source = ledger.paid_source(who, claim.proof).ok_or("Retained proof unavailable")?;
-                let slot = next_source;
-                sources_by_proof[slot] = (claim.proof, source);
-                next_source ^= 1;
-                slot
-            };
-            (Cow::Borrowed(&sources_by_proof[index].1), reward)
+            ExactOrder::Retained(key) => {
+                let id = key.resolve(&mut buffer);
+                let claim = proof_job(ledger, id, who)?;
+                let reward = claim.reward.split_fee().1.earned;
+                // The same unit cost applies to the entire descending reward order.
+                if reward <= floor {
+                    break;
+                }
+                // proof_job rejects empty proofs, so unused slots cannot match.
+                let index = if sources_by_proof[0].0 == claim.proof {
+                    0
+                } else if sources_by_proof[1].0 == claim.proof {
+                    1
+                } else {
+                    let source = ledger.paid_source(who, claim.proof).ok_or("Retained proof unavailable")?;
+                    let slot = next_source;
+                    sources_by_proof[slot] = (claim.proof, source);
+                    next_source ^= 1;
+                    slot
+                };
+                (Cow::Borrowed(id), Cow::Borrowed(&sources_by_proof[index].1), reward, claim.amount, 0)
+            }
         };
         let line_bytes = "reuse   \n".len() + id.len() + who.len() + source.len();
         if let Some(max) = budget {
@@ -5349,8 +5373,11 @@ fn reuse_exact(
             }
         }
         count += 1;
-        gross += claim.amount;
-        fee += deals::fee(claim.amount);
+        gross += amount;
+        fee += deals::fee(amount);
+        if let Some(index) = prefixes.as_mut() {
+            index.record(i, position, amount, reward, line_bytes);
+        }
         earned += reward;
         last_reward = reward;
         // Without an explicit budget, preserve all-or-nothing overflow rejection.
@@ -5472,7 +5499,7 @@ fn reuse_exact(
         let events = pending()
             .find(|b| b.events.hash == hash && b.events.text == events)
             .map(|b| b.events.clone())
-            .unwrap_or_else(|| Rc::new(BatchEvents { text: events, hash, prefixes: Default::default() }));
+            .unwrap_or_else(|| Rc::new(BatchEvents { text: events, hash, prefixes }));
         result["ticket"] = json!(ticket);
         session.pending = Some(Prepared {
             retained: from_retained.then_some(RetainedBatch { count, unit, minimum, limit, budget }),
