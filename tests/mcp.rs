@@ -4647,6 +4647,13 @@ fn want_groups_preserves_terms_and_reuses_checks_across_makers() {
     assert_eq!(preview["count"], 4);
     assert_eq!(preview["distinct_checks"], 2);
     assert_eq!(preview["accepts_dot"], true);
+    let mut compact = args.clone();
+    compact["summary"] = json!(true);
+    let mut totals = preview.clone();
+    totals.as_object_mut().unwrap().remove("groups");
+    assert_eq!(call(actor, &compact)["result"]["structuredContent"], totals);
+    compact["summary"] = json!("true");
+    assert_eq!(call(actor, &compact)["error"]["code"], -32602);
     let rows = &preview["groups"];
     assert_eq!(rows[0]["total"], 20);
     assert_eq!(rows[0]["accepts_dot"], false);
@@ -4665,12 +4672,15 @@ fn want_groups_preserves_terms_and_reuses_checks_across_makers() {
     ] {
         let mut wrong = args.clone();
         wrong["groups"][2][field] = value;
-        let failed = call(actor, &wrong);
-        assert_eq!(failed["result"]["isError"], true, "{failed}");
-        if field == "rules" {
-            assert!(failed["result"]["content"][0]["text"].as_str().unwrap().contains("groups[2]"));
+        for summary in [false, true] {
+            wrong["summary"] = json!(summary);
+            let failed = call(actor, &wrong);
+            assert_eq!(failed["result"]["isError"], true, "{failed}");
+            if field == "rules" {
+                assert!(failed["result"]["content"][0]["text"].as_str().unwrap().contains("groups[2]"));
+            }
+            assert_eq!(fs::read_to_string(&file).unwrap(), initial);
         }
-        assert_eq!(fs::read_to_string(&file).unwrap(), initial);
     }
     let receipt = &call(actor, &args)["result"]["structuredContent"];
     assert_eq!(receipt["status"], "offered");
@@ -4724,8 +4734,14 @@ fn want_groups_caps_the_combined_order_count_and_rejects_nested_commits() {
     let result = session(
         &dir.0,
         &["--as", "p"],
-        vec![("want_groups", json!({"groups":groups,"commit_revision":preview["revision"]}))],
+        vec![("want_groups", json!({"groups":groups,"commit_revision":preview["revision"],"summary":true}))],
     );
     assert_eq!(result[0]["result"]["structuredContent"]["status"], "offered");
+    let receipt = &result[0]["result"]["structuredContent"];
+    assert!(receipt.get("groups").is_none());
+    for key in ["count", "payer", "revision", "accepts_dot", "total", "distinct_checks"] {
+        assert_eq!(receipt[key], preview[key]);
+    }
+    assert_ne!(receipt["next_revision"].as_str().unwrap(), preview["revision"]);
     assert_eq!(fs::read_to_string(file).unwrap().lines().count(), 513);
 }

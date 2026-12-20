@@ -534,7 +534,11 @@ const TOOLS: &[Tool] = &[
     Tool(
         "want_groups",
         "Preview up to 256 orders total across groups with different rules, per-ID rewards or makers. IDs must be distinct across groups. Review total and accepts_dot per group in input order. Repeat with commit_revision to reserve all together. Reconcile uncertain writes with phases.",
-        &[("groups", OrderGroups), ("commit_revision", CommitRevision)],
+        &[
+            ("groups", OrderGroups),
+            ("commit_revision", CommitRevision),
+            ("summary", Flag("Omit group rows. Keep totals, counts and the overall accepts_dot warning.")),
+        ],
         true,
     ),
     Tool(
@@ -3753,6 +3757,7 @@ fn want_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
     use std::fmt::Write;
 
     let grouped = args.get("groups").is_some();
+    let summary = args["summary"] == true;
     let groups = args["groups"].as_array().map_or(std::slice::from_ref(args), Vec::as_slice);
     let commit = args["commit_revision"].as_str();
     name(who, NAME)?;
@@ -3764,7 +3769,7 @@ fn want_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
     let mut makers = std::collections::HashSet::new();
     let mut checks = std::collections::HashMap::new();
     let mut events = String::new();
-    let mut rows = Vec::with_capacity(groups.len());
+    let mut rows = if summary { Vec::new() } else { Vec::with_capacity(groups.len()) };
     let mut total = 0;
     let mut any_dot = false;
     for (index, group) in groups.iter().enumerate() {
@@ -3795,21 +3800,29 @@ fn want_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
                 if commit.is_some() {
                     writeln!(events, "check {}", market::hex(rules)).unwrap();
                 }
-                e.insert((format!("check-{}", deals::hash(rules.as_bytes())), dot))
+                let proof = if summary && commit.is_none() {
+                    String::new()
+                } else {
+                    format!("check-{}", deals::hash(rules.as_bytes()))
+                };
+                e.insert((proof, dot))
             }
         };
         any_dot |= *accepts_dot;
-        let assigned = maker.map(|by| format!(" {by}")).unwrap_or_default();
+        let assigned = maker.unwrap_or_default();
+        let space = if maker.is_some() { " " } else { "" };
         for id in ids {
             let id = name(id.as_str().unwrap(), LONG_NAME)?;
             if !seen.insert(id) || ledger.has(id) {
                 return Err(format!("duplicate or existing order {id}"));
             }
             if commit.is_some() {
-                writeln!(events, "offer {id} {who} {reward}{assigned} {proof}").unwrap();
+                writeln!(events, "offer {id} {who} {reward}{space}{assigned} {proof}").unwrap();
             }
         }
-        rows.push(json!({"maker":maker,"count":ids.len(),"reward":reward,"total":subtotal,"proof":proof,"accepts_dot":accepts_dot}));
+        if !summary {
+            rows.push(json!({"maker":maker,"count":ids.len(),"reward":reward,"total":subtotal,"proof":proof,"accepts_dot":accepts_dot}));
+        }
     }
     let available = ledger.purse(&deals::Place::Person(who.into())).sum();
     if total > available {
@@ -3817,7 +3830,9 @@ fn want_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
     }
     let mut result = if grouped {
         let mut result = json!({"total":total,"count":seen.len(),"accepts_dot":any_dot,"distinct_checks":checks.len()});
-        result["groups"] = Value::Array(rows);
+        if !summary {
+            result["groups"] = Value::Array(rows);
+        }
         result
     } else {
         rows.pop().unwrap()
@@ -3826,6 +3841,7 @@ fn want_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
     result["revision"] = json!(revision);
     result["payer"] = json!(who);
     if commit.is_some() {
+        drop((checks, seen, makers));
         // Recheck the revision under the writer lock and validate every event before append.
         let next = m.deals.add_at(&events, &revision)?;
         result["status"] = json!("offered");
