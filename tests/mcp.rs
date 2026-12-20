@@ -42,9 +42,9 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 26,
-            Some(&"--sponsor") => 28,
-            _ => 32,
+            None => 27,
+            Some(&"--sponsor") => 29,
+            _ => 33,
         }
     );
     let replies = calls
@@ -1439,4 +1439,61 @@ fn snapshot_pages_stay_on_the_original_delivery_state_until_refresh() {
     assert_ne!(page(7)["revision"], token);
     assert_eq!(page(7)["items"], page(5)["items"]);
     assert_eq!(r[8]["error"]["code"], -32602);
+}
+
+#[test]
+fn phases_match_claims_including_doubt_duplicates_and_missing_ids() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-phases-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let text = "deposit ann 500\ndeposit eve 500\njudge jo\njudge carl\noffer c eve 100 ann\nclaim c ann\ndispute c eve\nrefute c carl\noffer b eve 10\npay eve ann 10 gift\n";
+    fs::write(&path, text).unwrap();
+    let ids = json!(["c", "missing", "b", "gift", "c"]);
+    let poll = |ids: Value| ("phases", json!({"ids":ids}));
+    let replies = session(
+        &dir.0,
+        &[],
+        vec![
+            poll(ids.clone()),
+            ("claims", json!({"ids":ids})),
+            poll(json!(vec!["c"; 32768])),
+            poll(json!(vec!["c"; 32769])),
+            poll(json!([])),
+            poll(json!(["c", "bad id"])),
+            ("phases", json!({"ids":["c"],"include_text":true})),
+        ],
+    );
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0), &json!({"day":0,"phases":["doubted",null,"offered","given","doubted"]}));
+    for (i, item) in page(1)["items"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(page(0)["phases"][i], item["phase"]);
+    }
+    assert_eq!(page(2)["phases"], json!(vec!["doubted"; 32768]));
+    for invalid in &replies[3..] {
+        assert_eq!(invalid["error"]["code"], -32602);
+    }
+    let latest = ("phases", json!({"ids":["b"],"revision":"latest"}));
+    let pin = ("phases", json!({"ids":["b"],"revision":"snapshot"}));
+    let r = session(&dir.0, &[], vec![latest.clone(), pin.clone()]);
+    let token = &r[1]["result"]["structuredContent"]["revision"];
+    let revision = &r[0]["result"]["structuredContent"]["revision"];
+    let r = session_after(
+        &dir.0,
+        &[],
+        vec![
+            pin,
+            ("phases", json!({"ids":["b"],"revision":token})),
+            ("phases", json!({"ids":["b"],"revision":revision})),
+            latest,
+        ],
+        |i| {
+            if i == 0 {
+                writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "cancel b eve").unwrap();
+            }
+        },
+    );
+    assert_eq!(r[0]["result"]["structuredContent"], r[1]["result"]["structuredContent"]);
+    assert_eq!(r[1]["result"]["structuredContent"]["phases"], json!(["offered"]));
+    assert!(r[2]["result"]["content"][0]["text"].as_str().unwrap().starts_with("ledger_changed"));
+    assert_eq!(r[3]["result"]["structuredContent"]["phases"], json!(["cancelled"]));
 }
