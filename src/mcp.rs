@@ -2565,13 +2565,16 @@ impl DraftGroup {
 
     // Each side is ordered by gross reward. A later order can earn at most
     // gross minus fees, even if the current order contains free tokens.
-    fn refill(&self, ledger: &deals::Ledger, who: &str, cap: usize) -> Option<Vec<DraftEntry>> {
+    fn refill(&mut self, ledger: &deals::Ledger, who: &str, cap: usize, positive: usize) -> Option<Vec<DraftEntry>> {
         // With too few payers the previous scan could not fill a delivery.
         // An unchanged or tighter cap is unlikely to produce a useful cutoff.
         if self.orders.len() < 64 && cap <= self.max_per_payer && self.scanned > 256 {
             return None;
         }
-        let mut rank = DraftRank::new(64, cap);
+        // Reuse the bounded walk to restore the next page as well. A capped
+        // ranking alone cannot certify the next removal or a change of cap.
+        let restore = self.prefix.len() < 64 && positive >= 64;
+        let mut rank = if restore { DraftRank::new(128, 128) } else { DraftRank::new(64, cap) };
         let mut budget = (self.scanned / 16).clamp(256, 4096);
         for assigned in [false, true] {
             if self.scope == if assigned { "open" } else { "assigned" } {
@@ -2589,6 +2592,10 @@ impl DraftGroup {
                     }
                 }
             }
+        }
+        if restore {
+            self.prefix = rank.sorted();
+            return self.select_prefix(cap, positive);
         }
         Some(rank.sorted())
     }
@@ -2680,7 +2687,7 @@ impl DraftGroup {
         }
         if refill {
             // The selected source already includes all competitive arrivals.
-            self.orders = self.select_prefix(cap, positive).or_else(|| self.refill(ledger, who, cap))?;
+            self.orders = self.select_prefix(cap, positive).or_else(|| self.refill(ledger, who, cap, positive))?;
             self.max_per_payer = cap;
             arrivals.clear();
         }
@@ -4929,4 +4936,36 @@ fn full_inline_sweep_moves_its_heap_to_the_cache() {
         assert_eq!(payer.as_str(), "payer");
         assert!(*assigned);
     }
+}
+
+#[test]
+fn draft_refill_restores_the_next_page_across_successive_departures() {
+    let dir = std::env::temp_dir().join(format!("wtn-refill-pages-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let mut data = String::from("check 6861732078\ndeposit a 100000\ndeposit b 100000\ndeposit c 1000\n");
+    for i in 0..500 {
+        let payer = if i % 2 == 0 { "a" } else { "b" };
+        data += &format!("offer j{i:03} {payer} 100 m {proof}\n");
+    }
+    data += &format!("offer low c 60 {proof}\n");
+    std::fs::write(&path, data).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut session = Session::default();
+    let args = json!({"text":"x","ids":{"scope":"both","proof":proof},"limit":64,"cost":2,"compare_payers":true});
+    for i in 0..=132 {
+        let ledger = market.deals.read().unwrap();
+        let page = draft_plan(ledger, "m", &args, &mut session).unwrap();
+        assert_eq!(page["ids"][0], format!("j{i:03}"));
+        assert_eq!(page["payer_comparison"]["earned"][0], 247);
+        let prefix = &session.draft.active.as_ref().unwrap().prefix;
+        assert!(prefix.len() >= 64, "step {i}");
+        if i % 65 <= 1 || i % 65 == 64 {
+            assert_eq!(page, draft_plan(ledger, "m", &args, &mut Session::default()).unwrap());
+        }
+        let payer = if i % 2 == 0 { "a" } else { "b" };
+        market.deals.add(&format!("cancel j{i:03} {payer}")).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
