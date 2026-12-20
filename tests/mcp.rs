@@ -2338,3 +2338,59 @@ fn prepared_exact_earnings_match_the_post_commit_ledger_with_mixed_funding() {
     assert_eq!(receipt["revision"], paid["next_revision"]);
     assert_eq!(fs::read_to_string(&path).unwrap(), format!("{data}reuse j m b\nreuse 혼합 m a\n"));
 }
+
+#[test]
+fn exact_arrivals_consume_only_a_valid_poll_and_match_explicit_candidates() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-direct-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let x = format!("sha256-{}", deals::hash(b"x"));
+    let before = format!("deposit p 5000\noffer src p 10 {x}\nprove src m 78\noffer old p 500 {x}\n");
+    let delta = format!(
+        "offer z p 20 {x}\noffer a p 20 {x}\noffer gone p 90 {x}\ncancel gone p\noffer private p 100 rival {x}\n"
+    );
+    let start = ("offer_changes", json!({}));
+    let run = |calls| session(&dir.0, &["--as", "m"], calls);
+    fs::write(&path, &before).unwrap();
+    let rev = run(vec![start.clone()])[0]["result"]["structuredContent"]["revision"].clone();
+    fs::write(&path, format!("{before}{delta}")).unwrap();
+    let args = json!({"prepare":true,"unit_cost":2,"min_margin":34,"candidates":["a","private","z"]});
+    let expected = run(vec![("reuse_exact", args)])[0]["result"]["structuredContent"].clone();
+    assert_eq!(expected["ids"], json!(["a", "z"]));
+    fs::write(&path, &before).unwrap();
+    let query = |r: &Value| ("reuse_exact", json!({"prepare":true,"unit_cost":2,"min_margin":34,"since":r}));
+    let mut calls = vec![start];
+    for (key, value) in
+        [("prepare", json!(false)), ("candidates", json!([])), ("commit_revision", rev.clone()), ("limit", json!(513))]
+    {
+        let mut bad = query(&rev);
+        bad.1["compact"] = json!(true);
+        bad.1[key] = value;
+        calls.push(bad);
+    }
+    calls.extend([
+        query(&expected["revision"]),
+        query(&rev),
+        ("commit_exact", json!({"ticket":expected["ticket"],"with_earnings":true})),
+        query(&expected["revision"]),
+        query(&rev),
+    ]);
+    let result = session_after(&dir.0, &["--as", "m"], calls, |i| {
+        if i == 0 {
+            write!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "{delta}").unwrap();
+        }
+    });
+    for r in &result[1..5] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    for i in [5, 9] {
+        assert_eq!(result[i]["result"]["isError"], true);
+    }
+    assert_eq!(result[6]["result"]["structuredContent"], expected);
+    assert_eq!(result[7]["result"]["structuredContent"]["status"], "paid");
+    let empty = &result[8]["result"]["structuredContent"];
+    assert_eq!(empty["scanned"], 0);
+    assert_eq!(empty["eligible"], false);
+    assert!(empty.get("ticket").is_none());
+    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{before}{delta}reuse a m src\nreuse z m src\n"));
+}

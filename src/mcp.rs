@@ -278,12 +278,13 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "reuse_exact",
-        "Rank profitable exact-hash jobs across paid sources. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact=true. Preview by default. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
+        "Rank profitable exact-hash jobs across paid sources. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact=true. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. No candidates, limit at most 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
         &[
             ("unit_cost", COST),
             ("min_margin", BATCH_TOTAL),
             ("limit", Limit(32768)),
             ("candidates", Candidates),
+            ("since", OptionalName),
             (
                 "prepare",
                 Flag(
@@ -379,6 +380,14 @@ impl Tool {
     }
 
     fn accepts(&self, args: &Value) -> bool {
+        if self.0 == "reuse_exact"
+            && args.get("since").is_some()
+            && (args["prepare"] != true
+                || args.get("candidates").is_some()
+                || args["limit"].as_u64().is_some_and(|n| n > 512))
+        {
+            return false;
+        }
         if self.0 == "reuse_exact" && args["prepare"] == true && args.get("commit_revision").is_some() {
             return false;
         }
@@ -1226,20 +1235,22 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value, pending: &mut Option<Pre
         return Err("ledger_changed: reconcile before submitting another batch".into());
     }
     let day = ledger.day;
-    let candidates;
-    let (scanned, orders): (_, Box<dyn ExactSizeIterator<Item = ReuseOrder>>) =
-        if let Some(ids) = args.get("candidates") {
-            candidates = ids
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|id| lines::Name::from(id.as_str().unwrap()))
-                .collect::<std::collections::BTreeSet<_>>();
-            (candidates.len(), Box::new(rank_arrivals(ledger, who, unit, limit, &candidates, true)))
-        } else {
-            let (scanned, orders) = ledger.ranked_exact(who, unit, limit);
-            (scanned, Box::new(orders))
-        };
+    let candidates = if let Some(since) = args["since"].as_str() {
+        // Consume only after validation. Even 512 events with three 500-byte names fit in 1 MiB.
+        let (added, _) = ledger
+            .offer_changes(Some(since), &revision)
+            .ok_or("offer_watch_expired: restart offer_changes without since and rebuild from offers")?;
+        Some(added)
+    } else {
+        args.get("candidates")
+            .map(|ids| ids.as_array().unwrap().iter().map(|id| lines::Name::from(id.as_str().unwrap())).collect())
+    };
+    let (scanned, orders): (_, Box<dyn ExactSizeIterator<Item = ReuseOrder>>) = if let Some(candidates) = &candidates {
+        (candidates.len(), Box::new(rank_arrivals(ledger, who, unit, limit, candidates, true)))
+    } else {
+        let (scanned, orders) = ledger.ranked_exact(who, unit, limit);
+        (scanned, Box::new(orders))
+    };
     let count = orders.len();
     let compact = args["compact"] == true;
     let mut event_bytes = 0;
