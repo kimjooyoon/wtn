@@ -16,6 +16,7 @@ enum Kind {
     Scan,
     ItemBytes,
     Revision,
+    CommitRevision,
     Limit(u64),
     MinEarned(u64),
     Names(usize),
@@ -238,6 +239,12 @@ const TOOLS: &[Tool] = &[
         true,
     ),
     Tool(
+        "reuse_exact",
+        "Rank up to 256 profitable exact-hash jobs across paid sources. Preview by default. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
+        &[("unit_cost", Cost), ("min_margin", Cost), ("limit", Limit(256)), ("commit_revision", CommitRevision)],
+        true,
+    ),
+    Tool(
         "reuse_many",
         "Deliver a previous paid source to 1–64 selected jobs with the same proof. Requires upgraded readers. Set min_total_earned for the whole batch after fees, excluding free units.",
         &[("source", Name), ("ids", Names(64)), ("min_total_earned", MinEarned(64_000_000_000))],
@@ -283,6 +290,9 @@ impl Tool {
                 Text | Cursor => json!({"type":"string","minLength":1}),
                 Cost => json!({"type":"integer","minimum":0,"maximum":256_000_000_000u64}),
                 Flag(description) => json!({"type":"boolean","default":false,"description":description}),
+                CommitRevision => {
+                    json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Omit to preview. Supply a current ledger revision to commit this batch. Never retry with a fresh revision until reconciled."})
+                }
                 Revision => json!({"type":"string","pattern":"^(latest|snapshot|(snapshot-)?[0-9a-f]{64})$",
                     "description":"Start with latest to detect changes or snapshot to ignore later appends in this session. Repeat the returned revision verbatim. Restart on ledger_changed or snapshot_expired. Refresh before acting."}),
                 ItemBytes => json!({"type":"integer","minimum":1,"maximum":LIMIT,
@@ -305,7 +315,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|OptionalName|Limit(_)|MinEarned(_)|Scan|ItemBytes|Revision|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
+            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|OptionalName|Limit(_)|MinEarned(_)|Scan|ItemBytes|Revision|CommitRevision|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
     }
 
     fn accepts(&self, args: &Value) -> bool {
@@ -319,6 +329,12 @@ impl Tool {
                     Text => v.as_str().is_some_and(|s| !s.is_empty()),
                     Cost => v.as_u64().is_some_and(|n| n <= 256_000_000_000),
                     Flag(_) => args.get(field).is_none() || v.is_boolean(),
+                    CommitRevision => {
+                        args.get(field).is_none()
+                            || v.as_str().is_some_and(|r| {
+                                r.len() == 64 && r.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+                            })
+                    }
                     Revision => {
                         args.get(field).is_none()
                             || v.as_str().is_some_and(|r| {
@@ -534,6 +550,7 @@ impl Tool {
                 };
                 if self.0 == "preview" { preview(first) } else { many(&args["ids"], preview) }
             }
+            "reuse_exact" => reuse_exact(m, actor.ok_or("read-only session")?, args),
             "give_many" | "reuse_many" => give_many(m, actor.ok_or("read-only session")?, args),
             "next" => Ok(json!({"instructions":m.next(first,market::SHOWN)?.lines().collect::<Vec<_>>()})),
             "quotes" | "quote" => {
@@ -952,6 +969,53 @@ fn proof_job(ledger: &deals::Ledger, id: &str, who: &str) -> Result<deals::Claim
         return Err(format!("{id} has no hash, so people have to judge it"));
     }
     Ok(c)
+}
+
+fn reuse_exact(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
+    use std::fmt::Write;
+    let unit = args["unit_cost"].as_u64().unwrap();
+    let minimum = args["min_margin"].as_u64().unwrap();
+    let limit = args["limit"].as_u64().unwrap_or(10) as usize;
+    let commit = args["commit_revision"].as_str();
+    let (ledger, revision) = m.deals.read_versioned()?;
+    if commit.is_some_and(|r| r != revision) {
+        return Err("ledger_changed: reconcile before submitting another batch".into());
+    }
+    let day = ledger.day;
+    let (scanned, orders) = ledger.ranked_exact(who, unit, limit);
+    let count = orders.len();
+    let mut events = String::new();
+    let mut ids = Vec::with_capacity(count);
+    let mut sources = Vec::with_capacity(count);
+    let (mut gross, mut fee, mut earned) = (0u64, 0u64, 0u64);
+    for (source, id, reward, _) in orders {
+        let claim = proof_job(ledger, &id, who)?;
+        gross += claim.amount;
+        fee += deals::fee(claim.amount);
+        earned += reward;
+        writeln!(events, "reuse {id} {who} {source}").unwrap();
+        ids.push(id);
+        sources.push(source);
+    }
+    let cost = unit * count as u64;
+    let margin = earned - cost;
+    let eligible = count > 0 && margin >= minimum;
+    let mut result = json!({"status":"preview","revision":revision,"who":who,"day":day,"scanned":scanned,
+        "ids":ids,"sources":sources,"gross":gross,"fee":fee,"net":gross-fee,"earned":earned,
+        "free":gross-fee-earned,"cost":cost,"margin":margin,"eligible":eligible});
+    if commit.is_some() {
+        if !eligible {
+            return Err(format!(
+                "No eligible batch: {count} orders, margin {margin}, minimum {minimum}. Nothing published."
+            ));
+        }
+        // The selection and amounts belong to exactly this revision. Every reuse
+        // event is still validated by Deals under the writer lock.
+        let next = m.deals.add_at(&events, &revision)?;
+        result["status"] = json!("paid");
+        result["next_revision"] = json!(next);
+    }
+    Ok(result)
 }
 
 fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {

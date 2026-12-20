@@ -44,7 +44,7 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
         match options.first() {
             None => 31,
             Some(&"--sponsor") => 33,
-            _ => 37,
+            _ => 38,
         }
     );
     let replies = calls
@@ -1817,4 +1817,108 @@ fn reuse_top_checks_live_changes_even_after_exhausting_the_market() {
     }
     assert_eq!(get(2)["items"][0]["ids"], json!(["high", "tail"]));
     assert_eq!(get(4)["items"][0]["source"], "new");
+}
+
+#[test]
+fn exact_batches_require_the_floor_and_revision_and_settle_multiple_sources_once() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-exact-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let x = format!("sha256-{}", deals::hash(b"x"));
+    let y = format!("sha256-{}", deals::hash(b"y"));
+    let rule = format!("check-{}", deals::hash(b"has x"));
+    let data = format!(
+        "check 6861732078\ndeposit p 2000\ndeposit m 500\ngrant pool 90\ndeposit pool 10\noffer a p 10 {x}\nprove a m 78\noffer b p 10 {y}\nprove b m 79\noffer c p 10 {rule}\nprove c m 78\noffer wide p 300 {rule}\noffer private p 110 rival {x}\noffer mine m 110 {x}\noffer mixed pool 100 {x}\noffer best p 20 m {y}\noffer zero p 10 {x}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let run = |calls| session(&dir.0, &["--as", "m"], calls);
+    let query = ("reuse_exact", json!({"unit_cost":9,"min_margin":11}));
+    let preview = run(vec![query.clone()])[0]["result"]["structuredContent"].clone();
+    assert_eq!(preview["status"], "preview");
+    assert_eq!(preview["eligible"], true);
+    assert_eq!(preview["ids"], json!(["best", "mixed"]));
+    assert_eq!(preview["sources"], json!(["b", "a"]));
+    assert_eq!(preview["earned"], 29);
+    assert_eq!(preview["free"], 85);
+    assert_eq!(preview["margin"], 11);
+    let commit =
+        |margin| ("reuse_exact", json!({"unit_cost":9,"min_margin":margin,"commit_revision":preview["revision"]}));
+    let rejected = run(vec![
+        commit(12),
+        ("reuse_exact", json!({"unit_cost":9,"min_margin":1,"commit_revision":"latest"})),
+        ("reuse_exact", json!({"unit_cost":0,"min_margin":0,"limit":257})),
+    ]);
+    assert_eq!(rejected[0]["result"]["isError"], true);
+    for r in &rejected[1..] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    for options in [&[][..], &["--sponsor", "m"][..]] {
+        assert_eq!(session(&dir.0, options, vec![commit(11)])[0]["error"]["code"], -32602);
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), data);
+    let paid = run(vec![
+        commit(11),
+        commit(11),
+        ("ledger_head", json!({})),
+        ("earnings", json!({"who":"m","ids":preview["ids"],"cost":18})),
+        query,
+    ]);
+    let get = |i: usize| &paid[i]["result"]["structuredContent"];
+    assert_eq!(get(0)["status"], "paid");
+    assert_eq!(paid[1]["result"]["isError"], true);
+    assert_eq!(get(0)["next_revision"], get(2)["revision"]);
+    for field in ["earned", "free", "gross", "net", "fee", "cost", "margin"] {
+        assert_eq!(get(0)[field], get(3)[field]);
+    }
+    assert_eq!(get(4)["eligible"], false);
+    assert_eq!(fs::read_to_string(path).unwrap(), format!("{data}reuse best m b\nreuse mixed m a\n"));
+}
+
+#[test]
+fn signed_exact_writers_cannot_advance_to_the_next_order_on_retry() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-exact-race-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let hash = format!("sha256-{}", deals::hash(b"x"));
+    for args in [
+        ["key", "buyer"],
+        ["key", "maker"],
+        ["add", "deposit buyer 100"],
+        ["add", &format!("offer src buyer 10 {hash}")],
+        ["add", "prove src maker 78"],
+        ["add", &format!("offer a buyer 10 {hash}")],
+        ["add", &format!("offer b buyer 10 {hash}")],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_wtn"))
+            .arg(&dir.0)
+            .args(args)
+            .env("LINES_CACHE", dir.0.join("setup"))
+            .env("LINES_KEYS", dir.0.join("keys"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    let rev =
+        session(&dir.0, &[], vec![("ledger_head", json!({}))])[0]["result"]["structuredContent"]["revision"].clone();
+    let submit = || {
+        session(
+            &dir.0,
+            &["--as", "maker"],
+            vec![("reuse_exact", json!({"unit_cost":0,"min_margin":1,"limit":1,"commit_revision":rev}))],
+        )
+        .remove(0)
+    };
+    let pair = std::thread::scope(|s| {
+        let t = s.spawn(submit);
+        [submit(), t.join().unwrap()]
+    });
+    assert_eq!(pair.iter().filter(|r| r["result"]["structuredContent"]["status"] == "paid").count(), 1, "{pair:?}");
+    assert_eq!(pair.iter().filter(|r| r["result"]["isError"] == true).count(), 1);
+    assert_eq!(
+        fs::read_to_string(dir.0.join("market.deals"))
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("reuse ") && l.contains(" ~"))
+            .count(),
+        1
+    );
 }
