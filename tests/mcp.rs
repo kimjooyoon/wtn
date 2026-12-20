@@ -44,7 +44,7 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
         match options.first() {
             None => 37,
             Some(&"--sponsor") => 39,
-            _ => 45,
+            _ => 46,
         }
     );
     let replies = calls
@@ -4519,4 +4519,107 @@ fn activity_watch_preserves_unread_rows_on_bad_requests() {
     assert_ne!(page(7)["revision"], baseline["revision"]);
     assert_ne!(page(7)["watch"], baseline["watch"]);
     assert_eq!(page(7)["changes"], json!([[0, [0, 0, null, 0, 501]], [2, [0, 0, null, 0, 501]]]));
+}
+
+#[test]
+fn want_many_previews_and_reserves_one_check_for_all_orders() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-batch-order-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let file = dir.0.join("market.deals");
+    let initial = "deposit p 512\ndeposit maker 10\n";
+    fs::write(&file, initial).unwrap();
+    let ids: Vec<_> = (0..256).map(|i| format!("건-{i}")).collect();
+    let args = json!({"ids":ids,"reward":2,"maker":"maker","rules":"starts 보고서"});
+    let run = |calls| session(&dir.0, &["--as", "p"], calls);
+    let preview = ("want_many", args.clone());
+    for options in [&[][..], &["--sponsor", "p"][..]] {
+        assert_eq!(session(&dir.0, options, vec![preview.clone()])[0]["error"]["code"], -32602);
+    }
+    let result = run(vec![preview, ("want_many", json!({"ids":["any"],"reward":5,"rules":"words <= 3"}))]);
+    let info = &result[0]["result"]["structuredContent"];
+    assert_eq!(info["status"], "preview", "{result:?}");
+    assert_eq!(info["accepts_dot"], false);
+    assert_eq!(info["total"], 512);
+    assert_eq!(info["count"], 256);
+    assert_eq!(result[1]["result"]["structuredContent"]["accepts_dot"], true);
+    assert_eq!(fs::read_to_string(&file).unwrap(), initial);
+    let mut commit = args;
+    commit["commit_revision"] = info["revision"].clone();
+    let mut bad = Vec::new();
+    for (field, v) in [
+        ("ids", json!(["a", "a"])),
+        ("ids", json!(["a", "bad!"])),
+        ("ids", json!(["a", "b".repeat(501)])),
+        ("maker", json!("p")),
+        ("maker", json!("makre")),
+        ("reward", json!(3)),
+        ("rules", json!("bad")),
+        ("rules", json!("has q\nday")),
+        ("commit_revision", json!("0".repeat(64))),
+    ] {
+        let mut a = commit.clone();
+        a[field] = v;
+        bad.push(("want_many", a));
+    }
+    for r in run(bad) {
+        assert_eq!(r["result"]["isError"], true, "{r:?}");
+    }
+    for invalid in [json!([]), json!(vec!["a"; 257])] {
+        let mut a = commit.clone();
+        a["ids"] = invalid;
+        assert_eq!(run(vec![("want_many", a)])[0]["error"]["code"], -32602);
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), initial);
+    let r = run(vec![
+        ("want_many", commit.clone()),
+        ("want_many", commit),
+        ("ledger_head", json!({})),
+        ("phases", json!({"ids":ids})),
+        ("balances", json!({"people":["p"]})),
+    ]);
+    let page = |i: usize| &r[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["status"], "offered", "{r:?}");
+    assert_eq!(r[1]["result"]["isError"], true);
+    assert_eq!(page(0)["next_revision"], page(2)["revision"]);
+    assert_eq!(page(3)["phases"], json!(vec!["offered"; 256]));
+    assert_eq!(page(4)["accounts"]["p"]["earned"], 0);
+    let body = fs::read_to_string(&file).unwrap();
+    assert_eq!(body.lines().filter(|l| l.starts_with("check ")).count(), 1);
+    assert_eq!(body.lines().filter(|l| l.starts_with("offer ")).count(), 256);
+}
+
+#[test]
+fn signed_want_many_consumes_a_revision_once() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-buy-race-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    for args in [["key", "buyer"], ["add", "deposit buyer 100"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_wtn"))
+            .arg(&dir.0)
+            .args(args)
+            .env("LINES_KEYS", dir.0.join("keys"))
+            .env("LINES_CACHE", dir.0.join("setup"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    let rev =
+        session(&dir.0, &[], vec![("ledger_head", json!({}))])[0]["result"]["structuredContent"]["revision"].clone();
+    let submit = |ids: [&str; 2]| {
+        session(
+            &dir.0,
+            &["--as", "buyer"],
+            vec![("want_many", json!({"ids":ids,"reward":10,"rules":"starts yes","commit_revision":rev}))],
+        )
+        .remove(0)
+    };
+    let pair = std::thread::scope(|s| {
+        let worker = s.spawn(|| submit(["a", "b"]));
+        [submit(["c", "d"]), worker.join().unwrap()]
+    });
+    assert_eq!(pair.iter().filter(|v| v["result"]["structuredContent"]["status"] == "offered").count(), 1, "{pair:?}");
+    assert_eq!(pair.iter().filter(|v| v["result"]["isError"] == true).count(), 1);
+    let body = fs::read_to_string(dir.0.join("market.deals")).unwrap();
+    assert_eq!(body.lines().filter(|l| l.starts_with("offer ") && l.contains(" ~")).count(), 2);
+    let now = session(&dir.0, &[], vec![("balances", json!({"people":["buyer"]}))]);
+    assert_eq!(now[0]["result"]["structuredContent"]["accounts"]["buyer"]["earned"], 80);
 }

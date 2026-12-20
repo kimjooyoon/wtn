@@ -511,6 +511,18 @@ const TOOLS: &[Tool] = &[
         true,
     ),
     Tool(
+        "want_many",
+        "Preview 1–256 distinct orders with the same reward per ID, text rules and optional maker. The same answer can earn every reward. Review total and accepts_dot. Send identical arguments plus commit_revision to reserve all in one batch. On uncertain writes reconcile with phases.",
+        &[
+            ("ids", Names(256)),
+            ("reward", Amount),
+            ("rules", Text),
+            ("maker", OptionalName),
+            ("commit_revision", CommitRevision),
+        ],
+        true,
+    ),
+    Tool(
         "want",
         "Reserve a reward for accepted text. Set maker to restrict who can deliver. Omit for an open race. Example rules: starts hello",
         &[("id", Name), ("reward", Amount), ("rules", Text), ("maker", OptionalName)],
@@ -623,6 +635,9 @@ impl Tool {
                     }
                 }
             }
+        }
+        if self.0 == "want_many" {
+            props["ids"]["uniqueItems"] = json!(true);
         }
         if matches!(self.0, "give_many" | "reuse_many") {
             props["min_assigned_without_largest"]["description"] = json!(
@@ -1142,6 +1157,7 @@ impl Tool {
                 }
                 Ok(result)
             }
+            "want_many" => want_many(m, actor.ok_or("read-only session")?, args),
             "give_many" | "reuse_many" => give_many(m, actor.ok_or("read-only session")?, args),
             "next" => Ok(json!({"instructions":m.next(first,market::SHOWN)?.lines().collect::<Vec<_>>()})),
             "quotes" | "quote" => {
@@ -3699,6 +3715,61 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
         if summary || args["with_earnings"] == true {
             attach_earnings(m, &mut result, next, who, &events, cost as i64, summary);
         }
+    }
+    Ok(result)
+}
+
+fn want_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
+    use lines::events::{LONG_NAME, NAME, name};
+    use std::fmt::Write;
+
+    let ids = args["ids"].as_array().unwrap();
+    let reward = args["reward"].as_u64().unwrap();
+    let total = reward * ids.len() as u64;
+    let rules = args["rules"].as_str().unwrap().trim_end();
+    let maker = args["maker"].as_str();
+    let commit = args["commit_revision"].as_str();
+    name(who, NAME)?;
+    let (ledger, revision) = m.deals.read_versioned()?;
+    if commit.is_some_and(|v| v != revision) {
+        return Err("ledger_changed: reconcile IDs before submitting another batch".into());
+    }
+    if let Some(by) = maker {
+        name(by, NAME)?;
+        if by == who {
+            return Err(format!("{who} can't work for themself"));
+        }
+        if !ledger.knows(by)
+            && let Some(other) = ledger.like(by)
+        {
+            return Err(format!("{by} is new here, and {other} isn't: nothing was added"));
+        }
+    }
+    let accepts_dot = deals::rules_accept_dot(rules)?;
+    let proof = format!("check-{}", deals::hash(rules.as_bytes()));
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    for id in ids {
+        let id = name(id.as_str().unwrap(), LONG_NAME)?;
+        if !seen.insert(id) || ledger.has(id) {
+            return Err(format!("duplicate or existing order {id}"));
+        }
+    }
+    let available = ledger.purse(&deals::Place::Person(who.into())).sum();
+    if total > available {
+        return Err(format!("{who} has only {available}, need {total}"));
+    }
+    let mut result = json!({"status":"preview","payer":who,"maker":maker,"count":ids.len(),
+        "reward":reward,"total":total,"proof":proof,"accepts_dot":accepts_dot,"revision":revision});
+    if commit.is_some() {
+        let assigned = maker.map(|by| format!(" {by}")).unwrap_or_default();
+        let mut events = format!("check {}\n", market::hex(rules));
+        for id in ids {
+            writeln!(events, "offer {} {who} {reward}{assigned} {proof}", id.as_str().unwrap()).unwrap();
+        }
+        // Recheck the revision under the writer lock and validate every event before append.
+        let next = m.deals.add_at(&events, &revision)?;
+        result["status"] = json!("offered");
+        result["next_revision"] = Value::String(next);
     }
     Ok(result)
 }
