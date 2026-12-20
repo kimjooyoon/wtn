@@ -34,6 +34,7 @@ enum Kind {
     Costs,
     CompareCosts,
     Drafts,
+    OrderGroups,
     IfRevision,
     Scan,
     ItemBytes,
@@ -115,6 +116,25 @@ const MAX_PLANS: usize = 128;
 fn draft_item() -> Tool {
     let [("who", _), fields @ .., ("revision", _)] = DRAFT_PLAN.2 else { unreachable!() };
     Tool(DRAFT_PLAN.0, "", fields, false)
+}
+
+const MAX_ORDERS: usize = 256;
+const WANT_MANY: Tool = Tool(
+    "want_many",
+    "Preview 1–256 distinct orders with the same reward per ID, text rules and optional maker. The same answer can earn every reward. Review total and accepts_dot. Send identical arguments plus commit_revision to reserve all in one batch. On uncertain writes reconcile with phases.",
+    &[
+        ("ids", Names(MAX_ORDERS)),
+        ("reward", Amount),
+        ("rules", Text),
+        ("maker", OptionalName),
+        ("commit_revision", CommitRevision),
+    ],
+    true,
+);
+
+fn order_group() -> Tool {
+    let [fields @ .., ("commit_revision", _)] = WANT_MANY.2 else { unreachable!() };
+    Tool(WANT_MANY.0, "", fields, false)
 }
 
 const TOOLS: &[Tool] = &[
@@ -510,16 +530,11 @@ const TOOLS: &[Tool] = &[
         &[("id", Name), ("text", Text)],
         true,
     ),
+    WANT_MANY,
     Tool(
-        "want_many",
-        "Preview 1–256 distinct orders with the same reward per ID, text rules and optional maker. The same answer can earn every reward. Review total and accepts_dot. Send identical arguments plus commit_revision to reserve all in one batch. On uncertain writes reconcile with phases.",
-        &[
-            ("ids", Names(256)),
-            ("reward", Amount),
-            ("rules", Text),
-            ("maker", OptionalName),
-            ("commit_revision", CommitRevision),
-        ],
+        "want_groups",
+        "Preview up to 256 orders total across groups with different rules, per-ID rewards or makers. IDs must be distinct across groups. Review total and accepts_dot per group in input order. Repeat with commit_revision to reserve all together. Reconcile uncertain writes with phases.",
+        &[("groups", OrderGroups), ("commit_revision", CommitRevision)],
         true,
     ),
     Tool(
@@ -587,6 +602,8 @@ impl Tool {
         let mut props = json!({});
         for &(field, kind) in self.2 {
             props[field] = match kind {
+                OrderGroups => json!({"type":"array","minItems":1,"maxItems":MAX_ORDERS,
+                    "items":order_group().schema(None)["inputSchema"]}),
                 Drafts => json!({"type":"array","minItems":1,"maxItems":MAX_PLANS,
                     "items":draft_item().schema(None)["inputSchema"]}),
                 Name | OptionalName => {
@@ -718,6 +735,18 @@ impl Tool {
             && self.2.iter().all(|&(field, kind)| {
                 let v = &args[field];
                 match kind {
+                    OrderGroups => v.as_array().is_some_and(|groups| {
+                        let item = order_group();
+                        let mut count = 0;
+                        (1..=MAX_ORDERS).contains(&groups.len())
+                            && groups.iter().all(|g| {
+                                if !item.valid_fields(g) {
+                                    return false;
+                                }
+                                count += g["ids"].as_array().unwrap().len();
+                                count <= MAX_ORDERS
+                            })
+                    }),
                     Drafts => v.as_array().is_some_and(|plans| {
                         let item = draft_item();
                         (1..=MAX_PLANS).contains(&plans.len()) && plans.iter().all(|p| item.valid_fields(p))
@@ -1157,7 +1186,7 @@ impl Tool {
                 }
                 Ok(result)
             }
-            "want_many" => want_many(m, actor.ok_or("read-only session")?, args),
+            "want_many" | "want_groups" => want_many(m, actor.ok_or("read-only session")?, args),
             "give_many" | "reuse_many" => give_many(m, actor.ok_or("read-only session")?, args),
             "next" => Ok(json!({"instructions":m.next(first,market::SHOWN)?.lines().collect::<Vec<_>>()})),
             "quotes" | "quote" => {
@@ -3723,49 +3752,80 @@ fn want_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
     use lines::events::{LONG_NAME, NAME, name};
     use std::fmt::Write;
 
-    let ids = args["ids"].as_array().unwrap();
-    let reward = args["reward"].as_u64().unwrap();
-    let total = reward * ids.len() as u64;
-    let rules = args["rules"].as_str().unwrap().trim_end();
-    let maker = args["maker"].as_str();
+    let grouped = args.get("groups").is_some();
+    let groups = args["groups"].as_array().map_or(std::slice::from_ref(args), Vec::as_slice);
     let commit = args["commit_revision"].as_str();
     name(who, NAME)?;
     let (ledger, revision) = m.deals.read_versioned()?;
     if commit.is_some_and(|v| v != revision) {
         return Err("ledger_changed: reconcile IDs before submitting another batch".into());
     }
-    if let Some(by) = maker {
-        name(by, NAME)?;
-        if by == who {
-            return Err(format!("{who} can't work for themself"));
-        }
-        if !ledger.knows(by)
-            && let Some(other) = ledger.like(by)
+    let mut seen = std::collections::HashSet::new();
+    let mut makers = std::collections::HashSet::new();
+    let mut checks = std::collections::HashMap::new();
+    let mut events = String::new();
+    let mut rows = Vec::with_capacity(groups.len());
+    let mut total = 0;
+    let mut any_dot = false;
+    for (index, group) in groups.iter().enumerate() {
+        let ids = group["ids"].as_array().unwrap();
+        let reward = group["reward"].as_u64().unwrap();
+        let subtotal = reward * ids.len() as u64;
+        total += subtotal;
+        let rules = group["rules"].as_str().unwrap().trim_end();
+        let maker = group["maker"].as_str();
+        if let Some(by) = maker
+            && makers.insert(by)
         {
-            return Err(format!("{by} is new here, and {other} isn't: nothing was added"));
+            name(by, NAME)?;
+            if by == who {
+                return Err(format!("{who} can't work for themself"));
+            }
+            if !ledger.knows(by)
+                && let Some(other) = ledger.like(by)
+            {
+                return Err(format!("{by} is new here, and {other} isn't: nothing was added"));
+            }
         }
-    }
-    let accepts_dot = deals::rules_accept_dot(rules)?;
-    let proof = format!("check-{}", deals::hash(rules.as_bytes()));
-    let mut seen = std::collections::HashSet::with_capacity(ids.len());
-    for id in ids {
-        let id = name(id.as_str().unwrap(), LONG_NAME)?;
-        if !seen.insert(id) || ledger.has(id) {
-            return Err(format!("duplicate or existing order {id}"));
+        let (proof, accepts_dot) = match checks.entry(rules) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let dot = deals::rules_accept_dot(rules)
+                    .map_err(|err| if grouped { format!("groups[{index}]: {err}") } else { err })?;
+                if commit.is_some() {
+                    writeln!(events, "check {}", market::hex(rules)).unwrap();
+                }
+                e.insert((format!("check-{}", deals::hash(rules.as_bytes())), dot))
+            }
+        };
+        any_dot |= *accepts_dot;
+        let assigned = maker.map(|by| format!(" {by}")).unwrap_or_default();
+        for id in ids {
+            let id = name(id.as_str().unwrap(), LONG_NAME)?;
+            if !seen.insert(id) || ledger.has(id) {
+                return Err(format!("duplicate or existing order {id}"));
+            }
+            if commit.is_some() {
+                writeln!(events, "offer {id} {who} {reward}{assigned} {proof}").unwrap();
+            }
         }
+        rows.push(json!({"maker":maker,"count":ids.len(),"reward":reward,"total":subtotal,"proof":proof,"accepts_dot":accepts_dot}));
     }
     let available = ledger.purse(&deals::Place::Person(who.into())).sum();
     if total > available {
         return Err(format!("{who} has only {available}, need {total}"));
     }
-    let mut result = json!({"status":"preview","payer":who,"maker":maker,"count":ids.len(),
-        "reward":reward,"total":total,"proof":proof,"accepts_dot":accepts_dot,"revision":revision});
+    let mut result = if grouped {
+        let mut result = json!({"total":total,"count":seen.len(),"accepts_dot":any_dot,"distinct_checks":checks.len()});
+        result["groups"] = Value::Array(rows);
+        result
+    } else {
+        rows.pop().unwrap()
+    };
+    result["status"] = json!("preview");
+    result["revision"] = json!(revision);
+    result["payer"] = json!(who);
     if commit.is_some() {
-        let assigned = maker.map(|by| format!(" {by}")).unwrap_or_default();
-        let mut events = format!("check {}\n", market::hex(rules));
-        for id in ids {
-            writeln!(events, "offer {} {who} {reward}{assigned} {proof}", id.as_str().unwrap()).unwrap();
-        }
         // Recheck the revision under the writer lock and validate every event before append.
         let next = m.deals.add_at(&events, &revision)?;
         result["status"] = json!("offered");
