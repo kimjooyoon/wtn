@@ -63,7 +63,7 @@ pub mod Upstream
 --
 -- Background `~/.cache/formal/agent market FOLDER wait WHO`. It reports once. Resume via `next WHO`. Pass actions to `batch -`, checking and stripping each # condition first. Skip false conditions. End with `wait WHO`. See `help trade`, `help WORDS` and README.md.
 --
--- Pipe `checks` to `cargo formal query -` for dirty files. Run both `checks` and `measurements` argv in each repo. Use `checks NAME..` for symbols, `tests NAME..` for locations, `Log::entry` for generic implementations. Restart after edits. Query `find WORDS`, `show NAME`, `impact NAME`. Use `~/.cache/formal/agent plan find WORDS` or `why NAME`. Edit spec `@doc` blocks. Write tools in Rust. After changes run `cargo formal ship MESSAGE`.
+-- Pipe `checks` to `cargo formal query -` for dirty files. Run both `checks` and `measurements` argv in each repo. Use `checks NAME..` for a combined plan, `checks-each NAME..` to compare independent plans, `tests NAME..` for locations, `Log::entry` for generic implementations. Restart after edits. Query `find WORDS`, `show NAME`, `impact NAME`. Use `~/.cache/formal/agent plan find WORDS` or `why NAME`. Edit spec `@doc` blocks. Write tools in Rust. After changes run `cargo formal ship MESSAGE`.
 
 --@doc CLAUDE.md 10
 -- @AGENTS.md
