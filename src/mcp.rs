@@ -869,7 +869,7 @@ impl Tool {
                 let current = ledger.demand_marker(first);
                 let rank = if let Some(d) = &mut session.demand
                     && d.rank.screened == screened
-                    && d.rank.refresh(ledger, &d.marker, &current).is_some()
+                    && d.rank.refresh(ledger, first, &d.marker, &current).is_some()
                 {
                     d.marker = current;
                     &mut d.rank
@@ -1289,13 +1289,13 @@ fn plan_work(
     range: Option<(&str, usize)>,
     screened: bool,
 ) -> Result<Ranking, String> {
-    if let Some((rank, _)) = scan_work(ledger, who, range, screened, None)? {
+    if let Some((rank, _)) = scan_work(ledger, who, range, screened, None, None)? {
         return Ok(rank);
     }
     // A proof belongs to exactly one partition. Its payer totals never need
     // merging, and a global top-50 result must be in its local top 50.
     let part = |i| {
-        scan_work(ledger, who, range, screened, Some(i))?
+        scan_work(ledger, who, range, screened, Some(i), None)?
             .ok_or_else(|| "Too many distinct demand keys. Page with plan_work.".to_string())
     };
     let (mut rank, mut largest) = part(0)?;
@@ -1323,6 +1323,7 @@ fn scan_work(
     range: Option<(&str, usize)>,
     screened: bool,
     partition: Option<u8>,
+    only: Option<&str>,
 ) -> Result<Option<(Ranking, usize)>, String> {
     let summary = range.is_none();
     let (from, scan) = range.unwrap_or(("", usize::MAX));
@@ -1346,6 +1347,9 @@ fn scan_work(
     let (mut scanned, mut skipped) = (0, 0);
     let mut bytes = 0;
     for (_, id, c) in jobs.by_ref().take(scan) {
+        if only.is_some_and(|proof| c.proof != proof) {
+            continue;
+        }
         if let Some(part) = partition {
             let bucket = match c.proof.as_bytes().get(6) {
                 Some(b'0'..=b'3') => 0,
@@ -1438,7 +1442,7 @@ fn scan_work(
     let next = jobs.next().map(|(place, ..)| place);
     // Keep payer counts only on dense, bounded markets. Streaming scans
     // deliberately discarded payer identities and cannot undo a withdrawal.
-    let mut incremental = summary && !streaming && (partition.is_some() || scanned >= 256);
+    let mut incremental = summary && !streaming && (partition.is_some() || only.is_some() || scanned >= 256);
     rows.retain(|(proof, g)| {
         if ledger.rules(proof).is_some() {
             return true;
@@ -1567,7 +1571,7 @@ impl Ranking {
     fn sort(&mut self) {
         self.sort_rows();
         if self.screened {
-            // A partial refresh changes only the prefix. Keep the rest for matched_by_cost.
+            // A full ranking has one threshold for every group.
             self.thresholds.resize(self.total, 0);
             for (value, (_, g)) in self.thresholds.iter_mut().zip(&self.rows) {
                 *value = g.primary(true);
@@ -1579,6 +1583,7 @@ impl Ranking {
     fn refresh(
         &mut self,
         ledger: &deals::Ledger,
+        who: &str,
         previous: &deals::DemandMarker,
         current: &deals::DemandMarker,
     ) -> Option<()> {
@@ -1586,31 +1591,68 @@ impl Ranking {
         self.scanned = self.scanned.checked_add_signed(delta)?;
         self.skipped = self.skipped.checked_add_signed(delta)?;
         let mut changed = false;
-        for (c, n) in changes {
+        let mut changes = changes.peekable();
+        while let Some((c, n)) = changes.next() {
             if !self.incremental {
                 return None;
             }
+            let count = isize::try_from(n).ok()?;
+            let orders = if c.added { count } else { -count };
             let i = match self.rows.iter().position(|(proof, _)| proof == c.proof) {
                 Some(i) => i,
                 None => {
-                    if !c.added || self.tail.is_some() {
+                    ledger.rules(&c.proof)?;
+                    let mut g = Group::default();
+                    if self.tail.is_some() {
+                        // One omitted proof changed. Recover its previous totals by undoing
+                        // the single run on the settled group, then use the usual update.
+                        if changed || changes.peek().is_some() || self.rows.len() >= 640 {
+                            return None;
+                        }
+                        let (mut one, _) = scan_work(ledger, who, None, self.screened, None, Some(&c.proof)).ok()??;
+                        if !one.incremental {
+                            return None;
+                        }
+                        if let Some((_, group)) = one.rows.pop() {
+                            g = group;
+                        }
+                        g.update(c, -orders)?;
+                    } else if !c.added {
                         return None;
                     }
-                    ledger.rules(&c.proof)?;
-                    self.rows.push((c.proof.clone(), Group::default()));
+                    self.rows.push((c.proof.clone(), g));
                     self.rows.len() - 1
                 }
             };
-            let count = isize::try_from(n).ok()?;
-            let orders = if c.added { count } else { -count };
             self.scanned = self.scanned.checked_add_signed(orders)?;
-            self.rows[i].1.ids = OrderIds::default();
-            self.rows[i].1.update(c, orders)?;
-            if self.rows[i].1.orders == 0 {
-                if self.tail.is_some() {
-                    return None;
-                }
+            let g = &mut self.rows[i].1;
+            g.ids = OrderIds::default();
+            let old = (g.orders > 0).then(|| g.primary(self.screened));
+            g.update(c, orders)?;
+            let new = (g.orders > 0).then(|| g.primary(self.screened));
+            if new.is_none() {
                 self.rows.swap_remove(i);
+            }
+            if self.tail.is_some() && old != new {
+                // Tracked groups may fall below the visible page. Update the sorted
+                // multiset, preserving all the untracked groups at equal scores.
+                if let Some(old) = old {
+                    self.total = self.total.checked_sub(1)?;
+                    if self.screened {
+                        let at = self.thresholds.partition_point(|&v| v > old);
+                        if self.thresholds.get(at) != Some(&old) {
+                            return None;
+                        }
+                        self.thresholds.remove(at);
+                    }
+                }
+                if let Some(new) = new {
+                    self.total += 1;
+                    if self.screened {
+                        let at = self.thresholds.partition_point(|&v| v > new);
+                        self.thresholds.insert(at, new);
+                    }
+                }
             }
             changed = true;
         }
@@ -1621,12 +1663,13 @@ impl Ranking {
             }
             if self.tail.is_none() {
                 self.total = self.rows.len();
-            }
-            self.sort();
-            if let Some(tail) = &self.tail {
-                let (proof, last) = self.rows.last()?;
+                self.sort();
+            } else {
+                self.sort_rows();
+                let tail = self.tail.as_ref()?;
+                let (proof, last) = self.rows.get(DEMAND_LIMIT - 1)?;
                 let score = last.score(self.screened);
-                // No discarded group changed. Crossing the boundary, even on
+                // The original boundary still bounds every untracked group. Crossing it, even on
                 // a proof-ID tie break, requires a fresh global ranking.
                 if bytes + tail.bytes > LIMIT || score < tail.score || (score == tail.score && proof > &tail.proof) {
                     return None;
@@ -3224,7 +3267,7 @@ fn demand_retains_only_complete_bounded_ids_and_drops_equal_value_replacements()
     writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "cancel old p\noffer new p 20 m {x}")
         .unwrap();
     let ledger = m.deals.read().unwrap();
-    rank.refresh(ledger, &before, &ledger.demand_marker("m")).unwrap();
+    rank.refresh(ledger, "m", &before, &ledger.demand_marker("m")).unwrap();
     assert_eq!(rank.rows[0].1.ids.capacity(), 0);
     assert_eq!(rank.rows[2].1.ids.open, "steady ");
     let next = rank.page(ledger, "m", &args, 3).unwrap();
@@ -3277,20 +3320,29 @@ fn large_demand_refresh_preserves_all_thresholds_and_detects_a_tied_boundary() {
         assert_eq!(rank.page(ledger, "m", &args, 50).unwrap()["matched_by_cost"], json!([size, size, 0, 0]));
         let append =
             |event: &str| writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "{event}").unwrap();
-        for event in [format!("offer extra b 20 m {}", proofs[size - 1]), "cancel extra b".into()] {
+        for event in [
+            format!("offer extra b 20 m {}", proofs[size - 1]),
+            "cancel extra b".into(),
+            format!("offer rise a 100 m {}", proofs[size - 2]),
+            format!("offer boost b 100 m {}", proofs[size - 2]),
+            "cancel rise a".into(),
+            "cancel boost b".into(),
+        ] {
             append(&event);
             let ledger = m.deals.read().unwrap();
             let marker = ledger.demand_marker("m");
-            rank.refresh(ledger, &before, &marker).unwrap();
+            rank.refresh(ledger, "m", &before, &marker).unwrap();
             before = marker;
             let mut fresh = plan_work(ledger, "m", None, true).unwrap();
             assert_eq!(rank.thresholds.len(), size);
             assert_eq!(rank.thresholds, fresh.thresholds);
             assert_eq!(rank.page(ledger, "m", &args, 50).unwrap(), fresh.page(ledger, "m", &args, 50).unwrap());
         }
+        assert_eq!(rank.rows.len(), 51);
+        assert_eq!(rank.rows[50].0, proofs[size - 2]);
         append("cancel bonus a");
         let ledger = m.deals.read().unwrap();
-        assert!(rank.refresh(ledger, &before, &ledger.demand_marker("m")).is_none());
+        assert!(rank.refresh(ledger, "m", &before, &ledger.demand_marker("m")).is_none());
         let fresh = plan_work(ledger, "m", None, true).unwrap();
         assert_eq!(fresh.rows[49].0, proofs[49]);
         std::fs::remove_dir_all(dir).unwrap();
