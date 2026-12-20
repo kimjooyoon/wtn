@@ -4036,3 +4036,32 @@ fn draft_edits_rerank_capped_payers_and_restore_omitted_jobs_on_exit() {
         assert_eq!(page["assigned_without_largest"], remaining);
     }
 }
+
+#[test]
+fn draft_refill_keeps_lower_prices_tied_after_fees_and_skips_free_rewards() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-refill-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let mut data = format!(
+        "check 6861732078\ndeposit p 10000\ngrant free 200\noffer top p 80 {proof}\noffer freejob free 100 {proof}\n"
+    );
+    for i in 0..66 {
+        data += &format!("offer z{i:02} p 21 {proof}\n");
+    }
+    data += &format!("offer a p 20 {proof}\noffer b p 20 m {proof}\n");
+    fs::write(&path, data).unwrap();
+    let plan = ("draft_plan", json!({"who":"m","text":"x","cost":0,"ids":{"proof":proof,"scope":"both"},"limit":64}));
+    let replies = session_after(&dir.0, &[], vec![plan; 2], |i| {
+        if i == 0 {
+            fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"cancel top p\n").unwrap();
+        }
+    });
+    let page = &replies[1]["result"]["structuredContent"];
+    assert_eq!(page["scanned"], 69);
+    assert_eq!(page["eligible"], 68);
+    assert_eq!(page["ids"][0], "a");
+    assert_eq!(page["ids"][1], "b");
+    assert_eq!(page["ids"][63], "z61");
+    assert_eq!(page["earned"], 64 * 19);
+}

@@ -1981,66 +1981,20 @@ fn id_parts(ids: &Value) -> (&str, Vec<&str>) {
 // The list holds at most one delivery. No draft text or acceptance result survives a call.
 type DraftOrder = std::cmp::Reverse<(u64, std::cmp::Reverse<lines::Name>, u64, u64)>;
 
-struct DraftGroup {
-    marker: deals::DemandMarker,
-    proof: lines::Name,
-    scope: lines::Name,
-    scanned: usize,
-    positive: usize,
+struct DraftRank<'a> {
+    best: std::collections::BinaryHeap<(DraftOrder, &'a str)>,
+    capacity: usize,
     max_per_payer: usize,
-    orders: Vec<DraftOrder>,
 }
 
-impl DraftGroup {
-    // Under per-payer limits, an insertion can only displace a winner.
-    // Removing a winner may expose an omitted runner-up, so rebuild then.
-    fn refresh<'a>(&mut self, ledger: &'a deals::Ledger, marker: &deals::DemandMarker) -> Option<Vec<&'a str>> {
-        use std::cmp::Reverse;
-        let mut arrivals = Vec::new();
-        if marker.skipped_since(&self.marker).is_some() {
-            return Some(arrivals);
-        }
-        let (mut scanned, mut positive) = (self.scanned, self.positive);
-        for (id, c) in ledger.demand_edits_since(&self.marker, marker)? {
-            if c.proof != self.proof || self.scope == if c.assigned { "open" } else { "assigned" } {
-                continue;
-            }
-            let earned = c.reward.split_fee().1.earned;
-            if c.added {
-                scanned += 1;
-                if earned != 0 {
-                    positive += 1;
-                    if self.orders.len() < 64
-                        || self.orders.last().is_some_and(|Reverse((cutoff, ..))| earned >= *cutoff)
-                    {
-                        arrivals.push(id);
-                    }
-                }
-            } else {
-                if self.orders.iter().any(|Reverse((_, Reverse(old), _, _))| old == id) {
-                    return None;
-                }
-                scanned = scanned.checked_sub(1)?;
-                positive = positive.checked_sub(usize::from(earned != 0))?;
-            }
-        }
-        self.marker = marker.clone();
-        self.scanned = scanned;
-        self.positive = positive;
-        Some(arrivals)
+impl<'a> DraftRank<'a> {
+    fn new(capacity: usize, max_per_payer: usize) -> Self {
+        Self { best: Default::default(), capacity, max_per_payer }
     }
-}
 
-fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Session) -> Result<Value, String> {
-    use std::cmp::Reverse;
-    let mut accepts = ledger.draft(args["text"].as_str().unwrap())?;
-    let cost = args["cost"].as_i64().unwrap();
-    let limit = args["limit"].as_u64().unwrap_or(10) as usize;
-    let input = &args["ids"];
-    let capacity = if input.get("proof").is_some() { 64 } else { limit };
-    let max_per_payer = args["max_per_payer"].as_u64().unwrap_or(64) as usize;
-    let mut best = std::collections::BinaryHeap::<(DraftOrder, &str)>::new();
-    let mut rank = |id: &str, fee: u64, payout: deals::Purse, payer| {
+    fn add(&mut self, id: &str, fee: u64, payout: deals::Purse, payer: &'a str) {
+        use std::cmp::Reverse;
+        let Self { ref mut best, capacity, max_per_payer } = *self;
         let beats = |Reverse((e, Reverse(last), _, _)): &DraftOrder| {
             payout.earned > *e || (payout.earned == *e && id < last.as_str())
         };
@@ -2064,10 +2018,125 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
             best.pop();
         }
         best.push((Reverse((payout.earned, Reverse(lines::Name::from(id)), fee, payout.free)), payer));
-    };
-    let ranked = |heap: std::collections::BinaryHeap<(DraftOrder, &str)>| {
-        heap.into_sorted_vec().into_iter().map(|(job, _)| job).collect::<Vec<_>>()
-    };
+    }
+
+    // Each price bucket is in ID order. Rounding can leave the next
+    // cheaper bucket tied on earnings, with competitive IDs again.
+    fn past_cutoff(&self, amount: u64, id: &str) -> bool {
+        use std::cmp::Reverse;
+        if self.best.len() < self.capacity {
+            return false;
+        }
+        let Reverse((cutoff, Reverse(last), ..)) = &self.best.peek().unwrap().0;
+        let net = |gross| gross - deals::fee(gross);
+        let upper = net(amount);
+        upper < *cutoff || (upper == *cutoff && id >= last.as_str() && net(amount.saturating_sub(1)) < *cutoff)
+    }
+
+    fn sorted(self) -> Vec<DraftOrder> {
+        self.best.into_sorted_vec().into_iter().map(|(job, _)| job).collect()
+    }
+}
+
+struct DraftGroup {
+    marker: deals::DemandMarker,
+    proof: lines::Name,
+    scope: lines::Name,
+    scanned: usize,
+    positive: usize,
+    max_per_payer: usize,
+    orders: Vec<DraftOrder>,
+}
+
+impl DraftGroup {
+    // Each side is ordered by gross reward. A later order can earn at most
+    // gross minus fees, even if the current order contains free tokens.
+    fn refill(&self, ledger: &deals::Ledger, who: &str, cap: usize) -> Option<Vec<DraftOrder>> {
+        // With too few payers the previous scan could not fill a delivery.
+        // An unchanged or tighter cap is unlikely to produce a useful cutoff.
+        if self.orders.len() < 64 && cap <= self.max_per_payer && self.scanned > 256 {
+            return None;
+        }
+        let mut rank = DraftRank::new(64, cap);
+        let mut budget = (self.scanned / 16).clamp(256, 4096);
+        for assigned in [false, true] {
+            if self.scope == if assigned { "open" } else { "assigned" } {
+                continue;
+            }
+            for (id, c) in ledger.proof_offers(who, assigned, u64::MAX) {
+                if rank.past_cutoff(c.amount, &id) {
+                    break;
+                }
+                budget = budget.checked_sub(1)?;
+                if c.proof == self.proof {
+                    let (fee, payout) = c.reward.split_fee();
+                    if payout.earned > 0 {
+                        rank.add(&id, fee.sum(), payout, c.payer);
+                    }
+                }
+            }
+        }
+        Some(rank.sorted())
+    }
+
+    fn refresh<'a>(
+        &mut self,
+        ledger: &'a deals::Ledger,
+        who: &str,
+        marker: &deals::DemandMarker,
+        cap: usize,
+    ) -> Option<Vec<&'a str>> {
+        use std::cmp::Reverse;
+        let mut arrivals = Vec::new();
+        let mut refill = self.max_per_payer != cap;
+        if !refill && marker.skipped_since(&self.marker).is_some() {
+            return Some(arrivals);
+        }
+        let (mut scanned, mut positive) = (self.scanned, self.positive);
+        for (id, c) in ledger.demand_edits_since(&self.marker, marker)? {
+            if c.proof != self.proof || self.scope == if c.assigned { "open" } else { "assigned" } {
+                continue;
+            }
+            let earned = c.reward.split_fee().1.earned;
+            if c.added {
+                scanned += 1;
+                if earned != 0 {
+                    positive += 1;
+                    if self.orders.len() < 64
+                        || self.orders.last().is_some_and(|Reverse((cutoff, ..))| earned >= *cutoff)
+                    {
+                        arrivals.push(id);
+                    }
+                }
+            } else {
+                refill |= self.orders.iter().any(|Reverse((_, Reverse(old), _, _))| old == id);
+                scanned = scanned.checked_sub(1)?;
+                positive = positive.checked_sub(usize::from(earned != 0))?;
+            }
+        }
+        if refill {
+            // Price scans already include every surviving arrival. On budget
+            // exhaustion discard the partial heap and use the normal scan.
+            self.orders = self.refill(ledger, who, cap)?;
+            self.max_per_payer = cap;
+            arrivals.clear();
+        }
+        self.marker = marker.clone();
+        self.scanned = scanned;
+        self.positive = positive;
+        Some(arrivals)
+    }
+}
+
+fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Session) -> Result<Value, String> {
+    use std::cmp::Reverse;
+    let mut accepts = ledger.draft(args["text"].as_str().unwrap())?;
+    let cost = args["cost"].as_i64().unwrap();
+    let limit = args["limit"].as_u64().unwrap_or(10) as usize;
+    let input = &args["ids"];
+    let capacity = if input.get("proof").is_some() { 64 } else { limit };
+    let max_per_payer = args["max_per_payer"].as_u64().unwrap_or(64) as usize;
+    let mut rank = DraftRank::new(capacity, max_per_payer);
     let (mut scanned, mut eligible, mut programs) = (0usize, 0usize, 0usize);
     let explicit;
     let orders: &[DraftOrder] = if let Some(proof) = input["proof"].as_str() {
@@ -2077,8 +2146,7 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
         let group = if let Some(g) = session.draft.as_deref_mut()
             && g.proof == proof
             && g.scope == scope
-            && g.max_per_payer == max_per_payer
-            && let Some(arrivals) = g.refresh(ledger, &marker)
+            && let Some(arrivals) = g.refresh(ledger, who, &marker, max_per_payer)
         {
             if !arrivals.is_empty() {
                 let winners = g.orders.iter().map(|Reverse((_, Reverse(id), _, _))| id.as_str());
@@ -2086,10 +2154,10 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                     // An arrival can also leave before the next poll. IDs are never reused.
                     if let Some(c) = available_offer(ledger, id, who) {
                         let (fee, payout) = c.reward.split_fee();
-                        rank(id, fee.sum(), payout, c.payer);
+                        rank.add(id, fee.sum(), payout, c.payer);
                     }
                 }
-                g.orders = ranked(best);
+                g.orders = rank.sorted();
             }
             g
         } else {
@@ -2104,7 +2172,7 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                 let (fee, payout) = reward.split_fee();
                 if payout.earned > 0 {
                     positive += 1;
-                    rank(id, fee.sum(), payout, payer);
+                    rank.add(id, fee.sum(), payout, payer);
                 }
             };
             let public = scope != "assigned";
@@ -2150,7 +2218,7 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                 scanned,
                 positive,
                 max_per_payer,
-                orders: ranked(best),
+                orders: rank.sorted(),
             }))
         };
         scanned = group.scanned;
@@ -2180,13 +2248,13 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
             match accepts(c.proof) {
                 Some(true) => {
                     eligible += 1;
-                    rank(id, fee.sum(), payout, c.payer);
+                    rank.add(id, fee.sum(), payout, c.payer);
                 }
                 None => programs += 1,
                 Some(false) => {}
             }
         }
-        explicit = ranked(best);
+        explicit = rank.sorted();
         &explicit
     };
     let (mut earned, mut fee, mut free) = (0u64, 0u64, 0u64);
