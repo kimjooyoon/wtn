@@ -6009,11 +6009,27 @@ type PackedQuote = Result<Box<str>, Box<str>>;
 struct Quotes {
     needs: String,
     deals: String,
-    entries: std::collections::VecDeque<(Box<str>, PackedQuote)>,
+    entries: std::collections::VecDeque<(Box<str>, PackedQuote, u64)>,
     bytes: usize,
+    // Checked aliases are [entry index, byte length, name]. Discard them
+    // whenever an eviction shifts the indices or either revision changes.
+    aliases: Vec<u8>,
 }
 
 impl Quotes {
+    fn alias(&self, id: &str) -> Option<market::Quote> {
+        let mut rows = self.aliases.as_slice();
+        while let [index, len, rest @ ..] = rows {
+            let (name, tail) = rest.split_at(*len as usize);
+            if name == id.as_bytes() {
+                let (old, packed, _) = &self.entries[*index as usize];
+                return market::Quote::renamed(old, id, packed.as_ref().ok()?);
+            }
+            rows = tail;
+        }
+        None
+    }
+
     fn answer(&mut self, m: &mut Market, args: &Value, slots: usize) -> Result<Value, String> {
         let (doc, needs) = m.needs.read_versioned()?;
         let (ledger, deals) = m.deals.read_versioned()?;
@@ -6021,28 +6037,52 @@ impl Quotes {
             *self = Self { needs, deals, ..Self::default() };
         }
         let mut quote = |id: &str| {
-            if let Some((_, reply)) = self.entries.iter().rev().find(|(key, _)| key.as_ref() == id) {
+            if let Some((_, reply, _)) = self.entries.iter().rev().find(|(key, _, _)| key.as_ref() == id) {
                 let text = reply.as_ref().map_err(|e| e.to_string())?;
                 let saved: market::Quote = serde_json::from_str(text).expect("internally serialized quote");
                 return Ok(saved.response(id));
             }
-            let reply = self
-                .entries
-                .back()
-                .and_then(|(old, packed)| market::Quote::rebind(doc, ledger, old, id, packed.as_ref().ok()?))
-                .map_or_else(|| market::Quote::plan(doc, ledger, id), Ok);
+            if let Some(q) = self.alias(id) {
+                return Ok(q.response(id));
+            }
+            // This tag only shortlists candidates. Recheck the full statements
+            // and order history before using any saved plan, even on a collision.
+            let mut tag = 0;
+            let shared = doc.get(id, |n, _| {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut hash = DefaultHasher::new();
+                (n.by, &n.has, &n.wants, n.budget, n.liked, n.every).hash(&mut hash);
+                tag = hash.finish();
+                let (index, (old, packed, _)) =
+                    self.entries.iter().enumerate().rev().find(|(_, (_, value, key))| *key == tag && value.is_ok())?;
+                Some((index, market::Quote::rebind(doc, ledger, old, n, packed.as_ref().ok()?)?))
+            });
+            if let Some(Some((index, q))) = shared {
+                if let Ok(len) = u8::try_from(id.len())
+                    && self.aliases.len() + id.len() + 2 <= 2048
+                    && self.bytes + self.aliases.len() + id.len() + 2 <= 8192 * slots.min(16)
+                {
+                    self.aliases.extend([index as u8, len]);
+                    self.aliases.extend_from_slice(id.as_bytes());
+                }
+                return Ok(q.response(id));
+            }
+            let reply = market::Quote::plan(doc, ledger, id);
             let packed = reply
                 .as_ref()
                 .map(|q| serde_json::to_string(q).unwrap().into_boxed_str())
                 .map_err(|e| Box::<str>::from(e.as_str()));
             let size = id.len() + packed.as_deref().unwrap_or_else(|e| e).len();
             if size <= 8192 {
+                if self.bytes + self.aliases.len() + size > 8192 * slots.min(16) || self.entries.len() >= 256 {
+                    self.aliases.clear();
+                }
                 while self.bytes + size > 8192 * slots.min(16) || self.entries.len() >= 256 {
-                    let (key, old) = self.entries.pop_front().unwrap();
+                    let (key, old, _) = self.entries.pop_front().unwrap();
                     self.bytes -= key.len() + old.as_deref().unwrap_or_else(|e| e).len();
                 }
                 self.bytes += size;
-                self.entries.push_back((id.into(), packed));
+                self.entries.push_back((id.into(), packed, tag));
             }
             reply.map(|q| q.response(id))
         };
@@ -7632,7 +7672,7 @@ fn router_quotes_share_items_and_expire_on_either_revision() {
         cache
             .entries
             .iter()
-            .map(|(key, value)| key.len() + value.as_deref().unwrap_or_else(|e| e).len())
+            .map(|(key, value, _)| key.len() + value.as_deref().unwrap_or_else(|e| e).len())
             .sum::<usize>()
     );
     assert!(cache.entries.iter().all(|row| row.0.as_ref() != "n"));
@@ -7654,8 +7694,9 @@ fn one_router_slot_keeps_a_full_page_of_small_quotes() {
     let mut cache = Quotes::default();
     let args = json!({"needs":names});
     let first = cache.answer(&mut m, &args, 1).unwrap();
-    assert_eq!(cache.entries.len(), 64);
-    assert!(cache.bytes <= 8192);
+    assert_eq!(cache.entries.len(), 1);
+    assert!(cache.bytes + cache.aliases.len() <= 512);
+    assert!(cache.alias("n63").is_some());
     assert_eq!(cache.answer(&mut m, &args, 1).unwrap(), first);
     assert!(first["items"].as_array().unwrap().iter().all(|q| q["cost"] == 3 && q["quote_id"].is_string()));
     std::fs::remove_dir_all(dir).unwrap();
@@ -7677,13 +7718,45 @@ fn only_fresh_matching_needs_can_share_a_plan() {
     let ledger = m.deals.read().unwrap();
     let pack = |name| serde_json::to_string(&market::Quote::plan(doc, ledger, name).unwrap()).unwrap();
     let first = pack("n");
-    let rebind = |name| market::Quote::rebind(doc, ledger, "n", name, &first);
+    let rebind = |name| doc.get(name, |n, _| market::Quote::rebind(doc, ledger, "n", n, &first)).flatten();
     let next = rebind("nn").unwrap().response("nn");
     assert_eq!(next, market::Quote::plan(doc, ledger, "nn").unwrap().response("nn"));
     assert_ne!(next["quote_id"], market::Quote::plan(doc, ledger, "n").unwrap().response("n")["quote_id"]);
     for id in ["used", "other", "limited", "rated", "owned", "daily", "gone", "unknown", "p"] {
         assert!(rebind(id).is_none(), "{id}");
     }
-    assert!(market::Quote::rebind(doc, ledger, "used", "nn", &pack("used")).is_none());
+    assert!(doc.get("nn", |n, _| market::Quote::rebind(doc, ledger, "used", n, &pack("used"))).unwrap().is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn interleaved_quotes_drop_aliases_on_eviction_or_revision() {
+    let dir = std::env::temp_dir().join(format!("wtn-share-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("market.needs");
+    let data = "product p by bob gives x cost=4\nproduct q by cy gives y cost=2\nneed n by ann wants x\nneed m by ann wants y\nneed longer by ann wants x\nneed z by ann wants y\n";
+    let ledger = dir.join("market.deals");
+    let money = "deposit ann 100\ndeposit bob 100\ndeposit cy 100\n";
+    std::fs::write(&file, data).unwrap();
+    std::fs::write(&ledger, money).unwrap();
+    let mut m = Market::connect(dir.to_str().unwrap());
+    let mut cache = Quotes::default();
+    let args = json!({"needs":["n","m","longer","z"]});
+    let page = cache.answer(&mut m, &args, 1).unwrap();
+    assert_eq!(cache.entries.len(), 2);
+    assert_eq!(cache.alias("longer").unwrap().response("longer")["offers"][0], "offer longer.p ann 4 bob");
+    assert_eq!(cache.alias("z").unwrap().response("z")["cost"], 2);
+    for i in 0..256 {
+        let _ = cache.answer(&mut m, &json!({"need":format!("absent{i}")}), 1);
+    }
+    assert!(cache.aliases.is_empty());
+    assert_eq!(cache.answer(&mut m, &args, 1).unwrap(), page);
+    std::fs::write(&ledger, format!("{money}grant ann 1\n")).unwrap();
+    let changed = cache.answer(&mut m, &args, 1).unwrap();
+    assert_eq!(changed["items"][2]["spend"]["free"], 1);
+    assert_ne!(changed["items"][2]["quote_id"], page["items"][2]["quote_id"]);
+    std::fs::write(&file, format!("{data}product cheaper by bob gives x cost=2\n")).unwrap();
+    let fresh = cache.answer(&mut m, &args, 1).unwrap();
+    assert_eq!(fresh["items"][2]["offers"][0], "offer longer.cheaper ann 2 bob");
     std::fs::remove_dir_all(dir).unwrap();
 }
