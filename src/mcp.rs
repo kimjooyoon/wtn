@@ -851,46 +851,46 @@ fn reuse_top(
     let mut floor = unit_cost;
     let mut last = None;
     let mut scanned = prefix.count;
-    let cursor = prefix.cursor.take();
-    let candidates = cursor.as_deref().map(|from| ledger.proof_candidates(who, from)).into_iter().flatten();
-    for (place, id, c) in candidates {
-        scanned += 1;
-        let upper = c.amount - deals::fee(c.amount);
-        if upper <= floor {
-            if best.is_empty() {
-                prefix.cursor = Some(place);
+    if let Some(cursor) = prefix.cursor.take() {
+        for (place, id, c) in ledger.proof_candidates(who, &cursor) {
+            scanned += 1;
+            let upper = c.amount - deals::fee(c.amount);
+            if upper <= floor {
+                if best.is_empty() {
+                    prefix.cursor = Some(place);
+                }
+                break;
             }
-            break;
-        }
-        let earned = c.reward.split_fee().1.earned;
-        let source = if c.payer == who || earned <= floor {
-            None
-        } else {
-            if last.as_ref().is_none_or(|(proof, _)| proof != c.proof) {
-                let paid = ledger.paid_source(who, &c.proof);
-                last = Some((c.proof, paid));
-            }
-            last.as_ref().and_then(|(_, src)| src.as_ref())
-        };
-        if best.is_empty() {
-            if source.is_some() {
-                prefix.cursor = Some(place);
+            let earned = c.reward.split_fee().1.earned;
+            let source = if c.payer == who || earned <= floor {
+                None
             } else {
-                prefix.count += 1;
-                prefix.costs.end = upper;
-                if c.payer != who && earned <= floor {
-                    prefix.costs.start = prefix.costs.start.max(earned);
+                if last.as_ref().is_none_or(|(proof, _)| proof != c.proof) {
+                    let paid = ledger.paid_source(who, &c.proof);
+                    last = Some((c.proof, paid));
+                }
+                last.as_ref().and_then(|(_, src)| src.as_ref())
+            };
+            if best.is_empty() {
+                if source.is_some() {
+                    prefix.cursor = Some(place);
+                } else {
+                    prefix.count += 1;
+                    prefix.costs.end = upper;
+                    if c.payer != who && earned <= floor {
+                        prefix.costs.start = prefix.costs.start.max(earned);
+                    }
                 }
             }
-        }
-        let Some(source) = source else { continue };
-        best.push(Reverse((earned, Reverse(scanned), source.clone(), id, !c.by.is_empty())));
-        if best.len() > limit {
-            best.pop();
-        }
-        if best.len() == limit {
-            let Reverse((lowest, ..)) = best.peek().unwrap();
-            floor = *lowest;
+            let Some(source) = source else { continue };
+            best.push(Reverse((earned, Reverse(scanned), source.clone(), id, !c.by.is_empty())));
+            if best.len() > limit {
+                best.pop();
+            }
+            if best.len() == limit {
+                let Reverse((lowest, ..)) = best.peek().unwrap();
+                floor = *lowest;
+            }
         }
     }
     let matched = best.len();
