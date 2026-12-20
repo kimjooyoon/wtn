@@ -562,10 +562,11 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "reuse_exact",
-        "Rank profitable exact-hash jobs across paid sources. Optionally compare 1–256 costs in comparison at the same revision and scope (limit up to 512). With scalar unit_cost only that cost selects the preview and ticket. To prepare the highest eligible margin instead, pass aligned unit_cost and min_margin arrays (1-256, first wins ties, prepare=true, limit up to 512, no costs). Review policy_index and the single ticket before commit_exact. if_revision rejects stale previews. Both options exclude commit_revision. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact, packed or summary. Choose only one. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. Alternatively pass resume from a retained poll to reprice only that set at the latest revision with prepare=true. Both exclude candidates. With watch, resume or retain, limits above 512 require max_event_bytes and no costs. Unretained since caps at 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
+        "Rank profitable exact-hash jobs across paid sources. Optionally compare 1–256 costs in comparison at the same revision and scope (limit up to 512). With scalar unit_cost only that cost selects the preview and ticket. To prepare the highest eligible margin instead, pass aligned unit_cost and min_margin arrays (1-256, first wins ties, prepare=true, limit up to 512, no costs). Set winner_only=true with aligned arrays to skip comparison. Review policy_index and the single ticket before commit_exact. if_revision rejects stale previews. Both options exclude commit_revision. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact, packed or summary. Choose only one. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. Alternatively pass resume from a retained poll to reprice only that set at the latest revision with prepare=true. Both exclude candidates. With watch, resume or retain, limits above 512 require max_event_bytes and no costs. Unretained since caps at 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
         &[
             ("unit_cost", COST),
             ("min_margin", BATCH_TOTAL),
+            ("winner_only", Flag("For aligned terms, omit comparison and keep the selected preview.")),
             ("limit", Limit(32768)),
             ("candidates", Candidates),
             ("watch", OptionalName),
@@ -890,7 +891,8 @@ impl Tool {
             let retain = args["retain"] == true;
             let units = args["unit_cost"].as_array();
             let minima = args["min_margin"].as_array();
-            if units.map(Vec::len) != minima.map(Vec::len)
+            if (args["winner_only"] == true && units.is_none())
+                || units.map(Vec::len) != minima.map(Vec::len)
                 || (units.is_some() && (args["prepare"] != true || args.get("costs").is_some() || limit > 512))
             {
                 return false;
@@ -1111,7 +1113,7 @@ impl Tool {
                             })
                             .collect();
                         let mut comparison = json!({"orders":orders});
-                        compare_costs(&mut comparison, costs.clone(), &totals, |i| {
+                        compare_costs(Some(&mut comparison), costs.clone(), &totals, |i| {
                             args["min_margins"][i].as_u64().unwrap_or(0)
                         });
                         page["comparison"] = comparison;
@@ -4536,27 +4538,48 @@ fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &
     let totals = &session.curve.as_ref().unwrap().totals;
     let totals = &totals[..limit.min(totals.len())];
     let mut result = json!({"who":who,"revision":revision,"day":ledger.day,"limit":limit,"min_margin":minimum});
-    compare_costs(&mut result, costs, totals, |_| minimum);
+    compare_costs(Some(&mut result), costs, totals, |_| minimum);
     Ok(result)
 }
 
-fn compare_costs(result: &mut Value, mut costs: Vec<Value>, totals: &[u64], minimum: impl Fn(usize) -> u64) {
-    let mut earned = Vec::with_capacity(costs.len());
-    let mut margins = Vec::with_capacity(costs.len());
-    let mut eligible = Vec::with_capacity(costs.len());
+// Aligned inputs are nonempty. Keep the earliest maximum, including
+// the best rejected preview when no terms qualify.
+fn compare_costs(
+    result: Option<&mut Value>,
+    mut costs: Vec<Value>,
+    totals: &[u64],
+    minimum: impl Fn(usize) -> u64,
+) -> (usize, u64, u64) {
+    let capacity = if result.is_some() { costs.len() } else { 0 };
+    let mut earned = Vec::with_capacity(capacity);
+    let mut margins = Vec::with_capacity(capacity);
+    let mut eligible = Vec::with_capacity(capacity);
+    let mut best = (false, 0);
+    let mut selected = (0, 0, 0);
     for (i, cost) in costs.iter_mut().enumerate() {
         let unit = cost.as_u64().unwrap();
         let (n, amount) = profitable_prefix(totals, unit);
         let margin = amount - unit * n as u64;
-        *cost = Value::from(n);
-        earned.push(Value::from(amount));
-        margins.push(Value::from(margin));
-        eligible.push(Value::Bool(n > 0 && margin >= minimum(i)));
+        let required = minimum(i);
+        let score = (n > 0 && margin >= required, margin);
+        if i == 0 || score > best {
+            best = score;
+            selected = (i, unit, required);
+        }
+        if result.is_some() {
+            *cost = Value::from(n);
+            earned.push(Value::from(amount));
+            margins.push(Value::from(margin));
+            eligible.push(Value::Bool(score.0));
+        }
     }
-    result["counts"] = Value::Array(costs);
-    result["earned"] = Value::Array(earned);
-    result["margins"] = Value::Array(margins);
-    result["eligible"] = Value::Array(eligible);
+    if let Some(out) = result {
+        out["counts"] = Value::Array(costs);
+        out["earned"] = Value::Array(earned);
+        out["margins"] = Value::Array(margins);
+        out["eligible"] = Value::Array(eligible);
+    }
+    selected
 }
 
 // Bound geometric growth by the estimated bytes left in this batch. Mixed widths
@@ -4610,7 +4633,12 @@ fn policy_orders<'a>(
 
 fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Session) -> Result<Value, String> {
     use std::fmt::Write;
-    let policies = args["unit_cost"].as_array().cloned();
+    let policies = if args["unit_cost"].is_array() {
+        let Value::Array(units) = args["unit_cost"].take() else { unreachable!() };
+        Some(units)
+    } else {
+        None
+    };
     let mut unit = policies.as_ref().map_or_else(
         || args["unit_cost"].as_u64().unwrap(),
         |xs| xs.iter().map(|v| v.as_u64().unwrap()).min().unwrap(),
@@ -4751,21 +4779,24 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
         (scanned, Box::new(orders.map(ExactOrder::Ranked)))
     };
     let mut selection = None;
+    let mut comparison = None;
     let orders: Box<dyn Iterator<Item = ExactOrder>> = if let Some(units) = policies {
-        let (ranked, totals) = policy_orders(orders, ledger, who, floor, budget)?;
         let minima = &args["min_margin"];
-        let mut comparison = json!({"limit":limit});
-        compare_costs(&mut comparison, units, &totals, |i| minima[i].as_u64().unwrap());
-        // If every policy misses its floor, show the best rejected preview.
-        let index = (0..minima.as_array().unwrap().len())
-            .max_by_key(|&i| {
-                (comparison["eligible"][i] == true, comparison["margins"][i].as_u64().unwrap(), std::cmp::Reverse(i))
-            })
-            .unwrap();
-        unit = args["unit_cost"][index].as_u64().unwrap();
-        minimum = minima[index].as_u64().unwrap();
-        selection = Some((index, comparison));
-        Box::new(ranked.into_iter().take_while(|row| row.2 > unit).map(ExactOrder::Ranked))
+        let only = args["winner_only"] == true;
+        // With the cheapest terms first and no required margin, the first
+        // prefix wins even when empty (all policies then tie at zero).
+        if only && units[0] == floor && minima[0] == 0 {
+            selection = Some(0);
+            orders
+        } else {
+            let (ranked, totals) = policy_orders(orders, ledger, who, floor, budget)?;
+            comparison = (!only).then(|| json!({"limit":limit}));
+            let index;
+            (index, unit, minimum) =
+                compare_costs(comparison.as_mut(), units, &totals, |i| minima[i].as_u64().unwrap());
+            selection = Some(index);
+            Box::new(ranked.into_iter().take_while(|row| row.2 > unit).map(ExactOrder::Ranked))
+        }
     } else {
         orders
     };
@@ -4914,14 +4945,16 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     }
     if let Some(costs) = costs {
         let mut comparison = json!({"limit":limit,"min_margin":minimum});
-        compare_costs(&mut comparison, costs, &totals, |_| minimum);
+        compare_costs(Some(&mut comparison), costs, &totals, |_| minimum);
         result["comparison"] = comparison;
     }
-    if let Some((index, comparison)) = selection {
+    if let Some(index) = selection {
         result["policy_index"] = json!(index);
         result["unit_cost"] = json!(unit);
         result["min_margin"] = json!(minimum);
-        result["comparison"] = comparison;
+        if let Some(detail) = comparison {
+            result["comparison"] = detail;
+        }
     }
     if let Some(delta) = poll {
         result["watch"] = Value::String(delta.watch);

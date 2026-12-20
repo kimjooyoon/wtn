@@ -6023,3 +6023,41 @@ fn exact_policy_prepares_only_the_first_best_eligible_terms() {
     assert_eq!(result[end + 1]["result"]["isError"], true);
     assert_eq!(fs::read_to_string(path).unwrap(), format!("{data}reuse a m src\nreuse b m src\n"));
 }
+
+#[test]
+fn winner_only_policy_preserves_preview_and_ticket_at_prefix_boundaries() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-winner-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let h = format!("sha256-{}", deals::hash(b"x"));
+    let data = format!(
+        "deposit p 5000\noffer src p 10 {h}\nprove src m 78\noffer a p 30 {h}\noffer b p 20 {h}\noffer c p 10 {h}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let mut calls = vec![];
+    for (units, minima) in [
+        (vec![9, 19, 9], vec![0, 1, 1]),
+        (vec![19, 0, 9], vec![1, 57, 29]),
+        (vec![28, 29], vec![0, 0]),
+        (vec![0, 9], vec![57, 30]),
+        (vec![28, 0], vec![0, 57]),
+        (vec![9; 256], vec![1; 256]),
+    ] {
+        for budget in [13, 14, 27, 28, 42] {
+            let mut args = json!({"prepare":true,"unit_cost":units,"min_margin":minima,"max_event_bytes":budget});
+            calls.push(("reuse_exact", args.clone()));
+            args["winner_only"] = json!(true);
+            calls.push(("reuse_exact", args));
+        }
+    }
+    calls.push(("reuse_exact", json!({"prepare":true,"unit_cost":0,"min_margin":0,"winner_only":true})));
+    let mut replies = session(&dir.0, &["--as", "m"], calls);
+    assert_eq!(replies.pop().unwrap()["error"]["code"], -32602);
+    assert_eq!(replies.len(), 60);
+    for pair in replies.as_chunks::<2>().0 {
+        let mut expected = pair[0]["result"]["structuredContent"].clone();
+        assert!(expected.as_object_mut().unwrap().remove("comparison").is_some());
+        assert_eq!(expected, pair[1]["result"]["structuredContent"]);
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), data);
+}
