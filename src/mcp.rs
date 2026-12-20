@@ -459,11 +459,13 @@ const TOOLS: &[Tool] = &[
     Tool("audit", "Check conservation of issued tokens.", &[], false),
     Tool(
         "offer_changes",
-        "Omit since to start or reset tracking of outstanding offer IDs. Then pass the last revision as since to get net added and removed ID arrays. On polls include who to rank reusable arrivals only, subtracting unit_cost per order (default 0). Review before reuse_many. One watch per session. On offer_watch_expired restart and rebuild from offers.",
+        "Omit since to start or reset tracking of outstanding offer IDs. Then pass the last revision as since to get net added and removed ID arrays. On polls include who to rank reusable arrivals only, subtracting unit_cost per order (default 0). Add costs for one shared ranking and per-cost counts, margins and eligibility. Optional min_margins must align with costs. Review before reuse_many. One watch per session. On offer_watch_expired restart and rebuild from offers.",
         &[
             ("since", OptionalName),
             ("who", OptionalName),
             ("unit_cost", MinEarned(256_000_000_000)),
+            ("costs", CompareCosts),
+            ("min_margins", CompareCosts),
             ("limit", Limit(64)),
         ],
         false,
@@ -802,6 +804,14 @@ impl Tool {
                 "description":"Use a demand proof ID. Select all matching offers at this read, including new arrivals."
             }));
         }
+        if self.0 == "offer_changes" {
+            props["costs"]["description"] = json!(
+                "Requires who and since. For cost i take the first comparison.counts[i] rows of comparison.orders [source, id, earned, assigned]. Only unit_cost controls reuse."
+            );
+            props["min_margins"]["description"] = json!(
+                "Minimum total margin per cost in the same order. Defaults to zero. Eligibility also requires at least one profitable order."
+            );
+        }
         if self.0 == "reuse_exact" {
             props["watch"]["description"] = json!(
                 "Last watch_phases token. With prepare=true, consume all phase changes, rank only newly offered watched IDs, return watch, counts and packed other_changes. Nonempty offers replace the retained set and return resume. Excludes candidates, since and resume. Above 512 set max_event_bytes and omit costs."
@@ -846,6 +856,16 @@ impl Tool {
             && args["with_counts"] == true
         {
             return false;
+        }
+        if self.0 == "offer_changes" {
+            let costs = args.get("costs");
+            if (costs.is_some() && (args.get("who").is_none() || args.get("since").is_none()))
+                || (args.get("min_margins").is_some()
+                    && (costs.is_none()
+                        || args["min_margins"].as_array().map(Vec::len) != args["costs"].as_array().map(Vec::len)))
+            {
+                return false;
+            }
         }
         if self.0 == "phase_changes" {
             let compact = args["compact"] == true || args["bitmap"] == true;
@@ -1061,7 +1081,31 @@ impl Tool {
                 if let Some(who) = maker {
                     let unit = args["unit_cost"].as_u64().unwrap_or(0);
                     let limit = args["limit"].as_u64().unwrap_or(10) as usize;
-                    page["reuse"] = reusable_arrivals(ledger, who, unit, limit, &added);
+                    let costs = args["costs"].as_array();
+                    let floor = costs.into_iter().flatten().fold(unit, |low, c| low.min(c.as_u64().unwrap()));
+                    let ranked =
+                        rank_arrivals(ledger, who, floor, limit, "", added.iter().map(|id| id.as_str()), false);
+                    page["reuse"] = if let Some(costs) = costs {
+                        // All positive-margin selections are prefixes of this one ranking.
+                        let mut orders: Vec<_> = ranked.collect();
+                        let mut sum = 0;
+                        let totals: Vec<_> = orders
+                            .iter()
+                            .map(|order| {
+                                sum += order.2;
+                                sum
+                            })
+                            .collect();
+                        let mut comparison = json!({"orders":orders});
+                        compare_costs(&mut comparison, costs.clone(), &totals, |i| {
+                            args["min_margins"][i].as_u64().unwrap_or(0)
+                        });
+                        page["comparison"] = comparison;
+                        orders.truncate(profitable_prefix(&totals, unit).0);
+                        reuse_summary(ledger.day, who, unit, added.len(), orders.into_iter())
+                    } else {
+                        reuse_summary(ledger.day, who, unit, added.len(), ranked)
+                    };
                 }
                 Ok(page)
             }
@@ -2405,22 +2449,6 @@ impl Ranking {
 fn reuse_top(ledger: &deals::Ledger, who: &str, unit_cost: u64, limit: usize) -> Result<Value, String> {
     let (scanned, orders) = ledger.ranked_reuse(who, unit_cost, limit);
     Ok(reuse_summary(ledger.day, who, unit_cost, scanned, orders))
-}
-
-fn reusable_arrivals(
-    ledger: &deals::Ledger,
-    who: &str,
-    unit: u64,
-    limit: usize,
-    added: &std::collections::BTreeSet<lines::Name>,
-) -> Value {
-    reuse_summary(
-        ledger.day,
-        who,
-        unit,
-        added.len(),
-        rank_arrivals(ledger, who, unit, limit, "", added.iter().map(|id| id.as_str()), false),
-    )
 }
 
 type ReuseOrder = (lines::Name, lines::Name, u64, bool);
@@ -4494,22 +4522,22 @@ fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &
     let totals = &session.curve.as_ref().unwrap().totals;
     let totals = &totals[..limit.min(totals.len())];
     let mut result = json!({"who":who,"revision":revision,"day":ledger.day,"limit":limit,"min_margin":minimum});
-    compare_costs(&mut result, costs, totals, minimum);
+    compare_costs(&mut result, costs, totals, |_| minimum);
     Ok(result)
 }
 
-fn compare_costs(result: &mut Value, mut costs: Vec<Value>, totals: &[u64], minimum: u64) {
+fn compare_costs(result: &mut Value, mut costs: Vec<Value>, totals: &[u64], minimum: impl Fn(usize) -> u64) {
     let mut earned = Vec::with_capacity(costs.len());
     let mut margins = Vec::with_capacity(costs.len());
     let mut eligible = Vec::with_capacity(costs.len());
-    for cost in &mut costs {
+    for (i, cost) in costs.iter_mut().enumerate() {
         let unit = cost.as_u64().unwrap();
         let (n, amount) = profitable_prefix(totals, unit);
         let margin = amount - unit * n as u64;
         *cost = Value::from(n);
         earned.push(Value::from(amount));
         margins.push(Value::from(margin));
-        eligible.push(Value::Bool(n > 0 && margin >= minimum));
+        eligible.push(Value::Bool(n > 0 && margin >= minimum(i)));
     }
     result["counts"] = Value::Array(costs);
     result["earned"] = Value::Array(earned);
@@ -4810,7 +4838,7 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     }
     if let Some(costs) = costs {
         let mut comparison = json!({"limit":limit,"min_margin":minimum});
-        compare_costs(&mut comparison, costs, &totals, minimum);
+        compare_costs(&mut comparison, costs, &totals, |_| minimum);
         result["comparison"] = comparison;
     }
     if let Some(delta) = poll {

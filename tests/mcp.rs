@@ -5918,3 +5918,52 @@ fn multiplex_keeps_previews_and_watches_in_their_own_sessions() {
     drop(input);
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn offer_changes_share_one_ranking_across_prices_and_validate_before_consuming() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-offer-prices-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    fs::write(&path, format!("deposit p 5000\noffer src p 10 {proof}\nprove src m 78\n")).unwrap();
+    let start = ("offer_changes", json!({}));
+    let initial = session(&dir.0, &[], vec![start.clone()]);
+    let rev = &initial[0]["result"]["structuredContent"]["revision"];
+    let invalid = [
+        json!({"since":rev,"costs":[0]}),
+        json!({"who":"m","costs":[0]}),
+        json!({"who":"m","since":rev,"min_margins":[0]}),
+        json!({"who":"m","since":rev,"costs":[1],"min_margins":[]}),
+        json!({"who":"m","since":rev,"costs":[1,2],"min_margins":[1]}),
+        json!({"who":"m","since":rev,"costs":[1],"min_margins":[-1]}),
+        json!({"who":"m","since":rev,"costs":[1],"min_margins":[256000000001u64]}),
+        json!({"who":"m","since":rev,"costs":[1],"min_margins":null}),
+        json!({"who":"m","since":rev,"costs":vec![1;257]}),
+    ];
+    let mut calls = vec![start];
+    calls.extend(invalid.iter().cloned().map(|args| ("offer_changes", args)));
+    calls.push((
+        "offer_changes",
+        json!({"who":"m","since":rev,"unit_cost":20,"limit":2,"costs":[19,9,9,29,0],"min_margins":[10,29,30,0,47]}),
+    ));
+    let out = session_after(&dir.0, &[], calls, |i| {
+        if i == 0 {
+            writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(),
+            "offer z p 30 m {proof}\noffer b p 20 {proof}\noffer a p 20 {proof}\noffer private p 90 other {proof}\noffer miss p 40").unwrap();
+        }
+    });
+    for r in &out[1..=invalid.len()] {
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+    }
+    let page = &out.last().unwrap()["result"]["structuredContent"];
+    assert_eq!(page["added"], json!(["a", "b", "miss", "private", "z"]));
+    assert_eq!(page["reuse"]["matched"], 1);
+    assert_eq!(
+        page["comparison"],
+        json!({
+            "orders":[["src","z",28,true],["src","a",19,false]],
+            "counts":[1,2,2,0,2],"earned":[28,47,47,0,47],
+            "margins":[9,29,29,0,47],"eligible":[false,true,false,false,true]
+        })
+    );
+}
