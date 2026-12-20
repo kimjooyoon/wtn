@@ -827,6 +827,17 @@ fn open_offers(
     known: &Known,
     cancelled: &HashSet<(String, String)>,
 ) -> Result<Vec<String>, String> {
+    open_offers_at(document, deals, need, known, cancelled, 0)
+}
+
+fn open_offers_at(
+    document: &Document,
+    deals: &Ledger,
+    need: &str,
+    known: &Known,
+    cancelled: &HashSet<(String, String)>,
+    minimum: u32,
+) -> Result<Vec<String>, String> {
     let (buyer, budget) = document.get(need, |need, _| (need.by.to_string(), need.budget)).unwrap_or_default();
     let offer = |product: &Statement| {
         let cost = product.cost.unwrap_or(0).max(deals::least());
@@ -865,7 +876,15 @@ fn open_offers(
         };
         // (what is known of a product is for all needs, but not which orders were taken back)
         let own = Known::default();
-        let order = needs::offers(document, need, held, if gone.is_empty() { known } else { &own }, can_take, praise);
+        let order = needs::offers_at_least(
+            document,
+            need,
+            held,
+            if gone.is_empty() { known } else { &own },
+            can_take,
+            praise,
+            minimum,
+        );
         let failed = failed.into_inner();
         let poor = poor.into_inner();
         let order = order
@@ -898,6 +917,14 @@ fn open_offers(
     if let Some(limit) = budget {
         let total = u128::from(held.cost) + u128::from(Price::of(&open).cost);
         if total > u128::from(limit) {
+            // Only reconsider a quote that already failed. Keep valid quote
+            // IDs and run the same seller checks and final guard on retry.
+            if minimum == 0
+                && deals::least() > 1
+                && let Ok(alternative) = open_offers_at(document, deals, need, known, cancelled, deals::least() as u32)
+            {
+                return Ok(alternative);
+            }
             return Err(format!("this costs {total}, and {buyer} has {limit} for it"));
         }
     }

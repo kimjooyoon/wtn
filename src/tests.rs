@@ -1775,3 +1775,18 @@ fn minimum_payable_prices_respect_the_budget_including_outstanding_orders() {
     assert!(existing.ask("buy", "n").unwrap_err().contains("this costs 7, and ann has 6"));
     assert!(existing.ledger().find("n.p").is_none());
 }
+
+#[test]
+fn minimum_payable_prices_can_recover_an_affordable_alternative() {
+    let folder = Folder::new("minimum-replan");
+    let money = "deposit ann 100\ndeposit bob 100\ndeposit eve 100\ndeposit cy 100\n";
+    let mut market=folder.market("product a by bob gives x cost=1\nproduct b by eve gives y cost=1\nproduct pair by cy gives x y cost=3\nneed n by ann wants x y cost<=3\n",money);
+    assert!(market.ask("next", "ann").unwrap().contains("buy n # costs 3"));
+    assert!(market.ask("quote", "n").unwrap().contains("offer n.pair ann 3 cy"));
+    assert_eq!(market.ask("buy", "n").unwrap(), "offered n.pair ann 3 cy");
+    assert!(market.ask("buy", "n").is_err());
+    assert!(market.ledger().find("n.a").is_none());
+    let other = Folder::new("minimum-chain");
+    let mut chain=other.market("product a by bob gives x cost=1\nproduct b by eve takes x gives y cost=1\nproduct direct by cy gives y cost=3\nneed n by ann wants y cost<=3\n",money);
+    assert_eq!(chain.ask("buy", "n").unwrap(), "offered n.direct ann 3 cy");
+}
