@@ -1257,3 +1257,64 @@ fn reads_page_by_utf8_bytes_and_reset_indexes_for_each_suffix() {
     assert_eq!(result(7)["items"][2], 1);
     assert_eq!(result(8), &json!({"items":["가",0,0,0]}));
 }
+
+#[test]
+fn claims_can_pair_status_and_delivery_on_one_page() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-claim-text-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let proof = deals::hash(b"0");
+    let path = dir.0.join("market.deals");
+    let data = format!(
+        "deposit p 500\ndeposit maker 500\noffer first p 10 sha256-{proof}\nprove first maker 30\noffer copy p 20 sha256-{proof}\nreuse copy maker first\noffer own p 10 sha256-{proof}\nprove own maker 30\noffer pending p 10\nclaim pending maker 78\noffer open p 10\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let ids = ["unknown", "copy", "first", "own", "pending", "open", "copy"];
+    let replies = session(
+        &dir.0,
+        &[],
+        vec![
+            ("claims", json!({"ids":ids})),
+            ("claims", json!({"ids":ids,"include_text":false})),
+            ("claims", json!({"ids":ids,"include_text":true})),
+            ("claims", json!({"ids":ids,"include_text":1})),
+            ("claim", json!({"id":"copy"})),
+            ("claims", json!({"ids":ids,"max_bytes":1048576})),
+        ],
+    );
+    let content = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(content(0), content(1));
+    assert_eq!(content(0)["items"], content(5)["items"]);
+    assert_eq!(content(0)["items"][1], *content(4));
+    assert_eq!(replies[3]["error"]["code"], -32602);
+    let rows = &content(2)["items"];
+    assert!(rows[0]["error"].is_string());
+    assert_eq!(rows[1]["text"], "0");
+    assert_eq!(rows[1]["paid"]["net"], 19);
+    assert_eq!(rows[2]["text"], 1);
+    assert_eq!(rows[3]["text"], "0");
+    assert_eq!(rows[4]["phase"], "open");
+    assert_eq!(rows[4]["text"], "x");
+    assert_eq!(rows[5].get("text"), Some(&Value::Null));
+    assert_eq!(rows[6]["text"], 1);
+    let mut stripped = content(2).clone();
+    for row in stripped["items"].as_array_mut().unwrap() {
+        row.as_object_mut().unwrap().remove("text");
+    }
+    assert_eq!(stripped, *content(0));
+    let bound = serde_json::to_vec(&rows.as_array().unwrap()[..2]).unwrap().len();
+    let pages = session(
+        &dir.0,
+        &[],
+        vec![
+            ("claims", json!({"ids":ids,"include_text":true,"max_bytes":bound})),
+            ("claims", json!({"ids":&ids[2..],"include_text":true,"max_bytes":4096})),
+        ],
+    );
+    let page = |i: usize| &pages[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["next_index"], 2);
+    assert_eq!(page(0)["items"].to_string().len(), bound);
+    assert_eq!(page(1)["items"][0]["text"], "0");
+    assert_eq!(page(1)["items"][4]["text"], 0);
+    assert_eq!(page(1)["next_index"], Value::Null);
+    assert_eq!(fs::read_to_string(path).unwrap(), data);
+}
