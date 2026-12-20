@@ -5404,3 +5404,45 @@ fn by_id_polls_return_unique_names_without_consuming_invalid_requests() {
         assert!(replies[8]["result"]["content"][0]["text"].as_str().unwrap().starts_with("watch_expired"));
     }
 }
+
+#[test]
+fn by_id_packed_mixed_phases_keep_padding_counts_and_cursor() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-packed-id-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    fs::write(&path, "deposit p 50000\n").unwrap();
+    let prefix = "가나다-".repeat(10);
+    let start = (
+        "watch_phases",
+        json!({"ids":{"prefix":prefix,"first":"98","count":256,"grow":true},"repeat":2,"counts_only":true}),
+    );
+    let token = session(&dir.0, &[], vec![start.clone()])[0]["result"]["structuredContent"]["watch"].clone();
+    let calls = vec![
+        start,
+        ("phase_changes", json!({"watch":token,"packed":true})),
+        ("phase_changes", json!({"watch":token,"packed":1,"by_id":true})),
+        ("phase_changes", json!({"watch":token,"packed":true,"by_id":true,"with_counts":true})),
+    ];
+    let replies = session_after(&dir.0, &[], calls, |i| {
+        if i == 0 {
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            for n in [105, 102, 98, 106, 100, 104] {
+                writeln!(file, "offer {prefix}{n} p 10").unwrap();
+                if [102, 104, 106].contains(&n) {
+                    writeln!(file, "cancel {prefix}{n} p").unwrap();
+                }
+            }
+        }
+    });
+    for r in &replies[1..3] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    let result = &replies[3]["result"]["structuredContent"];
+    assert_eq!(result["changed_ids"]["offered"], json!({"prefix":prefix,"first":"98","gaps":"2 5"}));
+    assert_eq!(
+        result["changed_ids"]["cancelled"],
+        json!({"prefix":prefix,"first":"102","count":3,"step":2,"grow":true})
+    );
+    assert_eq!(result["counts"], json!({"missing":500,"offered":6,"cancelled":6}));
+    assert_ne!(result["watch"], token);
+}

@@ -378,7 +378,13 @@ const TOOLS: &[Tool] = &[
             (
                 "by_id",
                 Flag(
-                    "Return changed_ids grouped by phase, each changed job ID once in lexical order. No changes field. Counts include duplicates. Use alone or with with_counts.",
+                    "Return changed_ids grouped by phase, each changed job ID once in lexical order. No changes field. Counts include duplicates. Allows with_counts and packed.",
+                ),
+            ),
+            (
+                "packed",
+                Flag(
+                    "Requires by_id. Each phase can also be {prefix,suffixes} (split on spaces), {prefix,first,step,count,grow} or {prefix,first,gaps}. Emit first then add successive space-separated gaps. Pad numbers to at least first.length digits. Order may be numeric.",
                 ),
             ),
             (
@@ -790,7 +796,8 @@ impl Tool {
         if self.0 == "phase_changes" {
             let compact = args["compact"] == true || args["bitmap"] == true;
             let positions = args["distinct"] == true || compact || args["ranges"] == true;
-            if (args["counts_only"] == true && (positions || args["by_id"] == true))
+            if (args["packed"] == true && args["by_id"] != true)
+                || (args["counts_only"] == true && (positions || args["by_id"] == true))
                 || (args["by_id"] == true && positions)
                 || (compact && args["ranges"] == true)
             {
@@ -1074,15 +1081,15 @@ impl Tool {
                     return Ok(json!({"day":ledger.day,"revision":current,"watch":watch,"counts":counts}));
                 }
                 if args["by_id"] == true {
-                    let delta = ledger.phase_id_delta(first, &current, args["with_counts"] == true).ok_or(expired)?;
-                    let mut result = json!({"day":ledger.day,"revision":current,"watch":delta.watch,"changed_ids":{}});
-                    for (label, ids) in delta.changes {
-                        result["changed_ids"][label] = Value::Array(ids.into_iter().map(Value::String).collect());
+                    let counts = args["with_counts"] == true;
+                    if args["packed"] == true {
+                        let delta = ledger.packed_phase_ids(first, &current, counts).ok_or(expired)?;
+                        return Ok(render_id_delta(delta, ledger.day, &current, pack_phase_ids));
                     }
-                    if let Some(counts) = delta.counts {
-                        result["counts"] = json!(counts);
-                    }
-                    return Ok(result);
+                    let delta = ledger.phase_id_delta(first, &current, counts).ok_or(expired)?;
+                    return Ok(render_id_delta(delta, ledger.day, &current, |ids| {
+                        Value::Array(ids.into_iter().map(Value::String).collect())
+                    }));
                 }
                 let bitmap = args["bitmap"] == true;
                 let compact = args["compact"] == true || bitmap;
@@ -4617,6 +4624,98 @@ fn phase_runs(mut positions: &[usize]) -> impl Iterator<Item = [usize; 3]> + '_ 
         positions = &positions[count..];
         Some([first, step, count])
     })
+}
+
+fn render_id_delta<T>(delta: deals::PhaseIdDelta<T>, day: u64, revision: &str, render: impl Fn(T) -> Value) -> Value {
+    let mut result = json!({"day":day,"revision":revision,"watch":delta.watch,"changed_ids":{}});
+    for (label, ids) in delta.changes {
+        result["changed_ids"][label] = render(ids);
+    }
+    if let Some(counts) = delta.counts {
+        result["counts"] = json!(counts);
+    }
+    result
+}
+
+fn pack_phase_ids(group: deals::PhaseIds) -> Value {
+    use std::fmt::Write;
+    let (mut prefix, tails) = match group {
+        deals::PhaseIds::Numbers { prefix, first, step, ranks } => {
+            let digits = first.len();
+            let base = first.parse::<i64>().unwrap();
+            let number = |rank: usize| base + step * rank as i64;
+            let count = ranks.len();
+            // A conservative lower bound avoids expanding the full IDs to measure them.
+            let budget = (prefix.len() + digits + 3) * count;
+            if count >= 2 && budget > prefix.len() + digits + 48 {
+                let first = format!("{:0digits$}", number(ranks[0]));
+                let stride = ranks[1] - ranks[0];
+                if ranks.windows(2).all(|p| p[1] - p[0] == stride) {
+                    if prefix.len() + first.len() + 80 <= budget {
+                        return json!({"prefix":prefix,"first":first,"step":step*stride as i64,"count":count,"grow":true});
+                    }
+                } else {
+                    let mut gaps = String::with_capacity(2 * count);
+                    for pair in ranks.windows(2) {
+                        if !gaps.is_empty() {
+                            gaps.push(' ');
+                        }
+                        write!(gaps, "{}", step * (pair[1] - pair[0]) as i64).unwrap();
+                    }
+                    if prefix.len() + first.len() + gaps.len() + 40 <= budget {
+                        let mut result = json!({"prefix":prefix,"first":first});
+                        result["gaps"] = Value::String(gaps);
+                        return result;
+                    }
+                }
+            }
+            let mut tails: Vec<_> = ranks.into_iter().map(|i| format!("{:0digits$}", number(i))).collect();
+            tails.sort_unstable();
+            (prefix, tails)
+        }
+        deals::PhaseIds::Names { prefix, tails } => (prefix, tails),
+    };
+    // Sorted endpoints suffice. Leave at least one complete character in every suffix.
+    if tails.len() > 1 && tails.iter().all(|s| !s.is_empty() && !s.contains(' ')) {
+        let first = &tails[0];
+        let shared = first.bytes().zip(tails.last().unwrap().bytes()).take_while(|(a, b)| a == b).count();
+        let cut = first.floor_char_boundary(shared.min(first.len() - 1));
+        if (prefix.len() + cut + 2) * (tails.len() - 1) >= 32 {
+            prefix.push_str(&first[..cut]);
+            let mut suffixes = String::with_capacity(tails.iter().map(|s| s.len() - cut + 1).sum());
+            for tail in tails {
+                if !suffixes.is_empty() {
+                    suffixes.push(' ');
+                }
+                suffixes.push_str(&tail[cut..]);
+            }
+            let mut result = json!({"prefix":prefix});
+            result["suffixes"] = Value::String(suffixes);
+            return result;
+        }
+    }
+    Value::Array(
+        tails
+            .into_iter()
+            .map(|tail| Value::String(if prefix.is_empty() { tail } else { [prefix.as_str(), &tail].concat() }))
+            .collect(),
+    )
+}
+
+#[test]
+fn by_id_packed_prefix_preserves_utf8_and_short_groups() {
+    let prefix = "구매-".repeat(20);
+    for tails in [vec!["가", "각", "간"], vec!["끝", "끝나", "끝남"]] {
+        let value = pack_phase_ids(deals::PhaseIds::Names {
+            prefix: prefix.clone(),
+            tails: tails.iter().map(|s| s.to_string()).collect(),
+        });
+        assert_eq!(value, json!({"prefix":prefix,"suffixes":tails.join(" ")}));
+    }
+    assert_eq!(
+        pack_phase_ids(deals::PhaseIds::Names { prefix: "a".into(), tails: vec!["b".into(), "c".into()] }),
+        json!(["ab", "ac"])
+    );
 }
 
 fn change_runs(positions: Vec<usize>, width: usize, copies: usize, bitmap: bool) -> Value {
