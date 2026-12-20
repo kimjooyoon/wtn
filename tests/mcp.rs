@@ -5664,3 +5664,58 @@ fn prepare_next_rejects_non_retained_tickets_before_payment() {
     assert_eq!(responses[2]["result"]["structuredContent"]["status"], "paid");
     assert_eq!(fs::read_to_string(path).unwrap().matches("reuse a m src").count(), 1);
 }
+
+#[test]
+fn retained_watch_above_512_requires_a_budget_and_preserves_the_unpaid_tail() {
+    use std::fmt::Write as _;
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-wide-watch-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let hash = format!("sha256-{}", deals::hash(b"x"));
+    let initial = format!("deposit p 50000\noffer src p 10 {hash}\nprove src m 78\n");
+    let mut delta = format!("offer outside p 500 {hash}\n");
+    for i in 0..514 {
+        writeln!(delta, "offer j{i:03} p 20 {hash}").unwrap();
+    }
+    let start = ("watch_phases", json!({"ids":{"prefix":"j","first":"000","count":514},"counts_only":true}));
+    let run = |calls| {
+        fs::write(&path, &initial).unwrap();
+        session_after(&dir.0, &["--as", "m"], calls, |i| {
+            if i == 0 {
+                write!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "{delta}").unwrap();
+            }
+        })
+    };
+    let token = run(vec![start.clone()])[0]["result"]["structuredContent"]["watch"].clone();
+    let size = "reuse j000 m src\n".len();
+    let mut args = json!({"watch":token,"unit_cost":1,"min_margin":1,"limit":32768,"prepare":true,"packed":true});
+    let mut calls = vec![start, ("reuse_exact", args.clone())];
+    args["max_event_bytes"] = json!(size * 513);
+    for (field, value) in
+        [("limit", json!(32769)), ("max_event_bytes", json!(0)), ("costs", json!([0])), ("packed", json!(false))]
+    {
+        let mut bad = args.clone();
+        bad[field] = value;
+        calls.push(("reuse_exact", bad));
+    }
+    calls.push(("reuse_exact", args));
+    let r = run(calls.clone());
+    for invalid in &r[1..6] {
+        assert_eq!(invalid["error"]["code"], -32602);
+    }
+    let plan = &r[6]["result"]["structuredContent"];
+    assert_eq!(plan["scanned"], 514);
+    assert_eq!(plan["event_bytes"], size * 513);
+    assert_eq!(plan["next_event_bytes"], size);
+    assert_eq!(plan["suffixes"].as_str().unwrap().split(' ').count(), 513);
+    calls.push(("commit_exact", json!({"ticket":plan["ticket"],"summary":true,"prepare_next":true})));
+    let paid = run(calls);
+    let receipt = &paid[7]["result"]["structuredContent"];
+    assert_eq!(receipt["earnings"]["counts"]["paid"], 513);
+    assert_eq!(receipt["next"]["suffixes"], "513");
+    assert_eq!(receipt["next"]["revision"], receipt["next_revision"]);
+    assert!(receipt["next"]["ticket"].is_string());
+    let text = fs::read_to_string(path).unwrap();
+    assert_eq!(text.matches("reuse ").count(), 513);
+    assert!(text.ends_with("reuse j512 m src\n"));
+}

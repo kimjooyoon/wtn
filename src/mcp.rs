@@ -546,7 +546,7 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "reuse_exact",
-        "Rank profitable exact-hash jobs across paid sources. Optionally compare 1–256 costs in comparison at the same revision and scope (limit up to 512). Only unit_cost selects the preview and ticket. if_revision rejects stale previews. Both options exclude commit_revision. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact, packed or summary. Choose only one. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. Alternatively pass resume from a retained poll to reprice only that set at the latest revision with prepare=true. Both modes exclude candidates and cap limit at 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
+        "Rank profitable exact-hash jobs across paid sources. Optionally compare 1–256 costs in comparison at the same revision and scope (limit up to 512). Only unit_cost selects the preview and ticket. if_revision rejects stale previews. Both options exclude commit_revision. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact, packed or summary. Choose only one. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. Alternatively pass resume from a retained poll to reprice only that set at the latest revision with prepare=true. Both exclude candidates. With watch, resume or retain, limits above 512 require max_event_bytes and no costs. Unretained since caps at 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
         &[
             ("unit_cost", COST),
             ("min_margin", BATCH_TOTAL),
@@ -556,7 +556,7 @@ const TOOLS: &[Tool] = &[
             (
                 "retain",
                 Flag(
-                    "With since or candidates, prepare=true and limit up to 512, save up to 1024 IDs of at most 500 bytes each and return a resume token. Replaces the previous set.",
+                    "With since or candidates and prepare=true, save up to 1024 IDs of at most 500 bytes each and return a resume token. Replaces the previous set.",
                 ),
             ),
             ("resume", OptionalName),
@@ -790,7 +790,7 @@ impl Tool {
         }
         if self.0 == "reuse_exact" {
             props["watch"]["description"] = json!(
-                "Last watch_phases token. With prepare=true, consume all phase changes, rank only newly offered watched IDs, return watch, counts and packed other_changes. Nonempty offers replace the retained set and return resume. Excludes candidates, since and resume. Limit up to 512."
+                "Last watch_phases token. With prepare=true, consume all phase changes, rank only newly offered watched IDs, return watch, counts and packed other_changes. Nonempty offers replace the retained set and return resume. Excludes candidates, since and resume. Above 512 set max_event_bytes and omit costs."
             );
         }
         if matches!(self.0, "earnings" | "draft_plan" | "phases" | "watch_phases" | "reuse_exact") {
@@ -854,11 +854,12 @@ impl Tool {
             if (args.get("max_event_bytes").is_some() && (args["prepare"] != true || (since && !retain)))
                 || (args["with_earnings"] == true && args.get("commit_revision").is_none())
                 || (retain && !watch && !since && args.get("candidates").is_none())
-                || (retain && (args["prepare"] != true || limit > 512))
+                || (retain && args["prepare"] != true)
                 || (watch && (since || resume))
                 || (since && resume)
-                || ((watch || since || resume)
-                    && (args["prepare"] != true || args.get("candidates").is_some() || limit > 512))
+                || ((watch || since || resume) && (args["prepare"] != true || args.get("candidates").is_some()))
+                // A consumed watch must never lose its tail to the event size cap.
+                || (limit > 512 && (watch || since || resume || retain) && args.get("max_event_bytes").is_none())
                 || (args.get("costs").is_some() && limit > 512)
                 || ((args["prepare"] == true || args.get("costs").is_some() || args.get("if_revision").is_some())
                     && args.get("commit_revision").is_some())
@@ -4443,7 +4444,7 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
         poll = Some(delta);
         set
     } else if let Some(since) = args["since"].as_str() {
-        // Consume only after validation. Even 512 events with three 500-byte names fit in 1 MiB.
+        // Unbudgeted polls fit 512 events even with three 500-byte names. Larger polls retain the tail.
         let (added, _) = ledger
             .offer_changes(Some(since), &revision)
             .ok_or("offer_watch_expired: restart offer_changes without since and rebuild from offers")?;
