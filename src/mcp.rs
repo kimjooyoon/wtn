@@ -1157,13 +1157,16 @@ fn plan_work(
     use std::collections::BTreeMap;
     let summary = range.is_none();
     let (from, scan) = range.unwrap_or(("", usize::MAX));
-    let by_payer = summary.then(|| ledger.payer_proofs(who)).flatten();
-    let streaming = by_payer.is_some();
-    let mut jobs: Box<dyn Iterator<Item = _> + '_> = match by_payer {
-        Some(all) => Box::new(all.map(|c| (lines::Name::default(), lines::Name::default(), c))),
-        None => Box::new(ledger.proof_candidates(who, from)),
+    let streaming;
+    let mut jobs: Box<dyn Iterator<Item = _> + '_> = if summary {
+        let (grouped, all) = ledger.demand_views(who);
+        streaming = grouped;
+        Box::new(all.map(|c| (lines::Name::default(), lines::Name::default(), c)))
+    } else {
+        streaming = false;
+        Box::new(ledger.proof_views(who, from))
     };
-    let mut groups = BTreeMap::<lines::Name, Group>::new();
+    let mut groups = BTreeMap::<&str, Group>::new();
     let (mut scanned, mut skipped) = (0, 0);
     let mut bytes = 0;
     for (_, id, c) in jobs.by_ref().take(scan) {
@@ -1193,14 +1196,17 @@ fn plan_work(
         let (subtotal, first) = if streaming {
             let first = g.last != c.payer;
             if first {
-                g.last = c.payer;
+                g.last.clear();
+                g.last.push_str(c.payer);
                 g.subtotal = 0;
             }
             (&mut g.subtotal, first)
         } else {
-            let entry = g.payers.entry(c.payer);
-            let first = matches!(entry, std::collections::btree_map::Entry::Vacant(_));
-            let (value, count) = entry.or_default();
+            let (value, count) = match g.payers.get_mut(c.payer) {
+                Some(pair) => pair,
+                None => g.payers.entry(c.payer.into()).or_default(),
+            };
+            let first = *count == 0;
             *count += 1;
             (value, first)
         };
@@ -1237,12 +1243,12 @@ fn plan_work(
         && fits_demand_cache(groups.len(), groups.values().map(|g| g.accounts).sum(), bytes);
     let mut rows = Vec::new();
     for (proof, g) in groups {
-        if ledger.rules(&proof).is_none() {
+        if ledger.rules(proof).is_none() {
             incremental = false;
             skipped += g.orders;
             continue;
         }
-        rows.push((proof, g));
+        rows.push((proof.into(), g));
     }
     let mut rank =
         Ranking { screened, scanned, skipped, total: rows.len(), next, rows, thresholds: Vec::new(), incremental };
@@ -1506,7 +1512,7 @@ fn reuse_plan(ledger: &deals::Ledger, who: &str, from: &str, minimum: u64) -> Re
         earned: u64,
     }
     let mut groups = std::collections::BTreeMap::new();
-    let mut jobs = ledger.proof_candidates(who, from);
+    let mut jobs = ledger.proof_views(who, from);
     let (mut scanned, mut matched) = (0, 0);
     for (_, id, c) in jobs.by_ref().take(256) {
         scanned += 1;
@@ -1544,7 +1550,7 @@ fn match_work(
     let limit = args["limit"].as_u64().unwrap_or(10) as usize;
     let min_earned = args["min_earned"].as_u64().unwrap_or(0);
     let ids_only = args["ids_only"] == true;
-    let mut jobs = ledger.proof_candidates(who, from);
+    let mut jobs = ledger.proof_views(who, from);
     let mut items = Vec::new();
     let (mut scanned, mut programs) = (0, 0);
     let (mut gross, mut fees, mut earned) = (0u64, 0u64, 0u64);
@@ -1558,7 +1564,7 @@ fn match_work(
         if net_earned < min_earned {
             continue;
         }
-        match accepts(&c.proof) {
+        match accepts(c.proof) {
             None => {
                 programs += 1;
                 continue;
@@ -1572,7 +1578,7 @@ fn match_work(
         if ids_only {
             items.push(Value::String(id.to_string()));
         } else {
-            items.push(json!({"id":&*id,"payer":&*c.payer,"assigned":!c.by.is_empty(),"gross":c.amount,"fee":fee,"net":net,"earned":net_earned}));
+            items.push(json!({"id":&*id,"payer":c.payer,"assigned":!c.by.is_empty(),"gross":c.amount,"fee":fee,"net":net,"earned":net_earned}));
         }
         if items.len() == limit {
             break;
@@ -1603,7 +1609,7 @@ fn work(ledger: &deals::Ledger, who: &str, limit: usize) -> Result<Value, String
         if c.proof.starts_with("check-") && rules.get(&*c.proof).is_none() {
             rules[&*c.proof] = ledger.rules(&c.proof).into();
         }
-        items.push(json!({"id":&*id,"payer":&*c.payer,"assigned":!c.by.is_empty(),
+        items.push(json!({"id":&*id,"payer":c.payer,"assigned":!c.by.is_empty(),
             "gross":c.amount,"fee":fee,"net":payout.sum(),"net_free":payout.free,
             "bond":if checked {0} else {deals::bond(c.amount)},
             "settlement":if checked {"proof"} else {"judged"},"proof":checked.then_some(&*c.proof),
