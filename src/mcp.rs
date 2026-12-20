@@ -4051,7 +4051,6 @@ enum RetainedId<'a> {
 
 impl<'a> RetainedId<'a> {
     fn resolve(self, buffer: &'a mut lines::Name) -> &'a lines::Name {
-        use std::fmt::Write;
         buffer.clear();
         match self {
             Self::Name("", suffix) => return suffix,
@@ -4059,9 +4058,17 @@ impl<'a> RetainedId<'a> {
                 buffer.push_str(prefix);
                 buffer.push_str(suffix);
             }
-            Self::Number(prefix, n, width) => {
+            Self::Number(prefix, mut n, width) => {
+                // Numeric watches are bounded to nine digits, including padding.
+                let mut digits = [b'0'; 9];
+                let mut start = digits.len();
+                while n != 0 {
+                    start -= 1;
+                    digits[start] += (n % 10) as u8;
+                    n /= 10;
+                }
                 buffer.push_str(prefix);
-                write!(buffer, "{n:0width$}").unwrap();
+                buffer.push_str(std::str::from_utf8(&digits[start.min(9 - width)..]).unwrap());
             }
         }
         buffer
@@ -4510,22 +4517,37 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     let (mut id_text, mut source_text) = (String::new(), String::new());
     let (mut gross, mut fee, mut earned) = (0u64, 0u64, 0u64);
     let mut buffer = lines::Name::default();
+    // A single preview reads one ledger revision for one maker. Keep the
+    // two most recently resolved deliveries for repeated or alternating proofs.
+    let mut sources_by_proof = [("", lines::Name::default()), ("", lines::Name::default())];
+    let mut next_source = 0;
     for (i, order) in orders.enumerate() {
         let (id, known) = match order {
             ExactOrder::Retained(id) => (Cow::Borrowed(id.resolve(&mut buffer)), None),
             ExactOrder::Ranked((source, id, reward, _)) => (Cow::Owned(id), Some((source, reward))),
         };
         let claim = proof_job(ledger, &id, who)?;
-        let (source, reward) = if let Some(known) = known {
-            known
+        let (source, reward) = if let Some((source, reward)) = known {
+            (Cow::Owned(source), reward)
         } else {
             let reward = claim.reward.split_fee().1.earned;
             // The same unit cost applies to the entire descending reward order.
             if reward <= floor {
                 break;
             }
-            let source = ledger.paid_source(who, claim.proof).ok_or("Retained proof unavailable")?;
-            (source, reward)
+            // proof_job rejects empty proofs, so unused slots cannot match.
+            let index = if sources_by_proof[0].0 == claim.proof {
+                0
+            } else if sources_by_proof[1].0 == claim.proof {
+                1
+            } else {
+                let source = ledger.paid_source(who, claim.proof).ok_or("Retained proof unavailable")?;
+                let slot = next_source;
+                sources_by_proof[slot] = (claim.proof, source);
+                next_source ^= 1;
+                slot
+            };
+            (Cow::Borrowed(&sources_by_proof[index].1), reward)
         };
         let line_bytes = "reuse   \n".len() + id.len() + who.len() + source.len();
         if let Some(max) = budget {
@@ -4571,11 +4593,11 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
             }
             id_text.push_str(suffix);
             if packed && i == 0 {
-                shared = Some(source);
+                shared = Some(source.into_owned());
                 continue;
             }
             if let Some(first) = &shared {
-                if *first == source {
+                if first == source.as_ref() {
                     continue;
                 }
                 // Materialize earlier sources only when a different source appears.
@@ -4592,7 +4614,7 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
             source_text.push_str(&source);
         } else {
             ids.push(Value::String(id.into_owned().into_string()));
-            sources.push(Value::String(source.into_string()));
+            sources.push(Value::String(source.into_owned().into_string()));
         }
     }
     let cost = unit * count as u64;
@@ -6289,6 +6311,8 @@ fn bitmap_round_trips_scattered_positions_and_never_enlarges_compact_json() {
 #[test]
 fn retained_numeric_storage_preserves_padding_and_lexical_ties() {
     for (first, step, ranks) in [
+        ("0", 1, vec![0]),
+        ("9", 1, vec![1, 13, 15]),
         ("00001", 2, vec![0, 7, 14, 21]),
         ("00001", 7, vec![0, 7, 14, 30]),
         ("098", 1, vec![1, 2, 7, 9999]),
