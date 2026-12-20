@@ -2623,3 +2623,64 @@ fn reuse_costs_matches_previews_and_leaves_the_prepared_ticket_intact() {
     assert_eq!(r[2]["result"]["structuredContent"]["status"], "paid");
     assert_eq!(r[3]["result"]["structuredContent"]["counts"], json!([0, 0, 0, 0, 0, 0]));
 }
+
+#[test]
+fn price_comparison_never_expands_the_prepared_batch() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-batch-costs-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    let data = format!(
+        "deposit p 5000\noffer src p 10 {proof}\nprove src m 78\noffer a p 20 {proof}\noffer b p 10 m {proof}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let actor = &["--as", "m"];
+    let preview = json!({"unit_cost":9,"min_margin":10,"prepare":true});
+    let first = session(&dir.0, actor, vec![("reuse_exact", preview.clone())]);
+    let old = &first[0]["result"]["structuredContent"];
+    let mut args = preview.clone();
+    args["costs"] = json!([0, 9, 19, 9]);
+    args["if_revision"] = old["revision"].clone();
+    let mut bad = Vec::new();
+    for (field, value) in [
+        ("costs", json!([])),
+        ("costs", Value::Null),
+        ("costs", json!([true])),
+        ("costs", json!(vec![0; 257])),
+        ("costs", json!([256000000001u64])),
+        ("limit", json!(513)),
+        ("if_revision", json!("latest")),
+        ("commit_revision", old["revision"].clone()),
+    ] {
+        let mut q = args.clone();
+        q[field] = value;
+        q["compact"] = json!(true);
+        q["prepare"] = json!(false);
+        bad.push(("reuse_exact", q));
+    }
+    for reply in session(&dir.0, actor, bad) {
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+    let mut subset = args.clone();
+    subset["candidates"] = json!(["b"]);
+    let commit = ("commit_exact", json!({"ticket":old["ticket"]}));
+    let r = session(
+        &dir.0,
+        actor,
+        vec![("reuse_exact", subset), ("reuse_exact", args.clone()), commit.clone(), ("reuse_exact", args), commit],
+    );
+    let small = &r[0]["result"]["structuredContent"];
+    assert_eq!(small["comparison"]["counts"], json!([1, 0, 0, 0]));
+    assert!(small.get("ticket").is_none());
+    let a = &r[1]["result"]["structuredContent"];
+    assert_eq!(a["ids"], json!(["a"]));
+    assert_eq!(a["ticket"], old["ticket"]);
+    assert_eq!(
+        a["comparison"],
+        json!({"limit":10,"min_margin":10,"counts":[2,1,0,1],"earned":[28,19,0,19],"margins":[28,10,0,10],"eligible":[true,true,false,true]})
+    );
+    assert_eq!(r[2]["result"]["structuredContent"]["status"], "paid");
+    assert!(r[3]["result"]["content"][0]["text"].as_str().unwrap().starts_with("ledger_changed"));
+    assert_eq!(r[4]["result"]["isError"], true);
+    assert_eq!(fs::read_to_string(path).unwrap(), data + "reuse a m src\n");
+}

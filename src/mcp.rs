@@ -13,7 +13,9 @@ enum Kind {
     Text,
     Amount,
     Cost(u64),
-    Costs(u64),
+    Costs,
+    CompareCosts,
+    IfRevision,
     Scan,
     ItemBytes,
     Revision,
@@ -283,7 +285,7 @@ const TOOLS: &[Tool] = &[
         "Compare exact reuse for one maker at one ledger revision. Parallel counts, earned, margins and eligible arrays follow costs in input order. Optional resume restricts to that maker's retained arrivals. No IDs, ticket, reservation or payment. Preview the chosen cost with reuse_exact before acting.",
         &[
             ("who", Name),
-            ("costs", Costs(MAX_COST)),
+            ("costs", Costs),
             ("limit", Limit(512)),
             ("min_margin", MinEarned(32_768_000_000_000)),
             ("resume", OptionalName),
@@ -292,7 +294,7 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "reuse_exact",
-        "Rank profitable exact-hash jobs across paid sources. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact=true. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. Alternatively pass resume from a retained poll to reprice only that set at the latest revision with prepare=true. Both modes exclude candidates and cap limit at 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
+        "Rank profitable exact-hash jobs across paid sources. Optionally compare 1–256 costs in comparison at the same revision and scope (limit up to 512). Only unit_cost selects the preview and ticket. if_revision rejects stale previews. Both options exclude commit_revision. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact=true. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. Alternatively pass resume from a retained poll to reprice only that set at the latest revision with prepare=true. Both modes exclude candidates and cap limit at 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
         &[
             ("unit_cost", COST),
             ("min_margin", BATCH_TOTAL),
@@ -313,6 +315,8 @@ const TOOLS: &[Tool] = &[
                     "Return ids and sources as parallel space-separated strings. Required for limit above 256. Rejects the entire batch above 1 MiB of event text.",
                 ),
             ),
+            ("costs", CompareCosts),
+            ("if_revision", IfRevision),
             ("commit_revision", CommitRevision),
         ],
         true,
@@ -361,10 +365,13 @@ impl Tool {
                     json!({"type":"string","minLength":1,"description":"One identifier without whitespace, quotes or #"})
                 }
                 Text | Cursor => json!({"type":"string","minLength":1}),
-                Costs(max) => json!({"type":"array","minItems":1,"maxItems":256,
-                    "items":{"type":"integer","minimum":0,"maximum":max}}),
+                Costs | CompareCosts => json!({"type":"array","minItems":1,"maxItems":256,
+                    "items":{"type":"integer","minimum":0,"maximum":MAX_COST}}),
                 Cost(max) => json!({"type":"integer","minimum":0,"maximum":max}),
                 Flag(description) => json!({"type":"boolean","default":false,"description":description}),
+                IfRevision => {
+                    json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Require this exact revision for preview or preparation. Never publishes."})
+                }
                 CommitRevision => {
                     json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Omit to preview. Supply a current ledger revision to commit this batch. Never retry with a fresh revision until reconciled."})
                 }
@@ -394,7 +401,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|ItemBytes|Revision|CommitRevision|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
+            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|ItemBytes|Revision|CommitRevision|IfRevision|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
     }
 
     fn accepts(&self, args: &Value) -> bool {
@@ -405,7 +412,9 @@ impl Tool {
             if (args["retain"] == true && !since)
                 || (since && resume)
                 || ((since || resume) && (args["prepare"] != true || args.get("candidates").is_some() || limit > 512))
-                || (args["prepare"] == true && args.get("commit_revision").is_some())
+                || (args.get("costs").is_some() && limit > 512)
+                || ((args["prepare"] == true || args.get("costs").is_some() || args.get("if_revision").is_some())
+                    && args.get("commit_revision").is_some())
                 || (args["compact"] != true && limit > 256)
             {
                 return false;
@@ -427,12 +436,13 @@ impl Tool {
                     Name => v.as_str().is_some_and(name),
                     Cursor => args.get(field).is_none() || v.as_str().is_some_and(|s| !s.is_empty()),
                     Text => v.as_str().is_some_and(|s| !s.is_empty()),
-                    Costs(max) => v.as_array().is_some_and(|a| {
-                        (1..=256).contains(&a.len()) && a.iter().all(|x| x.as_u64().is_some_and(|n| n <= max))
+                    CompareCosts if args.get(field).is_none() => true,
+                    Costs | CompareCosts => v.as_array().is_some_and(|a| {
+                        (1..=256).contains(&a.len()) && a.iter().all(|x| x.as_u64().is_some_and(|n| n <= MAX_COST))
                     }),
                     Cost(max) => v.as_u64().is_some_and(|n| n <= max),
                     Flag(_) => args.get(field).is_none() || v.is_boolean(),
-                    CommitRevision => {
+                    IfRevision | CommitRevision => {
                         args.get(field).is_none()
                             || v.as_str().is_some_and(|r| {
                                 r.len() == 64 && r.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
@@ -1331,7 +1341,7 @@ impl RewardCurve {
 
 fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &mut Session) -> Result<Value, String> {
     // Tool validation guarantees a nonempty array. Replace each consumed cost with its count.
-    let Value::Array(mut costs) = args["costs"].take() else { unreachable!() };
+    let Value::Array(costs) = args["costs"].take() else { unreachable!() };
     let who = args["who"].as_str().unwrap();
     lines::events::name(who, lines::events::LONG_NAME)?;
     let floor = costs.iter().map(|n| n.as_u64().unwrap()).min().unwrap();
@@ -1381,6 +1391,11 @@ fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &
     let totals = &session.curve.as_ref().unwrap().totals;
     let totals = &totals[..limit.min(totals.len())];
     let mut result = json!({"who":who,"revision":revision,"day":ledger.day,"limit":limit,"min_margin":minimum});
+    compare_costs(&mut result, costs, totals, minimum);
+    Ok(result)
+}
+
+fn compare_costs(result: &mut Value, mut costs: Vec<Value>, totals: &[u64], minimum: u64) {
     let mut earned = Vec::with_capacity(costs.len());
     let mut margins = Vec::with_capacity(costs.len());
     let mut eligible = Vec::with_capacity(costs.len());
@@ -1397,7 +1412,6 @@ fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &
     result["earned"] = Value::Array(earned);
     result["margins"] = Value::Array(margins);
     result["eligible"] = Value::Array(eligible);
-    Ok(result)
 }
 
 // Bound geometric growth by the estimated bytes left in this batch. Mixed widths
@@ -1410,18 +1424,23 @@ fn reserve_record(text: &mut String, bytes: usize, index: usize, total: usize) {
     }
 }
 
-fn reuse_exact(m: &mut Market, who: &str, args: &Value, session: &mut Session) -> Result<Value, String> {
+fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Session) -> Result<Value, String> {
     use std::fmt::Write;
     let unit = args["unit_cost"].as_u64().unwrap();
     let minimum = args["min_margin"].as_u64().unwrap();
     let limit = args["limit"].as_u64().unwrap_or(10) as usize;
+    let costs = args.get_mut("costs").map(|v| {
+        let Value::Array(costs) = v.take() else { unreachable!() };
+        costs
+    });
+    let floor = costs.iter().flatten().fold(unit, |low, c| low.min(c.as_u64().unwrap()));
     let commit = args["commit_revision"].as_str();
     let prepare = args["prepare"] == true;
     if prepare {
         session.pending = None;
     }
     let (ledger, revision) = m.deals.read_versioned()?;
-    if commit.is_some_and(|r| r != revision) {
+    if commit.or_else(|| args["if_revision"].as_str()).is_some_and(|r| r != revision) {
         return Err("ledger_changed: reconcile before submitting another batch".into());
     }
     let day = ledger.day;
@@ -1456,12 +1475,13 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value, session: &mut Session) -
     let (scanned, orders): (_, Box<dyn Iterator<Item = ExactOrder>>) = if let Some(set) = retained {
         (set.ids.len(), Box::new(set.rank(ledger, &revision, who).take(limit).map(ExactOrder::Retained)))
     } else if let Some(candidates) = &local {
-        (candidates.len(), Box::new(rank_arrivals(ledger, who, unit, limit, candidates, true).map(ExactOrder::Ranked)))
+        (candidates.len(), Box::new(rank_arrivals(ledger, who, floor, limit, candidates, true).map(ExactOrder::Ranked)))
     } else {
-        let (scanned, orders) = ledger.ranked_exact(who, unit, limit);
+        let (scanned, orders) = ledger.ranked_exact(who, floor, limit);
         (scanned, Box::new(orders.map(ExactOrder::Ranked)))
     };
     let total = orders.size_hint().1.unwrap_or(limit);
+    let mut totals = if costs.is_some() { Vec::with_capacity(total) } else { Vec::new() };
     let mut count = 0usize;
     let compact = args["compact"] == true;
     let mut event_bytes = 0;
@@ -1481,12 +1501,19 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value, session: &mut Session) -
         } else {
             let reward = claim.reward.split_fee().1.earned;
             // The same unit cost applies to the entire descending reward order.
-            if reward <= unit {
+            if reward <= floor {
                 break;
             }
             let source = ledger.paid_source(who, &claim.proof).ok_or("Retained proof unavailable")?;
             (source, reward)
         };
+        if costs.is_some() {
+            totals.push(totals.last().copied().unwrap_or(0u64) + reward);
+            // The remaining lower rewards may be useful at another price only.
+            if reward <= unit {
+                continue;
+            }
+        }
         count += 1;
         gross += claim.amount;
         fee += deals::fee(claim.amount);
@@ -1528,6 +1555,11 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value, session: &mut Session) -
     } else {
         result["ids"] = Value::Array(ids);
         result["sources"] = Value::Array(sources);
+    }
+    if let Some(costs) = costs {
+        let mut comparison = json!({"limit":limit,"min_margin":minimum});
+        compare_costs(&mut comparison, costs, &totals, minimum);
+        result["comparison"] = comparison;
     }
     if let Some(token) = resume {
         result["resume"] = json!(token);
