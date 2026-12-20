@@ -1188,8 +1188,26 @@ fn reads_limit_counts_escaped_text_and_recovers_without_partial_results() {
     data += &deals::hash(b"0");
     data += "\nprove zero maker 30\n";
     fs::write(dir.0.join("market.deals"), data).unwrap();
-    let replies =
-        session(&dir.0, &[], vec![("reads", json!({"ids":ids})), ("reads", json!({"ids":["zero","zero","j0","j1"]}))]);
+    let replies = session(
+        &dir.0,
+        &[],
+        vec![
+            ("reads", json!({"ids":ids})),
+            ("reads", json!({"ids":["zero","zero","j0","j1"]})),
+            ("reads", json!({"ids":ids,"max_bytes":1048576})),
+            ("reads", json!({"ids":["j42"],"max_bytes":24580})),
+            ("reads", json!({"ids":["j42"],"max_bytes":24579})),
+        ],
+    );
+    let page = &replies[2]["result"]["structuredContent"];
+    assert_eq!(page["next_index"], 42);
+    assert_eq!(page["items"].as_array().unwrap().len(), 42);
+    assert!(page["items"].to_string().len() <= 1048576);
+    let last = &replies[3]["result"]["structuredContent"];
+    assert_eq!(last, &json!({"items":["\0".repeat(4096)],"next_index":null}));
+    assert_eq!(last["items"].to_string().len(), 24580);
+    assert_eq!(replies[4]["result"]["isError"], true);
+    assert!(replies[4]["result"]["content"][0]["text"].as_str().unwrap().contains("24580"));
     let failed = &replies[0]["result"];
     assert_eq!(failed["isError"], true);
     assert!(failed.get("structuredContent").is_none());
@@ -1201,4 +1219,41 @@ fn reads_limit_counts_escaped_text_and_recovers_without_partial_results() {
         serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap(),
         result["structuredContent"]
     );
+}
+
+#[test]
+fn reads_page_by_utf8_bytes_and_reset_indexes_for_each_suffix() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-read-page-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let proof = deals::hash("가".as_bytes());
+    fs::write(dir.0.join("market.deals"),format!(
+        "deposit p 50\noffer a p 10 sha256-{proof}\nprove a maker eab080\noffer b p 10 sha256-{proof}\nreuse b maker a\n"
+    )).unwrap();
+    let ids = ["a", "b", "b", "a"];
+    let page = |ids: &[&str], budget: Value| ("reads", json!({"ids":ids,"max_bytes":budget}));
+    let replies = session(
+        &dir.0,
+        &[],
+        vec![
+            page(&ids, json!(9)),
+            page(&ids[2..], json!(9)),
+            page(&ids, json!(8)),
+            page(&ids, json!(0)),
+            page(&ids, json!(1048577)),
+            page(&ids, json!(null)),
+            page(&ids, json!(1.5)),
+            page(&["missing", "a", "b"], json!(1024)),
+            ("reads", json!({"ids":ids})),
+        ],
+    );
+    let result = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(result(0), &json!({"items":["가",0],"next_index":2}));
+    assert_eq!(result(1), &json!({"items":["가",0],"next_index":null}));
+    assert_eq!(result(2), &json!({"items":["가"],"next_index":1}));
+    for reply in &replies[3..7] {
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+    assert!(result(7)["items"][0]["error"].is_string());
+    assert_eq!(result(7)["items"][2], 1);
+    assert_eq!(result(8), &json!({"items":["가",0,0,0]}));
 }
