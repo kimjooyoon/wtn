@@ -3597,3 +3597,51 @@ fn draft_plan_ranks_earned_units_and_rechecks_before_delivery() {
     assert_eq!(paid[1]["result"]["isError"], true);
     assert_eq!(paid[2]["result"]["structuredContent"]["ids"], json!(["j1"]));
 }
+
+#[test]
+fn draft_groups_follow_the_requested_maker_scope_and_revision() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-group-plan-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("check-{}", deals::hash(b"starts he"));
+    let mut data = format!(
+        "deposit p 1000\ndeposit m 100\ncheck 737461727473206865\noffer a p 10 m {proof}\noffer b p 20 {proof}\noffer c p 30 other {proof}\noffer d m 40 {proof}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let group =
+        |who, scope| ("draft_plan", json!({"who":who,"text":"hello","cost":1,"ids":{"proof":proof,"scope":scope}}));
+    let demand = ("demand", json!({"who":"m","cost":1}));
+    let bad = |ids: Value| ("draft_plan", json!({"who":"m","text":"hello","cost":1,"ids":ids}));
+    let calls = vec![
+        demand.clone(),
+        group("m", "assigned"),
+        group("m", "open"),
+        group("m", "both"),
+        group("m", "both"),
+        demand,
+        group("other", "both"),
+        group("m", "both"),
+        group("m", "bad"),
+        bad(json!({"proof":"check-invalid","scope":"both"})),
+        bad(json!({"proof":proof})),
+        bad(json!({"proof":proof,"scope":"open","prefix":"a"})),
+    ];
+    let replies = session_after(&dir.0, &[], calls, |i| {
+        if i == 3 {
+            let delta = format!("cancel b p\noffer e p 100 {proof}\noffer f p 60 m {proof}\n");
+            fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(delta.as_bytes()).unwrap();
+            data += &delta;
+        }
+    });
+    let ids = |i: usize| &replies[i]["result"]["structuredContent"]["ids"];
+    assert_eq!(ids(1), &json!(["a"]));
+    assert_eq!(ids(2), &json!(["b"]));
+    assert_eq!(ids(3), &json!(["b", "a"]));
+    assert_eq!(ids(4), &json!(["e", "f", "a"]));
+    assert_eq!(ids(6), &json!(["e", "d", "c"]));
+    assert_eq!(ids(7), ids(4));
+    for r in &replies[8..] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), data);
+}

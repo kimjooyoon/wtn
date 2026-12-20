@@ -127,7 +127,7 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "draft_plan",
-        "Check a draft against distinct candidate IDs. Rank up to 64 accepted jobs by positive earned payout after fees, then ascending ID. Subtract cost once. Skip programs. No publication or reservation.",
+        "Check a draft against distinct IDs or a live demand proof group without transferring IDs. Rank up to 64 accepted jobs by positive earned payout after fees, then ascending ID. Subtract cost once. Skip programs. No publication or reservation.",
         &[
             ("who", Name),
             ("text", Text),
@@ -525,6 +525,14 @@ impl Tool {
                 }
             }
         }
+        if self.0 == "draft_plan" {
+            props["ids"]["oneOf"].as_array_mut().unwrap().push(json!({
+                "type":"object","required":["proof","scope"],"additionalProperties":false,
+                "properties":{"proof":{"type":"string","pattern":"^check-[0-9a-f]{64}$"},
+                    "scope":{"enum":["assigned","open","both"]}},
+                "description":"Use a demand proof ID. Select all matching offers at this read, including new arrivals."
+            }));
+        }
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
@@ -628,6 +636,13 @@ impl Tool {
                     MinEarned(max) => args.get(field).is_none() || v.as_u64().is_some_and(|n| n <= max),
                     Limit(max) => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=max).contains(&n)),
                     Amount => v.as_u64().is_some_and(|n| (2..=1_000_000_000).contains(&n)),
+                    CompactIds(_) if self.0 == "draft_plan" && v.get("proof").is_some() => {
+                        v.as_object().is_some_and(|o| o.len() == 2)
+                            && matches!(v["scope"].as_str(), Some("assigned" | "open" | "both"))
+                            && v["proof"].as_str().and_then(|p| p.strip_prefix("check-")).is_some_and(|p| {
+                                p.len() == 64 && p.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                            })
+                    }
                     CompactIds(_) if !v.is_array() => compact_ids(v).is_some_and(|(prefix, text)| {
                         (prefix.is_empty() || name(prefix))
                             && text.split(' ').enumerate().all(|(i, id)| {
@@ -881,7 +896,9 @@ impl Tool {
                 arg("cursor"),
                 args["min_earned"].as_u64().unwrap_or(0),
             ),
-            "draft_plan" => draft_plan(snapshot(m, arg("revision"), &mut revision)?, first, args),
+            "draft_plan" => {
+                draft_plan(snapshot(m, arg("revision"), &mut revision)?, first, args, session.demand.as_deref())
+            }
             "match_work" | "match_paid" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 if self.0 == "match_work" {
@@ -1735,35 +1752,68 @@ fn id_parts(ids: &Value) -> (&str, Vec<&str>) {
     }
 }
 
-fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value) -> Result<Value, String> {
+fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, demand: Option<&Demand>) -> Result<Value, String> {
     use std::cmp::Reverse;
     let mut accepts = ledger.draft(args["text"].as_str().unwrap())?;
     let cost = args["cost"].as_i64().unwrap();
     let limit = args["limit"].as_u64().unwrap_or(10) as usize;
-    let (prefix, mut ids) = id_parts(&args["ids"]);
-    ids.sort_unstable();
-    if ids.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err("Duplicate job ID".into());
-    }
-    let mut buffer = prefix.to_owned();
-    let mut best = std::collections::BinaryHeap::with_capacity(limit + 1);
-    let (mut eligible, mut programs) = (0, 0);
-    for &suffix in &ids {
-        let Some(c) = available_offer(ledger, lookup_id(&mut buffer, prefix, suffix), who) else { continue };
+    let mut best = std::collections::BinaryHeap::<Reverse<(u64, Reverse<lines::Name>, u64, u64)>>::with_capacity(limit);
+    let (mut scanned, mut eligible, mut programs) = (0usize, 0usize, 0usize);
+    let mut consider = |id: &str| {
+        scanned += 1;
+        let Some(c) = available_offer(ledger, id, who) else { return };
         let (fee, payout) = c.reward.split_fee();
         if payout.earned == 0 || c.proof.is_empty() {
-            continue;
+            return;
         }
         match accepts(c.proof) {
             Some(true) => {
                 eligible += 1;
-                best.push(Reverse((payout.earned, Reverse(suffix), fee.sum(), payout.free)));
-                if best.len() > limit {
+                if best.len() == limit {
+                    let Reverse((e, Reverse(last), _, _)) = best.peek().unwrap();
+                    if payout.earned < *e || (payout.earned == *e && id >= last.as_str()) {
+                        return;
+                    }
                     best.pop();
                 }
+                best.push(Reverse((payout.earned, Reverse(lines::Name::from(id)), fee.sum(), payout.free)));
             }
             None => programs += 1,
             Some(false) => {}
+        }
+    };
+    let input = &args["ids"];
+    if let Some(proof) = input["proof"].as_str() {
+        let scope = input["scope"].as_str().unwrap();
+        // Bounds from another maker, snapshot or changed group must never limit the scan.
+        let cached = demand.and_then(|d| {
+            let marker = ledger.demand_marker(who);
+            let (_, mut changes) = ledger.demand_totals_since(&d.marker, &marker)?;
+            if changes.next().is_some() {
+                return None;
+            }
+            d.rank.rows.iter().find(|(p, _)| p == proof).map(|(_, g)| g)
+        });
+        for assigned in [false, true] {
+            if (assigned && scope == "open") || (!assigned && scope == "assigned") {
+                continue;
+            }
+            let count =
+                cached.map_or(usize::MAX, |g| if assigned { g.assigned_count } else { g.orders - g.assigned_count });
+            let offers = ledger.proof_ids(who, assigned, cached.map_or(u64::MAX, |g| g.most));
+            for (id, _) in offers.filter(|(_, key)| *key == proof).take(count) {
+                consider(&id);
+            }
+        }
+    } else {
+        let (prefix, mut ids) = id_parts(input);
+        ids.sort_unstable();
+        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err("Duplicate job ID".into());
+        }
+        let mut buffer = prefix.to_owned();
+        for suffix in ids {
+            consider(lookup_id(&mut buffer, prefix, suffix));
         }
     }
     let (mut earned, mut fee, mut free) = (0u64, 0u64, 0u64);
@@ -1774,10 +1824,10 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value) -> Result<Value, 
             earned += e;
             fee += charge;
             free += f;
-            lookup_id(&mut buffer, prefix, id).to_owned()
+            id
         })
         .collect();
-    Ok(json!({"who":who,"day":ledger.day,"ids":chosen,"scanned":ids.len(),"eligible":eligible,
+    Ok(json!({"who":who,"day":ledger.day,"ids":chosen,"scanned":scanned,"eligible":eligible,
         "skipped_programs":programs,"gross":earned+fee+free,"fee":fee,"free":free,"earned":earned,
         "cost":cost,"margin":earned as i64-cost}))
 }
