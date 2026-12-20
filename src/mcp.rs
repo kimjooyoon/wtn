@@ -1332,13 +1332,25 @@ struct Arrivals {
     paid: usize,
 }
 
+struct RetainedId<'a> {
+    prefix: &'a str,
+    suffix: &'a lines::Name,
+}
+
+impl<'a> RetainedId<'a> {
+    fn resolve(self, buffer: &'a mut lines::Name) -> &'a lines::Name {
+        if self.prefix.is_empty() {
+            return self.suffix;
+        }
+        buffer.clear();
+        buffer.push_str(self.prefix);
+        buffer.push_str(self.suffix);
+        buffer
+    }
+}
+
 impl Arrivals {
-    fn rank(
-        &mut self,
-        ledger: &deals::Ledger,
-        revision: &str,
-        who: &str,
-    ) -> impl Iterator<Item = Cow<'_, lines::Name>> {
+    fn rank(&mut self, ledger: &deals::Ledger, revision: &str, who: &str) -> impl Iterator<Item = RetainedId<'_>> {
         use std::cmp::Reverse;
         if self.revision != revision {
             let mut keys = Vec::new();
@@ -1368,19 +1380,12 @@ impl Arrivals {
             self.paid = 0;
             revision.clone_into(&mut self.revision);
         }
-        self.ranked[self.paid..].iter().map(|&i| {
-            let id = &self.ids[usize::from(i)];
-            if self.prefix.is_empty() {
-                Cow::Borrowed(id)
-            } else {
-                Cow::Owned([self.prefix.as_str(), id.as_str()].concat().into())
-            }
-        })
+        self.ranked[self.paid..].iter().map(|&i| RetainedId { prefix: &self.prefix, suffix: &self.ids[usize::from(i)] })
     }
 }
 
 enum ExactOrder<'a> {
-    Retained(Cow<'a, lines::Name>),
+    Retained(RetainedId<'a>),
     Ranked(ReuseOrder),
 }
 
@@ -1457,8 +1462,9 @@ fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &
         session.curve = None;
         let mut totals: Vec<u64> = if let Some(set) = retained {
             let mut rewards = Vec::new();
+            let mut buffer = lines::Name::default();
             for id in set.rank(ledger, &revision, who).take(limit) {
-                let reward = proof_job(ledger, &id, who)?.reward.split_fee().1.earned;
+                let reward = proof_job(ledger, id.resolve(&mut buffer), who)?.reward.split_fee().1.earned;
                 if reward <= floor {
                     break;
                 }
@@ -1627,9 +1633,10 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     let (mut ids, mut sources) = (Vec::new(), Vec::new());
     let (mut id_text, mut source_text) = (String::new(), String::new());
     let (mut gross, mut fee, mut earned) = (0u64, 0u64, 0u64);
+    let mut buffer = lines::Name::default();
     for (i, order) in orders.enumerate() {
         let (id, known) = match order {
-            ExactOrder::Retained(id) => (id, None),
+            ExactOrder::Retained(id) => (Cow::Borrowed(id.resolve(&mut buffer)), None),
             ExactOrder::Ranked((source, id, reward, _)) => (Cow::Owned(id), Some((source, reward))),
         };
         let claim = proof_job(ledger, &id, who)?;
@@ -2106,15 +2113,21 @@ fn retained_rank_keeps_the_last_position_and_rebuilds_after_cancellation() {
         ledger.add(0, &format!("offer {id} p {amount} {proof}")).unwrap();
         arrivals.ids.push(id.into());
     }
-    let names = arrivals.rank(&ledger, "one", "m").map(|id| id.into_owned().into_string()).collect::<Vec<_>>();
+    let names = arrivals
+        .rank(&ledger, "one", "m")
+        .map(|id| id.resolve(&mut lines::Name::default()).to_string())
+        .collect::<Vec<_>>();
     assert_eq!(names.len(), 1024);
     assert_eq!(&names[..3], &["j1023", "j0000", "j0001"]);
     assert_eq!(std::mem::size_of_val(arrivals.ranked.as_slice()), 2048);
     arrivals.paid = 1023;
-    assert_eq!(arrivals.rank(&ledger, "one", "m").next().unwrap().as_str(), "j1022");
+    assert_eq!(
+        arrivals.rank(&ledger, "one", "m").next().unwrap().resolve(&mut lines::Name::default()).as_str(),
+        "j1022"
+    );
     ledger.add(0, "cancel j1023 p").unwrap();
     let mut ranked = arrivals.rank(&ledger, "two", "m");
-    assert_eq!(ranked.next().unwrap().as_str(), "j0000");
+    assert_eq!(ranked.next().unwrap().resolve(&mut lines::Name::default()).as_str(), "j0000");
     assert_eq!(ranked.count(), 1022);
 }
 
@@ -2147,7 +2160,7 @@ fn retained_prefix_stays_shared_across_repricing_and_rebuilds() {
         ledger.add(0, &format!("offer {prefix}{suffix} p 20 {proof}")).unwrap();
     }
     let rank = |set: &mut Arrivals, l: &deals::Ledger, rev: &str| {
-        set.rank(l, rev, "m").map(|id| id.into_owned().into_string()).collect::<Vec<_>>()
+        set.rank(l, rev, "m").map(|id| id.resolve(&mut lines::Name::default()).to_string()).collect::<Vec<_>>()
     };
     let first = rank(&mut set, &ledger, "one");
     assert_eq!(first, [format!("{prefix}1가"), format!("{prefix}2")]);
