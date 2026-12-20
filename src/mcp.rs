@@ -73,6 +73,13 @@ const WITH_EARNINGS: (&str, Kind) = (
     ),
 );
 
+const WITH_COUNTS: (&str, Kind) = (
+    "with_counts",
+    Flag(
+        "Include full nonzero phase counts alongside positions at the same cursor. Includes missing and duplicates. Excludes counts_only:true.",
+    ),
+);
+
 const COUNTS_ONLY: (&str, Kind) = (
     "counts_only",
     Flag(
@@ -358,7 +365,7 @@ const TOOLS: &[Tool] = &[
     Tool(
         "watch_phases",
         "Replace this session's one watch. Returns phases (codes for string or prefixed IDs) in input order and a watch token for phase_changes. Up to 32768 IDs within 1 MiB.",
-        &[("ids", CompactIds(32768)), COUNTS_ONLY, ("repeat", Repeat)],
+        &[("ids", CompactIds(32768)), COUNTS_ONLY, WITH_COUNTS, ("repeat", Repeat)],
         false,
     ),
     Tool(
@@ -367,6 +374,13 @@ const TOOLS: &[Tool] = &[
         &[
             ("watch", Name),
             COUNTS_ONLY,
+            WITH_COUNTS,
+            (
+                "compact",
+                Flag(
+                    "Allow each phase to return {runs:[[first,step,count],...]} instead of an index list. Apply first+i*step for i from 0 to count-1. Runs may interleave. Excludes ranges:true and counts_only:true.",
+                ),
+            ),
             (
                 "ranges",
                 Flag(
@@ -749,7 +763,15 @@ impl Tool {
         {
             return false;
         }
-        if self.0 == "phase_changes" && args["counts_only"] == true && args["ranges"] == true {
+        if matches!(self.0, "watch_phases" | "phase_changes")
+            && args["counts_only"] == true
+            && args["with_counts"] == true
+        {
+            return false;
+        }
+        if self.0 == "phase_changes"
+            && ["counts_only", "ranges", "compact"].iter().filter(|&&key| args[key] == true).count() > 1
+        {
             return false;
         }
         if self.0 == "reuse_exact" {
@@ -1001,6 +1023,9 @@ impl Tool {
                     return Ok(json!({"day":ledger.day,"revision":current,"watch":watch,"counts":counts}));
                 }
                 let mut result = json!({"day":ledger.day,"revision":current,"watch":watch});
+                if args["with_counts"] == true {
+                    result["counts"] = json!(counts);
+                }
                 if let Some(mut codes) = encoded {
                     if repeat > 1 {
                         codes.codes = codes.codes.repeat(repeat);
@@ -1025,11 +1050,25 @@ impl Tool {
                     let (watch, counts) = ledger.phase_counts(first, &current).ok_or(expired)?;
                     return Ok(json!({"day":ledger.day,"revision":current,"watch":watch,"counts":counts}));
                 }
-                let (watch, changes) = ledger.phase_changes(first, &current).ok_or(expired)?;
-                let mut result = json!({"day":ledger.day,"revision":current,"watch":watch,"changes":{}});
+                let compact = args["compact"] == true;
+                let mut delta = ledger.phase_delta(first, &current, args["with_counts"] == true).ok_or(expired)?;
+                // With fewer than eight copies, use the same run detection as for a single list.
+                if !compact || delta.copies < 8 {
+                    delta.expand();
+                }
+                let mut result = json!({"day":ledger.day,"revision":current,"watch":delta.watch,"changes":{}});
+                if let Some(counts) = delta.counts {
+                    result["counts"] = json!(counts);
+                }
                 let ranges = args["ranges"] == true;
-                for (label, positions) in changes {
-                    result["changes"][label] = if ranges { change_ranges(positions) } else { Value::from(positions) };
+                for (label, positions) in delta.changes {
+                    result["changes"][label] = if compact {
+                        change_runs(positions, delta.width, delta.copies)
+                    } else if ranges {
+                        change_ranges(positions)
+                    } else {
+                        Value::from(positions)
+                    };
                 }
                 Ok(result)
             }
@@ -4524,6 +4563,44 @@ fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
     Ok(receipt)
 }
 
+// Consume sorted distinct offsets in maximal, non-overlapping arithmetic runs.
+fn phase_runs(mut positions: &[usize]) -> impl Iterator<Item = [usize; 3]> + '_ {
+    std::iter::from_fn(move || {
+        let first = *positions.first()?;
+        let step = positions.get(1).map_or(1, |second| second - first);
+        let count = 1 + positions.windows(2).take_while(|p| p[1] - p[0] == step).count();
+        positions = &positions[count..];
+        Some([first, step, count])
+    })
+}
+
+fn change_runs(positions: Vec<usize>, width: usize, copies: usize) -> Value {
+    let n = positions.len();
+    // Sparse single blocks stay flat. Count before allocating any triples.
+    let limit = if copies == 1 { n / 8 } else { n / copies };
+    let runs = phase_runs(&positions).take(limit + 1).count();
+    if copies == 1 && runs > limit {
+        return Value::from(positions);
+    }
+    if copies > 1
+        && n > 1
+        && (positions[1] - positions[0]) * n == width
+        && positions.windows(2).all(|p| p[1] - p[0] == positions[1] - positions[0])
+    {
+        return json!({"runs":[[positions[0],positions[1]-positions[0],n*copies]]});
+    }
+    // Pick the smaller representation: each offset across blocks or each
+    // arithmetic run inside each block. Both describe the original indices.
+    let triples = if runs > limit {
+        positions.into_iter().map(|i| [i, width, copies]).collect::<Vec<_>>()
+    } else {
+        (0..copies)
+            .flat_map(|k| phase_runs(&positions).map(move |[i, step, count]| [k * width + i, step, count]))
+            .collect()
+    };
+    json!({"runs":triples})
+}
+
 fn change_ranges(positions: Vec<usize>) -> Value {
     // Keep scattered positions flat. Check density before allocating any JSON pairs.
     let runs = || positions.chunk_by(|a, b| *a + 1 == *b);
@@ -5712,4 +5789,33 @@ fn wire_reply_paging_counts_escape_bytes_at_exact_limits() {
     }
     let one = first.to_string().len() + 2;
     assert!(indexed(&ids, Some(one - 1), query).unwrap_err().contains(&format!("needs {one} bytes")));
+}
+
+#[test]
+fn compact_phase_changes_round_trip_arithmetic_runs_and_interleaved_blocks() {
+    for width in 1usize..=10 {
+        for mask in 1..(1usize << width) {
+            let base: Vec<_> = (0..width).filter(|i| mask & (1 << i) != 0).collect();
+            for copies in [1, 8, 17] {
+                let encoded = change_runs(base.clone(), width, copies);
+                let mut actual = Vec::new();
+                if let Some(runs) = encoded["runs"].as_array() {
+                    for run in runs {
+                        let value = |i: usize| run[i].as_u64().unwrap() as usize;
+                        assert!(value(1) > 0 && value(2) > 0);
+                        actual.extend((0..value(2)).map(|i| value(0) + i * value(1)));
+                    }
+                } else {
+                    actual = serde_json::from_value(encoded).unwrap();
+                }
+                actual.sort_unstable();
+                let expected: Vec<_> = (0..width * copies).filter(|i| mask & (1 << (i % width)) != 0).collect();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+    assert_eq!(change_runs((0..32768).step_by(3).collect(), 32768, 1), json!({"runs":[[0,3,10923]]}));
+    assert_eq!(change_runs(vec![0, 2], 4, 8192), json!({"runs":[[0,2,16384]]}));
+    assert_eq!(change_runs(vec![1, 2], 4, 8192), json!({"runs":[[1,4,8192],[2,4,8192]]}));
+    assert_eq!(change_runs(vec![0, 1, 5, 20], 21, 1), json!([0, 1, 5, 20]));
 }

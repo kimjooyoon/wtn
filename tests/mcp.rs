@@ -5252,3 +5252,60 @@ fn decimal_watch_matches_expanded_tokens_counts_and_codes() {
     assert_eq!(page(1), page(3));
     assert_eq!(page(4)["counts"]["missing"], 32768);
 }
+
+#[test]
+fn compact_phase_changes_include_consistent_counts_without_consuming_invalid_calls() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-delta-counts-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    fs::write(&path, "deposit p 1000\noffer b p 10\n").unwrap();
+    let start = ("watch_phases", json!({"ids":"b a a missing","repeat":8192,"with_counts":true}));
+    let baseline = session(&dir.0, &[], vec![start.clone()]);
+    let token = &baseline[0]["result"]["structuredContent"]["watch"];
+    let combined = ("phase_changes", json!({"watch":token,"compact":true,"with_counts":true}));
+    let replies = session_after(
+        &dir.0,
+        &[],
+        vec![
+            start,
+            combined.clone(),
+            ("phase_changes", json!({"watch":token,"compact":true,"ranges":true})),
+            ("phase_changes", json!({"watch":token,"compact":true,"counts_only":true})),
+            ("phase_changes", json!({"watch":token,"with_counts":true,"counts_only":true})),
+            ("phase_changes", json!({"watch":token,"compact":1})),
+            ("watch_phases", json!({"ids":"a","with_counts":true,"counts_only":true})),
+            ("watch_phases", json!({"ids":"a","with_counts":"true"})),
+            combined.clone(),
+            combined,
+            ("phases", json!({"ids":"b a a missing","repeat":8192,"counts_only":true})),
+            ("watch_phases", json!({"ids":["a","b","a"],"with_counts":true})),
+            ("watch_phases", json!({"ids":{"prefix":"x","first":"000","count":128},"with_counts":true})),
+        ],
+        |i| {
+            if i == 1 {
+                writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "offer a p 10\ncancel b p").unwrap();
+            }
+        },
+    );
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["counts"], json!({"offered":8192,"missing":24576}));
+    assert_eq!(page(0)["codes"].as_str().unwrap().len(), 32768);
+    assert_eq!(page(1)["watch"], *token);
+    assert_eq!(page(1)["counts"], page(0)["counts"]);
+    assert_eq!(page(1)["changes"], json!({}));
+    for reply in &replies[2..8] {
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    assert_ne!(page(8)["watch"], *token);
+    assert_eq!(
+        page(8)["changes"],
+        json!({"cancelled":{"runs":[[0,4,8192]]},"offered":{"runs":[[1,4,8192],[2,4,8192]]}})
+    );
+    assert_eq!(page(8)["counts"], page(10)["counts"]);
+    assert_eq!(page(8)["counts"], json!({"offered":16384,"cancelled":8192,"missing":8192}));
+    assert!(replies[9]["result"]["content"][0]["text"].as_str().unwrap().starts_with("watch_expired"));
+    assert_eq!(page(11)["phases"], json!(["offered", "cancelled", "offered"]));
+    assert_eq!(page(11)["counts"], json!({"offered":2,"cancelled":1}));
+    assert_eq!(page(12)["counts"], json!({"missing":128}));
+    assert_eq!(page(12)["codes"].as_str().unwrap().len(), 128);
+}
