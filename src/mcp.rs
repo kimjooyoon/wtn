@@ -1374,7 +1374,7 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
         _ => return Err("wtn FOLDER mcp [--as WHO | --sponsor WHO]".into()),
     };
     let mut m = if actor.is_some() { Market::open(folder)? } else { Market::connect(folder) };
-    m.deals = m.deals.with_sync();
+    m.deals = m.deals.with_sync().with_batched_snapshots();
     m.needs = m.needs.with_sync();
     let (mut input, mut output) = (io::stdin().lock(), io::stdout().lock());
     let mut ready = false;
@@ -1384,6 +1384,7 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
         line.clear();
         let n = input.by_ref().take(LIMIT as u64 + 1).read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
         if n == 0 {
+            m.deals.finish_snapshot();
             return Ok(());
         }
         if n > LIMIT {
