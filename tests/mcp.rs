@@ -3006,3 +3006,49 @@ fn phase_totals_count_positions_and_consume_only_valid_polls() {
     assert_eq!(replies[8]["error"]["code"], -32602);
     assert!(replies[5]["result"]["content"][0]["text"].as_str().unwrap().starts_with("watch_expired"));
 }
+
+#[test]
+fn phase_repeat_matches_expanded_order_and_invalid_blocks_keep_the_watch() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-phase-repeat-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    fs::write(&path, "deposit p 100\noffer j-a p 10\n").unwrap();
+    let full = ("watch_phases", json!({"ids":"j-a j-b j-a j-b j-a j-b"}));
+    let baseline = session(&dir.0, &[], vec![full]);
+    let first = &baseline[0]["result"]["structuredContent"];
+    let watch = &first["watch"];
+    let replies = session_after(
+        &dir.0,
+        &[],
+        vec![
+            ("phases", json!({"ids":"j-a j-b","repeat":3})),
+            ("phases", json!({"ids":["j-a","j-b"],"repeat":3})),
+            ("phases", json!({"ids":"j-a j-b","repeat":16384,"counts_only":true})),
+            ("watch_phases", json!({"ids":["j-a","j-b"],"repeat":3})),
+            ("watch_phases", json!({"ids":{"prefix":"j-","suffixes":"a b"},"repeat":3})),
+            ("watch_phases", json!({"ids":"a b","repeat":16385})),
+            ("watch_phases", json!({"ids":"a","repeat":0})),
+            ("watch_phases", json!({"ids":"a","repeat":1.5})),
+            ("watch_phases", json!({"ids":["a","b"],"repeat":32768})),
+            ("watch_phases", json!({"ids":"x".repeat(501),"repeat":2})),
+            ("phases", json!({"ids":"x","repeat":null})),
+            ("phase_changes", json!({"watch":watch})),
+        ],
+        |i| {
+            if i == 10 {
+                writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "offer j-b p 10").unwrap();
+            }
+        },
+    );
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["codes"], first["codes"]);
+    assert_eq!(page(1)["phases"], json!(["offered", null, "offered", null, "offered", null]));
+    assert_eq!(page(2)["counts"], json!({"missing":16384,"offered":16384}));
+    assert_eq!(page(3)["phases"], page(1)["phases"]);
+    assert_eq!(page(3)["watch"], *watch);
+    assert_eq!(page(4), first);
+    for r in &replies[5..11] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    assert_eq!(page(11)["changes"], json!({"offered":[1,3,5]}));
+}

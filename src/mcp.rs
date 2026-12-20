@@ -26,6 +26,7 @@ enum Kind {
     Names(usize),
     Candidates,
     CompactIds(usize),
+    Repeat,
     Cursor,
     OptionalName,
     Flag(&'static str),
@@ -149,13 +150,13 @@ const TOOLS: &[Tool] = &[
     Tool(
         "phases",
         "Poll 1–32768 claim IDs within the 1 MiB request limit. For ID arrays returns day and phases in input order, null for missing IDs. Use claims for details.",
-        &[("ids", CompactIds(32768)), ("revision", Revision), COUNTS_ONLY],
+        &[("ids", CompactIds(32768)), ("revision", Revision), COUNTS_ONLY, ("repeat", Repeat)],
         false,
     ),
     Tool(
         "watch_phases",
         "Replace this session's one watch. Returns phases (codes for string or prefixed IDs) in input order and a watch token for phase_changes. Up to 32768 IDs within 1 MiB.",
-        &[("ids", CompactIds(32768)), COUNTS_ONLY],
+        &[("ids", CompactIds(32768)), COUNTS_ONLY, ("repeat", Repeat)],
         false,
     ),
     Tool(
@@ -447,6 +448,8 @@ impl Tool {
                     "description":"Start with latest to detect changes or snapshot to ignore later appends in this session. Repeat the returned revision verbatim. Restart on ledger_changed or snapshot_expired. Refresh before acting."}),
                 ItemBytes => json!({"type":"integer","minimum":1,"maximum":LIMIT,
                     "description":"Byte budget for the compact JSON items array only. Try 131072. Omit to require all items."}),
+                Repeat => json!({"type":"integer","minimum":1,"maximum":32768,"default":1,
+                    "description":"Repeat the entire ordered IDs block. At most 32768 positions after expansion. For repeat above one each full ID must fit in 500 bytes."}),
                 Scan => json!({"type":"integer","minimum":1,"maximum":256,"default":256}),
                 MinEarned(max) => json!({"type":"integer","minimum":0,"maximum":max,"default":0}),
                 Limit(max) => json!({"type":"integer","minimum":1,"maximum":max,"default":10}),
@@ -475,7 +478,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|ItemBytes|Revision|CommitRevision|IfRevision|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
+            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|ItemBytes|Revision|CommitRevision|IfRevision|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
     }
 
     fn accepts(&self, args: &mut Value) -> bool {
@@ -536,6 +539,28 @@ impl Tool {
                     }
                     ItemBytes => {
                         args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=LIMIT as u64).contains(&n))
+                    }
+                    Repeat => {
+                        args.get(field).is_none()
+                            || v.as_u64().is_some_and(|n| {
+                                if !(1..=32768).contains(&n) {
+                                    return false;
+                                }
+                                let limit = 32768 / n as usize;
+                                if let Some((prefix, ids)) = compact_ids(&args["ids"]) {
+                                    ids.split(' ').enumerate().all(|(i, id)| {
+                                        i < limit && (n == 1 || prefix.len() + id.len() <= lines::events::LONG_NAME)
+                                    })
+                                } else {
+                                    args["ids"].as_array().is_some_and(|ids| {
+                                        ids.len() <= limit
+                                            && (n == 1
+                                                || ids.iter().all(|id| {
+                                                    id.as_str().is_some_and(|id| id.len() <= lines::events::LONG_NAME)
+                                                }))
+                                    })
+                                }
+                            })
                     }
                     Scan => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=256).contains(&n)),
                     MinEarned(max) => args.get(field).is_none() || v.as_u64().is_some_and(|n| n <= max),
@@ -634,16 +659,22 @@ impl Tool {
                 } else {
                     ("", args["ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect())
                 };
-                if args["counts_only"] == true {
-                    let (watch, counts) = ledger.watch_phase_counts(prefix, &ids, &current);
+                let repeat = args["repeat"].as_u64().unwrap_or(1) as usize;
+                let totals = args["counts_only"] == true;
+                let mut phases = Vec::new();
+                let (watch, counts) = ledger
+                    .watch_repeated_phases(prefix, &ids, &current, repeat, (!totals).then_some(&mut phases))
+                    .ok_or("invalid watch block")?;
+                if totals {
                     return Ok(json!({"day":ledger.day,"revision":current,"watch":watch,"counts":counts}));
                 }
-                let (watch, phases) = ledger.watch_prefixed_phases(prefix, &ids, &current);
                 let mut result = json!({"day":ledger.day,"revision":current,"watch":watch});
                 if !args["ids"].is_array() {
                     encode_labels(&mut result, phases.into_iter());
                 } else {
-                    for (item, phase) in args["ids"].as_array_mut().unwrap().iter_mut().zip(phases) {
+                    let items = args["ids"].as_array_mut().unwrap();
+                    items.resize_with(phases.len(), || Value::String(String::new()));
+                    for (item, phase) in items.iter_mut().zip(phases) {
                         set_phase(item, phase);
                     }
                     result["phases"] = args["ids"].take();
@@ -667,11 +698,12 @@ impl Tool {
             }
             "phases" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
+                let repeat = args["repeat"].as_u64().unwrap_or(1) as usize;
                 let phase = |id: &str| ledger.find(id).map(|c| c.phase_name());
                 let mut result = json!({"day":ledger.day});
                 if args["counts_only"] == true {
                     let mut counts = std::collections::BTreeMap::<_, usize>::new();
-                    let mut count = |id: &str| *counts.entry(phase(id).unwrap_or("missing")).or_default() += 1;
+                    let mut count = |id: &str| *counts.entry(phase(id).unwrap_or("missing")).or_default() += repeat;
                     if let Some((prefix, ids)) = compact_ids(&args["ids"]) {
                         let mut buffer = prefix.to_owned();
                         for id in ids.split(' ') {
@@ -686,9 +718,17 @@ impl Tool {
                 } else if let Some((prefix, ids)) = compact_ids(&args["ids"]) {
                     let mut buffer = prefix.to_owned();
                     encode_labels(&mut result, ids.split(' ').map(|id| phase(lookup_id(&mut buffer, prefix, id))));
+                    if repeat > 1 {
+                        result["codes"] = Value::String(result["codes"].as_str().unwrap().repeat(repeat));
+                    }
                 } else {
-                    for item in args["ids"].as_array_mut().unwrap() {
+                    let items = args["ids"].as_array_mut().unwrap();
+                    for item in &mut *items {
                         set_phase(item, phase(item.as_str().unwrap()));
+                    }
+                    let len = items.len() * repeat;
+                    while items.len() < len {
+                        items.extend_from_within(..items.len().min(len - items.len()));
                     }
                     result["phases"] = args["ids"].take();
                 }
