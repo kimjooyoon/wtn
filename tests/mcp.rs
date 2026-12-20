@@ -4133,3 +4133,46 @@ fn draft_scans_past_a_full_prefix_for_lower_rewards_from_other_payers() {
     assert_eq!(page(1)["ids"][63], "a0063");
     assert_eq!(page(0), page(2));
 }
+
+#[test]
+fn draft_compares_every_payer_cap_without_changing_the_selected_jobs() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-compare-payers-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let data = format!(
+        "check 6861732078\ndeposit a 500\ndeposit b 100\ndeposit c 100\noffer a1 a 100 m {proof}\noffer a2 a 90 m {proof}\noffer a3 a 80 {proof}\noffer b1 b 60 m {proof}\noffer c1 c 40 {proof}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let plan = |ids: Value, compare: Value, text| {
+        (
+            "draft_plan",
+            json!({"who":"m","text":text,"ids":ids,"limit":3,"cost":18,"max_per_payer":2,"compare_payers":compare}),
+        )
+    };
+    let group = json!({"proof":proof,"scope":"both"});
+    let r = session(
+        &dir.0,
+        &[],
+        vec![
+            plan(group.clone(), json!(true), "x"),
+            plan(json!("a3 a2 a1 c1 b1"), json!(true), "x"),
+            plan(group.clone(), json!(false), "x"),
+            plan(group.clone(), json!(true), "miss"),
+            plan(group, json!(1), "x"),
+        ],
+    );
+    let page = |i: usize| &r[i]["result"]["structuredContent"];
+    assert_eq!(page(0), page(1));
+    assert_eq!(page(0)["ids"], json!(["a1", "a2", "b1"]));
+    assert_eq!(
+        page(0)["payer_comparison"],
+        json!({"counts":[3,3,3],"earned":[190,237,256],"assigned_without_largest":[57,57,0]})
+    );
+    let mut plain = page(0).clone();
+    plain.as_object_mut().unwrap().remove("payer_comparison");
+    assert_eq!(&plain, page(2));
+    assert_eq!(page(3)["payer_comparison"]["counts"], json!([0, 0, 0]));
+    assert_eq!(r[4]["error"]["code"], -32602);
+    assert_eq!(fs::read_to_string(path).unwrap(), data);
+}

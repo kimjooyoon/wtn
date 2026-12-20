@@ -148,6 +148,12 @@ const TOOLS: &[Tool] = &[
             ),
             ("limit", Limit(64)),
             ("max_per_payer", Limit(64)),
+            (
+                "compare_payers",
+                Flag(
+                    "In payer_comparison, counts, earned and assigned_without_largest follow caps 1 through limit in order. Only max_per_payer selects IDs.",
+                ),
+            ),
             ("revision", Revision),
         ],
         false,
@@ -2184,6 +2190,113 @@ impl DraftGroup {
     }
 }
 
+// The j-th job of a payer can only enter a delivery if fewer than
+// floor(limit / j) other payers already have j better jobs. At that
+// point those jobs and its own j-1 predecessors would fill the delivery.
+// Inserting more orders never makes a discarded job competitive again.
+#[derive(Default)]
+struct DraftChoices(Vec<DraftEntry>);
+
+impl DraftChoices {
+    fn add(&mut self, id: &str, fee: u64, payout: deals::Purse, payer: &str, assigned: bool, limit: usize) {
+        use std::cmp::Reverse;
+        self.0.push((Reverse((payout.earned, Reverse(id.into()), fee, payout.free)), payer.into(), assigned));
+        if self.0.len() == 1024 {
+            self.reduce(limit);
+        }
+    }
+
+    fn reduce(&mut self, limit: usize) {
+        let mut seen = std::collections::HashMap::new();
+        let mut ranks = [0usize; 64];
+        self.0.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        self.0.retain(|(_, payer, _)| {
+            let j = seen.entry(payer.clone()).or_insert(0usize);
+            *j += 1;
+            if *j > limit {
+                return false;
+            }
+            ranks[*j - 1] += 1;
+            ranks[*j - 1] <= limit / *j
+        });
+    }
+
+    fn compare(rows: &[DraftEntry], limit: usize) -> Value {
+        use std::cmp::Reverse;
+        let mut counts = vec![0usize; limit];
+        let mut earned = vec![0u64; limit];
+        let mut assigned = vec![0u64; limit];
+        let mut largest = vec![0u64; limit];
+        let mut payers = std::collections::HashMap::new();
+        for (Reverse((amount, ..)), payer, by_maker) in rows {
+            let (prior, total) = payers.entry(payer).or_insert((0usize, 0u64));
+            if *by_maker {
+                *total += amount;
+            }
+            // At cap k, this job follows every earlier job of its payer
+            // or is excluded. Larger caps fill at least as soon.
+            for i in *prior..limit {
+                if counts[i] == limit {
+                    break;
+                }
+                counts[i] += 1;
+                earned[i] += amount;
+                if *by_maker {
+                    assigned[i] += amount;
+                    largest[i] = largest[i].max(*total);
+                }
+            }
+            *prior += 1;
+            if counts[0] == limit {
+                break;
+            }
+        }
+        for (sum, top) in assigned.iter_mut().zip(largest) {
+            *sum -= top;
+        }
+        json!({"counts":counts,"earned":earned,"assigned_without_largest":assigned})
+    }
+
+    fn finish(mut self, limit: usize) -> Value {
+        self.0.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Self::compare(&self.0, limit)
+    }
+}
+
+impl DraftGroup {
+    fn compare(&self, ledger: &deals::Ledger, who: &str, limit: usize) -> Value {
+        let result = DraftChoices::compare(&self.prefix, limit);
+        if self.prefix.len() == self.positive || result["counts"][0] == limit {
+            return result;
+        }
+        let public = self.scope != "assigned";
+        let assigned = self.scope != "open";
+        let mut choices = DraftChoices::default();
+        let mut consider = |id: &str, c: deals::ClaimView<'_>| {
+            if c.proof == self.proof {
+                let (fee, payout) = c.reward.split_fee();
+                if payout.earned > 0 {
+                    choices.add(id, fee.sum(), payout, c.payer, !c.by.is_empty(), limit);
+                }
+            }
+        };
+        if let Some(rows) = ledger.dense_offers(who, public, assigned, Some(self.scanned)) {
+            for (id, c) in rows {
+                consider(id, c);
+            }
+        } else {
+            for (side, enabled) in [(false, public), (true, assigned)] {
+                if enabled {
+                    for (id, c) in ledger.proof_offers(who, side, u64::MAX) {
+                        consider(&id, c);
+                    }
+                }
+            }
+        }
+        choices.finish(limit)
+    }
+}
+
 fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Session) -> Result<Value, String> {
     use std::cmp::Reverse;
     let mut accepts = ledger.draft(args["text"].as_str().unwrap())?;
@@ -2194,6 +2307,8 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
     let max_per_payer = args["max_per_payer"].as_u64().unwrap_or(64) as usize;
     let mut rank = DraftRank::new(capacity, max_per_payer);
     let (mut scanned, mut eligible, mut programs) = (0usize, 0usize, 0usize);
+    let compare = args["compare_payers"] == true;
+    let mut comparison = None;
     let explicit;
     let orders: &[DraftEntry] = if let Some(proof) = input["proof"].as_str() {
         let scope = input["scope"].as_str().unwrap();
@@ -2305,6 +2420,10 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                 Some(false) => {}
             }
         }
+        if compare {
+            comparison =
+                Some(if eligible == 0 { DraftChoices::compare(&[], limit) } else { group.compare(ledger, who, limit) });
+        }
         &group.orders[..eligible.min(limit).min(group.orders.len())]
     } else {
         let (prefix, mut ids) = id_parts(input);
@@ -2313,6 +2432,7 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
             return Err("Duplicate job ID".into());
         }
         scanned = ids.len();
+        let mut choices = DraftChoices::default();
         let mut buffer = prefix.to_owned();
         for suffix in ids {
             let id = lookup_id(&mut buffer, prefix, suffix);
@@ -2324,11 +2444,17 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
             match accepts(c.proof) {
                 Some(true) => {
                     eligible += 1;
+                    if compare {
+                        choices.add(id, fee.sum(), payout, c.payer, !c.by.is_empty(), limit);
+                    }
                     rank.add(id, fee.sum(), payout, c.payer, !c.by.is_empty());
                 }
                 None => programs += 1,
                 Some(false) => {}
             }
+        }
+        if compare {
+            comparison = Some(choices.finish(limit));
         }
         explicit = rank.sorted();
         &explicit
@@ -2346,6 +2472,9 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
     let mut result = json!({"who":who,"day":ledger.day,"ids":chosen,"scanned":scanned,"eligible":eligible,
         "skipped_programs":programs,"gross":earned+fee+free,"fee":fee,"free":free,"earned":earned,
         "cost":cost,"margin":earned as i64-cost});
+    if let Some(values) = comparison {
+        result["payer_comparison"] = values;
+    }
     if args.get("max_per_payer").is_some() {
         result["max_per_payer"] = json!(max_per_payer);
     }
