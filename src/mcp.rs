@@ -265,7 +265,15 @@ const TOOLS: &[Tool] = &[
     Tool(
         "commit_exact",
         "Publish only the prepared reuse_exact events at their reviewed revision. Supply the preview ticket once in this session. Reconcile with preview IDs and next_revision.",
-        &[("ticket", Name)],
+        &[
+            ("ticket", Name),
+            (
+                "with_earnings",
+                Flag(
+                    "Return compact earnings in preview order at next_revision. A paid reply with earnings_error requires reconciliation, never automatic resubmission.",
+                ),
+            ),
+        ],
         true,
     ),
     Tool(
@@ -461,7 +469,7 @@ impl Tool {
             "earnings" => earnings(
                 snapshot(m, arg("revision"), &mut revision)?,
                 first,
-                &args["ids"],
+                Jobs::Input(&args["ids"]),
                 args["cost"].as_i64().unwrap(),
             ),
             "offer_changes" => {
@@ -672,9 +680,28 @@ impl Tool {
                 if pending.as_ref().is_none_or(|batch| batch.ticket != first) {
                     return Err("preview_expired: reconcile before preparing another batch".into());
                 }
+                let who = actor.ok_or("read-only session")?;
                 let batch = pending.take().unwrap();
                 let next = m.deals.add_at(&batch.events, &batch.revision)?;
-                Ok(json!({"status":"paid","ticket":batch.ticket,"next_revision":next}))
+                let mut result = json!({"status":"paid","ticket":batch.ticket,"next_revision":next});
+                if args["with_earnings"] == true {
+                    // Publication already succeeded. Never turn a failed receipt read into a failed payment.
+                    let receipt = m.deals.retained(&next).and_then(|state| {
+                        let ledger = state.ok_or("settlement snapshot unavailable")?;
+                        earnings(ledger, who, Jobs::Published(&batch.events), batch.cost)
+                    });
+                    match receipt {
+                        Ok(mut totals) => {
+                            totals["revision"] = Value::String(next);
+                            result["earnings"] = totals;
+                        }
+                        Err(e) => {
+                            result["earnings_error"] =
+                                json!(format!("Paid. Reconcile preview IDs before further action: {e}"))
+                        }
+                    }
+                }
+                Ok(result)
             }
             "give_many" | "reuse_many" => give_many(m, actor.ok_or("read-only session")?, args),
             "next" => Ok(json!({"instructions":m.next(first,market::SHOWN)?.lines().collect::<Vec<_>>()})),
@@ -760,7 +787,12 @@ fn snapshot<'a>(m: &'a mut Market, expected: &str, revision: &mut Option<String>
     Ok(ledger)
 }
 
-fn earnings(ledger: &deals::Ledger, who: &str, ids: &Value, cost: i64) -> Result<Value, String> {
+enum Jobs<'a> {
+    Input(&'a Value),
+    Published(&'a str),
+}
+
+fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64) -> Result<Value, String> {
     use deals::Phase;
     let (mut gross, mut earned, mut free) = (0u64, 0u64, 0u64);
     let mut status = |id: &str| match ledger.find(id) {
@@ -785,25 +817,33 @@ fn earnings(ledger: &deals::Ledger, who: &str, ids: &Value, cost: i64) -> Result
         },
     };
     let mut result = json!({});
-    if let Some(text) = ids.as_str() {
-        // Check uniqueness before reading any claim. Keep the original order for the codes.
-        let mut sorted: Vec<_> = text.split(' ').collect();
-        sorted.sort_unstable();
-        if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err("Duplicate job ID".into());
+    match jobs {
+        Jobs::Published(events) => {
+            // These are our own "reuse ID WHO SOURCE" lines, accepted together by Deals.
+            // A job can be paid only once. Stream the IDs without sorting or copying them.
+            encode_labels(&mut result, events.lines().map(|line| line.split(' ').nth(1).map(&mut status)));
         }
-        drop(sorted);
-        encode_labels(&mut result, text.split(' ').map(|id| Some(status(id))));
-    } else {
-        let mut seen = std::collections::BTreeSet::new();
-        let mut groups = std::collections::BTreeMap::<&str, Vec<&str>>::new();
-        for id in ids.as_array().unwrap().iter().filter_map(Value::as_str) {
-            if !seen.insert(id) {
+        Jobs::Input(Value::String(text)) => {
+            // Check uniqueness before reading any claim. Keep the original order for the codes.
+            let mut sorted: Vec<_> = text.split(' ').collect();
+            sorted.sort_unstable();
+            if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
                 return Err("Duplicate job ID".into());
             }
-            groups.entry(status(id)).or_default().push(id);
+            drop(sorted);
+            encode_labels(&mut result, text.split(' ').map(|id| Some(status(id))));
         }
-        result["ids_by_status"] = json!(groups);
+        Jobs::Input(ids) => {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut groups = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+            for id in ids.as_array().unwrap().iter().filter_map(Value::as_str) {
+                if !seen.insert(id) {
+                    return Err("Duplicate job ID".into());
+                }
+                groups.entry(status(id)).or_default().push(id);
+            }
+            result["ids_by_status"] = json!(groups);
+        }
     }
     let net = earned + free;
     let mut totals = json!({"who":who,"day":ledger.day,"gross":gross,"fee":gross-net,
@@ -1165,6 +1205,7 @@ fn proof_job(ledger: &deals::Ledger, id: &str, who: &str) -> Result<deals::Claim
 }
 
 struct Prepared {
+    cost: i64,
     ticket: String,
     revision: String,
     events: String,
@@ -1251,7 +1292,7 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value, pending: &mut Option<Pre
         let ticket = deals::hash(binding.as_bytes());
         debug_assert_eq!(events.len(), event_bytes);
         result["ticket"] = json!(ticket);
-        *pending = Some(Prepared { ticket, revision, events });
+        *pending = Some(Prepared { ticket, revision, events, cost: cost as i64 });
         return Ok(result);
     }
     if commit.is_some() {

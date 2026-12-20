@@ -2295,3 +2295,46 @@ fn prepared_exact_is_scoped_consumed_and_pinned_to_the_reviewed_revision() {
     }
     assert_eq!(fs::read_to_string(&path).unwrap(), changed);
 }
+
+#[test]
+fn prepared_exact_earnings_match_the_post_commit_ledger_with_mixed_funding() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-receipt-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let x = format!("sha256-{}", deals::hash(b"x"));
+    let y = format!("sha256-{}", deals::hash(b"y"));
+    let data = format!(
+        "deposit p 500\ngrant pool 90\ndeposit pool 10\noffer a p 10 {x}\nprove a m 78\noffer b p 10 {y}\nprove b m 79\noffer outside p 100 {x}\noffer 혼합 pool 100 {x}\noffer j p 20 m {y}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let run = |calls| session(&dir.0, &["--as", "m"], calls);
+    let prepare = ("reuse_exact", json!({"prepare":true,"unit_cost":9,"min_margin":11,"candidates":["혼합","j"]}));
+    let preview = run(vec![prepare.clone()])[0]["result"]["structuredContent"].clone();
+    assert_eq!(preview["ids"], json!(["j", "혼합"]));
+    let ticket = &preview["ticket"];
+    let pay = ("commit_exact", json!({"ticket":ticket,"with_earnings":true}));
+    let result = run(vec![
+        prepare,
+        ("commit_exact", json!({"ticket":ticket,"with_earnings":"true"})),
+        ("commit_exact", json!({"ticket":ticket,"with_earnings":true,"cost":0})),
+        pay.clone(),
+        pay,
+    ]);
+    for r in &result[1..3] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    let paid = &result[3]["result"]["structuredContent"];
+    assert_eq!(paid["status"], "paid");
+    assert!(paid.get("earnings_error").is_none());
+    assert_eq!(result[4]["result"]["isError"], true);
+    let separate =
+        run(vec![("earnings", json!({"who":"m","ids":"j 혼합","cost":18,"revision":paid["next_revision"]}))]);
+    let receipt = &paid["earnings"];
+    assert_eq!(receipt, &separate[0]["result"]["structuredContent"]);
+    assert_eq!(receipt["codes"], "AA");
+    assert_eq!(receipt["legend"], json!({"A":"paid"}));
+    assert_eq!(receipt["free"], 85);
+    assert_eq!(receipt["margin"], 11);
+    assert_eq!(receipt["revision"], paid["next_revision"]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{data}reuse j m b\nreuse 혼합 m a\n"));
+}
