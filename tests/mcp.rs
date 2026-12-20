@@ -2952,3 +2952,57 @@ fn repricing_reuses_only_current_opportunities_and_refreshes_tickets() {
     assert_eq!(a(8)["ids"], json!(["old"]));
     assert_eq!(a(9)["earned"], a(2)["earned"]);
 }
+
+#[test]
+fn phase_totals_count_positions_and_consume_only_valid_polls() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-phase-counts-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    fs::write(&path, "deposit p 100\noffer j-a p 10\n").unwrap();
+    let ids = json!({"prefix":"j-","suffixes":"a b a c"});
+    let start = ("watch_phases", json!({"ids":ids,"counts_only":true}));
+    let baseline = session(&dir.0, &[], vec![start.clone()]);
+    let watch = &baseline[0]["result"]["structuredContent"]["watch"];
+    let poll = ("phase_changes", json!({"watch":watch,"counts_only":true}));
+    let replies = session_after(
+        &dir.0,
+        &[],
+        vec![
+            start,
+            ("phases", json!({"ids":["j-a","j-b","j-a","j-c"],"counts_only":true,"revision":"latest"})),
+            poll.clone(),
+            ("phase_changes", json!({"watch":watch,"counts_only":true,"ranges":true})),
+            poll.clone(),
+            poll,
+            ("phases", json!({"ids":"j-a j-b j-a j-c","counts_only":true})),
+            ("phases", json!({"ids":ids,"counts_only":true})),
+            ("phases", json!({"ids":ids,"counts_only":1})),
+            ("watch_phases", json!({"ids":vec!["j-a";32768],"counts_only":true})),
+        ],
+        |i| {
+            if i == 2 {
+                writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "cancel j-a p\noffer j-b p 20")
+                    .unwrap();
+            }
+        },
+    );
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    for i in [0, 1, 2] {
+        assert_eq!(page(i)["counts"], json!({"missing":2,"offered":2}));
+        assert_eq!(page(i)["revision"], page(0)["revision"]);
+    }
+    assert_eq!(page(2)["watch"], *watch);
+    assert_ne!(page(4)["watch"], *watch);
+    for i in [4, 6, 7] {
+        assert_eq!(page(i)["counts"], json!({"missing":1,"cancelled":2,"offered":1}));
+    }
+    for i in [0, 1, 2, 4, 6, 7, 9] {
+        for field in ["codes", "phases", "legend", "changes"] {
+            assert!(page(i).get(field).is_none());
+        }
+    }
+    assert_eq!(page(9)["counts"], json!({"cancelled":32768}));
+    assert_eq!(replies[3]["error"]["code"], -32602);
+    assert_eq!(replies[8]["error"]["code"], -32602);
+    assert!(replies[5]["result"]["content"][0]["text"].as_str().unwrap().starts_with("watch_expired"));
+}

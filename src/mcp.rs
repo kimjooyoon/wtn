@@ -38,6 +38,13 @@ const MAX_COST: u64 = 256_000_000_000;
 const COST: Kind = Cost(MAX_COST);
 const BATCH_TOTAL: Kind = Cost(32_768_000_000_000);
 
+const COUNTS_ONLY: (&str, Kind) = (
+    "counts_only",
+    Flag(
+        "Return current counts per phase, including missing IDs and duplicates. Omit zero counts and position data. On phase_changes this consumes changes and returns the next watch. Do not combine with ranges:true.",
+    ),
+);
+
 const TOOLS: &[Tool] = &[
     Tool(
         "demand",
@@ -142,13 +149,13 @@ const TOOLS: &[Tool] = &[
     Tool(
         "phases",
         "Poll 1–32768 claim IDs within the 1 MiB request limit. For ID arrays returns day and phases in input order, null for missing IDs. Use claims for details.",
-        &[("ids", CompactIds(32768)), ("revision", Revision)],
+        &[("ids", CompactIds(32768)), ("revision", Revision), COUNTS_ONLY],
         false,
     ),
     Tool(
         "watch_phases",
         "Replace this session's one watch. Returns phases (codes for string or prefixed IDs) in input order and a watch token for phase_changes. Up to 32768 IDs within 1 MiB.",
-        &[("ids", CompactIds(32768))],
+        &[("ids", CompactIds(32768)), COUNTS_ONLY],
         false,
     ),
     Tool(
@@ -156,6 +163,7 @@ const TOOLS: &[Tool] = &[
         "Poll with the last watch token. Apply changes grouped by phase to zero-based positions, then save the returned watch. On watch_expired restart watch_phases.",
         &[
             ("watch", Name),
+            COUNTS_ONLY,
             (
                 "ranges",
                 Flag(
@@ -471,6 +479,9 @@ impl Tool {
     }
 
     fn accepts(&self, args: &mut Value) -> bool {
+        if self.0 == "phase_changes" && args["counts_only"] == true && args["ranges"] == true {
+            return false;
+        }
         if self.0 == "reuse_exact" {
             let since = args.get("since").is_some();
             let resume = args.get("resume").is_some();
@@ -618,13 +629,16 @@ impl Tool {
             }
             "watch_phases" => {
                 let (ledger, current) = m.deals.read_versioned()?;
-                let (watch, phases) = if let Some((prefix, text)) = compact_ids(&args["ids"]) {
-                    let suffixes: Vec<_> = text.split(' ').collect();
-                    ledger.watch_prefixed_phases(prefix, &suffixes, &current)
+                let (prefix, ids): (&str, Vec<_>) = if let Some((prefix, text)) = compact_ids(&args["ids"]) {
+                    (prefix, text.split(' ').collect())
                 } else {
-                    let ids: Vec<_> = args["ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-                    ledger.watch_phases(&ids, &current)
+                    ("", args["ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect())
                 };
+                if args["counts_only"] == true {
+                    let (watch, counts) = ledger.watch_phase_counts(prefix, &ids, &current);
+                    return Ok(json!({"day":ledger.day,"revision":current,"watch":watch,"counts":counts}));
+                }
+                let (watch, phases) = ledger.watch_prefixed_phases(prefix, &ids, &current);
                 let mut result = json!({"day":ledger.day,"revision":current,"watch":watch});
                 if !args["ids"].is_array() {
                     encode_labels(&mut result, phases.into_iter());
@@ -638,9 +652,12 @@ impl Tool {
             }
             "phase_changes" => {
                 let (ledger, current) = m.deals.read_versioned()?;
-                let (watch, changes) = ledger
-                    .phase_changes(first, &current)
-                    .ok_or("watch_expired: restart watch_phases with the original IDs")?;
+                let expired = "watch_expired: restart watch_phases with the original IDs";
+                if args["counts_only"] == true {
+                    let (watch, counts) = ledger.phase_counts(first, &current).ok_or(expired)?;
+                    return Ok(json!({"day":ledger.day,"revision":current,"watch":watch,"counts":counts}));
+                }
+                let (watch, changes) = ledger.phase_changes(first, &current).ok_or(expired)?;
                 let mut result = json!({"day":ledger.day,"revision":current,"watch":watch,"changes":{}});
                 let ranges = args["ranges"] == true;
                 for (label, positions) in changes {
@@ -652,7 +669,21 @@ impl Tool {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let phase = |id: &str| ledger.find(id).map(|c| c.phase_name());
                 let mut result = json!({"day":ledger.day});
-                if let Some((prefix, ids)) = compact_ids(&args["ids"]) {
+                if args["counts_only"] == true {
+                    let mut counts = std::collections::BTreeMap::<_, usize>::new();
+                    let mut count = |id: &str| *counts.entry(phase(id).unwrap_or("missing")).or_default() += 1;
+                    if let Some((prefix, ids)) = compact_ids(&args["ids"]) {
+                        let mut buffer = prefix.to_owned();
+                        for id in ids.split(' ') {
+                            count(lookup_id(&mut buffer, prefix, id));
+                        }
+                    } else {
+                        for id in args["ids"].as_array().unwrap() {
+                            count(id.as_str().unwrap());
+                        }
+                    }
+                    result["counts"] = json!(counts);
+                } else if let Some((prefix, ids)) = compact_ids(&args["ids"]) {
                     let mut buffer = prefix.to_owned();
                     encode_labels(&mut result, ids.split(' ').map(|id| phase(lookup_id(&mut buffer, prefix, id))));
                 } else {
