@@ -59,7 +59,7 @@ pub mod Upstream
 -- The plan: proofs and models in {{file spec}}, and what they say as statements in {{file plan.needs}}, which the tool [needs](https://github.com/kimjooyoon/needs) answers questions about.
 
 --@doc AGENTS.md 10
--- Start with MCP `work`, then `preview` or `previews` before publishing with `give` or `give_many`. See README.md. Run `wtn FOLDER mcp` for queries or append `--as WHO` to enable purchases, offers and delivery. To take part in a market, run `~/.cache/formal/agent market FOLDER wait WHO` in the background. It ends with lines to do: give them to `batch -` (those with a `#` only if it is true, and without it), with `wait WHO` as the last line. After a break, ask `next WHO` first, since `wait` tells each thing once. `help trade` shows a whole trade, and `help WORDS` finds the rest. Ask the plan instead of reading it: `~/.cache/formal/agent plan find WORDS` or `why NAME`. (`cargo market` and `cargo plan` do the same, more slowly.) Change it in the `@doc` blocks of the specs. `cargo formal find WORDS` finds code, tests, specs and plans, `show NAME` shows it, `impact NAME` what uses it, `help` all tools; Claude Code runs the checks by itself. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.
+-- Use MCP `match_work` for an existing draft or `work` to find jobs. Preview before publishing with `give` or `give_many`. See README.md. Run `wtn FOLDER mcp` for queries or append `--as WHO` to enable purchases, offers and delivery. To take part in a market, run `~/.cache/formal/agent market FOLDER wait WHO` in the background. It ends with lines to do: give them to `batch -` (those with a `#` only if it is true, and without it), with `wait WHO` as the last line. After a break, ask `next WHO` first, since `wait` tells each thing once. `help trade` shows a whole trade, and `help WORDS` finds the rest. Ask the plan instead of reading it: `~/.cache/formal/agent plan find WORDS` or `why NAME`. (`cargo market` and `cargo plan` do the same, more slowly.) Change it in the `@doc` blocks of the specs. `cargo formal find WORDS` finds code, tests, specs and plans, `show NAME` shows it, `impact NAME` what uses it, `help` all tools; Claude Code runs the checks by itself. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.
 
 --@doc CLAUDE.md 10
 -- @AGENTS.md
@@ -266,3 +266,14 @@ pub mod Upstream
 -- In a session started with `--as mina`, call `give_many` with `{"ids":["guide","order"],"text":"hello"}` only for the jobs selected for public delivery. Supply 1–64 distinct IDs. Each job must still be available and accept the exact text. Judged work requires `give`. The combined unsigned ledger lines must fit in 1 MiB.
 --
 -- The server validates the group under one write lock. A validation failure appends nothing. Success returns `status`, `ids`, `who`, `gross`, `fee` and `net` in ledger units. Each job incurs its own rounded fee. After a lost response, crash or sync error, check `claims` before retrying. Local publication does not imply chain finality.
+
+--@doc README.md 58
+-- ### Find buyers for an existing draft
+--
+-- Call `match_work` with `{"who":"mina","text":"hello","min_earned":1,"limit":10}`. This local read checks text rules and content digests without publishing or reserving the draft. No program runs. Use explicit `preview` for program checks. Judged work is outside this search.
+--
+-- Each page scans up to 256 public and maker-assigned proof jobs, including the maker's own public requests in the scan count. Results exclude self-orders and come in descending gross reward order, then by ID. `min_earned` is the minimum earned portion after fees per job (default 0). `limit` caps matches (1–50, default 10). `skipped_programs` counts program jobs left after maker and earnings filters.
+--
+-- The page and each item report `gross`, `fee`, `net` and `earned`. The free portion is `net - earned`. These are conditional ledger amounts. They do not include production costs or imply cash income. Pass a non-null `next_cursor` as `cursor` with the same arguments, even after an empty page. Each call reads a fresh ledger. New higher-paying orders may require restarting the search.
+--
+-- To publish, select IDs and send them with the exact same text to `give_many` in a maker session. The server checks availability and proofs again under the write lock.

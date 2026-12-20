@@ -38,9 +38,9 @@ fn session(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>) -> Vec<Value
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 19,
-            Some(&"--sponsor") => 21,
-            _ => 24,
+            None => 20,
+            Some(&"--sponsor") => 22,
+            _ => 25,
         }
     );
     let replies = calls
@@ -482,4 +482,71 @@ fn overlapping_signed_deliveries_pay_only_one_group() {
     assert_eq!(rows[1]["phase"], "paid");
     assert_eq!(rows.iter().filter(|row| row["phase"] == "offered").count(), 1);
     assert_eq!(r[1]["result"]["structuredContent"]["accounts"]["maker"]["earned"], 20);
+}
+
+#[test]
+fn draft_market_scan_pages_past_misses_and_estimates_real_settlement() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-match-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let text = "공개 보고서";
+    let yes = format!("sha256-{}", deals::hash(text.as_bytes()));
+    let no = format!("sha256-{}", deals::hash(b"other"));
+    let mut initial = "deposit p 100000\ndeposit maker 100\ngrant m 8\ndeposit m 20\ngrant f 30\n".to_string();
+    initial += &format!("offer own maker 90 {yes}\noffer other p 80 rival {yes}\noffer bond p 60 maker\n");
+    for i in 0..255 {
+        initial += &format!("offer miss{i} p 50 {no}\n");
+    }
+    initial += &format!("offer free f 30 maker {yes}\noffer mixed m 21 {yes}\noffer fixed p 11 maker {yes}\n");
+    fs::write(&path, &initial).unwrap();
+    let run = |calls| session(&dir.0, &[], calls);
+    let query = |limit, min| ("match_work", json!({"who":"maker","text":text,"limit":limit,"min_earned":min}));
+    let first = run(vec![
+        query(10, 0),
+        query(0, 0),
+        query(1, -1),
+        query(1, 1000000001),
+        ("match_work", json!({"who":"maker","text":"x".repeat(4097)})),
+    ]);
+    let page = &first[0]["result"]["structuredContent"];
+    assert_eq!(page["scanned"], 256);
+    assert_eq!(page["items"], json!([]));
+    assert!(page["next_cursor"].is_string());
+    assert!(first[1..4].iter().all(|r| r["error"]["code"] == -32602));
+    assert_eq!(first[4]["result"]["isError"], true);
+    let next = |cursor: &Value, limit, min| {
+        let mut q = query(limit, min);
+        q.1["cursor"] = cursor.clone();
+        q
+    };
+    let after = |limit, min| next(&page["next_cursor"], limit, min);
+    let r = run(vec![after(1, 0), after(10, 0), after(10, 11), after(10, 14)]);
+    let get = |i: usize| &r[i]["result"]["structuredContent"];
+    assert_eq!(get(0)["items"][0]["id"], "free");
+    assert_eq!(get(0)["earned"], 0);
+    let rest = run(vec![next(&get(0)["next_cursor"], 10, 0)]);
+    assert_eq!(rest[0]["result"]["structuredContent"]["items"][0]["id"], "mixed");
+    assert_eq!(get(1)["items"].as_array().unwrap().len(), 3);
+    assert!(get(1)["next_cursor"].is_null());
+    assert_eq!(get(1)["net"], 57);
+    assert_eq!(get(1)["earned"], 23);
+    assert_eq!(get(2)["items"].as_array().unwrap().len(), 1);
+    assert_eq!(get(2)["items"][0]["id"], "mixed");
+    assert_eq!(get(2)["earned"], 13);
+    assert_eq!(get(3)["items"], json!([]));
+    assert_eq!(fs::read_to_string(&path).unwrap(), initial);
+    let paid = session(
+        &dir.0,
+        &["--as", "maker"],
+        vec![
+            ("give_many", json!({"ids":["free","mixed","fixed"],"text":text})),
+            ("balances", json!({"people":["maker"]})),
+            after(10, 0),
+        ],
+    );
+    for field in ["gross", "fee", "net"] {
+        assert_eq!(paid[0]["result"]["structuredContent"][field], get(1)[field]);
+    }
+    assert_eq!(paid[1]["result"]["structuredContent"]["accounts"]["maker"], json!({"free":34,"earned":33}));
+    assert_eq!(paid[2]["result"]["structuredContent"]["items"], json!([]));
 }

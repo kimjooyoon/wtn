@@ -77,6 +77,16 @@ In a session started with `--as mina`, call `give_many` with `{"ids":["guide","o
 
 The server validates the group under one write lock. A validation failure appends nothing. Success returns `status`, `ids`, `who`, `gross`, `fee` and `net` in ledger units. Each job incurs its own rounded fee. After a lost response, crash or sync error, check `claims` before retrying. Local publication does not imply chain finality.
 
+### Find buyers for an existing draft
+
+Call `match_work` with `{"who":"mina","text":"hello","min_earned":1,"limit":10}`. This local read checks text rules and content digests without publishing or reserving the draft. No program runs. Use explicit `preview` for program checks. Judged work is outside this search.
+
+Each page scans up to 256 public and maker-assigned proof jobs, including the maker's own public requests in the scan count. Results exclude self-orders and come in descending gross reward order, then by ID. `min_earned` is the minimum earned portion after fees per job (default 0). `limit` caps matches (1–50, default 10). `skipped_programs` counts program jobs left after maker and earnings filters.
+
+The page and each item report `gross`, `fee`, `net` and `earned`. The free portion is `net - earned`. These are conditional ledger amounts. They do not include production costs or imply cash income. Pass a non-null `next_cursor` as `cursor` with the same arguments, even after an empty page. Each call reads a fresh ledger. New higher-paying orders may require restarting the search.
+
+To publish, select IDs and send them with the exact same text to `give_many` in a maker session. The server checks availability and proofs again under the write lock.
+
 ### Earn test points by describing a need
 
 1. In a signed test market, start with `--as mina`. Call `complain` with `{"id":"receipts","text":"Can I sort PDF receipts automatically?"}`. Publishing is free and public. Omit personal data. Use one line without double quotes or a leading tilde.
