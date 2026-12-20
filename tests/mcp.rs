@@ -3920,3 +3920,51 @@ fn selected_payer_floor_rechecks_the_batch_and_keeps_open_scope_visible() {
     assert_eq!(receipt["assigned_without_largest"], 19);
     assert_eq!(receipt["earned"], 494);
 }
+
+#[test]
+fn draft_payer_cap_is_global_and_applies_before_limit() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-cap-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let data = format!(
+        "deposit a 500\ndeposit b 100\ndeposit c 100\ncheck 6861732078\noffer a0 a 20 {proof}\noffer a1 a 100 m {proof}\noffer a2 a 100 m {proof}\noffer b0 b 60 m {proof}\noffer c0 c 60 {proof}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let group = json!({"proof":proof,"scope":"both"});
+    let plan = |ids: Value, limit, cap| {
+        (
+            "draft_plan",
+            json!({"who":"m","text":"x","ids":ids,"limit":limit,"cost":18,"payer_summary":true,"max_per_payer":cap}),
+        )
+    };
+    let r = session(
+        &dir.0,
+        &[],
+        vec![
+            plan(group.clone(), 2, 2),
+            plan(group.clone(), 2, 1),
+            plan(group.clone(), 64, 1),
+            plan(json!(["a0", "a1", "a2", "b0", "c0"]), 2, 1),
+            plan(json!("c0 b0 a2 a1 a0"), 2, 1),
+            plan(group.clone(), 2, 64),
+            plan(group.clone(), 2, 0),
+            plan(group, 2, 65),
+        ],
+    );
+    let page = |i: usize| &r[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["ids"], json!(["a1", "a2"]));
+    assert_eq!(page(0)["assigned_without_largest"], 0);
+    assert_eq!(page(1)["ids"], json!(["a1", "b0"]));
+    assert_eq!(page(1)["eligible"], 5);
+    assert_eq!(page(1)["assigned_without_largest"], 57);
+    assert_eq!(page(1)["assigned_margin_without_largest"], 39);
+    assert_eq!(page(2)["ids"], json!(["a1", "b0", "c0"]));
+    assert_eq!(page(1), page(3));
+    assert_eq!(page(1), page(4));
+    assert_eq!(page(5)["ids"], page(0)["ids"]);
+    for reply in &r[6..] {
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), data);
+}

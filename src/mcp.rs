@@ -147,6 +147,7 @@ const TOOLS: &[Tool] = &[
                 ),
             ),
             ("limit", Limit(64)),
+            ("max_per_payer", Limit(64)),
             ("revision", Revision),
         ],
         false,
@@ -550,6 +551,10 @@ impl Tool {
             );
         }
         if self.0 == "draft_plan" {
+            props["max_per_payer"]["default"] = json!(64);
+            props["max_per_payer"]["description"] = json!(
+                "At most this many selected jobs per paying account across all scopes. Eligible counts precede both limits. Accounts can share owners."
+            );
             props["ids"]["oneOf"].as_array_mut().unwrap().push(json!({
                 "type":"object","required":["proof","scope"],"additionalProperties":false,
                 "properties":{"proof":{"type":"string","pattern":"^check-[0-9a-f]{64}$"},
@@ -1982,6 +1987,7 @@ struct DraftGroup {
     scope: lines::Name,
     scanned: usize,
     positive: usize,
+    max_per_payer: usize,
     orders: Vec<DraftOrder>,
 }
 
@@ -1992,16 +1998,35 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
     let limit = args["limit"].as_u64().unwrap_or(10) as usize;
     let input = &args["ids"];
     let capacity = if input.get("proof").is_some() { 64 } else { limit };
-    let mut best = std::collections::BinaryHeap::<DraftOrder>::new();
-    let mut rank = |id: &str, fee: u64, payout: deals::Purse| {
-        if best.len() == capacity {
-            let Reverse((e, Reverse(last), _, _)) = best.peek().unwrap();
-            if payout.earned < *e || (payout.earned == *e && id >= last.as_str()) {
-                return;
+    let max_per_payer = args["max_per_payer"].as_u64().unwrap_or(64) as usize;
+    let mut best = std::collections::BinaryHeap::<(DraftOrder, &str)>::new();
+    let mut rank = |id: &str, fee: u64, payout: deals::Purse, payer| {
+        let beats = |Reverse((e, Reverse(last), _, _)): &DraftOrder| {
+            payout.earned > *e || (payout.earned == *e && id < last.as_str())
+        };
+        if best.len() == capacity && !beats(&best.peek().unwrap().0) {
+            return;
+        }
+        // Replace the weakest job from a full account before considering
+        // the global cutoff. Only the selected jobs need payer identities.
+        if max_per_payer < capacity && best.len() >= max_per_payer {
+            let same = best.iter().filter(|(_, account)| *account == payer);
+            if same.clone().count() == max_per_payer {
+                let (worst, _) = same.max().unwrap();
+                if !beats(worst) {
+                    return;
+                }
+                let remove = worst.clone();
+                best.retain(|(job, _)| *job != remove);
             }
+        }
+        if best.len() == capacity {
             best.pop();
         }
-        best.push(Reverse((payout.earned, Reverse(lines::Name::from(id)), fee, payout.free)));
+        best.push((Reverse((payout.earned, Reverse(lines::Name::from(id)), fee, payout.free)), payer));
+    };
+    let ranked = |heap: std::collections::BinaryHeap<(DraftOrder, &str)>| {
+        heap.into_sorted_vec().into_iter().map(|(job, _)| job).collect::<Vec<_>>()
     };
     let (mut scanned, mut eligible, mut programs) = (0usize, 0usize, 0usize);
     let explicit;
@@ -2012,6 +2037,7 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
         let group = if let Some(g) = session.draft.as_deref()
             && g.proof == proof
             && g.scope == scope
+            && g.max_per_payer == max_per_payer
             && marker.skipped_since(&g.marker).is_some()
         {
             g
@@ -2028,13 +2054,13 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                 }
                 let count = cached
                     .map_or(usize::MAX, |g| if assigned { g.assigned_count } else { g.orders - g.assigned_count });
-                let offers = ledger.proof_rewards(who, assigned, cached.map_or(u64::MAX, |g| g.most));
-                for (id, _, reward) in offers.filter(|(_, key, _)| *key == proof).take(count) {
+                let offers = ledger.proof_offers(who, assigned, cached.map_or(u64::MAX, |g| g.most));
+                for (id, c) in offers.filter(|(_, c)| c.proof == proof).take(count) {
                     scanned += 1;
-                    let (fee, payout) = reward.split_fee();
+                    let (fee, payout) = c.reward.split_fee();
                     if payout.earned > 0 {
                         positive += 1;
-                        rank(&id, fee.sum(), payout);
+                        rank(&id, fee.sum(), payout, c.payer);
                     }
                 }
             }
@@ -2044,7 +2070,8 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                 scope: scope.into(),
                 scanned,
                 positive,
-                orders: best.into_sorted_vec(),
+                max_per_payer,
+                orders: ranked(best),
             }))
         };
         scanned = group.scanned;
@@ -2055,7 +2082,7 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                 Some(false) => {}
             }
         }
-        &group.orders[..eligible.min(limit)]
+        &group.orders[..eligible.min(limit).min(group.orders.len())]
     } else {
         let (prefix, mut ids) = id_parts(input);
         ids.sort_unstable();
@@ -2074,13 +2101,13 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
             match accepts(c.proof) {
                 Some(true) => {
                     eligible += 1;
-                    rank(id, fee.sum(), payout);
+                    rank(id, fee.sum(), payout, c.payer);
                 }
                 None => programs += 1,
                 Some(false) => {}
             }
         }
-        explicit = best.into_sorted_vec();
+        explicit = ranked(best);
         &explicit
     };
     let (mut earned, mut fee, mut free) = (0u64, 0u64, 0u64);
@@ -2096,6 +2123,9 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
     let mut result = json!({"who":who,"day":ledger.day,"ids":chosen,"scanned":scanned,"eligible":eligible,
         "skipped_programs":programs,"gross":earned+fee+free,"fee":fee,"free":free,"earned":earned,
         "cost":cost,"margin":earned as i64-cost});
+    if args.get("max_per_payer").is_some() {
+        result["max_per_payer"] = json!(max_per_payer);
+    }
     if args["payer_summary"] == true {
         let mut assigned = AssignedPayout::default();
         for id in chosen {
