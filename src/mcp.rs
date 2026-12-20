@@ -1066,6 +1066,7 @@ fn reply(m: &mut Market, actor: Option<&str>, sponsor: bool, ready: &mut bool, m
             let Some(tool) = tools.into_iter().find(|t| params["name"] == t.0) else {
                 return Some(error(id, -32602, "Tool unavailable in this session. Use tools/list"));
             };
+            let structured_only = params["_meta"]["io.github.kimjooyoon/structuredOnly"] == true;
             let mut empty = json!({});
             let args = params.get_mut("arguments").unwrap_or(&mut empty);
             if !tool.accepts(args) {
@@ -1077,8 +1078,13 @@ fn reply(m: &mut Market, actor: Option<&str>, sponsor: bool, ready: &mut bool, m
             }
             match tool.run(m, actor, args) {
                 Ok(value) => {
-                    let mut result = json!({"content":[{"type":"text"}]});
-                    result["content"][0]["text"] = Value::String(value.to_string());
+                    let mut result = if structured_only {
+                        json!({"content":[]})
+                    } else {
+                        let mut full = json!({"content":[{"type":"text"}]});
+                        full["content"][0]["text"] = Value::String(value.to_string());
+                        full
+                    };
                     result["structuredContent"] = value;
                     result
                 }
@@ -1133,4 +1139,30 @@ fn oversized_group_returns_an_error_instead_of_partial_results() {
         Ok(Value::String("x".repeat(LIMIT / 2)))
     });
     assert!(result.unwrap_err().contains("1 MiB"));
+}
+
+#[test]
+fn structured_only_applies_to_one_successful_call() {
+    let dir = std::env::temp_dir().join(format!("wtn-structured-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("market.deals"), "").unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut ready = true;
+    let mut call = |flag: Value, name: &str, args: Value| {
+        let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,
+            "params":{"name":name,"arguments":args,"_meta":{"io.github.kimjooyoon/structuredOnly":flag}}});
+        reply(&mut market, None, false, &mut ready, request).unwrap()["result"].take()
+    };
+    let compact = call(json!(true), "ledger_head", json!({}));
+    assert_eq!(compact["content"], json!([]));
+    assert!(compact["structuredContent"]["revision"].is_string());
+    for flag in [json!(false), json!("true"), Value::Null] {
+        let full = call(flag, "ledger_head", json!({}));
+        assert_eq!(full["structuredContent"], compact["structuredContent"]);
+        assert_eq!(full["content"][0]["text"], full["structuredContent"].to_string());
+    }
+    let error = call(json!(true), "phase_changes", json!({"watch":"0".repeat(64)}));
+    assert_eq!(error["isError"], true);
+    assert!(error["content"][0]["text"].as_str().unwrap().starts_with("watch_expired"));
+    std::fs::remove_dir_all(dir).unwrap();
 }
