@@ -4884,3 +4884,54 @@ fn draft_refills_when_the_first_uncovered_cap_needs_one_more_order() {
     assert_eq!(page(2)["ids"][63], "tail");
     assert_eq!(page(2)["payer_comparison"]["earned"][31], 63 * 95 + 76);
 }
+
+#[test]
+fn draft_comparison_keeps_late_payer_winners_and_falls_back_at_the_payer_limit() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-draft-samples-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let mut data = String::from("check 6861732078\ndeposit a 1000000\ndeposit b 100000\n");
+    let mut ids = Vec::new();
+    for i in 0..1024 {
+        let id = format!("j{i:04}");
+        let payer = if i < 896 { "a" } else { "b" };
+        let reward = if i < 896 {
+            200
+        } else if i < 960 {
+            10
+        } else {
+            90
+        };
+        let by = if i % 2 == 0 { " m" } else { "" };
+        data += &format!("offer {id} {payer} {reward}{by} {proof}\n");
+        ids.push(id);
+    }
+    for i in 0..=63 {
+        if i > 0 {
+            let id = format!("z{i:02}");
+            data += &format!("deposit p{i} 100\noffer {id} p{i} 20 m {proof}\n");
+            ids.push(id);
+        }
+        if ![0, 61, 62, 63].contains(&i) {
+            continue;
+        }
+        fs::write(&path, &data).unwrap();
+        let plan = |input: Value, cap| {
+            (
+                "draft_plan",
+                json!({"who":"m","text":"x","ids":input,"limit":64,"cost":4,"max_per_payer":cap,"compare_payers":true,"payer_summary":true}),
+            )
+        };
+        let group = json!({"proof":proof,"scope":"both"});
+        let all = json!(ids.join(" "));
+        let replies =
+            session(&dir.0, &[], vec![plan(group.clone(), 1), plan(all.clone(), 1), plan(group, 32), plan(all, 32)]);
+        for pair in replies.as_chunks::<2>().0 {
+            assert!(pair[0]["result"]["structuredContent"]["ids"].is_array(), "{:?}", pair[0]);
+            assert_eq!(pair[0]["result"], pair[1]["result"], "extra payers {i}");
+        }
+        assert_eq!(replies[0]["result"]["structuredContent"]["ids"][1], "j0960");
+        assert_eq!(replies[2]["result"]["structuredContent"]["ids"][63], "j0991");
+    }
+}

@@ -2817,21 +2817,34 @@ impl DraftChoices {
     }
 }
 
+// A 64-job delivery cannot need a payer's 65th ranked job. Only the
+// current dense scan lends these IDs. Equal rewards prefer the smaller ID.
+type PayerSamples<'a> = std::collections::HashMap<
+    &'a str,
+    std::collections::BinaryHeap<std::cmp::Reverse<(u64, std::cmp::Reverse<&'a str>)>>,
+>;
+
 impl DraftGroup {
-    fn compare(&self, ledger: &deals::Ledger, who: &str, limit: usize) -> PayerComparison<'_> {
+    fn compare(
+        &self,
+        ledger: &deals::Ledger,
+        who: &str,
+        limit: usize,
+        samples: &PayerSamples<'_>,
+    ) -> PayerComparison<'_> {
         if self.alternatives.get().is_none() {
             let result = DraftChoices::compare(Cow::Borrowed(&self.prefix), limit);
             if self.prefix.len() == self.positive || result.counts[0] == limit {
                 return result;
             }
         }
-        let DraftChoices(rows) = self.alternatives.get_or_init(|| self.collect_alternatives(ledger, who));
+        let DraftChoices(rows) = self.alternatives.get_or_init(|| self.collect_alternatives(ledger, who, samples));
         DraftChoices::compare(Cow::Borrowed(rows), limit)
     }
 
     // Reduce at the maximum page size so all smaller limits can reuse
     // these same candidates. At most sum(floor(64/j)) = 280 survive.
-    fn collect_alternatives(&self, ledger: &deals::Ledger, who: &str) -> DraftChoices {
+    fn collect_alternatives(&self, ledger: &deals::Ledger, who: &str, samples: &PayerSamples<'_>) -> DraftChoices {
         let public = self.scope != "assigned";
         let assigned = self.scope != "open";
         // If cap k fills the page from this prefix, so does every larger
@@ -2858,9 +2871,22 @@ impl DraftGroup {
                 }
             }
         };
-        // Both walks visit all proofs on the selected sides. A small
-        // individual proof can still belong to a dense market.
-        if let Some(rows) = ledger.dense_offers(who, public, assigned, None) {
+        // Probe only when the sample spans all payers and the uncovered
+        // IDs are sparse. Otherwise a sequential walk can cost less.
+        if !samples.is_empty()
+            && samples.len() == self.payer_bound
+            && samples.iter().filter(|(p, _)| !covered.contains_key(*p)).map(|(_, jobs)| jobs.len()).sum::<usize>()
+                <= self.scanned / 8
+        {
+            use std::cmp::Reverse;
+            for (payer, jobs) in samples {
+                if !covered.contains_key(payer) {
+                    for Reverse((_, Reverse(id))) in jobs {
+                        consider(id, ledger.active_claim(id).expect("same ledger scan"));
+                    }
+                }
+            }
+        } else if let Some(rows) = ledger.dense_offers(who, public, assigned, None) {
             for (id, c) in rows {
                 consider(id, c);
             }
@@ -2905,6 +2931,7 @@ fn draft_above(
     let choose = minimum.is_some() || remaining.is_some();
     let compare = choose || args["compare_payers"] == true;
     let mut comparison = None;
+    let mut samples = PayerSamples::new();
     let explicit;
     let orders: &[DraftEntry] = if let Some(proof) = input["proof"].as_str() {
         let scope = input["scope"].as_str().unwrap();
@@ -2967,7 +2994,6 @@ fn draft_above(
                         .iter()
                         .all(|(_, g)| g.scope == scope && marker.skipped_since(&g.marker).is_some()))
                 .then(DraftSweep::default);
-                let mut payers = std::collections::HashSet::new();
                 // Prices may increase with ID. Start at the higher-paying end of
                 // each block to reduce replacements without changing the tie break.
                 const BLOCK: usize = 512;
@@ -2983,8 +3009,16 @@ fn draft_above(
                     })
                     .map(|(id, c)| {
                         let (fee, payout) = count_reward(c.reward);
-                        if track_payers && payers.len() < 64 && payout.earned > 0 {
-                            payers.insert(c.payer);
+                        if track_payers && samples.len() <= 64 && payout.earned > 0 {
+                            let jobs = samples.entry(c.payer).or_default();
+                            if compare {
+                                let next = Reverse((payout.earned, Reverse(id)));
+                                if jobs.len() < 64 {
+                                    jobs.push(next);
+                                } else if jobs.peek().is_some_and(|worst| next < *worst) {
+                                    *jobs.peek_mut().unwrap() = next;
+                                }
+                            }
                         }
                         (id, payout, fee, c.payer, !c.by.is_empty())
                     });
@@ -3014,8 +3048,8 @@ fn draft_above(
                 if let Some(batch) = sweep {
                     batch.save(&mut session.draft, &marker, who, scope, None);
                 }
-                if track_payers && payers.len() < 64 {
-                    payer_bound = payers.len();
+                if track_payers && samples.len() <= 64 {
+                    payer_bound = samples.len();
                 }
             } else {
                 for (i, enabled) in sides.into_iter().enumerate() {
@@ -3064,7 +3098,7 @@ fn draft_above(
             comparison = Some(if eligible == 0 {
                 DraftChoices::compare(Cow::Borrowed(&[]), limit)
             } else {
-                group.compare(ledger, who, limit)
+                group.compare(ledger, who, limit, &samples)
             });
         }
         let winners = group.winners();
