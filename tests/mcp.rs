@@ -38,9 +38,9 @@ fn session(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>) -> Vec<Value
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 21,
-            Some(&"--sponsor") => 23,
-            _ => 26,
+            None => 22,
+            Some(&"--sponsor") => 24,
+            _ => 27,
         }
     );
     let replies = calls
@@ -644,4 +644,57 @@ fn plans_keep_large_rewards_and_repeated_payers_across_pages() {
     assert_eq!(b["margin"], 949_999_999);
     assert_eq!(a["margin_without_largest_payer"], -1);
     assert_eq!(b["proof"], a["proof"]);
+}
+
+#[test]
+fn earnings_replay_only_the_selected_makers_settled_rewards() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-earned-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let hash = deals::hash(b"x");
+    let mut data = format!(
+        "grant p 8\ndeposit p 1000\ndeposit maker 1000 start\noffer a p 21 sha256-{hash}\nprove a maker 78\noffer b p 11\nclaim b maker\naccept b p\npay p maker 20 gift\noffer theirs p 21 sha256-{hash}\nprove theirs rival 78\ngrant q 10\noffer gone q 10\nclaim gone maker\nseason\naccept gone q\nwithdraw maker 20 out\noffer c p 20 maker\noffer pending p 5\nclaim pending maker\noffer dispute p 5\nclaim dispute maker\ndispute dispute p\noffer cancelled p 5\ncancel cancelled p\n"
+    );
+    data.push_str(&"deposit spare 1\n".repeat(1024));
+    fs::write(&path, &data).unwrap();
+    let report = (
+        "earnings",
+        json!({"who":"maker","ids":["a","pending","missing","start","gift","b","theirs","gone","c","cancelled","out","dispute"],"cost":24}),
+    );
+    let query = || {
+        session(
+            &dir.0,
+            &[],
+            vec![
+                report.clone(),
+                ("claims", json!({"ids":["a","b","gone","gift","pending"]})),
+                ("earnings", json!({"who":"maker","ids":["a","a"],"cost":0})),
+                ("earnings", json!({"who":"maker","ids":[],"cost":0})),
+                ("earnings", json!({"who":"maker","ids":vec!["x";257],"cost":0})),
+            ],
+        )
+    };
+    let r = query();
+    assert_eq!(r, query(), "snapshot replay");
+    assert_eq!(fs::read_to_string(&path).unwrap(), data);
+    assert_eq!(
+        r[0]["result"]["structuredContent"],
+        json!({"who":"maker","day":0,"gross":32,"fee":3,"net":29,"earned":23,"free":6,"cost":24,"margin":-1,
+        "ids_by_status":{"paid":["a","b"],"open":["pending"],"missing":["missing"],"transfer":["start","gift","out"],"other_maker":["theirs"],"zero_net":["gone"],"offered":["c"],"cancelled":["cancelled"],"disputed":["dispute"]}})
+    );
+    let rows = &r[1]["result"]["structuredContent"]["items"];
+    assert_eq!(rows[0]["paid"], json!({"gross":21,"fee":2,"net":19,"earned":13,"free":6,"day":0}));
+    assert_eq!(rows[1]["paid"]["earned"], 10);
+    assert_eq!(rows[2]["paid"]["net"], 0);
+    assert!(rows[3].get("paid").is_none() && rows[4].get("paid").is_none());
+    assert_eq!(r[2]["result"]["isError"], true);
+    for reply in &r[3..] {
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+    fs::write(&path, data + "day\naccept pending p\n").unwrap();
+    let updated = query();
+    let receipt = &updated[0]["result"]["structuredContent"];
+    assert_eq!(receipt["margin"], 3);
+    assert_eq!(receipt["ids_by_status"]["paid"], json!(["a", "pending", "b"]));
+    assert_eq!(updated[1]["result"]["structuredContent"]["items"][4]["paid"]["day"], 1);
 }

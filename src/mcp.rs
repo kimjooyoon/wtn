@@ -81,6 +81,12 @@ const TOOLS: &[Tool] = &[
     ),
     Tool("activity", "Paid work for up to 256 payers. Items follow input order.", &[("payers", Names(256))], false),
     Tool(
+        "earnings",
+        "Reconcile up to 256 distinct job IDs for a maker. Historical net rewards, free and earned split, earned minus one cost. Excludes transfers, dispute proceeds and bond movements.",
+        &[("who", Name), ("ids", Names(256)), ("cost", Cost)],
+        false,
+    ),
+    Tool(
         "claims",
         "Inspect up to 256 claims on one ledger. Items follow input order and may contain an error.",
         &[("ids", Names(256))],
@@ -235,6 +241,7 @@ impl Tool {
                 let ledger = m.deals.read()?;
                 many(&args["payers"], |payer| Ok(ledger.usage(payer)))
             }
+            "earnings" => earnings(m.deals.read()?, first, &args["ids"], args["cost"].as_i64().unwrap()),
             "claims" | "claim" => {
                 let ledger = m.deals.read()?;
                 let question =
@@ -248,6 +255,11 @@ impl Tool {
                         let fee = deals::fee(gross);
                         answer["if_paid"] = json!({"gross":gross,"fee":fee,"net":gross-fee});
                         answer["proof"] = json!((!c.proof.is_empty()).then_some(c.proof));
+                    } else if answer["phase"] == "paid"
+                        && let Some(c) = ledger.find(id)
+                        && let Some(net) = c.payout()
+                    {
+                        answer["paid"] = json!({"gross":c.amount,"fee":deals::fee(c.amount),"net":net.sum(),"free":net.free,"earned":net.earned,"day":c.since});
                     }
                     Ok(answer)
                 };
@@ -348,6 +360,44 @@ impl Tool {
     }
 }
 
+fn earnings(ledger: &deals::Ledger, who: &str, ids: &Value, cost: i64) -> Result<Value, String> {
+    use deals::Phase;
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut seen = BTreeSet::new();
+    let mut groups = BTreeMap::<&str, Vec<&str>>::new();
+    let (mut gross, mut earned, mut free) = (0u64, 0u64, 0u64);
+    for id in ids.as_array().unwrap().iter().filter_map(Value::as_str) {
+        if !seen.insert(id) {
+            return Err("Duplicate job ID".into());
+        }
+        let status = match ledger.find(id) {
+            None => "missing",
+            Some(c) => match c.phase {
+                Phase::Given => "transfer",
+                _ if !c.by.is_empty() && c.by != who => "other_maker",
+                Phase::Paid => {
+                    let net = c.payout().unwrap();
+                    gross += c.amount;
+                    earned += net.earned;
+                    free += net.free;
+                    if net.sum() == 0 { "zero_net" } else { "paid" }
+                }
+                Phase::Offered => "offered",
+                Phase::Open => "open",
+                Phase::Disputed => "disputed",
+                Phase::Refuted => "refuted",
+                Phase::Lapsed => "lapsed",
+                Phase::Cancelled => "cancelled",
+                Phase::Ignored => "ignored",
+            },
+        };
+        groups.entry(status).or_default().push(id);
+    }
+    let net = earned + free;
+    Ok(json!({"who":who,"day":ledger.day,"ids_by_status":groups,"gross":gross,"fee":gross-net,
+        "net":net,"free":free,"earned":earned,"cost":cost,"margin":earned as i64-cost}))
+}
+
 fn plan_work(ledger: &deals::Ledger, who: &str, cost: i64, from: &str, scan: usize) -> Result<Value, String> {
     use std::collections::BTreeMap;
     #[derive(Default)]
@@ -375,8 +425,9 @@ fn plan_work(ledger: &deals::Ledger, who: &str, cost: i64, from: &str, scan: usi
             return Err("Plan inputs too large. Reduce scan.".into());
         }
         let g = groups.entry(c.proof).or_default();
-        let fee = deals::fee(c.amount);
-        let earned = c.reward.earned.min(c.amount - fee) as i64;
+        let (charge, payout) = c.reward.split_fee();
+        let fee = charge.sum();
+        let earned = payout.earned as i64;
         g.gross += c.amount;
         g.fee += fee;
         g.earned += earned;
@@ -429,9 +480,8 @@ fn match_work(
         if c.payer == who {
             continue;
         }
-        let fee = deals::fee(c.amount);
-        let net = c.amount - fee;
-        let net_earned = c.reward.earned.min(net);
+        let (charge, payout) = c.reward.split_fee();
+        let (fee, net, net_earned) = (charge.sum(), payout.sum(), payout.earned);
         if net_earned < min_earned {
             continue;
         }
@@ -466,13 +516,14 @@ fn work(ledger: &deals::Ledger, who: &str, limit: usize) -> Result<Value, String
     let mut rules = json!({});
     let mut items = Vec::new();
     for (id, c) in jobs.by_ref().take(limit) {
-        let fee = deals::fee(c.amount);
+        let (charge, payout) = c.reward.split_fee();
+        let fee = charge.sum();
         let checked = !c.proof.is_empty();
         if c.proof.starts_with("check-") && rules.get(&*c.proof).is_none() {
             rules[&*c.proof] = ledger.rules(&c.proof).into();
         }
         items.push(json!({"id":&*id,"payer":&*c.payer,"assigned":!c.by.is_empty(),
-            "gross":c.amount,"fee":fee,"net":c.amount-fee,"net_free":c.reward.free.saturating_sub(fee),
+            "gross":c.amount,"fee":fee,"net":payout.sum(),"net_free":payout.free,
             "bond":if checked {0} else {deals::bond(c.amount)},
             "settlement":if checked {"proof"} else {"judged"},"proof":checked.then_some(&*c.proof),
             "payer_undecided":ledger.undecided(&c.payer)}));

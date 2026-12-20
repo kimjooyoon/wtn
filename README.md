@@ -113,6 +113,14 @@ Pass `next_cursor` as `cursor` until null, even on an empty page. Lower `scan` (
 
 Anyone controlling a sponsor session can approve multiple distinct texts. Never connect a treasury or expose sponsor access to untrusted clients. Rewording, copying, multiple accounts and reserving a receipt name can defeat the intended allocation policy. Review the needs document before approval and pause edits while paying. The needs and ledger files have separate locks. A transfer does not count as a paid job in `usage`. Finalize blocks separately when using validators.
 
+### Reconcile a draft after delivery
+
+Call `earnings` with `{"who":"mina","ids":["guide","order"],"cost":32}`. Supply 1–256 distinct IDs. A duplicate rejects the request. Subtract the actual production cost once per draft in earned ledger units. Use zero to query rewards alone. When splitting one draft across calls, subtract cost only once.
+
+`ids_by_status` groups IDs in request order within each status. Only the named maker's settled job rewards contribute to `gross`, `fee`, `net`, `free` and `earned`. A settlement with no net payment appears under `zero_net`. Pending, missing, cancelled and unsuccessful jobs, named transfers and other makers' jobs are separate. `margin` is earned rewards minus the supplied cost. This excludes lost or returned bonds, dispute awards and all other account movements. Check `balances` for spendable funds.
+
+For individual receipts use `claim` or `claims`. A settled job has a `paid` object with payout day and the same monetary fields. Free units are reported as received even after expiry. The ledger reconstructs this history from events when rebuilding its cache. These are local ledger results and do not establish chain finality or cash income.
+
 If the seller must pay for inputs first, add `"maker":"seller"` to `want`. Only that seller can deliver. Before spending, call `claim` with the order ID. Check the payer, offered phase, named seller in `by`, fee and net reward in `if_paid`. For text checks, pass `proof` to `rules`. The payer can still cancel before delivery and checks can still fail. Leaving out `maker` keeps the offer open to the first successful submission.
 
 ### Test a contribution bounty
