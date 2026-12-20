@@ -2085,10 +2085,14 @@ struct DraftGroup {
     // An unbroken prefix before payer limits. If 64 orders remain after
     // applying a new cap, no omitted order can improve the result.
     prefix: Vec<DraftEntry>,
+    alternatives: std::cell::OnceCell<Box<[DraftEntry]>>,
 }
 
 impl DraftGroup {
     fn select_prefix(&self, cap: usize, positive: usize) -> Option<Vec<DraftEntry>> {
+        if let Some(rows) = self.alternatives.get() {
+            return Some(pick_cap(rows, cap, 64));
+        }
         let complete = positive == self.prefix.len();
         if !complete && self.prefix.len() < 64 {
             return None;
@@ -2145,6 +2149,7 @@ impl DraftGroup {
             if c.proof != self.proof || self.scope == if c.assigned { "open" } else { "assigned" } {
                 continue;
             }
+            self.alternatives.take();
             let (fee, payout) = c.reward.split_fee();
             let earned = payout.earned;
             if earned > 0 && !self.prefix.is_empty() {
@@ -2300,10 +2305,19 @@ impl DraftChoices {
 
 impl DraftGroup {
     fn compare(&self, ledger: &deals::Ledger, who: &str, limit: usize) -> PayerComparison<'_> {
-        let result = DraftChoices::compare(Cow::Borrowed(&self.prefix), limit);
-        if self.prefix.len() == self.positive || result.counts[0] == limit {
-            return result;
+        if self.alternatives.get().is_none() {
+            let result = DraftChoices::compare(Cow::Borrowed(&self.prefix), limit);
+            if self.prefix.len() == self.positive || result.counts[0] == limit {
+                return result;
+            }
         }
+        let rows = self.alternatives.get_or_init(|| self.collect_alternatives(ledger, who));
+        DraftChoices::compare(Cow::Borrowed(rows), limit)
+    }
+
+    // Reduce at the maximum page size so all smaller limits can reuse
+    // these same candidates. At most sum(floor(64/j)) = 280 survive.
+    fn collect_alternatives(&self, ledger: &deals::Ledger, who: &str) -> Box<[DraftEntry]> {
         let public = self.scope != "assigned";
         let assigned = self.scope != "open";
         let mut choices = DraftChoices::default();
@@ -2311,7 +2325,7 @@ impl DraftGroup {
             if c.proof == self.proof {
                 let (fee, payout) = c.reward.split_fee();
                 if payout.earned > 0 {
-                    choices.add(id, fee.sum(), payout, c.payer, !c.by.is_empty(), limit);
+                    choices.add(id, fee.sum(), payout, c.payer, !c.by.is_empty(), 64);
                 }
             }
         };
@@ -2328,7 +2342,8 @@ impl DraftGroup {
                 }
             }
         }
-        choices.finish(limit)
+        choices.reduce(64);
+        choices.0.into_boxed_slice()
     }
 }
 
@@ -2447,6 +2462,7 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                 max_per_payer,
                 orders,
                 prefix,
+                alternatives: Default::default(),
             }));
         }
         let group = session.draft.as_deref().unwrap();
