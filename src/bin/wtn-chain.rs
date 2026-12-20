@@ -54,10 +54,6 @@ fn bytes<const N: usize>(s: &str) -> Result<[u8; N]> {
     Ok(out)
 }
 
-fn hex(data: &[u8]) -> String {
-    data.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn public(id: &str) -> Result<VerifyingKey> {
     let key = VerifyingKey::from_bytes(&bytes(id)?)?;
     if key.is_weak() {
@@ -219,7 +215,7 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
             File::open("/dev/urandom")?.read_exact(&mut secret)?;
             publish(node, "validator.private", &secret)?;
         }
-        return Ok(hex(signing_key(node)?.verifying_key().as_bytes()));
+        return Ok(lines::to_hex(signing_key(node)?.verifying_key().as_bytes()));
     }
     if matches!(command, "init" | "init-fixed") && args.len() >= 5 {
         let validators: BTreeSet<_> = args[2..].iter().cloned().collect();
@@ -334,7 +330,7 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
                 return Ok(id);
             }
             let key = signing_key(node)?;
-            let who = hex(key.verifying_key().as_bytes());
+            let who = lines::to_hex(key.verifying_key().as_bytes());
             if !genesis.validators.contains(&who) {
                 return Err("not a validator".into());
             }
@@ -346,7 +342,7 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
                 return Err("already voted for another block".into());
             }
             if !block.votes.iter().any(|(v, _)| v == &who) {
-                block.votes.push((who, hex(&key.sign(id.as_bytes()).to_bytes())));
+                block.votes.push((who, lines::to_hex(&key.sign(id.as_bytes()).to_bytes())));
             }
             Ok(String::from_utf8(block.encode()?)?)
         }

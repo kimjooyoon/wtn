@@ -551,13 +551,7 @@ fn unquoted(argument: &str) -> Result<String, String> {
 }
 
 pub(crate) fn hex(text: &str) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(text.len() * 2);
-    for byte in text.bytes() {
-        out.push(DIGITS[(byte >> 4) as usize] as char);
-        out.push(DIGITS[(byte & 15) as usize] as char);
-    }
-    out
+    lines::to_hex(text.as_bytes())
 }
 
 /// Judged work needs a second amount available to dispute it. Comments never cost anything.

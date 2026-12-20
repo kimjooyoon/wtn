@@ -129,7 +129,7 @@ dependencies = [
 [[package]]
 name = "deals"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/deals#77f6bcf68f6d985047fb67d1d0bd2cc7f27d3194"
+source = "git+https://github.com/kimjooyoon/deals#a251c6c7212fdfaa36af0d99e8a3c50643b2fce2"
 dependencies = [
  "lines",
  "serde",
@@ -263,7 +263,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "lines"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/lines#45c3252474e8f983aaefb6dd3a9e84859ebe8a07"
+source = "git+https://github.com/kimjooyoon/lines#b64624f02bb1913efbaedf57d2fec0366773a27f"
 dependencies = [
  "bytemuck",
  "compact_str",
@@ -294,7 +294,7 @@ dependencies = [
 [[package]]
 name = "needs"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/needs#8678a236335c27684f5bbdb73f6663e71b5f89f9"
+source = "git+https://github.com/kimjooyoon/needs#57b4bf62056647bf23ad13121ee0ccfbe41f47ba"
 dependencies = [
  "bytemuck",
  "lines",
