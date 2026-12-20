@@ -19,6 +19,7 @@ enum Kind {
     Limit(u64),
     MinEarned(u64),
     Names(usize),
+    PhaseIds(usize),
     Cursor,
     OptionalName,
     Flag(&'static str),
@@ -124,14 +125,14 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "phases",
-        "Poll 1–32768 claim IDs within the 1 MiB request limit. Returns day and phases in input order, null for missing IDs. Use claims for details.",
-        &[("ids", Names(32768)), ("revision", Revision)],
+        "Poll 1–32768 claim IDs within the 1 MiB request limit. For ID arrays returns day and phases in input order, null for missing IDs. Use claims for details.",
+        &[("ids", PhaseIds(32768)), ("revision", Revision)],
         false,
     ),
     Tool(
         "watch_phases",
-        "Replace this session's one watch. Returns phases in input order and a watch token for phase_changes. Up to 32768 IDs within 1 MiB.",
-        &[("ids", Names(32768))],
+        "Replace this session's one watch. Returns phases (codes for string IDs) in input order and a watch token for phase_changes. Up to 32768 IDs within 1 MiB.",
+        &[("ids", PhaseIds(32768))],
         false,
     ),
     Tool(
@@ -276,8 +277,14 @@ impl Tool {
                 MinEarned(max) => json!({"type":"integer","minimum":0,"maximum":max,"default":0}),
                 Limit(max) => json!({"type":"integer","minimum":1,"maximum":max,"default":10}),
                 Amount => json!({"type":"integer","minimum":2,"maximum":1000000000}),
-                Names(max) => {
-                    json!({"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":max})
+                Names(max) | PhaseIds(max) => {
+                    let array =
+                        json!({"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":max});
+                    if matches!(kind, PhaseIds(_)) {
+                        json!({"oneOf":[array,{"type":"string","minLength":1,"description":"Join IDs with one ASCII space for compact results. Instead of phases read legend[codes[i]] per ID (null if missing). Each reply has its own legend."}]})
+                    } else {
+                        array
+                    }
                 }
             }
         }
@@ -313,7 +320,10 @@ impl Tool {
                     MinEarned(max) => args.get(field).is_none() || v.as_u64().is_some_and(|n| n <= max),
                     Limit(max) => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=max).contains(&n)),
                     Amount => v.as_u64().is_some_and(|n| (2..=1_000_000_000).contains(&n)),
-                    Names(max) => v.as_array().is_some_and(|names| {
+                    PhaseIds(max) if v.is_string() => {
+                        v.as_str().unwrap().split(' ').enumerate().all(|(i, id)| i < max && name(id))
+                    }
+                    Names(max) | PhaseIds(max) => v.as_array().is_some_and(|names| {
                         (1..=max).contains(&names.len()) && names.iter().all(|n| n.as_str().is_some_and(name))
                     }),
                 }
@@ -353,14 +363,22 @@ impl Tool {
             }
             "watch_phases" => {
                 let (ledger, current) = m.deals.read_versioned()?;
-                let ids: Vec<_> = args["ids"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+                let ids: Vec<_> = match &args["ids"] {
+                    Value::String(s) => s.split(' ').collect(),
+                    Value::Array(items) => items.iter().map(|v| v.as_str().unwrap()).collect(),
+                    _ => unreachable!(),
+                };
                 let (watch, phases) = ledger.watch_phases(&ids, &current);
                 drop(ids);
-                for (item, phase) in args["ids"].as_array_mut().unwrap().iter_mut().zip(phases) {
-                    set_phase(item, phase);
-                }
                 let mut result = json!({"day":ledger.day,"revision":current,"watch":watch});
-                result["phases"] = args["ids"].take();
+                if args["ids"].is_string() {
+                    encode_phases(&mut result, phases.into_iter());
+                } else {
+                    for (item, phase) in args["ids"].as_array_mut().unwrap().iter_mut().zip(phases) {
+                        set_phase(item, phase);
+                    }
+                    result["phases"] = args["ids"].take();
+                }
                 Ok(result)
             }
             "phase_changes" => {
@@ -372,13 +390,16 @@ impl Tool {
             }
             "phases" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
-                // The validated IDs are consumed in order. Reuse both the array and its strings.
-                for item in args["ids"].as_array_mut().unwrap() {
-                    let phase = ledger.find(item.as_str().unwrap()).map(|claim| claim.phase_name());
-                    set_phase(item, phase);
-                }
+                let phase = |id: &str| ledger.find(id).map(|c| c.phase_name());
                 let mut result = json!({"day":ledger.day});
-                result["phases"] = args["ids"].take();
+                if let Some(ids) = args["ids"].as_str() {
+                    encode_phases(&mut result, ids.split(' ').map(phase));
+                } else {
+                    for item in args["ids"].as_array_mut().unwrap() {
+                        set_phase(item, phase(item.as_str().unwrap()));
+                    }
+                    result["phases"] = args["ids"].take();
+                }
                 Ok(result)
             }
             "reads" | "claims" | "claim" => {
@@ -939,6 +960,24 @@ fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
         receipt["free"] = json!(gross - fee - earned);
     }
     Ok(receipt)
+}
+
+fn encode_phases(result: &mut Value, phases: impl Iterator<Item = Option<&'static str>>) {
+    // At most ten public phases and one missing value, assigned in first-seen order.
+    let mut labels = Vec::new();
+    let mut legend = json!({});
+    let mut codes = String::with_capacity(phases.size_hint().0);
+    for label in phases {
+        let index = labels.iter().position(|&l| l == label).unwrap_or_else(|| {
+            let i = labels.len();
+            labels.push(label);
+            legend[char::from(b'A' + i as u8).to_string()] = Value::from(label);
+            i
+        });
+        codes.push(char::from(b'A' + index as u8));
+    }
+    result["codes"] = Value::String(codes);
+    result["legend"] = legend;
 }
 
 fn set_phase(item: &mut Value, phase: Option<&str>) {

@@ -1578,3 +1578,46 @@ fn watch_reports_net_phases_and_rejects_lost_or_replaced_cursors() {
         assert_eq!(replies[i]["error"]["code"], -32602);
     }
 }
+
+#[test]
+fn compact_ids_preserve_positions_and_reject_ambiguous_lists_before_replacing_a_watch() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-compact-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    fs::write(&path, "deposit p 100\noffer a p 10\npay p m 5 gift\n").unwrap();
+    let array = ("watch_phases", json!({"ids":["a","미등록","gift","a"]}));
+    let old = session(&dir.0, &[], vec![array]);
+    let baseline = &old[0]["result"]["structuredContent"];
+    let mut calls = vec![
+        ("watch_phases", json!({"ids":"a 미등록 gift a"})),
+        ("phases", json!({"ids":"gift a 미등록","revision":baseline["revision"]})),
+        ("phases", json!({"ids":vec!["a";32768].join(" ")})),
+    ];
+    for invalid in ["", " a", "a ", "a  b", "a\tb", "a\nb", "a\u{a0}b", "a #b", "a b\""] {
+        calls.push(("watch_phases", json!({"ids":invalid})));
+    }
+    calls.push(("watch_phases", json!({"ids":vec!["a";32769].join(" ")})));
+    calls.push(("claims", json!({"ids":"a gift"})));
+    let end = calls.len();
+    calls.push(("phase_changes", json!({"watch":baseline["watch"]})));
+    let replies = session_after(&dir.0, &[], calls, |i| {
+        if i + 1 == end {
+            writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "cancel a p").unwrap();
+        }
+    });
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["watch"], baseline["watch"]);
+    for (i, expected) in [(0, baseline["phases"].clone()), (1, json!(["given", "offered", null]))] {
+        assert!(page(i).get("phases").is_none());
+        let codes = page(i)["codes"].as_str().unwrap();
+        assert!(codes.is_ascii());
+        let decoded: Vec<_> = codes.chars().map(|c| page(i)["legend"].get(c.to_string()).unwrap()).collect();
+        assert_eq!(json!(decoded), expected);
+        assert_eq!(page(i)["revision"], baseline["revision"]);
+    }
+    assert_eq!(page(2)["codes"].as_str().unwrap().len(), 32768);
+    for r in &replies[3..end] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    assert_eq!(page(end)["changes"], json!({"cancelled":[0,3]}));
+}
