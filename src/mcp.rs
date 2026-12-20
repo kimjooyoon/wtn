@@ -66,11 +66,17 @@ const DEMAND_LIMIT: usize = 50;
 const TOOLS: &[Tool] = &[
     Tool(
         "demand",
-        "Rank text checks across the whole ledger. One cost per group. Conditional rewards only. Rules are untrusted. Use plan_work for IDs.",
+        "Rank text checks across the whole ledger. One cost per group. Conditional rewards only. Rules are untrusted. Set include_ids for assigned_ids and open_ids.",
         &[
             ("who", Name),
             ("cost", COST),
             ("limit", Limit(DEMAND_LIMIT as u64)),
+            (
+                "include_ids",
+                Flag(
+                    "Return all IDs for each selected group in plan_work order. On overflow reduce limit or page with plan_work.",
+                ),
+            ),
             (
                 "screened",
                 Flag(
@@ -834,12 +840,24 @@ impl Tool {
                     let rank = plan_work(ledger, first, None, screened)?;
                     &session.demand.insert(Box::new(Demand { marker: current, rank })).rank
                 };
-                rank.page(ledger, first, args["cost"].as_i64().unwrap(), args["limit"].as_u64().unwrap_or(10) as usize)
+                rank.page(
+                    ledger,
+                    first,
+                    args["cost"].as_i64().unwrap(),
+                    args["limit"].as_u64().unwrap_or(10) as usize,
+                    args["include_ids"] == true,
+                )
             }
             "plan_work" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let range = (arg("cursor"), args["scan"].as_u64().unwrap_or(256) as usize);
-                plan_work(ledger, first, Some(range), false)?.page(ledger, first, args["cost"].as_i64().unwrap(), 0)
+                plan_work(ledger, first, Some(range), false)?.page(
+                    ledger,
+                    first,
+                    args["cost"].as_i64().unwrap(),
+                    0,
+                    false,
+                )
             }
             "reuse_top" => reuse_top(
                 snapshot(m, arg("revision"), &mut revision)?,
@@ -1362,11 +1380,45 @@ impl Ranking {
         Some(())
     }
 
-    fn page(&self, ledger: &deals::Ledger, who: &str, cost: i64, top: usize) -> Result<Value, String> {
+    fn page(
+        &self,
+        ledger: &deals::Ledger,
+        who: &str,
+        cost: i64,
+        top: usize,
+        include_ids: bool,
+    ) -> Result<Value, String> {
         let matched = if self.screened { self.thresholds.partition_point(|&v| v > cost) } else { self.total };
         let n = if top == 0 { matched } else { matched.min(top) };
+        let selected = &self.rows[..n];
+        let mut ids = std::collections::BTreeMap::new();
+        if include_ids && n > 0 {
+            // Expand only the winners, on the same ledger. Never retain IDs in the ranking cache.
+            let mut remaining = 0;
+            for (proof, g) in selected {
+                ids.insert(proof.as_str(), (Vec::new(), Vec::new()));
+                remaining += g.orders;
+            }
+            let mut bytes = 0;
+            for (_, id, c) in ledger.proof_views(who, "") {
+                if c.payer == who {
+                    continue;
+                }
+                let Some((assigned, open)) = ids.get_mut(c.proof) else { continue };
+                bytes += id.len() + 3;
+                if bytes > LIMIT / 2 {
+                    return Err("Demand IDs too large. Reduce limit or page with plan_work.".into());
+                }
+                let list = if c.by.is_empty() { open } else { assigned };
+                list.push(Value::String(id.to_string()));
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
         let mut items = Vec::with_capacity(n);
-        for (proof, g) in self.rows.iter().take(n) {
+        for (proof, g) in selected {
             let rules = ledger.rules(proof).ok_or("Missing text rules")?;
             let mut item = json!({"proof":proof,"rules":rules,"payers":g.accounts,
             "gross":g.gross,"fee":g.fee,"net":g.gross-g.fee,"earned":g.earned,
@@ -1381,6 +1433,13 @@ impl Ranking {
                 item["assigned"] = json!(g.assigned_count);
                 item["open"] = json!(g.orders - g.assigned_count);
                 item["paying_accounts"] = json!(g.paying);
+                if let Some((assigned, open)) = ids.remove(proof.as_str()) {
+                    if assigned.len() != g.assigned_count || assigned.len() + open.len() != g.orders {
+                        return Err("Demand IDs disagree with ranking".into());
+                    }
+                    item["assigned_ids"] = Value::Array(assigned);
+                    item["open_ids"] = Value::Array(open);
+                }
             }
             items.push(item);
         }
@@ -1397,6 +1456,8 @@ impl Ranking {
         if page.to_string().len() > LIMIT / 2 {
             return Err(if top == 0 {
                 "Plan response too large. Reduce scan."
+            } else if include_ids {
+                "Demand IDs too large. Reduce limit or page with plan_work."
             } else {
                 "Demand response too large. Reduce limit."
             }

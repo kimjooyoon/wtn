@@ -3389,3 +3389,68 @@ fn demand_matches_fresh_scans_after_payer_turnover_and_history_gaps() {
         }
     }
 }
+
+#[test]
+fn demand_ids_follow_selection_and_refresh_without_retaining_cancelled_orders() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-demand-ids-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let x = deals::hash(b"has x");
+    let y = deals::hash(b"has y");
+    let mut data = format!(
+        "check 6861732078\ncheck 6861732079\ndeposit a 50000\ndeposit b 50000\ndeposit m 1000\noffer mine m 900 check-{x}\noffer other a 900 rival check-{x}\noffer skip a 800 m check-{y}\noffer 공개 b 30 check-{x}\noffer small b 10 check-{x}\n"
+    );
+    for i in 0..257 {
+        data += &format!("offer job{i} a 20 m check-{x}\n");
+    }
+    fs::write(&path, &data).unwrap();
+    let ask =
+        |cost, include| ("demand", json!({"who":"m","cost":cost,"screened":true,"limit":1,"include_ids":include}));
+    let replies = session_after(
+        &dir.0,
+        &[],
+        vec![ask(1, false), ask(1, true), ask(1, true), ask(40, true), ask(1, false)],
+        |i| {
+            if i == 1 {
+                writeln!(
+                    fs::OpenOptions::new().append(true).open(&path).unwrap(),
+                    "cancel job0 a\noffer replacement a 25 m check-{x}"
+                )
+                .unwrap();
+            }
+        },
+    );
+    let row = |i: usize| &replies[i]["result"]["structuredContent"]["items"][0];
+    assert!(row(0).get("open_ids").is_none());
+    assert_eq!(row(1)["open_ids"], json!(["공개", "small"]));
+    assert_eq!(row(1)["assigned_ids"].as_array().unwrap().len(), 257);
+    assert!(row(1)["assigned_ids"].as_array().unwrap().contains(&json!("job0")));
+    assert_eq!(row(2)["assigned_ids"][0], "replacement");
+    assert!(!row(2)["assigned_ids"].as_array().unwrap().contains(&json!("job0")));
+    assert_eq!(replies[3]["result"]["structuredContent"]["items"], json!([]));
+    assert!(row(4).get("assigned_ids").is_none());
+    assert_eq!(row(4)["assigned"], 257);
+}
+
+#[test]
+fn oversized_demand_ids_do_not_return_partial_groups_or_break_summary_reads() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-demand-size-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let x = deals::hash(b"has x");
+    let mut data = String::from("check 6861732078\ndeposit a 100000\n");
+    let prefix = "x".repeat(200);
+    for i in 0..2700 {
+        data += &format!("offer {prefix}{i} a 10 check-{x}\n");
+    }
+    fs::write(dir.0.join("market.deals"), data).unwrap();
+    let replies = session(
+        &dir.0,
+        &[],
+        vec![("demand", json!({"who":"m","cost":0,"include_ids":true})), ("demand", json!({"who":"m","cost":0}))],
+    );
+    let error = &replies[0]["result"];
+    assert_eq!(error["isError"], true);
+    assert!(error["content"][0]["text"].as_str().unwrap().contains("plan_work"));
+    assert!(error.get("structuredContent").is_none());
+    assert_eq!(replies[1]["result"]["structuredContent"]["items"][0]["open"], 2700);
+}
