@@ -12,6 +12,7 @@ members = ["tools"]
 ed25519-dalek = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 deals = { git = "https://github.com/kimjooyoon/deals" }
 lines = { git = "https://github.com/kimjooyoon/lines" }
 needs = { git = "https://github.com/kimjooyoon/needs" }

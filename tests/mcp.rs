@@ -2705,6 +2705,8 @@ fn retained_candidates_stay_scoped_and_replace_the_previous_set() {
     let token = &result(0)["resume"];
     assert!(token.is_string() && result(0).get("ticket").is_none());
     assert_eq!(token, &result(1)["resume"]);
+    let revision = result(0)["revision"].as_str().unwrap();
+    assert_eq!(token, &deals::hash(format!("candidates {revision} m a z").as_bytes()));
     let none = &result(2)["resume"];
     assert_ne!(token, none);
     let resume = |t: &Value| ("reuse_exact", json!({"resume":t,"unit_cost":0,"min_margin":0,"limit":1,"prepare":true}));

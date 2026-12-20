@@ -1289,12 +1289,21 @@ impl Arrivals {
         use std::cmp::Reverse;
         if self.revision != revision {
             let mut keys = Vec::new();
+            let mut confirmed = None;
             for (i, id) in self.ids.iter().enumerate() {
                 let Ok(c) = proof_job(ledger, id, who) else { continue };
                 let earned = c.reward.split_fee().1.earned;
-                if earned > 0 && c.proof.starts_with("sha256-") && ledger.paid_source(who, &c.proof).is_some() {
-                    keys.push((Reverse(earned), Reverse(c.amount), u16::try_from(i).expect("bounded retained set")));
+                if earned == 0 || !c.proof.starts_with("sha256-") {
+                    continue;
                 }
+                // Only reuse a positive match within this maker's immutable ledger view.
+                if confirmed.as_ref() != Some(&c.proof) {
+                    if ledger.paid_source(who, &c.proof).is_none() {
+                        continue;
+                    }
+                    confirmed = Some(c.proof);
+                }
+                keys.push((Reverse(earned), Reverse(c.amount), u16::try_from(i).expect("bounded retained set")));
             }
             keys.sort_unstable();
             self.ranked.clear();
@@ -1487,26 +1496,23 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     } else if let Some(token) = args["resume"].as_str() {
         Some(retained_set(&mut session.retained, token)?)
     } else if args["retain"] == true {
-        let ids = candidates.as_ref().unwrap();
-        // IDs cannot contain whitespace. Bind the token to the canonical set and maker.
-        let mut key = format!("candidates {revision} {who}");
-        key.reserve_exact(ids.iter().map(|v| v.as_str().unwrap().len() + 1).sum());
-        for id in ids {
-            key.push(' ');
-            key.push_str(id.as_str().unwrap());
-        }
-        let token = deals::hash(key.as_bytes());
-        drop(key);
-        resume = Some(token.clone());
+        use sha2::{Digest, Sha256};
+        // Hash the canonical, space-delimited set while moving IDs out of the request.
+        let mut key = Sha256::new();
+        key.update(format!("candidates {revision} {who}"));
         let ids = candidates
             .take()
             .unwrap()
             .into_iter()
             .map(|v| {
                 let Value::String(id) = v else { unreachable!() };
+                key.update(b" ");
+                key.update(id.as_bytes());
                 id.into()
             })
             .collect();
+        let token = lines::to_hex(&key.finalize());
+        resume = Some(token.clone());
         Some(session.retained.insert(Arrivals { token, ids, ..Arrivals::default() }))
     } else {
         None
