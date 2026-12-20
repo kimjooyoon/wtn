@@ -370,11 +370,17 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "phase_changes",
-        "Poll with the last watch token. Apply changes grouped by phase to zero-based positions, then save the returned watch. On watch_expired restart watch_phases.",
+        "Poll with the last watch token. Apply changes by zero-based position or changed_ids by job ID, then save the returned watch. On watch_expired restart watch_phases.",
         &[
             ("watch", Name),
             COUNTS_ONLY,
             WITH_COUNTS,
+            (
+                "by_id",
+                Flag(
+                    "Return changed_ids grouped by phase, each changed job ID once in lexical order. No changes field. Counts include duplicates. Use alone or with with_counts.",
+                ),
+            ),
             (
                 "distinct",
                 Flag(
@@ -783,7 +789,9 @@ impl Tool {
         }
         if self.0 == "phase_changes" {
             let compact = args["compact"] == true || args["bitmap"] == true;
-            if (args["counts_only"] == true && (args["distinct"] == true || compact || args["ranges"] == true))
+            let positions = args["distinct"] == true || compact || args["ranges"] == true;
+            if (args["counts_only"] == true && (positions || args["by_id"] == true))
+                || (args["by_id"] == true && positions)
                 || (compact && args["ranges"] == true)
             {
                 return false;
@@ -1064,6 +1072,17 @@ impl Tool {
                 if args["counts_only"] == true {
                     let (watch, counts) = ledger.phase_counts(first, &current).ok_or(expired)?;
                     return Ok(json!({"day":ledger.day,"revision":current,"watch":watch,"counts":counts}));
+                }
+                if args["by_id"] == true {
+                    let delta = ledger.phase_id_delta(first, &current, args["with_counts"] == true).ok_or(expired)?;
+                    let mut result = json!({"day":ledger.day,"revision":current,"watch":delta.watch,"changed_ids":{}});
+                    for (label, ids) in delta.changes {
+                        result["changed_ids"][label] = Value::Array(ids.into_iter().map(Value::String).collect());
+                    }
+                    if let Some(counts) = delta.counts {
+                        result["counts"] = json!(counts);
+                    }
+                    return Ok(result);
                 }
                 let bitmap = args["bitmap"] == true;
                 let compact = args["compact"] == true || bitmap;

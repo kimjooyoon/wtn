@@ -5363,3 +5363,44 @@ fn bitmap_and_distinct_polls_preserve_counts_cursor_and_expanded_order() {
         assert_eq!(r["counts"], json!({"offered":24,"missing":109}));
     }
 }
+
+#[test]
+fn by_id_polls_return_unique_names_without_consuming_invalid_requests() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-by-id-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    for ids in [
+        json!({"prefix":"job-","first":"098","count":257,"grow":true}),
+        json!({"prefix":"job-","suffixes":"100 098 100 099"}),
+    ] {
+        fs::write(&path, "deposit p 50000\n").unwrap();
+        let start = ("watch_phases", json!({"ids":ids,"repeat":2,"counts_only":true}));
+        let token = session(&dir.0, &[], vec![start.clone()])[0]["result"]["structuredContent"]["watch"].clone();
+        let mut calls = vec![start];
+        for field in ["counts_only", "compact", "ranges", "bitmap", "distinct", "by_id"] {
+            let mut bad = json!({"watch":token,"by_id":true});
+            bad[field] = if field == "by_id" { json!(1) } else { json!(true) };
+            calls.push(("phase_changes", bad));
+        }
+        calls.push(("phase_changes", json!({"watch":token,"by_id":true,"with_counts":true})));
+        calls.push(("phase_changes", json!({"watch":token,"by_id":true})));
+        let replies = session_after(&dir.0, &[], calls, |i| {
+            if i == 0 {
+                writeln!(
+                    fs::OpenOptions::new().append(true).open(&path).unwrap(),
+                    "offer job-100 p 10\noffer job-098 p 10\noffer job-099 p 10\ncancel job-099 p"
+                )
+                .unwrap();
+            }
+        });
+        for r in &replies[1..7] {
+            assert_eq!(r["error"]["code"], -32602);
+        }
+        let delta = &replies[7]["result"]["structuredContent"];
+        assert!(delta.get("changes").is_none());
+        assert_eq!(delta["changed_ids"], json!({"offered":["job-098","job-100"],"cancelled":["job-099"]}));
+        assert_eq!(delta["counts"]["offered"], if ids.get("count").is_some() { 4 } else { 6 });
+        assert_eq!(delta["counts"]["cancelled"], 2);
+        assert!(replies[8]["result"]["content"][0]["text"].as_str().unwrap().starts_with("watch_expired"));
+    }
+}
