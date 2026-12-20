@@ -1922,3 +1922,71 @@ fn signed_exact_writers_cannot_advance_to_the_next_order_on_retry() {
         1
     );
 }
+
+#[test]
+fn offer_ids_feed_a_watch_and_resume_at_full_page_cursors() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-id-pages-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let mut ledger = String::from("deposit ann 1000000\n");
+    let prefix = "가".repeat(165);
+    for i in 0..2100 {
+        ledger.push_str(&format!("offer {}{i:04} ann 5\n", prefix));
+    }
+    fs::write(&path, &ledger).unwrap();
+    let compact = ("offers", json!({"ids_only":true,"revision":"latest"}));
+    let replies =
+        session(&dir.0, &[], vec![compact, ("offers", json!({"ids_only":false})), ("offers", json!({"ids_only":1}))]);
+    let first = &replies[0]["result"]["structuredContent"];
+    let full = &replies[1]["result"]["structuredContent"];
+    assert!(replies[2]["result"]["isError"] == true || replies[2].get("error").is_some());
+    let page = first["ids"].as_str().unwrap();
+    assert_eq!(page.len(), 2088 * 500 - 1);
+    assert!(first.get("offers").is_none());
+    assert_eq!(full["offers"].as_array().unwrap().len(), 50);
+    let replies = session(
+        &dir.0,
+        &[],
+        vec![
+            ("watch_phases", json!({"ids":page})),
+            ("offers", json!({"cursor": first["next_cursor"],"revision":first["revision"]})),
+            ("offers", json!({"ids_only":true,"cursor":full["next_cursor"]})),
+        ],
+    );
+    let answer = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(answer(0)["codes"].as_str().unwrap().len(), 2088);
+    assert_eq!(answer(1)["offers"].as_array().unwrap().len(), 12);
+    assert_eq!(answer(1)["offers"][0]["claim"], format!("{}2088", prefix));
+    assert_eq!(
+        answer(2)["ids"].as_str().unwrap(),
+        (50..2100).map(|i| format!("{}{i:04}", prefix)).collect::<Vec<_>>().join(" ")
+    );
+    assert!(answer(2)["next_cursor"].is_null());
+}
+
+#[test]
+fn offer_id_pages_bound_watch_count_and_detect_drift() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-id-count-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let start = ("offers", json!({"ids_only":true,"revision":"latest"}));
+    let mut ledger = String::from("deposit ann 1000000\n");
+    fs::write(&path, &ledger).unwrap();
+    let empty = session(&dir.0, &[], vec![start.clone()]);
+    assert_eq!(empty[0]["result"]["structuredContent"]["ids"], "");
+    for i in 0..32769 {
+        ledger.push_str(&format!("offer x{i:05} ann 5\n"));
+    }
+    fs::write(&path, &ledger).unwrap();
+    let first = session(&dir.0, &[], vec![start]);
+    let page = &first[0]["result"]["structuredContent"];
+    assert_eq!(page["ids"].as_str().unwrap().split(' ').count(), 32768);
+    let next = ("offers", json!({"cursor":page["next_cursor"],"revision":page["revision"],"ids_only":true}));
+    let last = session(&dir.0, &[], vec![next.clone()]);
+    assert_eq!(last[0]["result"]["structuredContent"]["ids"], "x32768");
+    assert!(last[0]["result"]["structuredContent"]["next_cursor"].is_null());
+    ledger.push_str("cancel x32768 ann\n");
+    fs::write(&path, ledger).unwrap();
+    let stale = session(&dir.0, &[], vec![next]);
+    assert!(stale[0]["result"]["content"][0]["text"].as_str().unwrap().contains("ledger_changed"));
+}

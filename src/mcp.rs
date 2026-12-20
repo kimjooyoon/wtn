@@ -188,7 +188,16 @@ const TOOLS: &[Tool] = &[
     Tool(
         "offers",
         "Outstanding offers, highest rewards first. Pass next_cursor as cursor to continue.",
-        &[("cursor", Cursor), ("revision", Revision)],
+        &[
+            ("cursor", Cursor),
+            ("revision", Revision),
+            (
+                "ids_only",
+                Flag(
+                    "Return ids as one space-separated string instead of offer objects. Pass nonempty ids to phases or watch_phases. Up to 32768 per page.",
+                ),
+            ),
+        ],
         false,
     ),
     Tool("claim", "Inspect one claim, including phase and due day.", &[("id", Name)], false),
@@ -387,6 +396,23 @@ impl Tool {
                 many(&args["payers"], |payer| Ok(ledger.usage(payer)))
             }
             "earnings" => earnings(m.deals.read()?, first, &args["ids"], args["cost"].as_i64().unwrap()),
+            "offers" if args["ids_only"] == true => {
+                let ledger = snapshot(m, arg("revision"), &mut revision)?;
+                let mut ids = String::new();
+                let mut next = None;
+                for (i, (place, id)) in ledger.offer_ids(arg("cursor")).enumerate() {
+                    // Names never need JSON escaping. Reserve space for the next MCP request envelope.
+                    if i == 32768 || ids.len() + id.len() + usize::from(i > 0) > LIMIT - 4096 {
+                        next = Some(place);
+                        break;
+                    }
+                    if i > 0 {
+                        ids.push(' ');
+                    }
+                    ids.push_str(&id);
+                }
+                Ok(json!({"ids":ids,"next_cursor":next}))
+            }
             "ledger_head" => {
                 let (ledger, current) = m.deals.read_versioned()?;
                 Ok(json!({"day":ledger.day,"revision":current}))
