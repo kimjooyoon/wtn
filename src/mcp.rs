@@ -1384,8 +1384,8 @@ impl Ranking {
             }
             items.push(item);
         }
-        let mut page =
-            json!({"day":ledger.day,"who":who,"cost":cost,"scanned":self.scanned,"skipped":self.skipped,"items":items});
+        let mut page = json!({"day":ledger.day,"who":who,"cost":cost,"scanned":self.scanned,"skipped":self.skipped});
+        page["items"] = Value::Array(items);
         if top == 0 {
             page["next_cursor"] = json!(self.next);
         } else {
@@ -1499,8 +1499,10 @@ fn reuse_summary(
         })
         .collect();
     items.sort_by_key(|b| Reverse(b["margin"].as_u64()));
-    json!({"who":who,"day":day,"scanned":scanned,"matched":matched,"items":items,
-        "unit_cost":unit_cost,"earned":total,"margin":total-unit_cost*matched as u64})
+    let mut result = json!({"who":who,"day":day,"scanned":scanned,"matched":matched,
+        "unit_cost":unit_cost,"earned":total,"margin":total-unit_cost*matched as u64});
+    result["items"] = Value::Array(items);
+    result
 }
 
 fn reuse_plan(ledger: &deals::Ledger, who: &str, from: &str, minimum: u64) -> Result<Value, String> {
@@ -1616,7 +1618,9 @@ fn work(ledger: &deals::Ledger, who: &str, limit: usize) -> Result<Value, String
             "payer_undecided":ledger.undecided(&c.payer)}));
     }
     let more = jobs.next().is_some();
-    let result = json!({"who":who,"day":ledger.day,"available":funds.sum(),"more":more,"items":items,"rules":rules});
+    let mut result = json!({"who":who,"day":ledger.day,"available":funds.sum(),"more":more});
+    result["items"] = Value::Array(items);
+    result["rules"] = rules;
     if result.to_string().len() > LIMIT / 2 {
         return Err("Work response too large. Reduce limit or use offers.".into());
     }
@@ -2480,7 +2484,13 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
             Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
         };
         if let Some(response) = response {
-            writeln!(output, "{response}").and_then(|_| output.flush()).map_err(|e| e.to_string())?;
+            line.clear();
+            serde_json::to_writer(&mut line, &response).map_err(|e| e.to_string())?;
+            line.push(b'\n');
+            output.write_all(&line).and_then(|_| output.flush()).map_err(|e| e.to_string())?;
+            if line.capacity() > LIMIT {
+                line = Vec::new();
+            }
         }
     }
 }
