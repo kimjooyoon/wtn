@@ -20,6 +20,7 @@ enum Kind {
     Limit(u64),
     MinEarned(u64),
     Names(usize),
+    Candidates,
     CompactIds(usize),
     Cursor,
     OptionalName,
@@ -268,6 +269,7 @@ const TOOLS: &[Tool] = &[
             ("unit_cost", COST),
             ("min_margin", BATCH_TOTAL),
             ("limit", Limit(32768)),
+            ("candidates", Candidates),
             (
                 "compact",
                 Flag(
@@ -335,6 +337,10 @@ impl Tool {
                 MinEarned(max) => json!({"type":"integer","minimum":0,"maximum":max,"default":0}),
                 Limit(max) => json!({"type":"integer","minimum":1,"maximum":max,"default":10}),
                 Amount => json!({"type":"integer","minimum":2,"maximum":1000000000}),
+                Candidates => {
+                    json!({"type":"array","items":{"type":"string","minLength":1},"maxItems":1024,"uniqueItems":true,
+                    "description":"Rank only these IDs, e.g. offer_changes.added. Skip unavailable or ineligible jobs. Empty selects none. Omit for the whole market. Repeat the same list on commit."})
+                }
                 Names(max) | CompactIds(max) => {
                     let array =
                         json!({"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":max});
@@ -349,7 +355,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|OptionalName|Limit(_)|MinEarned(_)|Scan|ItemBytes|Revision|CommitRevision|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
+            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|ItemBytes|Revision|CommitRevision|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
     }
 
     fn accepts(&self, args: &Value) -> bool {
@@ -360,6 +366,14 @@ impl Tool {
             && self.2.iter().all(|&(field, kind)| {
                 let v = &args[field];
                 match kind {
+                    Candidates => {
+                        args.get(field).is_none()
+                            || v.as_array().is_some_and(|ids| {
+                                let mut seen = std::collections::BTreeSet::new();
+                                ids.len() <= 1024
+                                    && ids.iter().all(|id| id.as_str().is_some_and(|s| name(s) && seen.insert(s)))
+                            })
+                    }
                     OptionalName => args.get(field).is_none() || v.as_str().is_some_and(name),
                     Name => v.as_str().is_some_and(name),
                     Cursor => args.get(field).is_none() || v.as_str().is_some_and(|s| !s.is_empty()),
@@ -922,12 +936,25 @@ fn reusable_arrivals(
     limit: usize,
     added: &std::collections::BTreeSet<lines::Name>,
 ) -> Value {
+    reuse_summary(ledger.day, who, unit, added.len(), rank_arrivals(ledger, who, unit, limit, added, false))
+}
+
+type ReuseOrder = (lines::Name, lines::Name, u64, bool);
+
+fn rank_arrivals<'a>(
+    ledger: &deals::Ledger,
+    who: &str,
+    unit: u64,
+    limit: usize,
+    added: &'a std::collections::BTreeSet<lines::Name>,
+    exact: bool,
+) -> impl ExactSizeIterator<Item = ReuseOrder> + 'a {
     use std::cmp::Reverse;
     let mut best = std::collections::BinaryHeap::new();
     for id in added {
         let Ok(c) = proof_job(ledger, id, who) else { continue };
         let earned = c.reward.split_fee().1.earned;
-        if earned <= unit {
+        if earned <= unit || (exact && !c.proof.starts_with("sha256-")) {
             continue;
         }
         // Match reuse_top ties by gross reward then ascending ID. Arrivals already follow ID order.
@@ -941,11 +968,9 @@ fn reusable_arrivals(
             }
         }
     }
-    let orders = best
-        .into_sorted_vec()
+    best.into_sorted_vec()
         .into_iter()
-        .map(|Reverse((earned, _, Reverse(id), src, assigned))| (src, id.clone(), earned, assigned));
-    reuse_summary(ledger.day, who, unit, added.len(), orders)
+        .map(|Reverse((earned, _, Reverse(id), src, assigned))| (src, id.clone(), earned, assigned))
 }
 
 fn reuse_summary(
@@ -1121,7 +1146,20 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value) -> Result<Value, String>
         return Err("ledger_changed: reconcile before submitting another batch".into());
     }
     let day = ledger.day;
-    let (scanned, orders) = ledger.ranked_exact(who, unit, limit);
+    let candidates;
+    let (scanned, orders): (_, Box<dyn ExactSizeIterator<Item = ReuseOrder>>) =
+        if let Some(ids) = args.get("candidates") {
+            candidates = ids
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| lines::Name::from(id.as_str().unwrap()))
+                .collect::<std::collections::BTreeSet<_>>();
+            (candidates.len(), Box::new(rank_arrivals(ledger, who, unit, limit, &candidates, true)))
+        } else {
+            let (scanned, orders) = ledger.ranked_exact(who, unit, limit);
+            (scanned, Box::new(orders))
+        };
     let count = orders.len();
     let compact = args["compact"] == true;
     let mut event_bytes = 0;

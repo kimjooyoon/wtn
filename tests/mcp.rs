@@ -2190,3 +2190,52 @@ fn compact_exact_checks_the_whole_event_budget_before_publication() {
     assert_eq!(page(3)["ids"], format!("{:0245}", 4096));
     assert_eq!(fs::metadata(&path).unwrap().len() as usize, text.len() + 1024 * 1024);
 }
+
+#[test]
+fn exact_candidates_never_expand_to_the_whole_market() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-subset-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let x = format!("sha256-{}", deals::hash(b"x"));
+    let y = format!("sha256-{}", deals::hash(b"y"));
+    let rule = format!("check-{}", deals::hash(b"has x"));
+    let data = format!(
+        "check 6861732078\ndeposit p 2000\ndeposit m 500\noffer a p 10 {x}\nprove a m 78\noffer b p 10 {y}\nprove b m 79\noffer c p 10 {rule}\nprove c m 78\noffer outside p 500 {x}\noffer wide p 300 {rule}\noffer private p 110 rival {x}\noffer mine m 110 {x}\noffer gone p 90 {x}\ncancel gone p\noffer z p 20 {x}\noffer j p 20 {x}\noffer k p 30 m {y}\noffer zero p 10 {x}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let run = |calls| session(&dir.0, &["--as", "m"], calls);
+    let query = |ids: Value| ("reuse_exact", json!({"candidates":ids,"unit_cost":9,"limit":2,"min_margin":1}));
+    let scoped = query(json!(["z", "private", "wide", "gone", "mine", "k", "unknown", "zero", "j", "a"]));
+    let mut many: Vec<_> = (0..1024).map(|i| format!("missing{i}")).collect();
+    let res = run(vec![scoped.clone(), query(json!([])), query(json!(many))]);
+    let preview = &res[0]["result"]["structuredContent"];
+    assert_eq!(preview["ids"], json!(["k", "j"]));
+    assert_eq!(preview["sources"], json!(["b", "a"]));
+    assert_eq!(preview["scanned"], 10);
+    for r in &res[1..] {
+        assert_eq!(r["result"]["structuredContent"]["eligible"], false);
+    }
+    many.push("j".into());
+    let commit = |ids| {
+        let mut call = query(ids);
+        call.1["commit_revision"] = preview["revision"].clone();
+        call
+    };
+    let bad = run(vec![
+        commit(json!(null)),
+        commit(json!(["j", "j"])),
+        commit(json!(many)),
+        commit(json!(["a b"])),
+        commit(json!([])),
+    ]);
+    for r in &bad[..4] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    assert_eq!(bad[4]["result"]["isError"], true);
+    assert_eq!(fs::read_to_string(&path).unwrap(), data);
+    let pay = commit(scoped.1["candidates"].clone());
+    let paid = run(vec![pay.clone(), pay]);
+    assert_eq!(paid[0]["result"]["structuredContent"]["ids"], preview["ids"]);
+    assert_eq!(paid[1]["result"]["isError"], true);
+    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{data}reuse k m b\nreuse j m a\n"));
+}
