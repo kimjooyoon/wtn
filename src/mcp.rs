@@ -441,12 +441,22 @@ fn plan_work(
         assigned: Vec<lines::Name>,
         open: Vec<lines::Name>,
         payers: BTreeMap<lines::Name, i64>,
+        last: lines::Name,
+        subtotal: i64,
+        accounts: usize,
+        paying: usize,
+        largest: i64,
         gross: u64,
         fee: u64,
         earned: i64,
         assigned_earned: i64,
     }
-    let mut jobs = ledger.proof_candidates(who, from);
+    let by_payer = (top != 0).then(|| ledger.payer_proofs(who)).flatten();
+    let streaming = by_payer.is_some();
+    let mut jobs: Box<dyn Iterator<Item = _> + '_> = match by_payer {
+        Some(all) => Box::new(all.map(|c| (lines::Name::default(), lines::Name::default(), c))),
+        None => Box::new(ledger.proof_candidates(who, from)),
+    };
     let mut groups = BTreeMap::<lines::Name, Group>::new();
     let (mut scanned, mut skipped) = (0, 0);
     let mut bytes = 0;
@@ -457,9 +467,10 @@ fn plan_work(
             continue;
         }
         let g = groups.entry(c.proof).or_default();
-        let payer = g.payers.entry(c.payer);
+        let (charge, payout) = c.reward.split_fee();
+        let earned = payout.earned as i64;
         if top == 0 {
-            bytes += id.len() + payer.key().len();
+            bytes += id.len() + c.payer.len();
             if bytes > LIMIT {
                 return Err("Plan inputs too large. Reduce scan.".into());
             }
@@ -468,26 +479,42 @@ fn plan_work(
             } else {
                 g.assigned.push(id);
             }
+        } else if g.orders == 0 {
+            bytes += 256;
+        }
+        // Both traversal orders charge the same key budget, even if we can discard past payers.
+        let len = c.payer.len();
+        let (subtotal, first) = if streaming {
+            let first = g.last != c.payer;
+            if first {
+                g.last = c.payer;
+                g.subtotal = 0;
+            }
+            (&mut g.subtotal, first)
         } else {
-            // Charge only retained keys. Repeated orders take constant space.
-            if g.orders == 0 {
-                bytes += 256;
-            }
-            if matches!(payer, std::collections::btree_map::Entry::Vacant(_)) {
-                bytes += 16 + payer.key().len();
-            }
-            if bytes > LIMIT {
-                return Err("Too many distinct demand keys. Page with plan_work.".into());
+            let entry = g.payers.entry(c.payer);
+            let first = matches!(entry, std::collections::btree_map::Entry::Vacant(_));
+            (entry.or_default(), first)
+        };
+        if first {
+            g.accounts += 1;
+            if top != 0 {
+                bytes += 16 + len;
             }
         }
+        if *subtotal == 0 && earned > 0 {
+            g.paying += 1;
+        }
+        *subtotal += earned;
+        g.largest = g.largest.max(*subtotal);
+        if bytes > LIMIT {
+            return Err("Too many distinct demand keys. Page with plan_work.".into());
+        }
         g.orders += 1;
-        let (charge, payout) = c.reward.split_fee();
         let fee = charge.sum();
-        let earned = payout.earned as i64;
         g.gross += c.amount;
         g.fee += fee;
         g.earned += earned;
-        *payer.or_default() += earned;
         if !c.by.is_empty() {
             g.assigned_count += 1;
             g.assigned_earned += earned;
@@ -507,11 +534,10 @@ fn plan_work(
         if top != 0 && items.len() == top {
             continue;
         }
-        let largest = g.payers.values().max().copied().unwrap_or_default();
-        let mut item = json!({"proof":proof,"rules":rules,"payers":g.payers.len(),
+        let mut item = json!({"proof":proof,"rules":rules,"payers":g.accounts,
             "gross":g.gross,"fee":g.fee,"net":g.gross-g.fee,"earned":g.earned,
             "margin":g.earned-cost,"assigned_margin":g.assigned_earned-cost,
-            "margin_without_largest_payer":g.earned-largest-cost});
+            "margin_without_largest_payer":g.earned-g.largest-cost});
         if top == 0 {
             item["assigned_ids"] = json!(g.assigned);
             item["open_ids"] = json!(g.open);
@@ -519,7 +545,7 @@ fn plan_work(
         } else {
             item["assigned"] = json!(g.assigned_count);
             item["open"] = json!(g.orders - g.assigned_count);
-            item["paying_accounts"] = json!(g.payers.values().filter(|&&n| n > 0).count());
+            item["paying_accounts"] = json!(g.paying);
         }
         items.push(item);
     }

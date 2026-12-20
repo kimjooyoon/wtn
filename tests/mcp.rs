@@ -831,3 +831,34 @@ fn delivery_floor_checks_all_64_rewards_without_truncation() {
     assert!(replies[..2].iter().all(|r| r["result"]["isError"] == true));
     assert_eq!(replies[2]["result"]["structuredContent"]["earned"], 60_800_000_000u64);
 }
+
+#[test]
+fn demand_payer_order_matches_sparse_planning_for_mixed_funding() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-payer-order-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let other = format!("check-{}", deals::hash(b"has y"));
+    let mut data = "check 6861732078\ncheck 6861732079\n".to_string();
+    for i in 0..64 {
+        data += &format!(
+            "grant p{i} 10\noffer a{i} p{i} 10 maker {proof}\ndeposit p{i} 90\noffer b{i} p{i} 10 {other}\noffer c{i} p{i} 10 {proof}\noffer d{i} p{i} 20 {proof}\n"
+        );
+    }
+    let query = |market: &str| {
+        fs::write(&path, market).unwrap();
+        session(&dir.0, &[], vec![("demand", json!({"who":"maker","cost":100}))])[0]["result"]["structuredContent"]
+            .clone()
+    };
+    let dense = query(&data);
+    let g = &dense["items"][0];
+    assert_eq!(g["payers"], 64);
+    assert_eq!(g["paying_accounts"], 64);
+    assert_eq!(g["assigned_margin"], -100);
+    assert_eq!(g["margin"], 64 * 28 - 100);
+    assert_eq!(g["margin_without_largest_payer"], 63 * 28 - 100);
+    for i in 0..64 {
+        data += &format!("offer z{i} p{i} 10 other {proof}\noffer j{i} p{i} 10\n");
+    }
+    assert_eq!(query(&data), dense);
+}
