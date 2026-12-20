@@ -6061,3 +6061,65 @@ fn winner_only_policy_preserves_preview_and_ticket_at_prefix_boundaries() {
     }
     assert_eq!(fs::read_to_string(path).unwrap(), data);
 }
+
+#[test]
+fn saved_policy_tracks_original_indices_and_only_replaces_on_success() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-policy-store-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let h = format!("sha256-{}", deals::hash(b"x"));
+    let data = format!(
+        "deposit p 5000\noffer src p 10 {h}\nprove src m 78\noffer a p 30 {h}\noffer b p 20 {h}\noffer c p 10 {h}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let run = |calls| session(&dir.0, &["--as", "m"], calls);
+    let save = json!({"unit_cost":[19,0,9,9,19],"min_margin":[0,57,29,0,0],"prepare":true,"save_policy":true});
+    let tool = "reuse_exact";
+    let init = run(vec![(tool, save.clone())]);
+    let token = &init[0]["result"]["structuredContent"]["policy"];
+    assert_eq!(token.as_str().unwrap().len(), 64);
+    let use_it = json!({"prepare":true,"policy":token});
+    let other = json!({"prepare":true,"save_policy":true,"unit_cost":[28],"min_margin":[0]});
+    let mut stale = other.clone();
+    stale["if_revision"] = json!("0".repeat(64));
+    let mut calls = vec![
+        (tool, use_it.clone()),
+        (tool, save.clone()),
+        (tool, stale),
+        (tool, use_it.clone()),
+        (tool, json!({"prepare":true,"policy":token,"limit":1})),
+        (tool, json!({"prepare":true,"policy":token,"max_event_bytes":1})),
+    ];
+    for (field, value) in [
+        ("min_margin", json!(0)),
+        ("unit_cost", json!(1)),
+        ("save_policy", json!(true)),
+        ("winner_only", json!(false)),
+        ("limit", json!(513)),
+        ("costs", json!([0])),
+        ("prepare", json!(false)),
+        ("policy", json!("bad")),
+    ] {
+        let mut bad = use_it.clone();
+        bad[field] = value;
+        calls.push((tool, bad));
+    }
+    calls.extend([(tool, other), (tool, use_it)]);
+    let replies = run(calls);
+    let result = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(replies[0]["result"]["isError"], true);
+    assert_eq!(replies[2]["result"]["isError"], true);
+    assert_eq!(result(3)["policy_index"], 2);
+    assert_eq!(result(3)["ticket"], result(1)["ticket"]);
+    assert!(result(3).get("comparison").is_none());
+    assert_eq!(result(4)["policy_index"], 3);
+    assert_eq!(result(5)["policy_index"], 0);
+    assert_eq!(result(5)["eligible"], false);
+    for r in &replies[6..14] {
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+    }
+    assert_eq!(result(14)["eligible"], false);
+    assert_ne!(result(14)["policy"], *token);
+    assert_eq!(replies[15]["result"]["isError"], true);
+    assert_eq!(fs::read_to_string(path).unwrap(), data);
+}

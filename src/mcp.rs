@@ -4,6 +4,7 @@ use lines::Document as _;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
+use std::rc::Rc;
 
 const VERSION: &str = "2025-11-25";
 const LIMIT: usize = 1024 * 1024;
@@ -36,6 +37,7 @@ enum Kind {
     Drafts,
     OrderGroups,
     IfRevision,
+    Policy,
     Scan,
     ItemBytes,
     EventBytes,
@@ -562,10 +564,17 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "reuse_exact",
-        "Rank profitable exact-hash jobs across paid sources. Optionally compare 1–256 costs in comparison at the same revision and scope (limit up to 512). With scalar unit_cost only that cost selects the preview and ticket. To prepare the highest eligible margin instead, pass aligned unit_cost and min_margin arrays (1-256, first wins ties, prepare=true, limit up to 512, no costs). Set winner_only=true with aligned arrays to skip comparison. Review policy_index and the single ticket before commit_exact. if_revision rejects stale previews. Both options exclude commit_revision. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact, packed or summary. Choose only one. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. Alternatively pass resume from a retained poll to reprice only that set at the latest revision with prepare=true. Both exclude candidates. With watch, resume or retain, limits above 512 require max_event_bytes and no costs. Unretained since caps at 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
+        "Rank profitable exact-hash jobs across paid sources. Optionally compare 1–256 costs in comparison at the same revision and scope (limit up to 512). With scalar unit_cost only that cost selects the preview and ticket. To prepare the highest eligible margin instead, pass aligned unit_cost and min_margin arrays (1-256, first wins ties, prepare=true, limit up to 512, no costs). Set winner_only=true with aligned arrays to skip comparison. Use save_policy=true with arrays, then prepare=true with the returned policy instead of both arrays in this session for winner-only selection. Review policy_index and the single ticket before commit_exact. if_revision rejects stale previews. Both options exclude commit_revision. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact, packed or summary. Choose only one. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. Alternatively pass resume from a retained poll to reprice only that set at the latest revision with prepare=true. Both exclude candidates. With watch, resume or retain, limits above 512 require max_event_bytes and no costs. Unretained since caps at 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
         &[
             ("unit_cost", COST),
             ("min_margin", BATCH_TOTAL),
+            ("policy", Policy),
+            (
+                "save_policy",
+                Flag(
+                    "Save aligned terms on success for later selection in this session. Replaces the previous policy.",
+                ),
+            ),
             ("winner_only", Flag("For aligned terms, omit comparison and keep the selected preview.")),
             ("limit", Limit(32768)),
             ("candidates", Candidates),
@@ -741,6 +750,9 @@ impl Tool {
                 ]}),
                 Cost(max) => json!({"type":"integer","minimum":0,"maximum":max}),
                 Flag(description) => json!({"type":"boolean","default":false,"description":description}),
+                Policy => {
+                    json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Saved terms from this session. Requires prepare=true. Omit unit_cost, min_margin and costs."})
+                }
                 IfRevision => {
                     json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Require this exact revision for preview or preparation. Never publishes."})
                 }
@@ -842,8 +854,15 @@ impl Tool {
         }
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
-        json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
+        let mut schema = json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
+            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|Policy|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
+        if self.0 == "reuse_exact" {
+            let input = &mut schema["inputSchema"];
+            let terms = input["required"].take();
+            input["required"] = json!([]);
+            input["oneOf"] = json!([{"required":terms},{"required":["policy","prepare"],"properties":{"prepare":{"const":true},"unit_cost":false,"min_margin":false}}]);
+        }
+        schema
     }
 
     fn accepts(&self, args: &mut Value) -> bool {
@@ -891,9 +910,16 @@ impl Tool {
             let retain = args["retain"] == true;
             let units = args["unit_cost"].as_array();
             let minima = args["min_margin"].as_array();
-            if (args["winner_only"] == true && units.is_none())
+            let saved = args.get("policy").is_some();
+            if (saved
+                && (args.get("unit_cost").is_some()
+                    || args.get("min_margin").is_some()
+                    || args["winner_only"] == false))
+                || (args["save_policy"] == true && units.is_none())
+                || (args["winner_only"] == true && !saved && units.is_none())
                 || units.map(Vec::len) != minima.map(Vec::len)
-                || (units.is_some() && (args["prepare"] != true || args.get("costs").is_some() || limit > 512))
+                || ((saved || units.is_some())
+                    && (args["prepare"] != true || args.get("costs").is_some() || limit > 512))
             {
                 return false;
             }
@@ -955,12 +981,13 @@ impl Tool {
                     Costs | CompareCosts => v.as_array().is_some_and(|a| {
                         (1..=256).contains(&a.len()) && a.iter().all(|x| x.as_u64().is_some_and(|n| n <= MAX_COST))
                     }),
+                    Cost(_) if self.0 == "reuse_exact" && args.get("policy").is_some() => args.get(field).is_none(),
                     Cost(max) if self.0 == "reuse_exact" && v.is_array() => v.as_array().is_some_and(|xs| {
                         (1..=256).contains(&xs.len()) && xs.iter().all(|x| x.as_u64().is_some_and(|n| n <= max))
                     }),
                     Cost(max) => v.as_u64().is_some_and(|n| n <= max),
                     Flag(_) => args.get(field).is_none() || v.is_boolean(),
-                    IfRevision | CommitRevision => {
+                    Policy | IfRevision | CommitRevision => {
                         args.get(field).is_none()
                             || v.as_str().is_some_and(|r| {
                                 r.len() == 64 && r.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
@@ -4631,8 +4658,80 @@ fn policy_orders<'a>(
     Ok((ranked, totals))
 }
 
+// At any fixed scope and byte budget a cheaper profitable prefix has
+// strictly greater margin. Equal costs prefer the earliest eligible input.
+type Terms = (usize, u64, u64);
+struct SavedPolicy {
+    token: String,
+    first: Terms,
+    choices: Box<[Terms]>,
+}
+
+impl SavedPolicy {
+    fn compile(args: &Value) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"wtn exact policy v1");
+        let mut choices: Vec<_> = args["unit_cost"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, cost)| {
+                let unit = cost.as_u64().unwrap();
+                let minimum = args["min_margin"][i].as_u64().unwrap();
+                hash.update(unit.to_be_bytes());
+                hash.update(minimum.to_be_bytes());
+                (i, unit, minimum)
+            })
+            .collect();
+        let first = choices[0];
+        choices.sort_unstable_by_key(|&(i, unit, _)| (unit, i));
+        // A higher or equal floor can never beat a prior cheaper term
+        // or an earlier term with the same cost.
+        let mut low = u64::MAX;
+        choices.retain(|&(_, _, minimum)| {
+            if minimum >= low {
+                return false;
+            }
+            low = minimum;
+            true
+        });
+        Self { token: lines::to_hex(&hash.finalize()), first, choices: choices.into_boxed_slice() }
+    }
+
+    fn select(&self, totals: &[u64]) -> Terms {
+        if totals.is_empty() {
+            return self.first;
+        }
+        for &terms @ (_, unit, minimum) in &self.choices {
+            let (n, amount) = profitable_prefix(totals, unit);
+            if n == 0 {
+                break;
+            }
+            if amount - n as u64 * unit >= minimum {
+                return terms;
+            }
+        }
+        self.choices[0]
+    }
+}
+
 fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Session) -> Result<Value, String> {
     use std::fmt::Write;
+    let saved = if let Some(token) = args["policy"].as_str() {
+        Some(
+            session
+                .policy
+                .as_ref()
+                .filter(|p| p.token == token)
+                .ok_or("policy_expired: submit aligned terms with save_policy again")?
+                .clone(),
+        )
+    } else {
+        None
+    };
+    let save = (args["save_policy"] == true).then(|| SavedPolicy::compile(args));
     let policies = if args["unit_cost"].is_array() {
         let Value::Array(units) = args["unit_cost"].take() else { unreachable!() };
         Some(units)
@@ -4640,7 +4739,7 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
         None
     };
     let mut unit = policies.as_ref().map_or_else(
-        || args["unit_cost"].as_u64().unwrap(),
+        || saved.as_ref().map_or_else(|| args["unit_cost"].as_u64().unwrap(), |p| p.choices[0].1),
         |xs| xs.iter().map(|v| v.as_u64().unwrap()).min().unwrap(),
     );
     let mut minimum = args["min_margin"].as_u64().unwrap_or_default();
@@ -4780,20 +4879,25 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     };
     let mut selection = None;
     let mut comparison = None;
-    let orders: Box<dyn Iterator<Item = ExactOrder>> = if let Some(units) = policies {
+    let orders: Box<dyn Iterator<Item = ExactOrder>> = if saved.is_some() || policies.is_some() {
         let minima = &args["min_margin"];
-        let only = args["winner_only"] == true;
-        // With the cheapest terms first and no required margin, the first
-        // prefix wins even when empty (all policies then tie at zero).
-        if only && units[0] == floor && minima[0] == 0 {
+        let only = saved.is_some() || args["winner_only"] == true;
+        // A first term at the cheapest cost wins even when empty if it
+        // dominates all other terms. Empty sets always tie at zero.
+        let fixed = saved.as_ref().is_some_and(|p| p.choices.len() == 1 && p.choices[0].0 == 0);
+        if fixed || (only && policies.as_ref().is_some_and(|u| u[0] == floor && minima[0] == 0)) {
             selection = Some(0);
+            minimum = saved.as_ref().map_or(0, |p| p.first.2);
             orders
         } else {
             let (ranked, totals) = policy_orders(orders, ledger, who, floor, budget)?;
             comparison = (!only).then(|| json!({"limit":limit}));
             let index;
-            (index, unit, minimum) =
-                compare_costs(comparison.as_mut(), units, &totals, |i| minima[i].as_u64().unwrap());
+            (index, unit, minimum) = if let Some(p) = saved {
+                p.select(&totals)
+            } else {
+                compare_costs(comparison.as_mut(), policies.unwrap(), &totals, |i| minima[i].as_u64().unwrap())
+            };
             selection = Some(index);
             Box::new(ranked.into_iter().take_while(|row| row.2 > unit).map(ExactOrder::Ranked))
         }
@@ -4966,6 +5070,10 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     }
     if let Some(token) = resume {
         result["resume"] = json!(token);
+    }
+    if let Some(policy) = save {
+        result["policy"] = json!(policy.token);
+        session.policy = Some(Rc::new(policy));
     }
     if prepare && eligible {
         // Bind the ticket to the exact ordered events and the reviewed economic terms.
@@ -5492,6 +5600,7 @@ struct Session {
     receipt: Option<Box<RangeReceipt>>,
     retained: Option<Arrivals>,
     curve: Option<Box<RewardCurve>>,
+    policy: Option<Rc<SavedPolicy>>,
     demand: Option<Box<Demand>>,
     draft: DraftCache,
 }
@@ -5568,16 +5677,17 @@ fn reply(
     }
     request.get("id")?;
     let multiplex = sessions.len() > 1;
-    let session = if !multiplex {
-        &mut sessions[0]
+    let slot = if !multiplex {
+        0
     } else {
         let Some(index) =
             params["_meta"]["io.github.kimjooyoon/session"].as_u64().filter(|&n| n < sessions.len() as u64)
         else {
             return Some(error(id, -32602, "Expected a valid params._meta[io.github.kimjooyoon/session] index"));
         };
-        &mut sessions[index as usize]
+        index as usize
     };
+    let session = &mut sessions[slot];
     let tools = TOOLS.iter().filter(|t| match t.0 {
         "phase_alerts" => multiplex,
         "review_reward" | "reward_demand" => sponsor,
@@ -5616,6 +5726,20 @@ fn reply(
             };
             match response {
                 Ok(value) => {
+                    // Only explicitly saved identical terms share storage. Tickets,
+                    // watches and the decision to reuse stay local to each slot.
+                    if multiplex && tool.0 == "reuse_exact" && args["save_policy"] == true {
+                        let other = sessions
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| *i != slot)
+                            .filter_map(|(_, s)| s.policy.as_ref())
+                            .find(|p| p.token == value["policy"])
+                            .cloned();
+                        if let Some(shared) = other {
+                            sessions[slot].policy = Some(shared);
+                        }
+                    }
                     let mut result = if structured_only {
                         json!({"content":[]})
                     } else {
