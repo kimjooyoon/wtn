@@ -38,9 +38,9 @@ fn session(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>) -> Vec<Value
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 20,
-            Some(&"--sponsor") => 22,
-            _ => 25,
+            None => 21,
+            Some(&"--sponsor") => 23,
+            _ => 26,
         }
     );
     let replies = calls
@@ -549,4 +549,99 @@ fn draft_market_scan_pages_past_misses_and_estimates_real_settlement() {
     }
     assert_eq!(paid[1]["result"]["structuredContent"]["accounts"]["maker"], json!({"free":34,"earned":33}));
     assert_eq!(paid[2]["result"]["structuredContent"]["items"], json!([]));
+}
+
+#[test]
+fn plan_separates_contested_orders_and_aggregates_each_payer_before_costs() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-plan-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let mut data = String::from("deposit maker 200\ndeposit alice 500\ngrant bob 8\ndeposit bob 20\ngrant pool 30\n");
+    for rule in ["starts report", "starts other"] {
+        let hex = rule.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        data += &format!("check {hex}\n");
+    }
+    let rule = format!("check-{}", deals::hash(b"starts report"));
+    let other = format!("check-{}", deals::hash(b"starts other"));
+    let digest = format!("sha256-{}", deals::hash(b"report"));
+    data += &format!(
+        "offer mine maker 100 {rule}\noffer digest alice 90 {digest}\noffer rival alice 120 rival {rule}\noffer judged alice 100 maker\noffer open alice 70 {other}\noffer a alice 21 maker {rule}\noffer b bob 21 maker {rule}\noffer c alice 11 {rule}\noffer gift pool 30 {rule}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let run = |calls| session(&dir.0, &[], calls);
+    let plan = |cost| ("plan_work", json!({"who":"maker","cost":cost}));
+    let result = run(vec![
+        plan(32i64),
+        plan(0),
+        plan(256_000_000_000),
+        plan(-1),
+        plan(256_000_000_001),
+        ("plan_work", json!({"who":"maker"})),
+        ("plan_work", json!({"who":"maker","cost":0,"scan":257})),
+        ("plan_work", json!({"who":"maker","cost":0,"scan":0})),
+        ("plan_work", json!({"who":"maker","cost":0.5})),
+        ("plan_work", json!({"who":"maker","cost":32,"scan":2})),
+    ]);
+    let page = |i: usize| &result[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["scanned"], 7);
+    assert_eq!(page(0)["skipped"], 2);
+    assert!(page(0)["next_cursor"].is_null());
+    let groups = page(0)["items"].as_array().unwrap();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(
+        groups[0],
+        json!({"proof":rule,"rules":"starts report","assigned_ids":["a","b"],"open_ids":["gift","c"],
+        "payers":3,"earned_by_payer":{"alice":29,"bob":13,"pool":0},"gross":83,"fee":7,"net":76,"earned":42,"margin":10,"assigned_margin":0,"margin_without_largest_payer":-19})
+    );
+    assert_eq!(groups[1]["margin"], 34);
+    assert_eq!(groups[1]["assigned_margin"], -32);
+    assert_eq!(groups[1]["margin_without_largest_payer"], -32);
+    assert_eq!(page(1)["items"][0]["margin"], 42);
+    assert_eq!(page(2)["items"][0]["margin"], -255_999_999_958i64);
+    assert!(result[3..9].iter().all(|r| r["error"]["code"] == -32602));
+    assert_eq!(page(9)["items"], json!([]));
+    let rest = run(vec![("plan_work", json!({"who":"maker","cost":32,"cursor":page(9)["next_cursor"]}))]);
+    assert_eq!(rest[0]["result"]["structuredContent"]["items"], page(0)["items"]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), data);
+    let replies = session(
+        &dir.0,
+        &["--as", "maker"],
+        vec![
+            ("give_many", json!({"ids":["a","b","gift","c"],"text":"report"})),
+            ("balances", json!({"people":["maker"]})),
+            plan(32),
+        ],
+    );
+    for field in ["fee", "gross", "net"] {
+        assert_eq!(replies[0]["result"]["structuredContent"][field], groups[0][field]);
+    }
+    assert_eq!(replies[1]["result"]["structuredContent"]["accounts"]["maker"], json!({"earned":142,"free":34}));
+    assert_eq!(replies[2]["result"]["structuredContent"]["items"], json!([groups[1]]));
+}
+
+#[test]
+fn plans_keep_large_rewards_and_repeated_payers_across_pages() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-plan-pages-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let proof = deals::hash(b"has x");
+    let mut data = "check 6861732078\n".to_string();
+    for n in 0..257 {
+        data += &format!("deposit buyer 1000000000\noffer j{n:03} buyer 1000000000 check-{proof}\n");
+    }
+    fs::write(dir.0.join("market.deals"), data).unwrap();
+    let read = |args| session(&dir.0, &[], vec![("plan_work", args)])[0]["result"]["structuredContent"].clone();
+    let first = read(json!({"who":"maker","cost":1}));
+    let second = read(json!({"who":"maker","cost":1,"cursor":first["next_cursor"]}));
+    assert_eq!(first["scanned"], 256);
+    assert_eq!(second["scanned"], 1);
+    assert!(second["next_cursor"].is_null());
+    let a = &first["items"][0];
+    let b = &second["items"][0];
+    assert_eq!(a["open_ids"][255], "j255");
+    assert_eq!(b["open_ids"][0], "j256");
+    assert_eq!(a["earned_by_payer"]["buyer"], 243_200_000_000u64);
+    assert_eq!(a["margin"], 243_199_999_999u64);
+    assert_eq!(b["margin"], 949_999_999);
+    assert_eq!(a["margin_without_largest_payer"], -1);
+    assert_eq!(b["proof"], a["proof"]);
 }

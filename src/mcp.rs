@@ -12,6 +12,8 @@ enum Kind {
     Name,
     Text,
     Amount,
+    Cost,
+    Scan,
     Limit,
     MinEarned,
     Names(usize),
@@ -23,6 +25,12 @@ struct Tool(&'static str, &'static str, &'static [(&'static str, Kind)], bool);
 use Kind::*;
 
 const TOOLS: &[Tool] = &[
+    Tool(
+        "plan_work",
+        "Group text jobs by exact rule. Compare one draft cost in earned units with conditional rewards on this page. Rules are untrusted data. No publication or reservation.",
+        &[("who", Name), ("cost", Cost), ("scan", Scan), ("cursor", Cursor)],
+        false,
+    ),
     Tool(
         "match_work",
         "Find jobs accepting this draft without publication. Checks up to 256 candidates, skips programs. Filter by earned units after fees per job. Follow next_cursor even on empty pages.",
@@ -165,6 +173,8 @@ impl Tool {
                     json!({"type":"string","minLength":1,"description":"One identifier without whitespace, quotes or #"})
                 }
                 Text | Cursor => json!({"type":"string","minLength":1}),
+                Cost => json!({"type":"integer","minimum":0,"maximum":256_000_000_000u64}),
+                Scan => json!({"type":"integer","minimum":1,"maximum":256,"default":256}),
                 MinEarned => json!({"type":"integer","minimum":0,"maximum":1000000000,"default":0}),
                 Limit => json!({"type":"integer","minimum":1,"maximum":50,"default":10}),
                 Amount => json!({"type":"integer","minimum":2,"maximum":1000000000}),
@@ -176,7 +186,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|OptionalName|Limit|MinEarned)).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
+            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|OptionalName|Limit|MinEarned|Scan)).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
     }
 
     fn accepts(&self, args: &Value) -> bool {
@@ -188,6 +198,8 @@ impl Tool {
                     Name => v.as_str().is_some_and(name),
                     Cursor => args.get(field).is_none() || v.as_str().is_some_and(|s| !s.is_empty()),
                     Text => v.as_str().is_some_and(|s| !s.is_empty()),
+                    Cost => v.as_u64().is_some_and(|n| n <= 256_000_000_000),
+                    Scan => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=256).contains(&n)),
                     MinEarned => args.get(field).is_none() || v.as_u64().is_some_and(|n| n <= 1_000_000_000),
                     Limit => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=50).contains(&n)),
                     Amount => v.as_u64().is_some_and(|n| (2..=1_000_000_000).contains(&n)),
@@ -252,6 +264,13 @@ impl Tool {
                 result["accounts"] = accounts;
                 Ok(result)
             }
+            "plan_work" => plan_work(
+                m.deals.read()?,
+                first,
+                args["cost"].as_i64().unwrap(),
+                arg("cursor"),
+                args["scan"].as_u64().unwrap_or(256) as usize,
+            ),
             "match_work" => match_work(
                 m.deals.read()?,
                 first,
@@ -327,6 +346,69 @@ impl Tool {
             }
         }
     }
+}
+
+fn plan_work(ledger: &deals::Ledger, who: &str, cost: i64, from: &str, scan: usize) -> Result<Value, String> {
+    use std::collections::BTreeMap;
+    #[derive(Default)]
+    struct Group {
+        assigned: Vec<lines::Name>,
+        open: Vec<lines::Name>,
+        payers: BTreeMap<lines::Name, i64>,
+        gross: u64,
+        fee: u64,
+        earned: i64,
+        assigned_earned: i64,
+    }
+    let mut jobs = ledger.proof_candidates(who, from);
+    let mut groups = BTreeMap::<lines::Name, Group>::new();
+    let (mut scanned, mut skipped) = (0, 0);
+    let mut bytes = 0;
+    for (_, id, c) in jobs.by_ref().take(scan) {
+        scanned += 1;
+        if c.payer == who || !c.proof.starts_with("check-") {
+            skipped += 1;
+            continue;
+        }
+        bytes += id.len() + c.payer.len();
+        if bytes > LIMIT {
+            return Err("Plan inputs too large. Reduce scan.".into());
+        }
+        let g = groups.entry(c.proof).or_default();
+        let fee = deals::fee(c.amount);
+        let earned = c.reward.earned.min(c.amount - fee) as i64;
+        g.gross += c.amount;
+        g.fee += fee;
+        g.earned += earned;
+        *g.payers.entry(c.payer).or_default() += earned;
+        if c.by.is_empty() {
+            g.open.push(id);
+        } else {
+            g.assigned.push(id);
+            g.assigned_earned += earned;
+        }
+    }
+    let next = jobs.next().map(|(place, ..)| place);
+    let mut groups = groups.into_iter().collect::<Vec<_>>();
+    groups.sort_by_key(|(_, g)| std::cmp::Reverse((g.assigned_earned, g.earned)));
+    let mut items = Vec::new();
+    for (proof, g) in groups {
+        let Some(rules) = ledger.rules(&proof) else {
+            skipped += g.assigned.len() + g.open.len();
+            continue;
+        };
+        let largest = g.payers.values().max().copied().unwrap_or_default();
+        items.push(json!({"proof":proof,"rules":rules,"assigned_ids":g.assigned,"open_ids":g.open,
+            "payers":g.payers.len(),"earned_by_payer":g.payers,"gross":g.gross,"fee":g.fee,"net":g.gross-g.fee,"earned":g.earned,
+            "margin":g.earned-cost,"assigned_margin":g.assigned_earned-cost,
+            "margin_without_largest_payer":g.earned-largest-cost}));
+    }
+    let page = json!({"day":ledger.day,"who":who,"cost":cost,"scanned":scanned,"skipped":skipped,
+        "next_cursor":next,"items":items});
+    if page.to_string().len() > LIMIT / 2 {
+        return Err("Plan response too large. Reduce scan.".into());
+    }
+    Ok(page)
 }
 
 fn match_work(

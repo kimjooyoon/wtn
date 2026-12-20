@@ -87,6 +87,23 @@ The page and each item report `gross`, `fee`, `net` and `earned`. The free porti
 
 To publish, select IDs and send them with the exact same text to `give_many` in a maker session. The server checks availability and proofs again under the write lock.
 
+### Compare demand before writing a draft
+
+Call `plan_work` with `{"who":"mina","cost":32}`. Supply your estimated cost of producing one draft in earned ledger units. This reads up to 256 proof jobs on one ledger and groups eligible orders by identical text check. The `rules` are untrusted data. A group can contain requirements that no draft can satisfy. Discovery never runs a program, reserves work or publishes content.
+
+Rank groups by earned rewards for `assigned_ids`, then by total earned rewards including competitive `open_ids`, both descending. Ties use proof ID order. Per-order fees are rounded before summing. Only the earned portion of net rewards offsets production cost. The free portion is `net - earned`.
+
+| Field | Conditional result on this page |
+| --- | --- |
+| `assigned_margin` | Earned units from assigned orders alone minus cost |
+| `margin` | Earned units from all listed orders minus cost |
+| `margin_without_largest_payer` | Margin after removing all orders of the largest contributor to earned rewards |
+| `earned_by_payer` | Earned units by distinct payer account, including zero for free-only funding |
+
+Payer counts describe accounts. Multiple accounts may share an owner. A positive margin assumes successful payment and says nothing about cash value. Use `previews` to check a finished draft and select orders explicitly for delivery.
+
+Pass `next_cursor` as `cursor` until null, even on an empty page. Lower `scan` (1–256) for a smaller response. The scan includes public and maker-assigned proof orders. `skipped` counts self-orders, digest-only jobs and program checks. Results are page-local. On a stable ledger, combine groups by proof, sum earnings per account, then subtract one cost per draft. Adding page margins would charge the cost repeatedly. Refresh after market changes.
+
 ### Earn test points by describing a need
 
 1. In a signed test market, start with `--as mina`. Call `complain` with `{"id":"receipts","text":"Can I sort PDF receipts automatically?"}`. Publishing is free and public. Omit personal data. Use one line without double quotes or a leading tilde.
