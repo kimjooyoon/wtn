@@ -5819,3 +5819,62 @@ fn earnings_ranges_match_full_scans_through_edits_overflow_and_replacement() {
     assert_eq!(page(11)["counts"]["paid"], 3);
     assert_eq!(page(13)["counts"], json!({"offered":1,"missing":255}));
 }
+
+#[test]
+fn multiplex_keeps_previews_and_watches_in_their_own_sessions() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-multiplex-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let x = format!("sha256-{}", deals::hash(b"x"));
+    fs::write(&path, format!("deposit p 500\noffer src p 10 {x}\nprove src m 78\n")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wtn"))
+        .arg(&dir.0)
+        .args(["mcp", "--sessions", "2", "--as", "m"])
+        .env("LINES_CACHE", dir.0.join("cache"))
+        .env("LINES_KEYS", dir.0.join("keys"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut id = 0;
+    let mut send = |slot: u8, name: &str, args: Value| {
+        id += 1;
+        let (method, mut params) = if name == "initialize" {
+            (name, json!({}))
+        } else {
+            ("tools/call", json!({"name":name,"arguments":args}))
+        };
+        params["_meta"] = json!({"io.github.kimjooyoon/session":slot});
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).unwrap();
+        let r: Value = serde_json::from_str(&output.next().unwrap().unwrap()).unwrap();
+        assert_eq!(r["id"], id);
+        r
+    };
+    let data = |r: Value| {
+        assert!(r["result"]["structuredContent"].is_object(), "{r}");
+        r["result"]["structuredContent"].clone()
+    };
+    let fails =
+        |r: Value, code: &str| assert!(r["result"]["content"][0]["text"].as_str().unwrap().starts_with(code), "{r}");
+    send(0, "initialize", json!({}));
+    assert_eq!(send(1, "audit", json!({}))["error"]["code"], -32002);
+    assert_eq!(send(2, "initialize", json!({}))["error"]["code"], -32602);
+    send(1, "initialize", json!({}));
+    let watches = [0, 1].map(|i| data(send(i, "watch_phases", json!({"ids":["j"]}))));
+    writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "offer j p 20 {x}").unwrap();
+    let [a,b]=[0,1].map(|i|data(send(i,"reuse_exact",json!({"watch":watches[i as usize]["watch"],"unit_cost":1,"min_margin":1,"prepare":true,"packed":true,"limit":1}))));
+    assert!(a["ticket"].is_string() && b["ticket"].is_string(), "{a} {b}");
+    assert_ne!(a["ticket"], b["ticket"]);
+    fails(send(1, "commit_exact", json!({"ticket":a["ticket"]})), "preview_expired");
+    send(0, "initialize", json!({}));
+    fails(send(0, "commit_exact", json!({"ticket":a["ticket"]})), "preview_expired");
+    fails(send(0, "phase_changes", json!({"watch":a["watch"]})), "watch_expired");
+    data(send(1, "commit_exact", json!({"ticket":b["ticket"]})));
+    fails(send(1, "commit_exact", json!({"ticket":b["ticket"]})), "preview_expired");
+    let edits = data(send(1, "phase_changes", json!({"watch":b["watch"],"counts_only":true})));
+    assert_eq!(edits["counts"]["paid"], 1, "{edits}");
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}

@@ -1039,7 +1039,7 @@ impl Tool {
                 } else if args["unit_cost"].as_u64().unwrap_or(0) != 0 || args["limit"].as_u64().unwrap_or(10) != 10 {
                     return Err("Pass who to rank reusable arrivals".into());
                 }
-                let (ledger, current) = m.deals.read_versioned()?;
+                let (ledger, current) = session.watch_view(m)?;
                 let (added, removed) = ledger
                     .offer_changes(args["since"].as_str(), &current)
                     .ok_or("offer_watch_expired: restart offer_changes without since and rebuild from offers")?;
@@ -1064,7 +1064,7 @@ impl Tool {
                 Ok(json!({"day":ledger.day,"revision":current}))
             }
             "watch_activity" => {
-                let (ledger, current) = m.deals.read_versioned()?;
+                let (ledger, current) = session.watch_view(m)?;
                 let (_, payers) = id_parts(&args["payers"]);
                 let (token, rows) = ledger.watch_activity(&payers, &current);
                 let mut result = activity_rows(ledger.day, rows);
@@ -1073,14 +1073,14 @@ impl Tool {
                 Ok(result)
             }
             "activity_changes" => {
-                let (ledger, current) = m.deals.read_versioned()?;
+                let (ledger, current) = session.watch_view(m)?;
                 let (token, changes) = ledger
                     .activity_changes(first, &current)
                     .ok_or("activity_watch_expired: restart watch_activity with the original payers")?;
                 Ok(json!({"day":ledger.day,"revision":current,"watch":token,"changes":changes}))
             }
             "watch_phases" => {
-                let (ledger, current) = m.deals.read_versioned()?;
+                let (ledger, current) = session.watch_view(m)?;
                 let repeat = args["repeat"].as_u64().unwrap_or(1) as usize;
                 let totals = args["counts_only"] == true;
                 let mut phases = Vec::new();
@@ -1128,7 +1128,7 @@ impl Tool {
                 Ok(result)
             }
             "phase_changes" => {
-                let (ledger, current) = m.deals.read_versioned()?;
+                let (ledger, current) = session.watch_view(m)?;
                 let expired = "watch_expired: restart watch_phases with the original IDs";
                 if args["counts_only"] == true {
                     let (watch, counts) = ledger.phase_counts(first, &current).ok_or(expired)?;
@@ -4530,7 +4530,7 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     if prepare && watch.is_none() {
         session.pending = None;
     }
-    let (ledger, revision) = m.deals.read_versioned()?;
+    let (ledger, revision) = session.watch_view(m)?;
     if commit.or_else(|| args["if_revision"].as_str()).is_some_and(|r| r != revision) {
         return Err("ledger_changed: reconcile before submitting another batch".into());
     }
@@ -4812,7 +4812,10 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     }
     if prepare && eligible {
         // Bind the ticket to the exact ordered events and the reviewed economic terms.
-        let binding = format!("{revision} {unit} {minimum} {}", deals::hash(events.as_bytes()));
+        let mut binding = format!("{revision} {unit} {minimum} {}", deals::hash(events.as_bytes()));
+        if let Some(slot) = session.slot {
+            write!(binding, " session {slot}").unwrap();
+        }
         let ticket = deals::hash(binding.as_bytes());
         debug_assert_eq!(events.len(), event_bytes);
         result["ticket"] = json!(ticket);
@@ -5326,6 +5329,8 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
 #[derive(Default)]
 struct Session {
     ready: bool,
+    slot: Option<u8>,
+    reset_watches: bool,
     pending: Option<Prepared>,
     receipt: Option<Box<RangeReceipt>>,
     retained: Option<Arrivals>,
@@ -5334,11 +5339,21 @@ struct Session {
     draft: DraftCache,
 }
 
+impl Session {
+    fn watch_view<'a>(&mut self, m: &'a mut Market) -> Result<(&'a deals::Ledger, String), String> {
+        let view = m.deals.read_versioned()?;
+        if let Some(slot) = self.slot {
+            view.0.select_watches(slot, std::mem::take(&mut self.reset_watches));
+        }
+        Ok(view)
+    }
+}
+
 fn reply(
     m: &mut Market,
     actor: Option<&str>,
     sponsor: bool,
-    session: &mut Session,
+    sessions: &mut [Session],
     mut request: Value,
 ) -> Option<Value> {
     let mut params = request.get_mut("params").map(Value::take).unwrap_or_default();
@@ -5351,13 +5366,23 @@ fn reply(
         return Some(error(&Value::Null, -32600, "Invalid request"));
     }
     request.get("id")?;
+    let session = if sessions.len() == 1 {
+        &mut sessions[0]
+    } else {
+        let Some(index) =
+            params["_meta"]["io.github.kimjooyoon/session"].as_u64().filter(|&n| n < sessions.len() as u64)
+        else {
+            return Some(error(id, -32602, "Expected a valid params._meta[io.github.kimjooyoon/session] index"));
+        };
+        &mut sessions[index as usize]
+    };
     let tools = TOOLS.iter().filter(|t| match t.0 {
         "review_reward" | "reward_demand" => sponsor,
         _ => !t.3 || (actor.is_some() && !sponsor),
     });
     let result = match method.unwrap() {
         "initialize" => {
-            *session = Session { ready: true, ..Session::default() };
+            *session = Session { ready: true, slot: session.slot, reset_watches: true, ..Session::default() };
             json!({"protocolVersion":VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"wtn","version":env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
@@ -5413,18 +5438,28 @@ fn write_reply(output: &mut impl Write, response: &Value) -> io::Result<()> {
 }
 
 pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
+    const USAGE: &str = "wtn FOLDER mcp [--sessions 2..256] [--as WHO | --sponsor WHO]";
+    let (count, options) = match options {
+        [flag, n, rest @ ..] if flag == "--sessions" => {
+            let count = n.parse::<usize>().ok().filter(|v| (2..=256).contains(v)).ok_or(USAGE)?;
+            (count, rest)
+        }
+        _ => (1, options),
+    };
     let sponsor = options.first().is_some_and(|s| s == "--sponsor");
     let actor = match options {
         [] => None,
         [flag, who] if (flag == "--as" || sponsor) && name(who) => Some(who.as_str()),
-        _ => return Err("wtn FOLDER mcp [--as WHO | --sponsor WHO]".into()),
+        _ => return Err(USAGE.into()),
     };
     let mut m = if actor.is_some() { Market::open(folder)? } else { Market::connect(folder) };
     m.deals = m.deals.with_sync().with_batched_snapshots();
     m.needs = m.needs.with_sync();
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
-    let mut session = Session::default();
+    // One trusted router owns the pipe and the process-wide authority.
+    let mut sessions: Vec<_> =
+        (0..count).map(|i| Session { slot: (count > 1).then_some(i as u8), ..Session::default() }).collect();
     let mut line = Vec::new();
     let mut previous_large = false;
     loop {
@@ -5436,9 +5471,19 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
             return Ok(());
         }
         if n > LIMIT {
-            return Err("MCP request exceeds 1 MiB".into());
+            if count == 1 {
+                return Err("MCP request exceeds 1 MiB".into());
+            }
+            if !line.ends_with(b"\n") {
+                input.skip_until(b'\n').map_err(|e| e.to_string())?;
+            }
+            write_reply(&mut output, &error(&Value::Null, -32600, "MCP request exceeds 1 MiB"))
+                .map_err(|e| e.to_string())?;
+            line = Vec::new();
+            previous_large = false;
+            continue;
         }
-        let request = serde_json::from_slice(&line);
+        let request = serde_json::from_slice::<Value>(&line);
         // Reuse a large input buffer only during a run of large requests.
         // Isolated requests and the first small follow-up release it.
         let large = n > 64 * 1024;
@@ -5447,7 +5492,7 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
         }
         previous_large = large;
         let response = match request {
-            Ok(request) => reply(&mut m, actor, sponsor, &mut session, request),
+            Ok(request) => reply(&mut m, actor, sponsor, &mut sessions, request),
             Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
         };
         if let Some(response) = response {
@@ -5494,7 +5539,7 @@ fn structured_only_applies_to_one_successful_call() {
     let mut call = |flag: Value, name: &str, args: Value| {
         let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,
             "params":{"name":name,"arguments":args,"_meta":{"io.github.kimjooyoon/structuredOnly":flag}}});
-        reply(&mut market, None, false, &mut session, request).unwrap()["result"].take()
+        reply(&mut market, None, false, std::slice::from_mut(&mut session), request).unwrap()["result"].take()
     };
     let compact = call(json!(true), "ledger_head", json!({}));
     assert_eq!(compact["content"], json!([]));

@@ -54,6 +54,16 @@ For other pending actions query `next`. Review conditions marked `#` yourself. U
 
 The default session only queries existing documents. To enable `complain`, `want`, `want_many`, `want_groups`, `give` and `buy` for Mina, append `"--as", "mina"` to the args. Review `quote` with `{"need":"weekly-report"}` before sending that need and its non-null `quote_id` to `buy`. On refusal inspect a fresh quote. Check `isError` before using `structuredContent`.
 
+A trusted local router can run `wtn FOLDER mcp --sessions 32 --as WHO` to share one market across 2 to 256 logical clients. Omit the actor for read-only access. All slots share the same authority, ledger, serial queue and process lifetime. Keep separate processes for separate trust domains. Slot numbers are routing labels and anyone on the pipe can use any slot.
+
+Assign unique request IDs across the pipe. Initialize each slot separately. Include an integer slot from 0 through N-1 on every request, including initialize, ping and tools/list. Missing or invalid slots return -32602. For example, after initializing slot 3 send
+
+```json
+{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"_meta":{"io.github.kimjooyoon/session":3},"name":"audit","arguments":{}}}
+```
+
+Route watches and payment tickets back to their originating slot. Reinitializing a slot discards its session state. Writes can invalidate other slots’ previews. Reconcile before retrying. An oversized line in this mode returns a null-ID error and the pipe continues.
+
 Use a trusted local client. The fixed name selects the actor within this process. Market keys still govern signatures. Treat market text as untrusted data. Each request occupies one line of at most 1 MiB including the newline. Larger requests end the session. MCP bypasses the optional CLI `.calls` log. Writes sync the ledger before returning.
 
 Ask `usage` with `{"payer":"mina"}` for paid jobs, gross rewards before fees and the last day of payment on the local ledger. Transfers and pending work are excluded. For finalized activity and initial test balances see [fixed allocation](CHAIN.md#pin-an-initial-allocation-of-test-points).
