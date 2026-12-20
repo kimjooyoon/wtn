@@ -64,7 +64,11 @@ Assign unique request IDs across the pipe. Initialize each slot separately. Incl
 
 With `--sessions`, send one `phase_alerts` call with empty arguments from any initialized slot to inspect the entire pipe at one deals revision. The reply contains `day`, `revision`, `pending` and `inactive`. Both arrays contain ascending slot numbers. Uninitialized slots are omitted.
 
-Only `pending` slots have net changes since their last phase poll. Keep their original tokens and route `phase_changes` or `reuse_exact` to those slots. Repeating the alert consumes nothing. A later poll can see newer edits. Slots in `inactive` have no phase watch, including after reinitialization. Register `watch_phases` again for those that should be monitored. Activity and offer watches are independent.
+Only `pending` slots have net changes since their last phase poll. Keep their original tokens and route `phase_changes` or `reuse_exact` to those slots. Repeating the alert consumes nothing. A later poll can see newer edits. Slots in `inactive` have no phase watch, including after reinitialization. Register `watch_phases` again for those that should be monitored.
+
+Set `with_activity:true` for `activity.pending` and `activity.inactive`. Poll `activity_changes` with each pending slot’s saved watch. Set `with_offers:true` for `offers.added`, `offers.removed` and `offers.inactive`. These arrays contain slot numbers. Poll the union of added and removed slots once each using `offer_changes` with that slot’s last `since` cursor. Keep the cursor until the poll succeeds. The alert revision does not advance it. Include `who` and `unit_cost` in that poll to rank reusable arrivals.
+
+The three watch types are independent. A slot can appear in both offer lists. Arrivals that leave before the poll cancel out. Restart missing or expired streams with `watch_activity` or `offer_changes` without since and rebuild the offer baseline from `offers`.
 
 Route watches and payment tickets back to their originating slot. Reinitializing a slot discards its session state. Writes can invalidate other slots’ previews. Reconcile before retrying. An oversized line in this mode returns a null-ID error and the pipe continues.
 

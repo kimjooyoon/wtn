@@ -5866,7 +5866,14 @@ fn multiplex_keeps_previews_and_watches_in_their_own_sessions() {
     assert_eq!(send(2, "initialize", json!({}))["error"]["code"], -32602);
     send(1, "initialize", json!({}));
     let watches = [0, 1].map(|i| data(send(i, "watch_phases", json!({"ids":["j"]}))));
+    let both = json!({"with_activity":true,"with_offers":true});
+    let payer = data(send(1, "watch_activity", json!({"payers":["p","p"]})));
+    let offers = data(send(1, "offer_changes", json!({})));
     let idle = data(send(1, "phase_alerts", json!({})));
+    assert!(idle.get("offers").is_none() && idle.get("activity").is_none());
+    let start = data(send(0, "phase_alerts", both.clone()));
+    assert_eq!(start["activity"], json!({"pending":[],"inactive":[0]}));
+    assert_eq!(start["offers"], json!({"added":[],"removed":[],"inactive":[0]}));
     assert_eq!(idle["pending"], json!([]));
     assert_eq!(idle["inactive"], json!([]));
     writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "offer j p 20 {x}").unwrap();
@@ -5875,6 +5882,14 @@ fn multiplex_keeps_previews_and_watches_in_their_own_sessions() {
     assert_eq!(alerts["pending"], json!([0, 1]));
     assert_eq!(alerts, data(send(1, "phase_alerts", json!({}))));
     assert_ne!(alerts["revision"], idle["revision"]);
+    assert_eq!(send(0, "phase_alerts", json!({"with_offers":1}))["error"]["code"], -32602);
+    let arrival = data(send(0, "phase_alerts", both.clone()));
+    assert_eq!(arrival["offers"]["added"], json!([1]));
+    assert_eq!(arrival["revision"], alerts["revision"]);
+    assert_eq!(arrival, data(send(1, "phase_alerts", both.clone())));
+    let page = data(send(1, "offer_changes", json!({"since":offers["revision"],"who":"m","unit_cost":1})));
+    assert_eq!(page["added"], json!(["j"]));
+    assert_eq!(data(send(1, "phase_alerts", both.clone()))["offers"]["added"], json!([]));
     let [a,b]=[0,1].map(|i|data(send(i,"reuse_exact",json!({"watch":watches[i as usize]["watch"],"unit_cost":1,"min_margin":1,"prepare":true,"packed":true,"limit":1}))));
     assert!(a["ticket"].is_string() && b["ticket"].is_string(), "{a} {b}");
     assert_ne!(a["ticket"], b["ticket"]);
@@ -5887,6 +5902,17 @@ fn multiplex_keeps_previews_and_watches_in_their_own_sessions() {
     data(send(1, "commit_exact", json!({"ticket":b["ticket"]})));
     fails(send(1, "commit_exact", json!({"ticket":b["ticket"]})), "preview_expired");
     assert_eq!(data(send(0, "phase_alerts", json!({})))["pending"], json!([1]));
+    let paid = data(send(0, "phase_alerts", both.clone()));
+    assert_eq!(paid["offers"], json!({"added":[],"removed":[1],"inactive":[0]}));
+    assert_eq!(paid["activity"], json!({"pending":[1],"inactive":[0]}));
+    assert_eq!(
+        data(send(1, "activity_changes", json!({"watch":payer["watch"]})))["changes"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(data(send(1, "offer_changes", json!({"since":page["revision"]})))["removed"], json!(["j"]));
+    let drained = data(send(0, "phase_alerts", both));
+    assert_eq!(drained["offers"], start["offers"]);
+    assert_eq!(drained["activity"], start["activity"]);
     let edits = data(send(1, "phase_changes", json!({"watch":b["watch"],"counts_only":true})));
     assert_eq!(edits["counts"]["paid"], 1, "{edits}");
     drop(input);

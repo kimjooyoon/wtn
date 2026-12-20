@@ -365,7 +365,15 @@ const TOOLS: &[Tool] = &[
     Tool(
         "phase_alerts",
         "Router only. Inspect all initialized slots at one deals revision without consuming changes. pending lists slot numbers with net phase changes. inactive lists initialized slots without a phase watch. Poll only pending slots with their own phase_changes or reuse_exact tokens.",
-        &[],
+        &[
+            ("with_activity", Flag("Include activity.pending and activity.inactive slot numbers for payer watches.")),
+            (
+                "with_offers",
+                Flag(
+                    "Include offers.added, offers.removed and offers.inactive slot numbers. Poll offer_changes with each slot's original since cursor, not the alert revision.",
+                ),
+            ),
+        ],
         false,
     ),
     Tool(
@@ -5355,24 +5363,48 @@ impl Session {
     }
 }
 
-fn phase_alerts(m: &mut Market, sessions: &[Session]) -> Result<Value, String> {
+fn phase_alerts(m: &mut Market, sessions: &[Session], args: &Value) -> Result<Value, String> {
     let (ledger, revision) = m.deals.read_versioned()?;
-    let alerts = ledger.phase_alerts();
-    let mut pending = Vec::new();
-    let mut inactive = Vec::new();
-    for (slot, session) in sessions.iter().enumerate() {
-        if !session.ready {
-            continue;
+    let ready = sessions.iter().enumerate().filter(|(_, session)| session.ready);
+    // Initialize invalidates a watch before watch_view removes it from the ledger.
+    let group = |alerts: [Option<bool>; 256]| {
+        let mut pending = Vec::new();
+        let mut inactive = Vec::new();
+        for (slot, session) in ready.clone() {
+            match alerts[slot].filter(|_| !session.reset_watches) {
+                Some(true) => pending.push(slot),
+                Some(false) => {}
+                None => inactive.push(slot),
+            }
         }
-        // An initialize invalidates the old watch before the next watch_view
-        // physically removes it from the shared ledger.
-        match alerts[slot].filter(|_| !session.reset_watches) {
-            Some(true) => pending.push(slot),
-            Some(false) => {}
-            None => inactive.push(slot),
-        }
+        json!({"pending":pending,"inactive":inactive})
+    };
+    let mut result = group(ledger.phase_alerts());
+    result["day"] = json!(ledger.day);
+    result["revision"] = Value::String(revision);
+    if args["with_activity"] == true {
+        result["activity"] = group(ledger.activity_alerts());
     }
-    Ok(json!({"day":ledger.day,"revision":revision,"pending":pending,"inactive":inactive}))
+    if args["with_offers"] == true {
+        let alerts = ledger.offer_alerts();
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        let mut inactive = Vec::new();
+        for (slot, session) in ready {
+            if let Some((arrival, departure)) = alerts[slot].filter(|_| !session.reset_watches) {
+                if arrival {
+                    added.push(slot);
+                }
+                if departure {
+                    removed.push(slot);
+                }
+            } else {
+                inactive.push(slot);
+            }
+        }
+        result["offers"] = json!({"added":added,"removed":removed,"inactive":inactive});
+    }
+    Ok(result)
 }
 
 fn reply(
@@ -5434,8 +5466,11 @@ fn reply(
                     &format!("Invalid arguments for {}. Expected {}", tool.0, tool.schema(actor)["inputSchema"]),
                 ));
             }
-            let response =
-                if tool.0 == "phase_alerts" { phase_alerts(m, sessions) } else { tool.run(m, actor, args, session) };
+            let response = if tool.0 == "phase_alerts" {
+                phase_alerts(m, sessions, args)
+            } else {
+                tool.run(m, actor, args, session)
+            };
             match response {
                 Ok(value) => {
                     let mut result = if structured_only {
