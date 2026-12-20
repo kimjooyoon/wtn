@@ -834,11 +834,11 @@ impl Tool {
                     && d.rank.refresh(ledger, &d.marker, &current).is_some()
                 {
                     d.marker = current;
-                    &d.rank
+                    &mut d.rank
                 } else {
                     session.demand = None;
                     let rank = plan_work(ledger, first, None, screened)?;
-                    &session.demand.insert(Box::new(Demand { marker: current, rank })).rank
+                    &mut session.demand.insert(Box::new(Demand { marker: current, rank })).rank
                 };
                 rank.page(
                     ledger,
@@ -1132,12 +1132,34 @@ fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64, summar
     Ok(totals)
 }
 
+// Order names are single ledger tokens. Reuse the two buffers already needed by plan_work.
+#[derive(Default)]
+struct OrderIds {
+    assigned: String,
+    open: String,
+}
+
+impl OrderIds {
+    fn push(&mut self, id: &str, assigned: bool) {
+        let list = if assigned { &mut self.assigned } else { &mut self.open };
+        list.push_str(id);
+        list.push(' ');
+    }
+
+    fn capacity(&self) -> usize {
+        self.assigned.capacity() + self.open.capacity()
+    }
+
+    fn array(list: &str) -> Vec<Value> {
+        list.split_terminator(' ').map(|id| Value::String(id.to_owned())).collect()
+    }
+}
+
 #[derive(Default)]
 struct Group {
     orders: usize,
     assigned_count: usize,
-    assigned: Vec<lines::Name>,
-    open: Vec<lines::Name>,
+    ids: OrderIds,
     payers: std::collections::BTreeMap<lines::Name, (i64, usize)>,
     last: lines::Name,
     subtotal: i64,
@@ -1201,11 +1223,7 @@ fn plan_work(
             if bytes > LIMIT {
                 return Err("Plan inputs too large. Reduce scan.".into());
             }
-            if c.by.is_empty() {
-                g.open.push(id);
-            } else {
-                g.assigned.push(id);
-            }
+            g.ids.push(&id, !c.by.is_empty());
         } else if g.orders == 0 {
             bytes += 256;
         }
@@ -1362,6 +1380,7 @@ impl Ranking {
             let count = isize::try_from(n).ok()?;
             let orders = if c.added { count } else { -count };
             self.scanned = self.scanned.checked_add_signed(orders)?;
+            self.rows[i].1.ids = OrderIds::default();
             self.rows[i].1.update(c, orders)?;
             if self.rows[i].1.orders == 0 {
                 self.rows.swap_remove(i);
@@ -1376,12 +1395,15 @@ impl Ranking {
                 return None;
             }
             self.sort();
+            for (_, g) in self.rows.iter_mut().skip(DEMAND_LIMIT) {
+                g.ids = OrderIds::default();
+            }
         }
         Some(())
     }
 
     fn page(
-        &self,
+        &mut self,
         ledger: &deals::Ledger,
         who: &str,
         cost: i64,
@@ -1390,55 +1412,67 @@ impl Ranking {
     ) -> Result<Value, String> {
         let matched = if self.screened { self.thresholds.partition_point(|&v| v > cost) } else { self.total };
         let n = if top == 0 { matched } else { matched.min(top) };
-        let selected = &self.rows[..n];
-        let mut ids = std::collections::BTreeMap::new();
-        if include_ids && n > 0 {
-            // Expand only the winners, on the same ledger. Never retain IDs in the ranking cache.
+        let mut missing = std::collections::BTreeMap::new();
+        let mut room = 32 * 1024usize;
+        if include_ids {
             let mut remaining = 0;
-            for (proof, g) in selected {
-                ids.insert(proof.as_str(), (Vec::new(), Vec::new()));
-                remaining += g.orders;
+            for (i, (proof, g)) in self.rows.iter().take(DEMAND_LIMIT).enumerate() {
+                room -= g.ids.capacity();
+                if i < n && g.ids.capacity() == 0 {
+                    missing.insert(proof.clone(), OrderIds::default());
+                    remaining += g.orders;
+                }
             }
-            let mut bytes = 0;
-            for (_, id, c) in ledger.proof_views(who, "") {
-                if c.payer == who {
-                    continue;
-                }
-                let Some((assigned, open)) = ids.get_mut(c.proof) else { continue };
-                bytes += id.len() + 3;
-                if bytes > LIMIT / 2 {
-                    return Err("Demand IDs too large. Reduce limit or page with plan_work.".into());
-                }
-                let list = if c.by.is_empty() { open } else { assigned };
-                list.push(Value::String(id.to_string()));
-                remaining -= 1;
-                if remaining == 0 {
-                    break;
+            // Stage misses separately so a failed or oversized scan cannot leave partial IDs.
+            if remaining > 0 {
+                let mut bytes = 0;
+                for (_, id, c) in ledger.proof_views(who, "") {
+                    if c.payer == who {
+                        continue;
+                    }
+                    let Some(ids) = missing.get_mut(c.proof) else { continue };
+                    bytes += id.len() + 3;
+                    if bytes > LIMIT / 2 {
+                        return Err("Demand IDs too large. Reduce limit or page with plan_work.".into());
+                    }
+                    ids.push(&id, !c.by.is_empty());
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
                 }
             }
         }
         let mut items = Vec::with_capacity(n);
-        for (proof, g) in selected {
+        for (proof, g) in &mut self.rows[..n] {
             let rules = ledger.rules(proof).ok_or("Missing text rules")?;
             let mut item = json!({"proof":proof,"rules":rules,"payers":g.accounts,
             "gross":g.gross,"fee":g.fee,"net":g.gross-g.fee,"earned":g.earned,
             "margin":g.earned-cost,"assigned_margin":g.assigned_earned-cost,
             "margin_without_largest_payer":g.earned-g.largest-cost});
             if top == 0 {
-                item["assigned_ids"] = json!(g.assigned);
-                item["open_ids"] = json!(g.open);
                 item["earned_by_payer"] =
                     Value::Object(g.payers.iter().map(|(name, (value, _))| (name.to_string(), json!(value))).collect());
             } else {
                 item["assigned"] = json!(g.assigned_count);
                 item["open"] = json!(g.orders - g.assigned_count);
                 item["paying_accounts"] = json!(g.paying);
-                if let Some((assigned, open)) = ids.remove(proof.as_str()) {
-                    if assigned.len() != g.assigned_count || assigned.len() + open.len() != g.orders {
-                        return Err("Demand IDs disagree with ranking".into());
-                    }
-                    item["assigned_ids"] = Value::Array(assigned);
-                    item["open_ids"] = Value::Array(open);
+            }
+            if top == 0 || include_ids {
+                let fresh = missing.remove(proof.as_str());
+                let ids = fresh.as_ref().unwrap_or(&g.ids);
+                let assigned = OrderIds::array(&ids.assigned);
+                let open = OrderIds::array(&ids.open);
+                if assigned.len() != g.assigned_count || assigned.len() + open.len() != g.orders {
+                    return Err("Demand IDs disagree with ranking".into());
+                }
+                item["assigned_ids"] = Value::Array(assigned);
+                item["open_ids"] = Value::Array(open);
+                if let Some(ids) = fresh
+                    && ids.capacity() <= room
+                {
+                    room -= ids.capacity();
+                    g.ids = ids;
                 }
             }
             items.push(item);
@@ -2777,5 +2811,43 @@ fn summary_keeps_paid_state_and_reconciliation_ids_on_receipt_failures() {
         assert_eq!(r["status"], "paid");
         assert_eq!(r["reconcile_ids"], "x 누락");
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn demand_retains_only_complete_bounded_ids_and_drops_equal_value_replacements() {
+    let dir = std::env::temp_dir().join(format!("wtn-id-retention-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let x = format!("check-{}", deals::hash(b"has x"));
+    let y = format!("check-{}", deals::hash(b"has y"));
+    let z = format!("check-{}", deals::hash(b"has z"));
+    let mut data = format!(
+        "check 6861732078\ncheck 6861732079\ncheck 686173207a\ndeposit p 100000\noffer old p 20 m {x}\noffer steady p 15 {y}\n"
+    );
+    let prefix = "복".repeat(60);
+    for i in 0..300 {
+        data += &format!("offer {prefix}{i} p 10 {z}\n");
+    }
+    std::fs::write(&path, &data).unwrap();
+    let mut m = Market::connect(dir.to_str().unwrap());
+    let ledger = m.deals.read().unwrap();
+    let before = ledger.demand_marker("m");
+    let mut rank = plan_work(ledger, "m", None, false).unwrap();
+    let first = rank.page(ledger, "m", 0, 3, true).unwrap();
+    assert_eq!(first["items"][0]["assigned_ids"], json!(["old"]));
+    assert_eq!(first["items"][1]["open_ids"].as_array().unwrap().len(), 300);
+    assert!(rank.rows.iter().map(|(_, g)| g.ids.capacity()).sum::<usize>() <= 32768);
+    assert_eq!(rank.rows[1].1.ids.capacity(), 0);
+    assert_eq!(rank.page(ledger, "m", 0, 3, true).unwrap(), first);
+    writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "cancel old p\noffer new p 20 m {x}")
+        .unwrap();
+    let ledger = m.deals.read().unwrap();
+    rank.refresh(ledger, &before, &ledger.demand_marker("m")).unwrap();
+    assert_eq!(rank.rows[0].1.ids.capacity(), 0);
+    assert_eq!(rank.rows[2].1.ids.open, "steady ");
+    let next = rank.page(ledger, "m", 0, 3, true).unwrap();
+    assert_eq!(next["items"][0]["assigned_ids"], json!(["new"]));
+    assert_eq!(next, plan_work(ledger, "m", None, false).unwrap().page(ledger, "m", 0, 3, true).unwrap());
     std::fs::remove_dir_all(dir).unwrap();
 }
