@@ -1015,41 +1015,46 @@ fn reusable_arrivals(
     limit: usize,
     added: &std::collections::BTreeSet<lines::Name>,
 ) -> Value {
-    reuse_summary(ledger.day, who, unit, added.len(), rank_arrivals(ledger, who, unit, limit, added, false))
+    reuse_summary(ledger.day, who, unit, added.len(), rank_arrivals(ledger, who, unit, limit, added, false, None))
 }
 
 type ReuseOrder = (lines::Name, lines::Name, u64, bool);
 
-fn rank_arrivals<'a>(
+fn rank_arrivals<'a, I: IntoIterator<Item = &'a lines::Name>>(
     ledger: &deals::Ledger,
     who: &str,
     unit: u64,
     limit: usize,
-    added: &'a std::collections::BTreeSet<lines::Name>,
+    added: I,
     exact: bool,
-) -> impl ExactSizeIterator<Item = ReuseOrder> + 'a {
+    positions: Option<&mut Vec<usize>>,
+) -> impl ExactSizeIterator<Item = ReuseOrder> + use<'a, I> {
     use std::cmp::Reverse;
     let mut best = std::collections::BinaryHeap::new();
-    for id in added {
+    for (index, id) in added.into_iter().enumerate() {
         let Ok(c) = proof_job(ledger, id, who) else { continue };
         let earned = c.reward.split_fee().1.earned;
         if earned <= unit || (exact && !c.proof.starts_with("sha256-")) {
             continue;
         }
-        // Match reuse_top ties by gross reward then ascending ID. Arrivals already follow ID order.
-        if best.len() == limit && best.peek().is_some_and(|Reverse((e, g, _, _, _))| (earned, c.amount) <= (*e, *g)) {
+        // Match reuse_top ties by gross reward then ascending ID. Inputs preserve ID order within each tie.
+        if best.len() == limit && best.peek().is_some_and(|Reverse((e, g, _, _, _, _))| (earned, c.amount) <= (*e, *g))
+        {
             continue;
         }
         if let Some(source) = ledger.paid_source(who, &c.proof) {
-            best.push(Reverse((earned, c.amount, Reverse(id), source, !c.by.is_empty())));
+            best.push(Reverse((earned, c.amount, Reverse(index), id, source, !c.by.is_empty())));
             if best.len() > limit {
                 best.pop();
             }
         }
     }
-    best.into_sorted_vec()
-        .into_iter()
-        .map(|Reverse((earned, _, Reverse(id), src, assigned))| (src, id.clone(), earned, assigned))
+    let ranked = best.into_sorted_vec();
+    if let Some(indices) = positions {
+        indices.clear();
+        indices.extend(ranked.iter().map(|Reverse((_, _, Reverse(i), ..))| *i));
+    }
+    ranked.into_iter().map(|Reverse((earned, _, _, id, src, assigned))| (src, id.clone(), earned, assigned))
 }
 
 fn reuse_summary(
@@ -1214,6 +1219,39 @@ fn proof_job(ledger: &deals::Ledger, id: &str, who: &str) -> Result<deals::Claim
     Ok(c)
 }
 
+#[derive(Default)]
+struct Arrivals {
+    token: String,
+    ids: Vec<lines::Name>,
+    revision: String,
+    unit: u64,
+    limit: usize,
+    positions: Vec<usize>,
+}
+
+impl Arrivals {
+    fn rank<'a>(
+        &'a mut self,
+        ledger: &deals::Ledger,
+        revision: &str,
+        who: &str,
+        unit: u64,
+        limit: usize,
+    ) -> Box<dyn ExactSizeIterator<Item = ReuseOrder> + 'a> {
+        // A session has one maker. Raising a uniform cost only cuts off a suffix.
+        // Never replace the wider prefix on a hit. A changed ledger must start over.
+        if self.revision == revision && unit >= self.unit && (limit <= self.limit || self.positions.len() < self.limit)
+        {
+            let ids = self.positions.iter().take(limit).map(|&i| &self.ids[i]);
+            return Box::new(rank_arrivals(ledger, who, unit, limit, ids, true, None));
+        }
+        revision.clone_into(&mut self.revision);
+        self.unit = unit;
+        self.limit = limit;
+        Box::new(rank_arrivals(ledger, who, unit, limit, &self.ids, true, Some(&mut self.positions)))
+    }
+}
+
 struct Prepared {
     cost: i64,
     ticket: String,
@@ -1236,38 +1274,43 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value, session: &mut Session) -
         return Err("ledger_changed: reconcile before submitting another batch".into());
     }
     let day = ledger.day;
-    let local;
     let mut resume = None;
-    let candidates = if let Some(since) = args["since"].as_str() {
+    let mut local = None;
+    let retained = if let Some(since) = args["since"].as_str() {
         // Consume only after validation. Even 512 events with three 500-byte names fit in 1 MiB.
         let (added, _) = ledger
             .offer_changes(Some(since), &revision)
             .ok_or("offer_watch_expired: restart offer_changes without since and rebuild from offers")?;
         if args["retain"] == true {
-            // Keep just the bounded net additions. Eligibility and money are never cached.
             let token = deals::hash(format!("arrivals {since} {revision}").as_bytes());
-            let (key, ids) = session.retained.insert((token, added));
-            resume = Some(key.as_str());
-            Some(&*ids)
+            resume = Some(token.clone());
+            Some(session.retained.insert(Arrivals { token, ids: added.into_iter().collect(), ..Arrivals::default() }))
         } else {
             local = Some(added);
-            local.as_ref()
+            None
         }
     } else if let Some(token) = args["resume"].as_str() {
-        let (_, ids) = session
-            .retained
-            .as_ref()
-            .filter(|(key, _)| key == token)
-            .ok_or("arrivals_expired: reconcile outstanding offers before restarting the watch")?;
-        Some(ids)
+        Some(
+            session
+                .retained
+                .as_mut()
+                .filter(|set| set.token == token)
+                .ok_or("arrivals_expired: reconcile outstanding offers before restarting the watch")?,
+        )
     } else {
-        local = args
-            .get("candidates")
-            .map(|ids| ids.as_array().unwrap().iter().map(|id| lines::Name::from(id.as_str().unwrap())).collect());
-        local.as_ref()
+        local = args.get("candidates").map(|ids| {
+            ids.as_array()
+                .unwrap()
+                .iter()
+                .map(|id| lines::Name::from(id.as_str().unwrap()))
+                .collect::<std::collections::BTreeSet<_>>()
+        });
+        None
     };
-    let (scanned, orders): (_, Box<dyn ExactSizeIterator<Item = ReuseOrder>>) = if let Some(candidates) = candidates {
-        (candidates.len(), Box::new(rank_arrivals(ledger, who, unit, limit, candidates, true)))
+    let (scanned, orders): (_, Box<dyn ExactSizeIterator<Item = ReuseOrder>>) = if let Some(set) = retained {
+        (set.ids.len(), set.rank(ledger, &revision, who, unit, limit))
+    } else if let Some(candidates) = &local {
+        (candidates.len(), Box::new(rank_arrivals(ledger, who, unit, limit, candidates, true, None)))
     } else {
         let (scanned, orders) = ledger.ranked_exact(who, unit, limit);
         (scanned, Box::new(orders))
@@ -1536,7 +1579,7 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
 struct Session {
     ready: bool,
     pending: Option<Prepared>,
-    retained: Option<(String, std::collections::BTreeSet<lines::Name>)>,
+    retained: Option<Arrivals>,
 }
 
 fn reply(

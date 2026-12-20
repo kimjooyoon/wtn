@@ -2455,3 +2455,48 @@ fn retained_arrivals_reprice_after_payment_without_consuming_later_offers() {
         assert_eq!(r["error"]["code"], -32602);
     }
 }
+
+#[test]
+fn retained_rank_matches_explicit_ids_when_cost_limit_or_revision_changes() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-retained-rank-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let x = format!("sha256-{}", deals::hash(b"x"));
+    let before = format!("deposit p 5000\noffer src p 10 {x}\nprove src m 78\n");
+    let delta = format!("offer d p 10 {x}\noffer b p 30 {x}\noffer a p 30 {x}\noffer z p 40 {x}\n");
+    fs::write(&path, &before).unwrap();
+    let start = ("offer_changes", json!({}));
+    let rev = session(&dir.0, &[], vec![start.clone()])[0]["result"]["structuredContent"]["revision"].clone();
+    let poll =
+        ("reuse_exact", json!({"since":rev,"retain":true,"unit_cost":10,"min_margin":1,"limit":2,"prepare":true}));
+    let run = |calls| {
+        fs::write(&path, &before).unwrap();
+        session_after(&dir.0, &["--as", "m"], calls, |i| {
+            let mut append = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            if i == 0 {
+                write!(append, "{delta}").unwrap();
+            }
+            if i == 17 {
+                writeln!(append, "cancel z p").unwrap();
+            }
+        })
+    };
+    let first = run(vec![start.clone(), poll.clone()]);
+    let token = &first[1]["result"]["structuredContent"]["resume"];
+    let mut calls = vec![start, poll];
+    for (unit, limit) in [(38, 1), (10, 2), (10, 4), (30, 3), (50, 4), (0, 4), (9, 1), (0, 4), (0, 4)] {
+        let mut args = json!({"unit_cost":unit,"limit":limit,"min_margin":1,"prepare":true,"resume":token});
+        calls.push(("reuse_exact", args.clone()));
+        args.as_object_mut().unwrap().remove("resume");
+        args["candidates"] = json!(["d", "a", "z", "b"]);
+        calls.push(("reuse_exact", args));
+    }
+    let replies = run(calls);
+    for pair in replies[2..].as_chunks::<2>().0 {
+        let preview = &pair[0]["result"]["structuredContent"];
+        assert_eq!(preview["status"], "preview");
+        assert_eq!(*preview, pair[1]["result"]["structuredContent"]);
+    }
+    assert_eq!(replies[4]["result"]["structuredContent"]["ids"], json!(["z", "a"]));
+    assert_eq!(replies[18]["result"]["structuredContent"]["ids"], json!(["a", "b", "d"]));
+}
