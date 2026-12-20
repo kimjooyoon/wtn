@@ -1154,14 +1154,24 @@ impl Tool {
                 let plans = args["plans"].as_array().unwrap();
                 // Only a failed incremental refresh needs a shared pass.
                 let mut batch = Some(plans.as_slice());
+                let mut shared = None;
+                let mut evaluate = |i: usize, above| {
+                    let ids = &plans[i]["ids"];
+                    if i == 0 || plans[i - 1]["ids"] != *ids {
+                        shared = None;
+                        if ids.get("proof").is_none() && plans.get(i + 1).is_some_and(|next| next["ids"] == *ids) {
+                            shared = DraftSet::collect(ledger, first, ids);
+                        }
+                    }
+                    draft_above(ledger, first, &plans[i], session, above, &mut batch, shared.as_ref())
+                        .map_err(|e| format!("plans[{i}]: {e}"))
+                };
                 if args["best_only"] == true {
                     let mut best = Value::Null;
                     let mut index = Value::Null;
                     let mut margin = 0;
-                    for (i, plan) in plans.iter().enumerate() {
-                        if let Some(item) = draft_above(ledger, first, plan, session, margin, &mut batch)
-                            .map_err(|e| format!("plans[{i}]: {e}"))?
-                        {
+                    for i in 0..plans.len() {
+                        if let Some(item) = evaluate(i, margin)? {
                             margin = item["margin"].as_i64().unwrap();
                             index = json!(i);
                             best = item;
@@ -1173,10 +1183,8 @@ impl Tool {
                 } else {
                     let mut items = Vec::with_capacity(plans.len());
                     let mut remaining = LIMIT / 2 - 128;
-                    for (i, plan) in plans.iter().enumerate() {
-                        let item = draft_above(ledger, first, plan, session, i64::MIN, &mut batch)
-                            .map_err(|e| format!("plans[{i}]: {e}"))?
-                            .unwrap();
+                    for i in 0..plans.len() {
+                        let item = evaluate(i, i64::MIN)?.unwrap();
                         remaining = remaining
                             .checked_sub(json_bytes(&item) + 1)
                             .ok_or("Draft response too large. Reduce limits or split plans.")?;
@@ -3108,8 +3116,49 @@ impl DraftGroup {
     }
 }
 
+// One snapshot and maker, one consecutive run of identical explicit IDs.
+// Within a (proof, payer) pair every draft accepts all or none. The 65th
+// order cannot enter a page of 64 under any payer cap, even on ties.
+struct DraftSet<'a> {
+    scanned: usize,
+    groups: Vec<(&'a str, usize, Vec<DraftEntry>)>,
+}
+
+impl<'a> DraftSet<'a> {
+    fn collect(ledger: &'a deals::Ledger, who: &str, input: &Value) -> Option<Self> {
+        // The normal path reports invalid IDs in the original error order.
+        let (prefix, mut ids) = distinct_job_ids(input).ok()?;
+        let mut buffer = prefix.to_owned();
+        let mut scanned = 0;
+        let mut groups = Vec::new();
+        while let Some(suffix) = ids.next() {
+            scanned += 1;
+            let id = lookup_id(&mut buffer, prefix, suffix);
+            let Some(c) = available_offer(ledger, id, who) else { continue };
+            let (fee, payout) = c.reward.split_fee();
+            if payout.earned == 0 || c.proof.is_empty() {
+                continue;
+            }
+            let key = (c.proof, c.payer);
+            let i = groups.iter().position(|(k, _, _)| *k == key).unwrap_or(groups.len());
+            if i == groups.len() {
+                // Bound temporary storage even for unrelated orders.
+                if i == 8 {
+                    return None;
+                }
+                groups.push((key, 0usize, DraftRank::<&str>::new(64, 64)));
+            }
+            let (_, count, rank) = &mut groups[i];
+            *count += 1;
+            rank.add(id, fee.sum(), payout, c.payer, !c.by.is_empty());
+        }
+        let groups = groups.into_iter().map(|((proof, _), count, rank)| (proof, count, rank.sorted())).collect();
+        Some(Self { scanned, groups })
+    }
+}
+
 fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Session) -> Result<Value, String> {
-    Ok(draft_above(ledger, who, args, session, i64::MIN, &mut None)?.unwrap())
+    Ok(draft_above(ledger, who, args, session, i64::MIN, &mut None, None)?.unwrap())
 }
 
 fn draft_above(
@@ -3119,6 +3168,7 @@ fn draft_above(
     session: &mut Session,
     above: i64,
     batch: &mut Option<&[Value]>,
+    shared: Option<&DraftSet>,
 ) -> Result<Option<Value>, String> {
     use std::cmp::Reverse;
     let mut accepts = ledger.draft(args["text"].as_str().unwrap())?;
@@ -3314,6 +3364,26 @@ fn draft_above(
         }
         let winners = group.winners();
         &winners[..eligible.min(limit).min(winners.len())]
+    } else if let Some(set) = shared {
+        scanned = set.scanned;
+        let mut rows = Vec::new();
+        for (proof, count, orders) in &set.groups {
+            match accepts(proof) {
+                Some(true) => {
+                    eligible += count;
+                    let take = if compare { limit } else { limit.min(max_per_payer) };
+                    rows.extend_from_slice(&orders[..orders.len().min(take)]);
+                }
+                None => programs += count,
+                Some(false) => {}
+            }
+        }
+        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        explicit = if choose { Vec::new() } else { pick_cap(&rows, max_per_payer, limit) };
+        if compare {
+            comparison = Some(DraftChoices::compare(Cow::Owned(rows), limit));
+        }
+        &explicit
     } else {
         let (prefix, mut ids) = distinct_job_ids(input)?;
         let mut choices = DraftChoices::default();

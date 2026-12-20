@@ -5123,3 +5123,41 @@ fn decimal_ranges_grow_only_on_request_and_keep_padding_and_status_order() {
     }
     assert_eq!(fs::read_to_string(dir.0.join("market.deals")).unwrap(), data);
 }
+
+#[test]
+fn shared_draft_sets_match_independent_pages_and_fallback() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-sets-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let proofs = [deals::hash(b"has x"), deals::hash(b"has y")];
+    let mut data = String::from("check 6861732078\ncheck 6861732079\n");
+    for i in 0..5 {
+        data.push_str(&format!("deposit p{i} 1000000\n"));
+    }
+    for i in 0..900 {
+        let payer = i / 200;
+        let assigned = if i % 3 == 0 { "m " } else { "" };
+        data.push_str(&format!("offer j{i:03} p{payer} {} {assigned}check-{}\n", 100 + i % 7, proofs[i % 2]));
+    }
+    fs::write(dir.0.join("market.deals"), data).unwrap();
+    let mut plans = vec![];
+    for count in [800, 801, 901, 200] {
+        let ids = json!({"prefix":"j","first":"000","count":count});
+        for text in ["xy", "x", "y", "z"] {
+            plans.push(json!({"ids":ids,"text":text,"cost":3,"limit":64,"payer_summary":true}));
+            plans.push(json!({"ids":ids,"text":text,"cost":1,"limit":12,"max_per_payer":3,"compare_payers":true,"min_assigned_without_largest":1}));
+            plans.push(json!({"ids":ids,"text":text,"cost":4,"limit":8,"max_per_payer":1}));
+        }
+    }
+    let mut calls = vec![("draft_plans", json!({"who":"m","plans":plans}))];
+    calls.extend(plans.into_iter().map(|mut plan| {
+        plan["who"] = json!("m");
+        ("draft_plan", plan)
+    }));
+    let replies = session(&dir.0, &[], calls);
+    let items = replies[0]["result"]["structuredContent"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 48);
+    assert_eq!(items[0]["eligible"], 800);
+    for (item, single) in items.iter().zip(&replies[1..]) {
+        assert_eq!(*item, single["result"]["structuredContent"]);
+    }
+}
