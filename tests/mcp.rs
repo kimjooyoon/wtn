@@ -5309,3 +5309,57 @@ fn compact_phase_changes_include_consistent_counts_without_consuming_invalid_cal
     assert_eq!(page(12)["counts"], json!({"missing":128}));
     assert_eq!(page(12)["codes"].as_str().unwrap().len(), 128);
 }
+
+#[test]
+fn bitmap_and_distinct_polls_preserve_counts_cursor_and_expanded_order() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-bitmap-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let ids = (0..133).map(|i| if i >= 5 && matches!((i - 5) % 16, 0 | 7 | 9) { "a" } else { "b" }).collect::<Vec<_>>();
+    let start = ("watch_phases", json!({"ids":ids,"counts_only":true}));
+    fs::write(&path, "deposit p 50000\n").unwrap();
+    let baseline = session(&dir.0, &[], vec![start.clone()]);
+    let token = &baseline[0]["result"]["structuredContent"]["watch"];
+    let run = |opts: Value| {
+        fs::write(&path, "deposit p 50000\n").unwrap();
+        let mut calls = vec![start.clone()];
+        for mut bad in [
+            json!({"bitmap":true,"counts_only":true}),
+            json!({"distinct":true,"counts_only":true}),
+            json!({"bitmap":true,"ranges":true}),
+            json!({"bitmap":1}),
+            json!({"distinct":"true"}),
+        ] {
+            bad["watch"] = token.clone();
+            calls.push(("phase_changes", bad));
+        }
+        let mut args = opts;
+        args["watch"] = token.clone();
+        args["with_counts"] = json!(true);
+        calls.push(("phase_changes", args.clone()));
+        calls.push(("phase_changes", args));
+        let replies = session_after(&dir.0, &[], calls, |i| {
+            if i == 0 {
+                writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "offer a p 10").unwrap();
+            }
+        });
+        for reply in &replies[1..6] {
+            assert_eq!(reply["error"]["code"], -32602);
+        }
+        assert!(replies[7]["result"]["content"][0]["text"].as_str().unwrap().starts_with("watch_expired"));
+        replies[6]["result"]["structuredContent"].clone()
+    };
+    let flat = run(json!({}));
+    let bits = run(json!({"bitmap":true}));
+    let unique = run(json!({"bitmap":true,"distinct":true}));
+    assert_eq!(bits["changes"]["offered"], json!({"start":5,"hex":"8102".repeat(8)}));
+    assert_eq!(flat["changes"]["offered"].as_array().unwrap().len(), 24);
+    assert_eq!(unique["changes"]["offered"], json!([5]));
+    assert_eq!(unique["distinct"], true);
+    assert!(flat.get("distinct").is_none() && bits.get("distinct").is_none());
+    for r in [&bits, &unique] {
+        assert_eq!(r["watch"], flat["watch"]);
+        assert_eq!(r["revision"], flat["revision"]);
+        assert_eq!(r["counts"], json!({"offered":24,"missing":109}));
+    }
+}

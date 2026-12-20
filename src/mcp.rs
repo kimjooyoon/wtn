@@ -376,6 +376,18 @@ const TOOLS: &[Tool] = &[
             COUNTS_ONLY,
             WITH_COUNTS,
             (
+                "distinct",
+                Flag(
+                    "Only the first index of each changed job. Apply to ALL occurrences of that ID in your original list. Counts include duplicates. Excludes counts_only:true.",
+                ),
+            ),
+            (
+                "bitmap",
+                Flag(
+                    "Allow flat indices, runs or {start,hex}. Decode hex in byte order. Bit b (LSB first) of byte j means index start+8*j+b. Implies compact. Excludes ranges:true and counts_only:true.",
+                ),
+            ),
+            (
                 "compact",
                 Flag(
                     "Allow each phase to return {runs:[[first,step,count],...]} instead of an index list. Apply first+i*step for i from 0 to count-1. Runs may interleave. Excludes ranges:true and counts_only:true.",
@@ -769,10 +781,13 @@ impl Tool {
         {
             return false;
         }
-        if self.0 == "phase_changes"
-            && ["counts_only", "ranges", "compact"].iter().filter(|&&key| args[key] == true).count() > 1
-        {
-            return false;
+        if self.0 == "phase_changes" {
+            let compact = args["compact"] == true || args["bitmap"] == true;
+            if (args["counts_only"] == true && (args["distinct"] == true || compact || args["ranges"] == true))
+                || (compact && args["ranges"] == true)
+            {
+                return false;
+            }
         }
         if self.0 == "reuse_exact" {
             let since = args.get("since").is_some();
@@ -1050,20 +1065,31 @@ impl Tool {
                     let (watch, counts) = ledger.phase_counts(first, &current).ok_or(expired)?;
                     return Ok(json!({"day":ledger.day,"revision":current,"watch":watch,"counts":counts}));
                 }
-                let compact = args["compact"] == true;
-                let mut delta = ledger.phase_delta(first, &current, args["with_counts"] == true).ok_or(expired)?;
+                let bitmap = args["bitmap"] == true;
+                let compact = args["compact"] == true || bitmap;
+                let distinct = args["distinct"] == true;
+                let counts = args["with_counts"] == true;
+                let mut delta = if distinct {
+                    ledger.distinct_phase_delta(first, &current, counts)
+                } else {
+                    ledger.phase_delta(first, &current, counts)
+                }
+                .ok_or(expired)?;
                 // With fewer than eight copies, use the same run detection as for a single list.
                 if !compact || delta.copies < 8 {
                     delta.expand();
                 }
                 let mut result = json!({"day":ledger.day,"revision":current,"watch":delta.watch,"changes":{}});
+                if distinct {
+                    result["distinct"] = Value::Bool(true);
+                }
                 if let Some(counts) = delta.counts {
                     result["counts"] = json!(counts);
                 }
                 let ranges = args["ranges"] == true;
                 for (label, positions) in delta.changes {
                     result["changes"][label] = if compact {
-                        change_runs(positions, delta.width, delta.copies)
+                        change_runs(positions, delta.width, delta.copies, bitmap)
                     } else if ranges {
                         change_ranges(positions)
                     } else {
@@ -4574,20 +4600,48 @@ fn phase_runs(mut positions: &[usize]) -> impl Iterator<Item = [usize; 3]> + '_ 
     })
 }
 
-fn change_runs(positions: Vec<usize>, width: usize, copies: usize) -> Value {
+fn change_runs(positions: Vec<usize>, width: usize, copies: usize, bitmap: bool) -> Value {
     let n = positions.len();
     // Sparse single blocks stay flat. Count before allocating any triples.
     let limit = if copies == 1 { n / 8 } else { n / copies };
     let runs = phase_runs(&positions).take(limit + 1).count();
-    if copies == 1 && runs > limit {
-        return Value::from(positions);
-    }
     if copies > 1
         && n > 1
         && (positions[1] - positions[0]) * n == width
         && positions.windows(2).all(|p| p[1] - p[0] == positions[1] - positions[0])
     {
         return json!({"runs":[[positions[0],positions[1]-positions[0],n*copies]]});
+    }
+    let flat = copies == 1 && runs > limit;
+    if bitmap && n != 0 {
+        // Bound a bitmap by the first and last set bits, not the full watch.
+        // Skip building a JSON array when even its minimum size exceeds the bitmap.
+        let start = positions[0];
+        let last = positions[n - 1] + (copies - 1) * width;
+        let bytes = (last - start) / 8 + 1;
+        let digits = |x: usize| x.max(1).ilog10() as usize + 1;
+        let size = r#"{"start":,"hex":""}"#.len() + digits(start) + bytes * 2;
+        let smaller = if flat {
+            size < 2 * n + 1 || (size < 6 * n + 1 && size < 1 + positions.iter().map(|&i| digits(i) + 1).sum::<usize>())
+        } else {
+            // [0,1,1] plus its separator takes at least eight bytes per triple.
+            size < 8 * n.min(runs * copies) + 10
+        };
+        if smaller {
+            let mut bits = vec![0u8; bytes];
+            for k in 0..copies {
+                for &i in &positions {
+                    let offset = (i - start) + k * width;
+                    bits[offset / 8] |= 1 << (offset % 8);
+                }
+            }
+            let mut result = json!({"start":start});
+            result["hex"] = Value::String(lines::to_hex(&bits));
+            return result;
+        }
+    }
+    if flat {
+        return Value::from(positions);
     }
     // Pick the smaller representation: each offset across blocks or each
     // arithmetic run inside each block. Both describe the original indices.
@@ -5797,7 +5851,7 @@ fn compact_phase_changes_round_trip_arithmetic_runs_and_interleaved_blocks() {
         for mask in 1..(1usize << width) {
             let base: Vec<_> = (0..width).filter(|i| mask & (1 << i) != 0).collect();
             for copies in [1, 8, 17] {
-                let encoded = change_runs(base.clone(), width, copies);
+                let encoded = change_runs(base.clone(), width, copies, false);
                 let mut actual = Vec::new();
                 if let Some(runs) = encoded["runs"].as_array() {
                     for run in runs {
@@ -5814,8 +5868,53 @@ fn compact_phase_changes_round_trip_arithmetic_runs_and_interleaved_blocks() {
             }
         }
     }
-    assert_eq!(change_runs((0..32768).step_by(3).collect(), 32768, 1), json!({"runs":[[0,3,10923]]}));
-    assert_eq!(change_runs(vec![0, 2], 4, 8192), json!({"runs":[[0,2,16384]]}));
-    assert_eq!(change_runs(vec![1, 2], 4, 8192), json!({"runs":[[1,4,8192],[2,4,8192]]}));
-    assert_eq!(change_runs(vec![0, 1, 5, 20], 21, 1), json!([0, 1, 5, 20]));
+    assert_eq!(change_runs((0..32768).step_by(3).collect(), 32768, 1, false), json!({"runs":[[0,3,10923]]}));
+    assert_eq!(change_runs(vec![0, 2], 4, 8192, false), json!({"runs":[[0,2,16384]]}));
+    assert_eq!(change_runs(vec![1, 2], 4, 8192, false), json!({"runs":[[1,4,8192],[2,4,8192]]}));
+    assert_eq!(change_runs(vec![0, 1, 5, 20], 21, 1, false), json!([0, 1, 5, 20]));
+}
+
+#[test]
+fn bitmap_round_trips_scattered_positions_and_never_enlarges_compact_json() {
+    let mut seed = 1234u32;
+    for width in [1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 256, 513, 2048, 32768] {
+        for copies in [1, 8, 11, 64, 257] {
+            if width * copies > 32768 {
+                continue;
+            }
+            for threshold in [1, 9, 47, 120, 191, 245, 255] {
+                let base: Vec<_> = (0..width)
+                    .filter(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        seed >> 24 < threshold
+                    })
+                    .collect();
+                if base.is_empty() {
+                    continue;
+                }
+                let value = change_runs(base.clone(), width, copies, true);
+                let old = change_runs(base.clone(), width, copies, false);
+                assert!(value.to_string().len() <= old.to_string().len());
+                if let Some(hex) = value["hex"].as_str() {
+                    let start = value["start"].as_u64().unwrap() as usize;
+                    let mut actual = Vec::new();
+                    for j in 0..hex.len() / 2 {
+                        let byte = u8::from_str_radix(&hex[2 * j..2 * j + 2], 16).unwrap();
+                        for b in 0..8 {
+                            if byte & (1 << b) != 0 {
+                                actual.push(start + 8 * j + b);
+                            }
+                        }
+                    }
+                    let expected: Vec<_> = (0..copies).flat_map(|k| base.iter().map(move |p| k * width + p)).collect();
+                    assert_eq!(actual, expected);
+                } else {
+                    assert_eq!(value, old);
+                }
+            }
+        }
+    }
+    let bits = change_runs((0..128).filter(|i| matches!(i % 16, 0 | 7 | 9)).map(|i| i + 5).collect(), 133, 1, true);
+    assert_eq!(bits, json!({"start":5,"hex":"8102".repeat(8)}));
+    assert_eq!(change_runs(vec![0, 32767], 32768, 1, true), json!([0, 32767]));
 }
