@@ -137,6 +137,44 @@ fn order_group() -> Tool {
     Tool(WANT_MANY.0, "", fields, false)
 }
 
+fn order_schema() -> Value {
+    let row = order_group().schema(None)["inputSchema"].take();
+    let mut columns = row.clone();
+    columns["description"] = json!(
+        "One group per ID. Pass reward, rules and optional maker once or as arrays aligned with ids. A null maker entry leaves that ID open."
+    );
+    for field in ["reward", "rules", "maker"] {
+        let scalar = columns["properties"][field].take();
+        let item = if field == "maker" { json!({"oneOf":[scalar,{"type":"null"}]}) } else { scalar.clone() };
+        columns["properties"][field] =
+            json!({"oneOf":[scalar,{"type":"array","items":item,"minItems":1,"maxItems":MAX_ORDERS}]});
+    }
+    json!({"oneOf":[{"type":"array","minItems":1,"maxItems":MAX_ORDERS,"items":row},columns]})
+}
+
+fn valid_order_columns(group: &Value) -> bool {
+    let Some(ids) = group["ids"].as_array() else { return false };
+    let valid = |field: &str, check: fn(&Value) -> bool| {
+        let value = &group[field];
+        match value.as_array() {
+            Some(items) => {
+                items.len() == ids.len() && items.iter().all(|v| (field == "maker" && v.is_null()) || check(v))
+            }
+            None => check(value),
+        }
+    };
+    (1..=MAX_ORDERS).contains(&ids.len())
+        && group.as_object().unwrap().keys().all(|k| order_group().2.iter().any(|p| p.0 == k))
+        && ids.iter().all(|id| id.as_str().is_some_and(name))
+        && valid("reward", valid_reward)
+        && valid("rules", |v| v.as_str().is_some_and(|s| !s.is_empty()))
+        && (group.get("maker").is_none() || valid("maker", |v| v.as_str().is_some_and(name)))
+}
+
+fn valid_reward(v: &Value) -> bool {
+    v.as_u64().is_some_and(|n| (2..=1_000_000_000).contains(&n))
+}
+
 const TOOLS: &[Tool] = &[
     Tool(
         "demand",
@@ -606,8 +644,7 @@ impl Tool {
         let mut props = json!({});
         for &(field, kind) in self.2 {
             props[field] = match kind {
-                OrderGroups => json!({"type":"array","minItems":1,"maxItems":MAX_ORDERS,
-                    "items":order_group().schema(None)["inputSchema"]}),
+                OrderGroups => order_schema(),
                 Drafts => json!({"type":"array","minItems":1,"maxItems":MAX_PLANS,
                     "items":draft_item().schema(None)["inputSchema"]}),
                 Name | OptionalName => {
@@ -739,6 +776,7 @@ impl Tool {
             && self.2.iter().all(|&(field, kind)| {
                 let v = &args[field];
                 match kind {
+                    OrderGroups if v.is_object() => valid_order_columns(v),
                     OrderGroups => v.as_array().is_some_and(|groups| {
                         let item = order_group();
                         let mut count = 0;
@@ -808,7 +846,7 @@ impl Tool {
                     Scan => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=256).contains(&n)),
                     MinEarned(max) => args.get(field).is_none() || v.as_u64().is_some_and(|n| n <= max),
                     Limit(max) => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=max).contains(&n)),
-                    Amount => v.as_u64().is_some_and(|n| (2..=1_000_000_000).contains(&n)),
+                    Amount => valid_reward(v),
                     CompactIds(_) if self.0 == "draft_plan" && v.get("proof").is_some() => {
                         v.as_object().is_some_and(|o| o.len() == 2)
                             && matches!(v["scope"].as_str(), Some("assigned" | "open" | "both"))
@@ -3758,7 +3796,11 @@ fn want_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
 
     let grouped = args.get("groups").is_some();
     let summary = args["summary"] == true;
-    let groups = args["groups"].as_array().map_or(std::slice::from_ref(args), Vec::as_slice);
+    let input = args.get("groups").unwrap_or(args);
+    let columns = grouped && input.is_object();
+    let shared_rule = input["rules"].as_str().map(str::trim_end);
+    let groups = if columns { &input["ids"] } else { input };
+    let groups = groups.as_array().map_or(std::slice::from_ref(args), Vec::as_slice);
     let commit = args["commit_revision"].as_str();
     name(who, NAME)?;
     let (ledger, revision) = m.deals.read_versioned()?;
@@ -3773,12 +3815,20 @@ fn want_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
     let mut total = 0;
     let mut any_dot = false;
     for (index, group) in groups.iter().enumerate() {
-        let ids = group["ids"].as_array().unwrap();
-        let reward = group["reward"].as_u64().unwrap();
+        // Borrow each column entry directly so shared rules are never expanded into per-ID objects.
+        let ids = if columns { std::slice::from_ref(group) } else { group["ids"].as_array().unwrap().as_slice() };
+        let field = |key: &str| {
+            if !columns {
+                return &group[key];
+            }
+            let value = &input[key];
+            value.as_array().map_or(value, |values| &values[index])
+        };
+        let reward = field("reward").as_u64().unwrap();
         let subtotal = reward * ids.len() as u64;
         total += subtotal;
-        let rules = group["rules"].as_str().unwrap().trim_end();
-        let maker = group["maker"].as_str();
+        let rules = shared_rule.unwrap_or_else(|| field("rules").as_str().unwrap().trim_end());
+        let maker = field("maker").as_str();
         if let Some(by) = maker
             && makers.insert(by)
         {
@@ -3792,7 +3842,9 @@ fn want_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
                 return Err(format!("{by} is new here, and {other} isn't: nothing was added"));
             }
         }
-        let (proof, accepts_dot) = match checks.entry(rules) {
+        // A shared rule is the only rule in this batch. Avoid hashing its text once per ID.
+        let key = if shared_rule.is_some() { "" } else { rules };
+        let (proof, accepts_dot) = match checks.entry(key) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 let dot = deals::rules_accept_dot(rules)

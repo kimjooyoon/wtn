@@ -4745,3 +4745,57 @@ fn want_groups_caps_the_combined_order_count_and_rejects_nested_commits() {
     assert_ne!(receipt["next_revision"].as_str().unwrap(), preview["revision"]);
     assert_eq!(fs::read_to_string(file).unwrap().lines().count(), 513);
 }
+
+#[test]
+fn want_groups_columns_match_rows_and_reject_misaligned_terms() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-columns-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let file = dir.0.join("market.deals");
+    let initial = "deposit p 100\ndeposit seller 1\n";
+    fs::write(&file, initial).unwrap();
+    let call = |args| session(&dir.0, &["--as", "p"], vec![("want_groups", args)]).remove(0);
+    let rows = json!([
+        {"ids":["a"],"rules":"has OCR","reward":20,"maker":"seller"},
+        {"ids":["b"],"rules":"has OCR","reward":30}
+    ]);
+    let columns = json!({"ids":["a","b"],"rules":"has OCR","reward":[20,30],"maker":["seller",null]});
+    let preview = call(json!({"groups":rows}));
+    let rev = preview["result"]["structuredContent"]["revision"].as_str().unwrap();
+    assert_eq!(call(json!({"groups":columns})), preview);
+    for (field, value) in [
+        ("ids", json!([])),
+        ("ids", json!(vec!["a"; 257])),
+        ("reward", json!([20])),
+        ("reward", json!([20, 1000000001])),
+        ("reward", json!([20, 1])),
+        ("rules", json!(["has OCR", "has x", "has y"])),
+        ("maker", json!([null])),
+        ("maker", json!(null)),
+        ("maker", json!(["seller", "bad name"])),
+        ("commit_revision", json!(rev)),
+        ("summary", json!(true)),
+    ] {
+        let mut wrong = columns.clone();
+        wrong[field] = value;
+        assert_eq!(call(json!({"groups":wrong,"commit_revision":rev}))["error"]["code"], -32602);
+    }
+    for (field, value) in [
+        ("ids", json!(["a", "a"])),
+        ("rules", json!(["has OCR", "bad"])),
+        ("maker", json!([null, "p"])),
+        ("reward", json!([20, 81])),
+    ] {
+        let mut wrong = columns.clone();
+        wrong[field] = value;
+        assert_eq!(call(json!({"groups":wrong,"commit_revision":rev,"summary":true}))["result"]["isError"], true);
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), initial);
+    let receipt = call(json!({"groups":columns,"commit_revision":rev}));
+    assert_eq!(receipt["result"]["structuredContent"]["status"], "offered");
+    let body = fs::read_to_string(&file).unwrap();
+    assert_eq!(body.matches("check ").count(), 1);
+    assert!(body.contains("offer a p 20 seller check-"));
+    assert!(body.contains("offer b p 30 check-"));
+    assert_eq!(call(json!({"groups":columns,"commit_revision":rev}))["result"]["isError"], true);
+    assert_eq!(fs::read_to_string(file).unwrap(), body);
+}
