@@ -1398,12 +1398,8 @@ impl Tool {
                     return Err("prepare_next requires a retained preview. Ticket unchanged.".into());
                 }
                 let batch = session.pending.take().unwrap();
-                let next = m.deals.add_at(&batch.events, &batch.revision)?;
-                let mut result = json!({"status":"paid","ticket":batch.ticket,"next_revision":next});
-                let summary = args["summary"] == true;
-                if summary || args["with_earnings"] == true {
-                    attach_earnings(m, &mut result, next.clone(), who, &batch.events, batch.cost, summary);
-                }
+                let mut result = json!({"ticket":batch.ticket});
+                let next = publish_exact(m, &mut result, &batch.revision, who, &batch.events, batch.cost, args)?;
                 // Only this revision-checked payment advances the retained prefix.
                 if let Some(terms) = batch.retained
                     && let Some(set) = &mut session.retained
@@ -1517,20 +1513,31 @@ fn snapshot<'a>(m: &'a mut Market, expected: &str, revision: &mut Option<String>
     Ok(ledger)
 }
 
-fn attach_earnings(
+fn publish_exact(
     m: &mut Market,
     result: &mut Value,
-    next: String,
+    revision: &str,
     who: &str,
     events: &str,
     cost: i64,
-    summary: bool,
-) {
-    // Publication already succeeded. Never turn a failed receipt read into a failed payment.
-    let receipt = m.deals.retained(&next).and_then(|state| {
-        let ledger = state.ok_or("settlement snapshot unavailable")?;
-        earnings(ledger, who, Jobs::Published(events), cost, summary)
-    });
+    args: &Value,
+) -> Result<String, String> {
+    let summary = args["summary"] == true;
+    let next = if summary || args["with_earnings"] == true {
+        let (next, receipt) = m
+            .deals
+            .add_at_with(events, revision, |ledger| earnings(ledger, who, Jobs::Published(events), cost, summary))?;
+        attach_earnings(result, &next, events, summary, receipt);
+        next
+    } else {
+        m.deals.add_at(events, revision)?
+    };
+    result["status"] = json!("paid");
+    result["next_revision"] = json!(next);
+    Ok(next)
+}
+
+fn attach_earnings(result: &mut Value, next: &str, events: &str, summary: bool, receipt: Result<Value, String>) {
     // Keep the successful path small. On any discrepancy the caller still
     // needs the exact paid batch for a revision-pinned reconciliation.
     if summary && !receipt.as_ref().is_ok_and(|totals| totals["counts"]["paid"] == totals["count"]) {
@@ -1538,7 +1545,7 @@ fn attach_earnings(
     }
     match receipt {
         Ok(mut totals) => {
-            totals["revision"] = Value::String(next);
+            totals["revision"] = json!(next);
             result["earnings"] = totals;
         }
         Err(e) => result["earnings_error"] = json!(format!("Paid. Reconcile preview IDs before further action: {e}")),
@@ -4722,12 +4729,7 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
         // The selection and amounts belong to exactly this revision. Every reuse
         // event is still validated by Deals under the writer lock.
         debug_assert_eq!(events.len(), event_bytes);
-        let next = m.deals.add_at(&events, &revision)?;
-        result["status"] = json!("paid");
-        result["next_revision"] = json!(next);
-        if summary || args["with_earnings"] == true {
-            attach_earnings(m, &mut result, next, who, &events, cost as i64, summary);
-        }
+        publish_exact(m, &mut result, &revision, who, &events, cost as i64, args)?;
     }
     Ok(result)
 }
@@ -5583,10 +5585,11 @@ fn summary_keeps_paid_state_and_reconciliation_ids_on_receipt_failures() {
     let (_, rev) = market.deals.read_versioned().unwrap();
     let events = "reuse x m src\nreuse 누락 m src\n";
     let mut partial = json!({"status":"paid"});
-    attach_earnings(&mut market, &mut partial, rev, "m", events, 0, true);
+    let receipt = earnings(market.deals.read().unwrap(), "m", Jobs::Published(events), 0, true);
+    attach_earnings(&mut partial, &rev, events, true, receipt);
     assert_eq!(partial["earnings"]["counts"], json!({"offered":1,"missing":1}));
     let mut absent = json!({"status":"paid"});
-    attach_earnings(&mut market, &mut absent, "0".repeat(64), "m", events, 0, true);
+    attach_earnings(&mut absent, &rev, events, true, Err("receipt unavailable".into()));
     assert!(absent["earnings_error"].is_string());
     for r in [partial, absent] {
         assert_eq!(r["status"], "paid");
