@@ -1230,6 +1230,7 @@ impl OrderIds {
 #[derive(Default)]
 struct Group {
     orders: usize,
+    most: u64,
     assigned_count: usize,
     ids: OrderIds,
     payers: std::collections::BTreeMap<lines::Name, (i64, usize)>,
@@ -1266,7 +1267,6 @@ fn plan_work(
     range: Option<(&str, usize)>,
     screened: bool,
 ) -> Result<Ranking, String> {
-    use std::collections::BTreeMap;
     let summary = range.is_none();
     let (from, scan) = range.unwrap_or(("", usize::MAX));
     let streaming;
@@ -1278,7 +1278,9 @@ fn plan_work(
         streaming = false;
         Box::new(ledger.proof_views(who, from))
     };
-    let mut groups = BTreeMap::<&str, Group>::new();
+    // Keep the lookup table small and sort the dense rows only after aggregation.
+    let mut index = std::collections::HashMap::new();
+    let mut rows = Vec::new();
     let (mut scanned, mut skipped) = (0, 0);
     let mut bytes = 0;
     for (_, id, c) in jobs.by_ref().take(scan) {
@@ -1287,7 +1289,12 @@ fn plan_work(
             skipped += 1;
             continue;
         }
-        let g = groups.entry(c.proof).or_default();
+        let slot = *index.entry(c.proof).or_insert_with(|| {
+            rows.push((lines::Name::from(c.proof), Group::default()));
+            rows.len() - 1
+        });
+        let g = &mut rows[slot].1;
+        g.most = g.most.max(c.amount);
         let (charge, payout) = c.reward.split_fee();
         let earned = payout.earned as i64;
         if !summary {
@@ -1348,16 +1355,16 @@ fn plan_work(
     let mut incremental = summary
         && !streaming
         && scanned >= 256
-        && fits_demand_cache(groups.len(), groups.values().map(|g| g.accounts).sum(), bytes);
-    let mut rows = Vec::new();
-    for (proof, g) in groups {
-        if ledger.rules(proof).is_none() {
-            incremental = false;
-            skipped += g.orders;
-            continue;
+        && fits_demand_cache(rows.len(), rows.iter().map(|(_, g)| g.accounts).sum(), bytes);
+    drop(index);
+    rows.retain(|(proof, g)| {
+        if ledger.rules(proof).is_some() {
+            return true;
         }
-        rows.push((proof.into(), g));
-    }
+        incremental = false;
+        skipped += g.orders;
+        false
+    });
     let mut rank =
         Ranking { screened, scanned, skipped, total: rows.len(), next, rows, thresholds: Vec::new(), incremental };
     rank.sort();
@@ -1388,6 +1395,8 @@ impl Group {
     }
 
     fn update(&mut self, c: &deals::DemandChange, orders: isize) -> Option<()> {
+        // A withdrawal can leave a loose upper bound. New offers must always raise it when needed.
+        self.most = self.most.max(c.reward.sum());
         // Fees round per offer, even when the input is a run of identical offers.
         let (fee, payout) = c.reward.split_fee();
         let sign = orders as i64;
@@ -1490,12 +1499,15 @@ impl Ranking {
         if include_ids {
             let max_bytes = if packed { LIMIT } else { LIMIT / 2 };
             let mut bytes = 0;
-            let mut remaining = 0;
+            let mut remaining = [0, 0];
+            let mut most = 0;
             for (i, (proof, g)) in self.rows.iter().take(DEMAND_LIMIT).enumerate() {
                 room -= g.ids.capacity();
                 if i < n && g.ids.capacity() == 0 {
                     missing.insert(proof.clone(), OrderIds::default());
-                    remaining += g.orders;
+                    remaining[0] += g.orders - g.assigned_count;
+                    remaining[1] += g.assigned_count;
+                    most = most.max(g.most);
                 } else if i < n {
                     bytes += OrderIds::bytes(&g.ids.assigned, g.assigned_count)
                         + OrderIds::bytes(&g.ids.open, g.orders - g.assigned_count);
@@ -1505,17 +1517,17 @@ impl Ranking {
                 }
             }
             // Stage misses separately so a failed or oversized scan cannot leave partial IDs.
-            if remaining > 0 {
-                for (_, id, c) in ledger.proof_views(who, "") {
-                    if c.payer == who {
-                        continue;
-                    }
-                    let Some(ids) = missing.get_mut(c.proof) else { continue };
+            for (assigned, mut remaining) in [false, true].into_iter().zip(remaining) {
+                if remaining == 0 {
+                    continue;
+                }
+                for (id, proof) in ledger.proof_ids(who, assigned, most) {
+                    let Some(ids) = missing.get_mut(proof) else { continue };
                     bytes += id.len() + 3;
                     if bytes > max_bytes {
                         return Err("Demand IDs too large. Reduce limit or page with plan_work.".into());
                     }
-                    ids.push(&id, !c.by.is_empty());
+                    ids.push(&id, assigned);
                     remaining -= 1;
                     if remaining == 0 {
                         break;

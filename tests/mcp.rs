@@ -3469,3 +3469,35 @@ fn oversized_demand_ids_do_not_return_partial_groups_or_break_summary_reads() {
     assert!(error.get("structuredContent").is_none());
     assert_eq!(replies[1]["result"]["structuredContent"]["items"][0]["open"], 2700);
 }
+
+#[test]
+fn demand_seeks_new_maxima_after_an_incremental_refresh() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-demand-max-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let x = deals::hash(b"has x");
+    let y = deals::hash(b"has y");
+    let mut data =
+        String::from("check 6861732078\ncheck 6861732079\ndeposit a 50000\ndeposit b 50000\ndeposit m 1000\n");
+    for i in 0..256 {
+        data += &format!("offer j{i} a 10 m check-{x}\n");
+    }
+    fs::write(&path, data).unwrap();
+    let query = ("demand", json!({"who":"m","cost":0,"include_ids":true}));
+    let replies = session_after(&dir.0, &[], vec![query; 4], |i| {
+        let events = match i {
+            0 => format!("offer new b 100 m check-{x}\noffer public b 99 check-{x}\noffer self m 95 check-{x}\n"),
+            1 => format!("offer other b 1000 check-{y}\ncancel new b\n"),
+            2 => format!("cancel public b\noffer low b 9 check-{x}\n"),
+            _ => return,
+        };
+        write!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "{events}").unwrap();
+    });
+    let rows = |i: usize| &replies[i]["result"]["structuredContent"]["items"];
+    assert_eq!(rows(0)[0]["assigned"], 256);
+    assert_eq!(rows(1)[0]["assigned_ids"][0], "new");
+    assert_eq!(rows(1)[0]["open_ids"], json!(["public"]));
+    assert_eq!(rows(2)[0]["assigned"], 256);
+    assert_eq!(rows(2)[1]["open_ids"], json!(["other"]));
+    assert_eq!(rows(3)[0]["open_ids"], json!(["low"]));
+}
