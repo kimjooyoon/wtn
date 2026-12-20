@@ -1784,3 +1784,37 @@ fn reuse_top_resumes_at_first_match_and_rechecks_skipped_earnings() {
     assert_eq!(get(4)["matched"], 0);
     assert_eq!(get(5)["matched"], 2);
 }
+
+#[test]
+fn reuse_top_checks_live_changes_even_after_exhausting_the_market() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-live-reuse-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let x = format!("sha256-{}", deals::hash(b"x"));
+    let y = format!("sha256-{}", deals::hash(b"y"));
+    fs::write(&path, format!("deposit p 5000\ndeposit m 50\noffer src p 10 {x}\nprove src m 78\noffer z p 100 {y}\n"))
+        .unwrap();
+    let changes = [
+        format!("offer tail p 20 {x}"),
+        format!("offer high p 110 {x}"),
+        "reuse high m src".into(),
+        format!("offer new p 10 {y}\nprove new m 79"),
+        "cancel z p".into(),
+    ];
+    let query = ("reuse_top", json!({"who":"m","unit_cost":2,"revision":"latest"}));
+    let replies = session_after(&dir.0, &[], vec![query; changes.len() + 1], |i| {
+        if let Some(line) = changes.get(i) {
+            writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "{line}").unwrap();
+        }
+    });
+    let get = |i: usize| &replies[i]["result"]["structuredContent"];
+    for (i, (scanned, matched)) in [(1, 0), (2, 1), (3, 2), (2, 1), (2, 2), (1, 1)].into_iter().enumerate() {
+        assert_eq!(get(i)["scanned"], scanned);
+        assert_eq!(get(i)["matched"], matched);
+        if i > 0 {
+            assert_ne!(get(i)["revision"], get(i - 1)["revision"]);
+        }
+    }
+    assert_eq!(get(2)["items"][0]["ids"], json!(["high", "tail"]));
+    assert_eq!(get(4)["items"][0]["source"], "new");
+}

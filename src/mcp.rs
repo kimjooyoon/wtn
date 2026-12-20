@@ -344,13 +344,7 @@ impl Tool {
             })
     }
 
-    fn run(
-        &self,
-        m: &mut Market,
-        actor: Option<&str>,
-        args: &mut Value,
-        session: &mut Session,
-    ) -> Result<Value, String> {
+    fn run(&self, m: &mut Market, actor: Option<&str>, args: &mut Value) -> Result<Value, String> {
         let arg = |key: &str| args[key].as_str().unwrap_or_default();
         let first = self.2.first().map_or("", |p| arg(p.0));
         let mut revision = None;
@@ -495,28 +489,12 @@ impl Tool {
                 args["scan"].as_u64().unwrap_or(256) as usize,
                 0,
             ),
-            "reuse_top" => {
-                let expected = arg("revision");
-                let (ledger, version) = if expected.is_empty() {
-                    m.deals.read_versioned()?
-                } else {
-                    let ledger = snapshot(m, expected, &mut revision)?;
-                    (ledger, revision.as_ref().unwrap().clone())
-                };
-                let cost = args["unit_cost"].as_u64().unwrap();
-                let limit = args["limit"].as_u64().unwrap_or(10) as usize;
-                let prefix = &mut session.prefix;
-                if prefix.version != version || prefix.who != first || !prefix.costs.contains(&cost) {
-                    *prefix = Skipped {
-                        version,
-                        who: first.to_owned(),
-                        costs: 0..u64::MAX,
-                        cursor: Some("".into()),
-                        count: 0,
-                    };
-                }
-                reuse_top(ledger, first, cost, limit, prefix)
-            }
+            "reuse_top" => reuse_top(
+                snapshot(m, arg("revision"), &mut revision)?,
+                first,
+                args["unit_cost"].as_u64().unwrap(),
+                args["limit"].as_u64().unwrap_or(10) as usize,
+            ),
             "reuse_plan" => reuse_plan(
                 snapshot(m, arg("revision"), &mut revision)?,
                 first,
@@ -819,84 +797,13 @@ fn plan_work(
     Ok(page)
 }
 
-#[derive(Default)]
-struct Session {
-    ready: bool,
-    prefix: Skipped,
-}
-
-// A single inclusive cursor, never a copy of the results. No candidate before
-// this position could pay this maker above the skipped earnings bound.
-#[derive(Default)]
-struct Skipped {
-    version: String,
-    who: String,
-    costs: std::ops::Range<u64>,
-    count: usize,
-    cursor: Option<lines::Name>,
-}
-
-fn reuse_top(
-    ledger: &deals::Ledger,
-    who: &str,
-    unit_cost: u64,
-    limit: usize,
-    prefix: &mut Skipped,
-) -> Result<Value, String> {
+fn reuse_top(ledger: &deals::Ledger, who: &str, unit_cost: u64, limit: usize) -> Result<Value, String> {
     use std::cmp::Reverse;
-    use std::collections::{BTreeMap, BinaryHeap};
-    // The indexes merge by descending face value. Even an entirely earned offer
-    // cannot beat this bound. Equal payouts keep the earlier candidate.
-    let mut best = BinaryHeap::new();
-    let mut floor = unit_cost;
-    let mut last = None;
-    let mut scanned = prefix.count;
-    if let Some(cursor) = prefix.cursor.take() {
-        for (place, id, c) in ledger.proof_candidates(who, &cursor) {
-            scanned += 1;
-            let upper = c.amount - deals::fee(c.amount);
-            if upper <= floor {
-                if best.is_empty() {
-                    prefix.cursor = Some(place);
-                }
-                break;
-            }
-            let earned = c.reward.split_fee().1.earned;
-            let source = if c.payer == who || earned <= floor {
-                None
-            } else {
-                if last.as_ref().is_none_or(|(proof, _)| proof != c.proof) {
-                    let paid = ledger.paid_source(who, &c.proof);
-                    last = Some((c.proof, paid));
-                }
-                last.as_ref().and_then(|(_, src)| src.as_ref())
-            };
-            if best.is_empty() {
-                if source.is_some() {
-                    prefix.cursor = Some(place);
-                } else {
-                    prefix.count += 1;
-                    prefix.costs.end = upper;
-                    if c.payer != who && earned <= floor {
-                        prefix.costs.start = prefix.costs.start.max(earned);
-                    }
-                }
-            }
-            let Some(source) = source else { continue };
-            best.push(Reverse((earned, Reverse(scanned), source.clone(), id, !c.by.is_empty())));
-            if best.len() > limit {
-                best.pop();
-            }
-            if best.len() == limit {
-                let Reverse((lowest, ..)) = best.peek().unwrap();
-                floor = *lowest;
-            }
-        }
-    }
-    let matched = best.len();
+    let (scanned, orders) = ledger.ranked_reuse(who, unit_cost, limit);
+    let matched = orders.len();
     let mut total = 0u64;
-    let mut batches = BTreeMap::new();
-    for Reverse((earned, _, source, id, assigned)) in best.into_sorted_vec() {
+    let mut batches = std::collections::BTreeMap::new();
+    for (source, id, earned, assigned) in orders {
         let (ids, sum, count) = batches.entry(source).or_insert_with(|| (Vec::new(), 0u64, 0usize));
         ids.push(id);
         *sum += earned;
@@ -1233,13 +1140,7 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-fn reply(
-    m: &mut Market,
-    actor: Option<&str>,
-    sponsor: bool,
-    session: &mut Session,
-    mut request: Value,
-) -> Option<Value> {
+fn reply(m: &mut Market, actor: Option<&str>, sponsor: bool, ready: &mut bool, mut request: Value) -> Option<Value> {
     let mut params = request.get_mut("params").map(Value::take).unwrap_or_default();
     let id = &request["id"];
     let method = request["method"].as_str();
@@ -1256,11 +1157,11 @@ fn reply(
     });
     let result = match method.unwrap() {
         "initialize" => {
-            session.ready = true;
+            *ready = true;
             json!({"protocolVersion":VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"wtn","version":env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
-        _ if !session.ready => return Some(error(id, -32002, "Initialize first")),
+        _ if !*ready => return Some(error(id, -32002, "Initialize first")),
         "tools/list" => json!({"tools":tools.map(|t|t.schema(actor)).collect::<Vec<_>>()}),
         "tools/call" => {
             let Some(tool) = tools.into_iter().find(|t| params["name"] == t.0) else {
@@ -1276,7 +1177,7 @@ fn reply(
                     &format!("Invalid arguments for {}. Expected {}", tool.0, tool.schema(actor)["inputSchema"]),
                 ));
             }
-            match tool.run(m, actor, args, session) {
+            match tool.run(m, actor, args) {
                 Ok(value) => {
                     let mut result = if structured_only {
                         json!({"content":[]})
@@ -1309,7 +1210,7 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
     m.deals = m.deals.with_sync();
     m.needs = m.needs.with_sync();
     let (mut input, mut output) = (io::stdin().lock(), io::stdout().lock());
-    let mut session = Session::default();
+    let mut ready = false;
     let mut line = Vec::new();
     loop {
         use io::Read;
@@ -1322,7 +1223,7 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
             return Err("MCP request exceeds 1 MiB".into());
         }
         let response = match serde_json::from_slice(&line) {
-            Ok(request) => reply(&mut m, actor, sponsor, &mut session, request),
+            Ok(request) => reply(&mut m, actor, sponsor, &mut ready, request),
             Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
         };
         if let Some(response) = response {
@@ -1347,11 +1248,11 @@ fn structured_only_applies_to_one_successful_call() {
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("market.deals"), "").unwrap();
     let mut market = Market::connect(dir.to_str().unwrap());
-    let mut session = Session { ready: true, ..Session::default() };
+    let mut ready = true;
     let mut call = |flag: Value, name: &str, args: Value| {
         let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,
             "params":{"name":name,"arguments":args,"_meta":{"io.github.kimjooyoon/structuredOnly":flag}}});
-        reply(&mut market, None, false, &mut session, request).unwrap()["result"].take()
+        reply(&mut market, None, false, &mut ready, request).unwrap()["result"].take()
     };
     let compact = call(json!(true), "ledger_head", json!({}));
     assert_eq!(compact["content"], json!([]));
