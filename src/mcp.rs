@@ -86,6 +86,12 @@ const TOOLS: &[Tool] = &[
                 ),
             ),
             (
+                "assigned_only",
+                Flag(
+                    "Exclude public offers before grouping. With screened:true, require positive assigned margin even after removing the largest assigned payer. No reservation or cash guarantee.",
+                ),
+            ),
+            (
                 "screened",
                 Flag(
                     "Before limiting, require two paying accounts and positive margins both on assigned work alone and separately without the largest payer. Rank by the lower margin, then total margin. Accounts may share owners.",
@@ -866,16 +872,18 @@ impl Tool {
             "demand" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let screened = args["screened"] == true;
+                let assigned_only = args["assigned_only"] == true;
                 let current = ledger.demand_marker(first);
                 let rank = if let Some(d) = &mut session.demand
                     && d.rank.screened == screened
+                    && d.rank.assigned_only == assigned_only
                     && d.rank.refresh(ledger, first, &d.marker, &current).is_some()
                 {
                     d.marker = current;
                     &mut d.rank
                 } else {
                     session.demand = None;
-                    let rank = plan_work(ledger, first, None, screened)?;
+                    let rank = plan_work(ledger, first, None, screened, assigned_only)?;
                     &mut session.demand.insert(Box::new(Demand { marker: current, rank })).rank
                 };
                 rank.page(ledger, first, args, args["limit"].as_u64().unwrap_or(10) as usize)
@@ -883,7 +891,7 @@ impl Tool {
             "plan_work" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let range = (arg("cursor"), args["scan"].as_u64().unwrap_or(256) as usize);
-                plan_work(ledger, first, Some(range), false)?.page(ledger, first, args, 0)
+                plan_work(ledger, first, Some(range), false, false)?.page(ledger, first, args, 0)
             }
             "reuse_top" => reuse_top(
                 snapshot(m, arg("revision"), &mut revision)?,
@@ -1266,6 +1274,7 @@ struct Demand {
 
 struct Ranking {
     screened: bool,
+    assigned_only: bool,
     scanned: usize,
     skipped: usize,
     total: usize,
@@ -1288,14 +1297,15 @@ fn plan_work(
     who: &str,
     range: Option<(&str, usize)>,
     screened: bool,
+    assigned_only: bool,
 ) -> Result<Ranking, String> {
-    if let Some((rank, _)) = scan_work(ledger, who, range, screened, None, None)? {
+    if let Some((rank, _)) = scan_work(ledger, who, range, screened, assigned_only, None, None)? {
         return Ok(rank);
     }
     // A proof belongs to exactly one partition. Its payer totals never need
     // merging, and a global top-50 result must be in its local top 50.
     let part = |i| {
-        scan_work(ledger, who, range, screened, Some(i), None)?
+        scan_work(ledger, who, range, screened, assigned_only, Some(i), None)?
             .ok_or_else(|| "Too many distinct demand keys. Page with plan_work.".to_string())
     };
     let (mut rank, mut largest) = part(0)?;
@@ -1322,6 +1332,7 @@ fn scan_work(
     who: &str,
     range: Option<(&str, usize)>,
     screened: bool,
+    assigned_only: bool,
     partition: Option<u8>,
     only: Option<&str>,
 ) -> Result<Option<(Ranking, usize)>, String> {
@@ -1362,7 +1373,7 @@ fn scan_work(
             }
         }
         scanned += 1;
-        if c.payer == who || !c.proof.starts_with("check-") {
+        if (assigned_only && c.by.is_empty()) || c.payer == who || !c.proof.starts_with("check-") {
             skipped += 1;
             continue;
         }
@@ -1453,6 +1464,7 @@ fn scan_work(
     });
     let mut rank = Ranking {
         screened,
+        assigned_only,
         scanned,
         skipped,
         total: rows.len(),
@@ -1593,11 +1605,16 @@ impl Ranking {
         let mut changed = false;
         let mut changes = changes.peekable();
         while let Some((c, n)) = changes.next() {
+            let count = isize::try_from(n).ok()?;
+            let orders = if c.added { count } else { -count };
+            if self.assigned_only && !c.assigned {
+                self.scanned = self.scanned.checked_add_signed(orders)?;
+                self.skipped = self.skipped.checked_add_signed(orders)?;
+                continue;
+            }
             if !self.incremental {
                 return None;
             }
-            let count = isize::try_from(n).ok()?;
-            let orders = if c.added { count } else { -count };
             let i = match self.rows.iter().position(|(proof, _)| proof == c.proof) {
                 Some(i) => i,
                 None => {
@@ -1609,7 +1626,9 @@ impl Ranking {
                         if changed || changes.peek().is_some() || self.rows.len() >= 640 {
                             return None;
                         }
-                        let (mut one, _) = scan_work(ledger, who, None, self.screened, None, Some(&c.proof)).ok()??;
+                        let (mut one, _) =
+                            scan_work(ledger, who, None, self.screened, self.assigned_only, None, Some(&c.proof))
+                                .ok()??;
                         if !one.incremental {
                             return None;
                         }
@@ -1765,6 +1784,9 @@ impl Ranking {
         }
         let mut page = json!({"day":ledger.day,"who":who,"cost":cost,"scanned":self.scanned,"skipped":self.skipped});
         page["items"] = Value::Array(items);
+        if self.assigned_only {
+            page["assigned_only"] = json!(true);
+        }
         if top == 0 {
             page["next_cursor"] = json!(self.next);
         } else {
@@ -3256,7 +3278,7 @@ fn demand_retains_only_complete_bounded_ids_and_drops_equal_value_replacements()
     let mut m = Market::connect(dir.to_str().unwrap());
     let ledger = m.deals.read().unwrap();
     let before = ledger.demand_marker("m");
-    let mut rank = plan_work(ledger, "m", None, false).unwrap();
+    let mut rank = plan_work(ledger, "m", None, false, false).unwrap();
     let args = json!({"cost":0,"include_ids":true});
     let first = rank.page(ledger, "m", &args, 3).unwrap();
     assert_eq!(first["items"][0]["assigned_ids"], json!(["old"]));
@@ -3272,7 +3294,7 @@ fn demand_retains_only_complete_bounded_ids_and_drops_equal_value_replacements()
     assert_eq!(rank.rows[2].1.ids.open, "steady ");
     let next = rank.page(ledger, "m", &args, 3).unwrap();
     assert_eq!(next["items"][0]["assigned_ids"], json!(["new"]));
-    assert_eq!(next, plan_work(ledger, "m", None, false).unwrap().page(ledger, "m", &args, 3).unwrap());
+    assert_eq!(next, plan_work(ledger, "m", None, false, false).unwrap().page(ledger, "m", &args, 3).unwrap());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -3313,7 +3335,7 @@ fn large_demand_refresh_preserves_all_thresholds_and_detects_a_tied_boundary() {
         let mut m = Market::connect(dir.to_str().unwrap());
         let ledger = m.deals.read().unwrap();
         let mut before = ledger.demand_marker("m");
-        let mut rank = plan_work(ledger, "m", None, true).unwrap();
+        let mut rank = plan_work(ledger, "m", None, true, false).unwrap();
         assert_eq!(rank.rows.len(), 50);
         assert_eq!(rank.tail.as_ref().unwrap().proof, proofs[49]);
         let args = json!({"cost":0,"costs":[0,18,19,38],"include_ids":true});
@@ -3333,7 +3355,7 @@ fn large_demand_refresh_preserves_all_thresholds_and_detects_a_tied_boundary() {
             let marker = ledger.demand_marker("m");
             rank.refresh(ledger, "m", &before, &marker).unwrap();
             before = marker;
-            let mut fresh = plan_work(ledger, "m", None, true).unwrap();
+            let mut fresh = plan_work(ledger, "m", None, true, false).unwrap();
             assert_eq!(rank.thresholds.len(), size);
             assert_eq!(rank.thresholds, fresh.thresholds);
             assert_eq!(rank.page(ledger, "m", &args, 50).unwrap(), fresh.page(ledger, "m", &args, 50).unwrap());
@@ -3343,7 +3365,7 @@ fn large_demand_refresh_preserves_all_thresholds_and_detects_a_tied_boundary() {
         append("cancel bonus a");
         let ledger = m.deals.read().unwrap();
         assert!(rank.refresh(ledger, "m", &before, &ledger.demand_marker("m")).is_none());
-        let fresh = plan_work(ledger, "m", None, true).unwrap();
+        let fresh = plan_work(ledger, "m", None, true, false).unwrap();
         assert_eq!(fresh.rows[49].0, proofs[49]);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -3831,3 +3831,43 @@ fn wide_demand_merges_ties_counts_and_order_ids_across_partitions() {
     assert_eq!(page(1)["items"], json!([]));
     assert_eq!(page(2)["items"][0]["proof"], proofs[0].0);
 }
+
+#[test]
+fn assigned_screen_excludes_public_rewards_before_dropping_the_largest_payer() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-assigned-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let p = |rule: &str| format!("check-{}", deals::hash(rule.as_bytes()));
+    let (x, y, z) = (p("has x"), p("has y"), p("has z"));
+    fs::write(dir.0.join("market.deals"), format!(
+        "deposit a 10000\ndeposit b 10000\ncheck 6861732078\ncheck 6861732079\ncheck 686173207a\noffer one a 200 maker {x}\noffer public b 200 {x}\noffer left a 40 maker {y}\noffer right b 20 maker {y}\noffer other b 900 {y}\noffer empty a 40 {z}\n"
+    )).unwrap();
+    let both = json!({"who":"maker","cost":18,"limit":1,"screened":true});
+    let strict = json!({"who":"maker","cost":18,"costs":[18,19,0,18],"limit":1,"screened":true,"assigned_only":true,"include_ids":true});
+    let replies = session(
+        &dir.0,
+        &[],
+        vec![
+            ("demand", both.clone()),
+            ("demand", strict.clone()),
+            ("demand", both),
+            ("demand", strict),
+            ("demand", json!({"who":"maker","cost":18,"assigned_only":true})),
+            ("demand", json!({"who":"maker","cost":18,"assigned_only":1})),
+        ],
+    );
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["items"][0]["proof"], x);
+    assert_eq!(page(0), page(2));
+    assert_eq!(page(1), page(3));
+    assert_eq!(page(1)["assigned_only"], true);
+    assert_eq!(page(1)["groups"], 2);
+    assert_eq!(page(1)["matched_by_cost"], json!([1, 0, 1, 1]));
+    assert_eq!(page(1)["skipped"], 3);
+    let item = &page(1)["items"][0];
+    assert_eq!(item["proof"], y);
+    assert_eq!(item["margin_without_largest_payer"], 1);
+    assert_eq!(item["open_ids"], json!([]));
+    assert_eq!(item["assigned_ids"], json!(["left", "right"]));
+    assert_eq!(page(4)["items"][0]["proof"], x);
+    assert_eq!(replies[5]["error"]["code"], -32602);
+}
