@@ -39,6 +39,12 @@ const TOOLS: &[Tool] = &[
         false,
     ),
     Tool(
+        "reuse_plan",
+        "Find jobs for a maker's previous results without a source ID. Returns the latest original per exact proof and eligible IDs. Review fit before reuse_many. Follow next_cursor even on empty pages.",
+        &[("who", Name), ("min_earned", MinEarned(1_000_000_000)), ("cursor", Cursor)],
+        false,
+    ),
+    Tool(
         "match_paid",
         "Find open or assigned jobs accepting this maker's paid source by exact proof ID. No text or program execution. Follow next_cursor even on empty pages.",
         &[
@@ -331,6 +337,7 @@ impl Tool {
                 args["scan"].as_u64().unwrap_or(256) as usize,
                 0,
             ),
+            "reuse_plan" => reuse_plan(m.deals.read()?, first, arg("cursor"), args["min_earned"].as_u64().unwrap_or(0)),
             "match_work" | "match_paid" => {
                 let ledger = m.deals.read()?;
                 if self.0 == "match_work" {
@@ -593,6 +600,43 @@ fn plan_work(
         .into());
     }
     Ok(page)
+}
+
+fn reuse_plan(ledger: &deals::Ledger, who: &str, from: &str, minimum: u64) -> Result<Value, String> {
+    #[derive(serde::Serialize)]
+    struct Batch {
+        source: lines::Name,
+        ids: Vec<lines::Name>,
+        assigned: usize,
+        earned: u64,
+    }
+    let mut groups = std::collections::BTreeMap::new();
+    let mut jobs = ledger.proof_candidates(who, from);
+    let (mut scanned, mut matched) = (0, 0);
+    for (_, id, c) in jobs.by_ref().take(256) {
+        scanned += 1;
+        let earned = c.reward.split_fee().1.earned;
+        if c.payer == who || earned < minimum {
+            continue;
+        }
+        // Cache misses as well as hits for this page only.
+        let batch = groups.entry(c.proof).or_insert_with_key(|proof| {
+            ledger.paid_source(who, proof).map(|source| Batch { source, ids: Vec::new(), assigned: 0, earned: 0 })
+        });
+        if let Some(batch) = batch {
+            batch.ids.push(id);
+            batch.earned += earned;
+            batch.assigned += usize::from(!c.by.is_empty());
+            matched += 1;
+            if matched == 64 {
+                break;
+            }
+        }
+    }
+    let mut items = groups.into_values().flatten().collect::<Vec<_>>();
+    items.sort_by_key(|b| std::cmp::Reverse(b.earned));
+    let next = jobs.next().map(|(place, ..)| place);
+    Ok(json!({"day":ledger.day,"who":who,"scanned":scanned,"matched":matched,"items":items,"next_cursor":next}))
 }
 
 fn match_work(

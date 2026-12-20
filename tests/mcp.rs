@@ -38,9 +38,9 @@ fn session(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>) -> Vec<Value
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 24,
-            Some(&"--sponsor") => 26,
-            _ => 30,
+            None => 25,
+            Some(&"--sponsor") => 27,
+            _ => 31,
         }
     );
     let replies = calls
@@ -1052,4 +1052,78 @@ fn paid_ids_fit_one_delivery_and_resume_at_order_65() {
     );
     assert_eq!(replies[0]["result"]["structuredContent"]["earned"], 576);
     assert_eq!(replies[1]["result"]["structuredContent"]["ids"], json!(["j64"]));
+}
+
+#[test]
+fn reuse_plan_finds_originals_and_returns_only_eligible_targets_without_a_source_id() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-plan-paid-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let rule = format!("check-{}", deals::hash(b"has x"));
+    let hash = format!("sha256-{}", deals::hash(b"x"));
+    let missing = format!("sha256-{}", deals::hash(b"y"));
+    let mut data = format!(
+        "check 6861732078\ndeposit p 50000\ndeposit maker 20\ngrant pool 50\noffer a p 10 {rule}\nprove a maker 78\noffer b p 10 {rule}\nprove b maker 7878\noffer copy p 10 {rule}\nreuse copy maker a\noffer other p 10 {rule}\nprove other rival 78\noffer file p 10 {hash}\nprove file maker 78\noffer private p 11 rival {rule}\noffer self maker 10 {rule}\noffer free pool 50 {rule}\noffer public p 20 {rule}\noffer assigned p 11 maker {rule}\noffer next p 30 {hash}\n"
+    );
+    for i in 0..256 {
+        data += &format!("offer miss{i} p 100 {missing}\n");
+    }
+    fs::write(&path, &data).unwrap();
+    let query = ("reuse_plan", json!({"who":"maker"}));
+    let first = session(&dir.0, &[], vec![query.clone(), ("reuse_plan", json!({"who":"maker","source":"a"}))]);
+    let page = &first[0]["result"]["structuredContent"];
+    assert_eq!(page["scanned"], 256);
+    assert_eq!(page["matched"], 0);
+    assert!(page["next_cursor"].is_string());
+    assert_eq!(first[1]["error"]["code"], -32602);
+    let rest = |min| ("reuse_plan", json!({"who":"maker","cursor":page["next_cursor"],"min_earned":min}));
+    let result = session(&dir.0, &[], vec![rest(0), rest(1), rest(20)]);
+    let get = |i: usize| &result[i]["result"]["structuredContent"];
+    assert_eq!(get(0)["matched"], 4);
+    assert!(get(0)["next_cursor"].is_null());
+    assert_eq!(
+        get(0)["items"],
+        json!([
+            {"source":"b","ids":["free","public","assigned"],"assigned":1,"earned":29},
+            {"source":"file","ids":["next"],"assigned":0,"earned":28}
+        ])
+    );
+    assert_eq!(get(1)["items"][0]["ids"], json!(["public", "assigned"]));
+    assert_eq!(get(2)["items"], json!([get(0)["items"][1]]));
+    assert_eq!(fs::read_to_string(&path).unwrap(), data);
+    let group = &get(1)["items"][0];
+    let paid = session(
+        &dir.0,
+        &["--as", "maker"],
+        vec![
+            ("reuse_many", json!({"source":group["source"],"ids":group["ids"],"min_total_earned":group["earned"]})),
+            ("read", json!({"id":"public"})),
+            rest(1),
+        ],
+    );
+    assert_eq!(paid[0]["result"]["structuredContent"]["earned"], 29);
+    assert_eq!(paid[1]["result"]["structuredContent"]["value"], "xx");
+    assert_eq!(paid[2]["result"]["structuredContent"]["matched"], 1);
+}
+
+#[test]
+fn reuse_plan_resumes_at_the_first_unreturned_order_across_groups() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-plan-65-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let x = deals::hash(b"x");
+    let y = deals::hash(b"y");
+    let mut data =
+        format!("deposit p 1000\noffer a p 10 sha256-{x}\nprove a m 78\noffer b p 10 sha256-{y}\nprove b m 79\n");
+    for i in 0..65 {
+        let proof = if i % 2 == 0 { &x } else { &y };
+        data += &format!("offer j{i:02} p 10 sha256-{proof}\n");
+    }
+    fs::write(dir.0.join("market.deals"), data).unwrap();
+    let run = |args| session(&dir.0, &[], vec![("reuse_plan", args)])[0]["result"]["structuredContent"].clone();
+    let a = run(json!({"who":"m"}));
+    assert_eq!(a["matched"], 64);
+    assert_eq!(a["items"].as_array().unwrap().len(), 2);
+    let b = run(json!({"who":"m","cursor":a["next_cursor"]}));
+    assert_eq!(b["items"], json!([{"source":"a","ids":["j64"],"earned":9,"assigned":0}]));
+    assert!(b["next_cursor"].is_null());
 }
