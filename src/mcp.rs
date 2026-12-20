@@ -1268,6 +1268,16 @@ struct Prepared {
     events: String,
 }
 
+// Bound geometric growth by the estimated bytes left in this batch. Mixed widths
+// can outgrow the estimate, so always allow at least the next complete record.
+fn reserve_record(text: &mut String, bytes: usize, index: usize, total: usize) {
+    if text.capacity() - text.len() < bytes {
+        let average = (text.len() + bytes).div_ceil(index + 1);
+        let remaining = average * (total - index);
+        text.reserve_exact(bytes.max(remaining.min(text.capacity())));
+    }
+}
+
 fn reuse_exact(m: &mut Market, who: &str, args: &Value, session: &mut Session) -> Result<Value, String> {
     use std::fmt::Write;
     let unit = args["unit_cost"].as_u64().unwrap();
@@ -1325,6 +1335,7 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value, session: &mut Session) -
         let (scanned, orders) = ledger.ranked_exact(who, unit, limit);
         (scanned, Box::new(orders.map(ExactOrder::Ranked)))
     };
+    let total = orders.size_hint().1.unwrap_or(limit);
     let mut count = 0usize;
     let compact = args["compact"] == true;
     let mut event_bytes = 0;
@@ -1355,14 +1366,19 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value, session: &mut Session) -
         fee += deals::fee(claim.amount);
         earned += reward;
         // Bound the same ranked prefix in both preview and commit. Never silently drop orders.
-        event_bytes += "reuse   \n".len() + id.len() + who.len() + source.len();
+        let line_bytes = "reuse   \n".len() + id.len() + who.len() + source.len();
+        event_bytes += line_bytes;
         if event_bytes > LIMIT {
             return Err(format!("Reuse events exceed 1 MiB. Nothing published. Preview again with limit {}.", i));
         }
         if commit.is_some() || prepare {
+            reserve_record(&mut events, line_bytes, i, total);
             writeln!(events, "reuse {id} {who} {source}").unwrap();
         }
         if compact {
+            // Include the separator even for the first word so equal widths grow by whole records.
+            reserve_record(&mut id_text, id.len() + 1, i, total);
+            reserve_record(&mut source_text, source.len() + 1, i, total);
             if i != 0 {
                 id_text.push(' ');
                 source_text.push(' ');
@@ -1370,8 +1386,8 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value, session: &mut Session) -
             id_text.push_str(&id);
             source_text.push_str(&source);
         } else {
-            ids.push(id.into_owned());
-            sources.push(source);
+            ids.push(Value::String(id.into_owned().into_string()));
+            sources.push(Value::String(source.into_string()));
         }
     }
     let cost = unit * count as u64;
@@ -1384,10 +1400,9 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value, session: &mut Session) -
         result["ids"] = Value::String(id_text);
         result["sources"] = Value::String(source_text);
     } else {
-        result["ids"] = json!(ids);
-        result["sources"] = json!(sources);
+        result["ids"] = Value::Array(ids);
+        result["sources"] = Value::Array(sources);
     }
-    drop((ids, sources));
     if let Some(token) = resume {
         result["resume"] = json!(token);
     }

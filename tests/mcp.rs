@@ -2551,3 +2551,37 @@ fn only_a_paid_retained_batch_advances_the_ranked_prefix() {
         format!("{before}{delta}reuse b m src\nreuse c m src\nreuse d m src\nreuse a m src\n")
     );
 }
+
+#[test]
+fn mixed_width_exact_previews_keep_the_same_events_in_both_encodings() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-exact-widths-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let x = format!("sha256-{}", deals::hash(b"x"));
+    let y = format!("sha256-{}", deals::hash(b"y"));
+    let source = format!("{}yz", "가".repeat(166));
+    let long = "r".repeat(500);
+    let data = format!(
+        "deposit p 5000\noffer s p 10 {x}\nprove s m 78\noffer {source} p 10 {y}\nprove {source} m 79\noffer b p 20 {y}\noffer {long} p 40 {x}\noffer 한글 p 30 {y}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let preview = |compact| ("reuse_exact", json!({"unit_cost":2,"min_margin":1,"compact":compact,"prepare":true}));
+    let replies = session(&dir.0, &["--as", "m"], vec![preview(false), preview(true)]);
+    let array = &replies[0]["result"]["structuredContent"];
+    let compact = &replies[1]["result"]["structuredContent"];
+    assert_eq!(array["ids"], json!([long, "한글", "b"]));
+    assert_eq!(array["sources"], json!(["s", source, source]));
+    assert_eq!(compact["ids"], format!("{long} 한글 b"));
+    assert_eq!(compact["sources"], format!("s {source} {source}"));
+    assert_eq!(array["ticket"], compact["ticket"]);
+    let paid = session(
+        &dir.0,
+        &["--as", "m"],
+        vec![preview(false), ("commit_exact", json!({"ticket":compact["ticket"],"with_earnings":true}))],
+    );
+    assert_eq!(paid[1]["result"]["structuredContent"]["earnings"]["margin"], 79);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        format!("{data}reuse {long} m s\nreuse 한글 m {source}\nreuse b m {source}\n")
+    );
+}
