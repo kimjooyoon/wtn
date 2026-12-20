@@ -3135,3 +3135,68 @@ fn byte_bounded_preparations_keep_rank_margin_and_receipt_scope() {
     assert_eq!(receipt["earnings"]["margin"], 17);
     assert_eq!(receipt["earnings"], direct[1]["result"]["structuredContent"]);
 }
+
+#[test]
+fn summary_receipts_match_exact_tickets_and_reconcile_distinct_jobs() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-summary-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let x = format!("sha256-{}", deals::hash(b"x"));
+    let text = format!(
+        "deposit p 1000\ngrant pool 90\ndeposit pool 10\noffer s p 10 {x}\nprove s m 78\noffer j-혼합 pool 100 {x}\noffer j-b p 40 {x}\noffer j-c p 20 {x}\npay p m 10 j-t\n"
+    );
+    fs::write(&path, &text).unwrap();
+    let run = |calls| session(&dir.0, &["--as", "m"], calls);
+    let opts = json!({"prepare":true,"candidates":["j-혼합","j-b"],"unit_cost":9,"min_margin":30});
+    let full = run(vec![("reuse_exact", opts.clone())]);
+    let plan = &full[0]["result"]["structuredContent"];
+    let mut short = opts;
+    short["summary"] = json!(true);
+    let pay = ("commit_exact", json!({"ticket":plan["ticket"],"summary":true}));
+    let r = run(vec![
+        ("reuse_exact", short.clone()),
+        ("reuse_exact", json!({"unit_cost":9,"min_margin":1,"prepare":true,"summary":true,"packed":true})),
+        ("reuse_exact", json!({"unit_cost":9,"min_margin":1,"prepare":true,"summary":true,"compact":true})),
+        ("commit_exact", json!({"ticket":plan["ticket"],"summary":true,"with_earnings":false})),
+        pay.clone(),
+        pay,
+        (
+            "earnings",
+            json!({"who":"m","ids":{"prefix":"j-","suffixes":"혼합 b"},"cost":18,"summary":true,"revision":"latest"}),
+        ),
+        ("earnings", json!({"who":"m","ids":["j-b","j-t","j-c","unknown"],"cost":0,"summary":true})),
+        ("earnings", json!({"who":"m","ids":"j-b j-b","cost":0,"summary":true})),
+        ("earnings", json!({"who":"m","ids":["j-b","j-b"],"cost":0,"summary":true})),
+    ]);
+    let a = |i: usize| &r[i]["result"]["structuredContent"];
+    assert_eq!(a(0)["count"], 2);
+    for key in ["ticket", "margin", "earned", "cost", "free", "gross", "fee", "net", "revision"] {
+        assert_eq!(a(0)[key], plan[key]);
+    }
+    for row in &r[1..4] {
+        assert_eq!(row["error"]["code"], -32602);
+    }
+    assert_eq!(a(4)["status"], "paid");
+    assert_eq!(a(4)["earnings"], *a(6));
+    assert_eq!(a(6)["counts"], json!({"paid":2}));
+    assert_eq!(a(6)["free"], 85);
+    assert_eq!(a(7)["counts"], json!({"paid":1,"transfer":1,"offered":1,"missing":1}));
+    for i in [0, 4, 6, 7] {
+        for key in ["ids", "sources", "codes", "legend", "ids_by_status", "reconcile_ids"] {
+            assert!(a(i).get(key).is_none());
+        }
+    }
+    for i in [5, 8, 9] {
+        assert_eq!(r[i]["result"]["isError"], true);
+    }
+    let direct = run(vec![(
+        "reuse_exact",
+        json!({"unit_cost":9,"min_margin":1,"summary":true,"limit":32768,"commit_revision":a(4)["next_revision"]}),
+    )]);
+    let paid = &direct[0]["result"]["structuredContent"];
+    assert_eq!(paid["earnings"]["counts"], json!({"paid":1}));
+    assert_eq!(paid["earnings"]["revision"], paid["next_revision"]);
+    assert_eq!(paid["count"], 1);
+    assert!(paid.get("ids").is_none());
+    assert_eq!(fs::read_to_string(path).unwrap().matches("\nreuse ").count(), 3);
+}

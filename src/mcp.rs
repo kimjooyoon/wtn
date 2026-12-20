@@ -40,6 +40,13 @@ const MAX_COST: u64 = 256_000_000_000;
 const COST: Kind = Cost(MAX_COST);
 const BATCH_TOTAL: Kind = Cost(32_768_000_000_000);
 
+const SUMMARY: (&str, Kind) = (
+    "summary",
+    Flag(
+        "Return totals and counts instead of per-job data. For payments verify earnings at next_revision. If reconcile_ids is present, reconcile those IDs without resubmitting.",
+    ),
+);
+
 const WITH_EARNINGS: (&str, Kind) = (
     "with_earnings",
     Flag(
@@ -152,7 +159,7 @@ const TOOLS: &[Tool] = &[
     Tool(
         "earnings",
         "Reconcile distinct job IDs for a maker. Array up to 256 returns ids_by_status. String or prefix/suffixes up to 32768 returns status codes including missing. Historical net rewards, free and earned split, earned minus one cost. Excludes transfers, dispute proceeds and bond movements.",
-        &[("who", Name), ("ids", CompactIds(256)), ("cost", BATCH_TOTAL), ("revision", Revision)],
+        &[("who", Name), ("ids", CompactIds(256)), ("cost", BATCH_TOTAL), ("revision", Revision), SUMMARY],
         false,
     ),
     Tool(
@@ -287,7 +294,7 @@ const TOOLS: &[Tool] = &[
     Tool(
         "commit_exact",
         "Publish only the prepared reuse_exact events at their reviewed revision. Supply the preview ticket once in this session. Reconcile with preview IDs and next_revision.",
-        &[("ticket", Name), WITH_EARNINGS],
+        &[("ticket", Name), WITH_EARNINGS, SUMMARY],
         true,
     ),
     Tool(
@@ -304,7 +311,7 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "reuse_exact",
-        "Rank profitable exact-hash jobs across paid sources. Optionally compare 1–256 costs in comparison at the same revision and scope (limit up to 512). Only unit_cost selects the preview and ticket. if_revision rejects stale previews. Both options exclude commit_revision. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact=true or packed=true. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. Alternatively pass resume from a retained poll to reprice only that set at the latest revision with prepare=true. Both modes exclude candidates and cap limit at 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
+        "Rank profitable exact-hash jobs across paid sources. Optionally compare 1–256 costs in comparison at the same revision and scope (limit up to 512). Only unit_cost selects the preview and ticket. if_revision rejects stale previews. Both options exclude commit_revision. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact, packed or summary. Choose only one. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. Alternatively pass resume from a retained poll to reprice only that set at the latest revision with prepare=true. Both modes exclude candidates and cap limit at 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
         &[
             ("unit_cost", COST),
             ("min_margin", BATCH_TOTAL),
@@ -340,6 +347,7 @@ const TOOLS: &[Tool] = &[
             ("if_revision", IfRevision),
             ("commit_revision", CommitRevision),
             ("max_event_bytes", EventBytes),
+            SUMMARY,
             WITH_EARNINGS,
         ],
         true,
@@ -486,6 +494,9 @@ impl Tool {
     }
 
     fn accepts(&self, args: &mut Value) -> bool {
+        if args["summary"] == true && args["with_earnings"] == false {
+            return false;
+        }
         if self.0 == "phase_changes" && args["counts_only"] == true && args["ranges"] == true {
             return false;
         }
@@ -494,6 +505,7 @@ impl Tool {
             let resume = args.get("resume").is_some();
             let limit = args["limit"].as_u64().unwrap_or(10);
             let retain = args["retain"] == true;
+            let formats = ["compact", "packed", "summary"].iter().filter(|&&field| args[field] == true).count();
             if (args.get("max_event_bytes").is_some() && (args["prepare"] != true || (since && !retain)))
                 || (args["with_earnings"] == true && args.get("commit_revision").is_none())
                 || (retain && !since && args.get("candidates").is_none())
@@ -503,8 +515,8 @@ impl Tool {
                 || (args.get("costs").is_some() && limit > 512)
                 || ((args["prepare"] == true || args.get("costs").is_some() || args.get("if_revision").is_some())
                     && args.get("commit_revision").is_some())
-                || (args["compact"] == true && args["packed"] == true)
-                || (args["compact"] != true && args["packed"] != true && limit > 256)
+                || formats > 1
+                || (formats == 0 && limit > 256)
             {
                 return false;
             }
@@ -624,6 +636,7 @@ impl Tool {
                 first,
                 Jobs::Input(&args["ids"]),
                 args["cost"].as_i64().unwrap(),
+                args["summary"] == true,
             ),
             "offer_changes" => {
                 let maker = args["who"].as_str();
@@ -872,8 +885,9 @@ impl Tool {
                     next.clone_into(&mut set.revision);
                 }
                 let mut result = json!({"status":"paid","ticket":batch.ticket,"next_revision":next});
-                if args["with_earnings"] == true {
-                    attach_earnings(m, &mut result, next, who, &batch.events, batch.cost);
+                let summary = args["summary"] == true;
+                if summary || args["with_earnings"] == true {
+                    attach_earnings(m, &mut result, next, who, &batch.events, batch.cost, summary);
                 }
                 Ok(result)
             }
@@ -961,12 +975,25 @@ fn snapshot<'a>(m: &'a mut Market, expected: &str, revision: &mut Option<String>
     Ok(ledger)
 }
 
-fn attach_earnings(m: &mut Market, result: &mut Value, next: String, who: &str, events: &str, cost: i64) {
+fn attach_earnings(
+    m: &mut Market,
+    result: &mut Value,
+    next: String,
+    who: &str,
+    events: &str,
+    cost: i64,
+    summary: bool,
+) {
     // Publication already succeeded. Never turn a failed receipt read into a failed payment.
     let receipt = m.deals.retained(&next).and_then(|state| {
         let ledger = state.ok_or("settlement snapshot unavailable")?;
-        earnings(ledger, who, Jobs::Published(events), cost)
+        earnings(ledger, who, Jobs::Published(events), cost, summary)
     });
+    // Keep the successful path small. On any discrepancy the caller still
+    // needs the exact paid batch for a revision-pinned reconciliation.
+    if summary && !receipt.as_ref().is_ok_and(|totals| totals["counts"]["paid"] == totals["count"]) {
+        result["reconcile_ids"] = Value::String(published_ids(events).collect::<Vec<_>>().join(" "));
+    }
     match receipt {
         Ok(mut totals) => {
             totals["revision"] = Value::String(next);
@@ -981,7 +1008,25 @@ enum Jobs<'a> {
     Published(&'a str),
 }
 
-fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64) -> Result<Value, String> {
+fn published_ids(events: &str) -> impl Iterator<Item = &str> {
+    // These lines are our own accepted "reuse ID WHO SOURCE" events.
+    events.lines().map(|line| line.split(' ').nth(1).unwrap())
+}
+
+fn receipt_labels(result: &mut Value, summary: bool, labels: impl Iterator<Item = &'static str>) {
+    if summary {
+        let mut counts = std::collections::BTreeMap::<_, usize>::new();
+        for label in labels {
+            *counts.entry(label).or_default() += 1;
+        }
+        result["count"] = json!(counts.values().sum::<usize>());
+        result["counts"] = json!(counts);
+    } else {
+        encode_labels(result, labels.map(Some));
+    }
+}
+
+fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64, summary: bool) -> Result<Value, String> {
     use deals::Phase;
     let (mut gross, mut earned, mut free) = (0u64, 0u64, 0u64);
     let mut status = |id: &str| match ledger.find(id) {
@@ -1008,9 +1053,8 @@ fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64) -> Res
     let mut result = json!({});
     match jobs {
         Jobs::Published(events) => {
-            // These are our own "reuse ID WHO SOURCE" lines, accepted together by Deals.
             // A job can be paid only once. Stream the IDs without sorting or copying them.
-            encode_labels(&mut result, events.lines().map(|line| line.split(' ').nth(1).map(&mut status)));
+            receipt_labels(&mut result, summary, published_ids(events).map(status));
         }
         Jobs::Input(value) if !value.is_array() => {
             let (prefix, text) = compact_ids(value).unwrap();
@@ -1022,7 +1066,7 @@ fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64) -> Res
             }
             drop(sorted);
             let mut buffer = prefix.to_owned();
-            encode_labels(&mut result, text.split(' ').map(|id| Some(status(lookup_id(&mut buffer, prefix, id)))));
+            receipt_labels(&mut result, summary, text.split(' ').map(|id| status(lookup_id(&mut buffer, prefix, id))));
         }
         Jobs::Input(ids) => {
             let mut seen = std::collections::BTreeSet::new();
@@ -1031,9 +1075,15 @@ fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64) -> Res
                 if !seen.insert(id) {
                     return Err("Duplicate job ID".into());
                 }
-                groups.entry(status(id)).or_default().push(id);
+                if !summary {
+                    groups.entry(status(id)).or_default().push(id);
+                }
             }
-            result["ids_by_status"] = json!(groups);
+            if summary {
+                receipt_labels(&mut result, true, seen.into_iter().map(status));
+            } else {
+                result["ids_by_status"] = json!(groups);
+            }
         }
     }
     let net = earned + free;
@@ -1802,6 +1852,7 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     let total = orders.size_hint().1.unwrap_or(limit);
     let mut totals = if costs.is_some() { Vec::with_capacity(total) } else { Vec::new() };
     let mut count = 0usize;
+    let summary = args["summary"] == true;
     let compact = args["compact"] == true;
     let mut event_bytes = 0;
     let mut ranked_bytes = 0;
@@ -1861,6 +1912,9 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
             reserve_record(&mut events, line_bytes, i, total);
             writeln!(events, "reuse {id} {who} {source}").unwrap();
         }
+        if summary {
+            continue;
+        }
         if compact || packed {
             // Events and ticket hashes above always use full names.
             let suffix = &id[prefix.len()..];
@@ -1906,7 +1960,9 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
             result["next_event_bytes"] = json!(bytes);
         }
     }
-    if packed {
+    if summary {
+        result["count"] = json!(count);
+    } else if packed {
         result["prefix"] = Value::String(prefix);
         result["suffixes"] = Value::String(id_text);
         if let Some(source) = shared {
@@ -1956,8 +2012,8 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
         let next = m.deals.add_at(&events, &revision)?;
         result["status"] = json!("paid");
         result["next_revision"] = json!(next);
-        if args["with_earnings"] == true {
-            attach_earnings(m, &mut result, next, who, &events, cost as i64);
+        if summary || args["with_earnings"] == true {
+            attach_earnings(m, &mut result, next, who, &events, cost as i64, summary);
         }
     }
     Ok(result)
@@ -2457,4 +2513,25 @@ fn removing_tied_and_displaced_rewards_never_exposes_an_unknown_tail() {
             }
         }
     }
+}
+
+#[test]
+fn summary_keeps_paid_state_and_reconciliation_ids_on_receipt_failures() {
+    let dir = std::env::temp_dir().join(format!("wtn-reconcile-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("market.deals"), "deposit p 100\noffer x p 10\n").unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let (_, rev) = market.deals.read_versioned().unwrap();
+    let events = "reuse x m src\nreuse 누락 m src\n";
+    let mut partial = json!({"status":"paid"});
+    attach_earnings(&mut market, &mut partial, rev, "m", events, 0, true);
+    assert_eq!(partial["earnings"]["counts"], json!({"offered":1,"missing":1}));
+    let mut absent = json!({"status":"paid"});
+    attach_earnings(&mut market, &mut absent, "0".repeat(64), "m", events, 0, true);
+    assert!(absent["earnings_error"].is_string());
+    for r in [partial, absent] {
+        assert_eq!(r["status"], "paid");
+        assert_eq!(r["reconcile_ids"], "x 누락");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
