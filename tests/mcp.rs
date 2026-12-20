@@ -4799,3 +4799,48 @@ fn want_groups_columns_match_rows_and_reject_misaligned_terms() {
     assert_eq!(call(json!({"groups":columns,"commit_revision":rev}))["result"]["isError"], true);
     assert_eq!(fs::read_to_string(file).unwrap(), body);
 }
+
+#[test]
+fn draft_cancellations_preserve_tail_payers_and_rebuild_across_the_prefix_boundary() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-payer-tail-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let mut data = String::from("check 6861732078\ndeposit a 200000\ndeposit b 10000\ndeposit c 10000\n");
+    for i in 0..400 {
+        let payer = if i % 4 == 3 { "b" } else { "a" };
+        let maker = if i % 3 == 0 { " m" } else { "" };
+        data += &format!("offer j{i:03} {payer} 100{maker} {proof}\n");
+    }
+    data += &format!("offer low c 60 m {proof}\noffer lower c 50 {proof}\n");
+    fs::write(&path, data).unwrap();
+    let changes = [
+        "cancel j000 a\n".to_owned(),
+        format!("offer first a 101 {proof}\ncancel j001 a\n"),
+        "cancel first a\n".into(),
+        (2..42).filter(|i| i % 4 != 3).map(|i| format!("cancel j{i:03} a\n")).collect(),
+        "cancel j042 a\n".into(),
+        "cancel low c\n".into(),
+        "cancel j003 b\n".into(),
+    ];
+    let plan = |cap| {
+        (
+            "draft_plan",
+            json!({"who":"m","text":"x","cost":1,"ids":{"proof":proof,"scope":"both"},
+        "limit":64,"max_per_payer":cap,"compare_payers":true}),
+        )
+    };
+    let calls = [64, 1, 32, 63, 2, 64, 1, 31].map(plan);
+    let mut expected = Vec::new();
+    let replies = session_after(&dir.0, &[], calls.to_vec(), |i| {
+        expected.push(session(&dir.0, &[], vec![calls[i].clone()]).remove(0));
+        if let Some(change) = changes.get(i) {
+            fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(change.as_bytes()).unwrap();
+        }
+    });
+    for (i, (live, fresh)) in replies.iter().zip(expected).enumerate() {
+        assert!(live["result"]["structuredContent"]["ids"].is_array(), "{live}");
+        assert_eq!(live["result"], fresh["result"], "step {i}");
+    }
+    assert_eq!(replies[6]["result"]["structuredContent"]["ids"][2], "lower");
+}

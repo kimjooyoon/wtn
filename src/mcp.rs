@@ -2655,8 +2655,21 @@ impl DraftGroup {
             } else {
                 let removed = |(Reverse((_, Reverse(old), _, _)), ..): &DraftEntry| old == id;
                 // Only removal of a retained candidate can expose an omitted job.
-                if self.alternatives.get().is_some_and(|choices| choices.0.iter().any(removed)) {
-                    self.alternatives.take();
+                if let Some(choices) = self.alternatives.get_mut()
+                    && choices.0.iter().any(removed)
+                {
+                    // With 64 better jobs from this payer still in the prefix, every cap
+                    // admits the same number from this payer before reaching the tail.
+                    // Restore all prefix contenders, including previously discarded ties.
+                    if self.prefix.iter().filter(|(_, payer, _)| payer == c.payer).take(64).count() == 64 {
+                        let last = &self.prefix.last().unwrap().0;
+                        choices.0.retain(|row| !removed(row) && row.0 > *last);
+                        choices.0.extend_from_slice(&self.prefix);
+                        choices.reduce(64);
+                        refill = true;
+                    } else {
+                        self.alternatives.take();
+                    }
                 }
                 refill |= self.orders.iter().any(removed);
                 scanned = scanned.checked_sub(1)?;
