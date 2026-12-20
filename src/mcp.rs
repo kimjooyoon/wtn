@@ -4561,16 +4561,13 @@ fn indexed(
     let mut rows = Vec::new();
     // For a nonempty array, the closing bracket takes the place of the final comma.
     let mut bytes = 1;
-    let mut scratch = Vec::new();
     let mut result = json!({});
     if budget.is_some() {
         result["next_index"] = Value::Null;
     }
     for id in ids.as_array().unwrap().iter().filter_map(Value::as_str) {
         let row = query(rows.len(), id).unwrap_or_else(|error| json!({"id":id,"error":error}));
-        scratch.clear();
-        serde_json::to_writer(&mut scratch, &row).map_err(|e| e.to_string())?;
-        bytes += scratch.len() + 1;
+        bytes += json_bytes(&row) + 1;
         if let Some(limit) = budget {
             if bytes > limit {
                 if rows.is_empty() {
@@ -4675,7 +4672,11 @@ fn reply(
         }
         "ping" => json!({}),
         _ if !session.ready => return Some(error(id, -32002, "Initialize first")),
-        "tools/list" => json!({"tools":tools.map(|t|t.schema(actor)).collect::<Vec<_>>()}),
+        "tools/list" => {
+            let mut result = json!({});
+            result["tools"] = Value::Array(tools.map(|t| t.schema(actor)).collect());
+            result
+        }
         "tools/call" => {
             let Some(tool) = tools.into_iter().find(|t| params["name"] == t.0) else {
                 return Some(error(id, -32602, "Tool unavailable in this session. Use tools/list"));
@@ -4712,6 +4713,15 @@ fn reply(
     Some(response)
 }
 
+// Flush each complete JSON line so clients can wait for one reply at a time.
+fn write_reply(output: &mut impl Write, response: &Value) -> io::Result<()> {
+    // Keep the transport buffer only while sending this response.
+    let mut output = io::BufWriter::with_capacity(8192, output);
+    serde_json::to_writer(&mut output, response)?;
+    output.write_all(b"\n")?;
+    output.flush()
+}
+
 pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
     let sponsor = options.first().is_some_and(|s| s == "--sponsor");
     let actor = match options {
@@ -4722,9 +4732,11 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
     let mut m = if actor.is_some() { Market::open(folder)? } else { Market::connect(folder) };
     m.deals = m.deals.with_sync().with_batched_snapshots();
     m.needs = m.needs.with_sync();
-    let (mut input, mut output) = (io::stdin().lock(), io::stdout().lock());
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
     let mut session = Session::default();
     let mut line = Vec::new();
+    let mut previous_large = false;
     loop {
         use io::Read;
         line.clear();
@@ -4736,18 +4748,20 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
         if n > LIMIT {
             return Err("MCP request exceeds 1 MiB".into());
         }
-        let response = match serde_json::from_slice(&line) {
+        let request = serde_json::from_slice(&line);
+        // Reuse a large input buffer only during a run of large requests.
+        // Isolated requests and the first small follow-up release it.
+        let large = n > 64 * 1024;
+        if line.capacity() > LIMIT || (line.capacity() > 64 * 1024 && !(large && previous_large)) {
+            line = Vec::new();
+        }
+        previous_large = large;
+        let response = match request {
             Ok(request) => reply(&mut m, actor, sponsor, &mut session, request),
             Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
         };
         if let Some(response) = response {
-            line.clear();
-            serde_json::to_writer(&mut line, &response).map_err(|e| e.to_string())?;
-            line.push(b'\n');
-            output.write_all(&line).and_then(|_| output.flush()).map_err(|e| e.to_string())?;
-            if line.capacity() > LIMIT {
-                line = Vec::new();
-            }
+            write_reply(&mut output, &response).map_err(|e| e.to_string())?;
         }
     }
 }
@@ -5610,4 +5624,61 @@ fn shared_draft_sets_do_not_reuse_verdicts_across_rules_or_texts() {
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn wire_reply_handles_short_writes_and_flushes_each_line() {
+    #[derive(Default)]
+    struct Sink {
+        bytes: Vec<u8>,
+        flushes: usize,
+        fail_at: Option<usize>,
+        fail_flush: bool,
+    }
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let left = self.fail_at.unwrap_or(usize::MAX) - self.bytes.len();
+            if left == 0 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            let n = buf.len().min(7).min(left);
+            self.bytes.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            if self.fail_flush {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(())
+        }
+    }
+    let large = json!({"name":"a".repeat(20000),"nested":["한글\n\t\\\"\u{0001}".repeat(2000)]});
+    let mut sink = Sink::default();
+    for (i, value) in [large.clone(), json!({"id":42})].iter().enumerate() {
+        write_reply(&mut sink, value).unwrap();
+        assert_eq!(sink.flushes, i + 1);
+        assert_eq!(sink.bytes, format!("{value}\n").as_bytes());
+        sink.bytes.clear();
+    }
+    for (fail_at, fail_flush) in [(Some(0), false), (Some(8193), false), (None, true)] {
+        let mut sink = Sink { fail_at, fail_flush, ..Sink::default() };
+        assert_eq!(write_reply(&mut sink, &large).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+}
+
+#[test]
+fn wire_reply_paging_counts_escape_bytes_at_exact_limits() {
+    let ids = json!(["a", "b", "c"]);
+    let first = json!({"text":"한글\n\"\\\u{0000}".repeat(1024)});
+    let second = json!(0);
+    let size = json!([first, second]).to_string().len();
+    let query = |i: usize, _: &str| Ok([first.clone(), second.clone(), Value::Null][i].clone());
+    for (limit, expected) in [(size - 1, 1), (size, 2), (size + 4, 2), (size + 5, 3)] {
+        let page = indexed(&ids, Some(limit), query).unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), expected);
+        assert_eq!(page["next_index"], if expected < 3 { json!(expected) } else { Value::Null });
+    }
+    let one = first.to_string().len() + 2;
+    assert!(indexed(&ids, Some(one - 1), query).unwrap_err().contains(&format!("needs {one} bytes")));
 }
