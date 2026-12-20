@@ -3443,11 +3443,26 @@ fn oversized_demand_ids_do_not_return_partial_groups_or_break_summary_reads() {
         data += &format!("offer {prefix}{i} a 10 check-{x}\n");
     }
     fs::write(dir.0.join("market.deals"), data).unwrap();
+    let ask = |packed| ("demand", json!({"who":"m","cost":0,"include_ids":true,"packed":packed}));
     let replies = session(
         &dir.0,
         &[],
-        vec![("demand", json!({"who":"m","cost":0,"include_ids":true})), ("demand", json!({"who":"m","cost":0}))],
+        vec![
+            ask(false),
+            ("demand", json!({"who":"m","cost":0})),
+            ask(true),
+            ask(false),
+            ask(true),
+            ("demand", json!({"who":"m","cost":0,"packed":true})),
+        ],
     );
+    let packed = &replies[2]["result"]["structuredContent"]["items"][0];
+    assert_eq!(packed["open_ids"]["prefix"], prefix);
+    assert_eq!(packed["open_ids"]["suffixes"].as_str().unwrap().split(' ').count(), 2700);
+    assert_eq!(packed["assigned_ids"], json!({"prefix":"","suffixes":""}));
+    assert_eq!(replies[2]["result"], replies[4]["result"]);
+    assert_eq!(replies[0]["result"], replies[3]["result"]);
+    assert_eq!(replies[5]["error"]["code"], -32602);
     let error = &replies[0]["result"];
     assert_eq!(error["isError"], true);
     assert!(error["content"][0]["text"].as_str().unwrap().contains("plan_work"));

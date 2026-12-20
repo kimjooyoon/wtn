@@ -78,6 +78,12 @@ const TOOLS: &[Tool] = &[
                 ),
             ),
             (
+                "packed",
+                Flag(
+                    "With include_ids, encode each ID list as {prefix,suffixes}. Split nonempty suffixes on spaces and prepend prefix.",
+                ),
+            ),
+            (
                 "screened",
                 Flag(
                     "Before limiting, require two paying accounts and positive margins both on assigned work alone and separately without the largest payer. Rank by the lower margin, then total margin. Accounts may share owners.",
@@ -515,6 +521,9 @@ impl Tool {
         if args["summary"] == true && args["with_earnings"] == false {
             return false;
         }
+        if self.0 == "demand" && args["packed"] == true && args["include_ids"] != true {
+            return false;
+        }
         if self.0 == "phase_changes" && args["counts_only"] == true && args["ranges"] == true {
             return false;
         }
@@ -846,6 +855,7 @@ impl Tool {
                     args["cost"].as_i64().unwrap(),
                     args["limit"].as_u64().unwrap_or(10) as usize,
                     args["include_ids"] == true,
+                    args["packed"] == true,
                 )
             }
             "plan_work" => {
@@ -856,6 +866,7 @@ impl Tool {
                     first,
                     args["cost"].as_i64().unwrap(),
                     0,
+                    false,
                     false,
                 )
             }
@@ -1150,8 +1161,69 @@ impl OrderIds {
         self.assigned.capacity() + self.open.capacity()
     }
 
-    fn array(list: &str) -> Vec<Value> {
-        list.split_terminator(' ').map(|id| Value::String(id.to_owned())).collect()
+    // A leading space cannot start a ledger name. It marks a separate prefix token.
+    fn compact(list: &mut String) {
+        if list.len() < 256 {
+            return;
+        }
+        let mut names = list.split_terminator(' ');
+        let first = names.next().unwrap();
+        let mut prefix = &first[..first.floor_char_boundary(first.len() - 1)];
+        let mut count = 1;
+        for id in names {
+            if id.len() <= prefix.len() || !id.starts_with(prefix) {
+                let same = prefix.bytes().zip(id.bytes()).take_while(|(a, b)| a == b).count();
+                prefix = &prefix[..prefix.floor_char_boundary(same.min(id.len() - 1))];
+            }
+            if prefix.len() < 4 {
+                return;
+            }
+            count += 1;
+        }
+        if count == 1 {
+            return;
+        }
+        let mut compact = String::with_capacity(list.len() + 2 - prefix.len() * (count - 1));
+        compact.push(' ');
+        compact.push_str(prefix);
+        compact.push(' ');
+        for id in list.split_terminator(' ') {
+            compact.push_str(&id[prefix.len()..]);
+            compact.push(' ');
+        }
+        *list = compact;
+    }
+
+    fn parts(list: &str) -> (&str, &str) {
+        list.strip_prefix(' ').and_then(|s| s.split_once(' ')).unwrap_or(("", list))
+    }
+
+    fn bytes(list: &str, count: usize) -> usize {
+        let (prefix, suffixes) = Self::parts(list);
+        suffixes.len() + (prefix.len() + 2) * count
+    }
+
+    fn render(list: &str, count: usize, packed: bool) -> Result<Value, String> {
+        let (prefix, suffixes) = Self::parts(list);
+        if packed {
+            if suffixes.split_terminator(' ').count() != count {
+                return Err("Demand IDs disagree with ranking".into());
+            }
+            return Ok(json!({"prefix":prefix,"suffixes":suffixes.trim_end_matches(' ')}));
+        }
+        let ids: Vec<_> = suffixes
+            .split_terminator(' ')
+            .map(|suffix| {
+                let mut id = String::with_capacity(prefix.len() + suffix.len());
+                id.push_str(prefix);
+                id.push_str(suffix);
+                Value::String(id)
+            })
+            .collect();
+        if ids.len() != count {
+            return Err("Demand IDs disagree with ranking".into());
+        }
+        Ok(Value::Array(ids))
     }
 }
 
@@ -1409,30 +1481,38 @@ impl Ranking {
         cost: i64,
         top: usize,
         include_ids: bool,
+        packed: bool,
     ) -> Result<Value, String> {
         let matched = if self.screened { self.thresholds.partition_point(|&v| v > cost) } else { self.total };
         let n = if top == 0 { matched } else { matched.min(top) };
         let mut missing = std::collections::BTreeMap::new();
         let mut room = 32 * 1024usize;
         if include_ids {
+            let max_bytes = if packed { LIMIT } else { LIMIT / 2 };
+            let mut bytes = 0;
             let mut remaining = 0;
             for (i, (proof, g)) in self.rows.iter().take(DEMAND_LIMIT).enumerate() {
                 room -= g.ids.capacity();
                 if i < n && g.ids.capacity() == 0 {
                     missing.insert(proof.clone(), OrderIds::default());
                     remaining += g.orders;
+                } else if i < n {
+                    bytes += OrderIds::bytes(&g.ids.assigned, g.assigned_count)
+                        + OrderIds::bytes(&g.ids.open, g.orders - g.assigned_count);
+                    if bytes > max_bytes {
+                        return Err("Demand IDs too large. Reduce limit or page with plan_work.".into());
+                    }
                 }
             }
             // Stage misses separately so a failed or oversized scan cannot leave partial IDs.
             if remaining > 0 {
-                let mut bytes = 0;
                 for (_, id, c) in ledger.proof_views(who, "") {
                     if c.payer == who {
                         continue;
                     }
                     let Some(ids) = missing.get_mut(c.proof) else { continue };
                     bytes += id.len() + 3;
-                    if bytes > LIMIT / 2 {
+                    if bytes > max_bytes {
                         return Err("Demand IDs too large. Reduce limit or page with plan_work.".into());
                     }
                     ids.push(&id, !c.by.is_empty());
@@ -1459,15 +1539,14 @@ impl Ranking {
                 item["paying_accounts"] = json!(g.paying);
             }
             if top == 0 || include_ids {
-                let fresh = missing.remove(proof.as_str());
-                let ids = fresh.as_ref().unwrap_or(&g.ids);
-                let assigned = OrderIds::array(&ids.assigned);
-                let open = OrderIds::array(&ids.open);
-                if assigned.len() != g.assigned_count || assigned.len() + open.len() != g.orders {
-                    return Err("Demand IDs disagree with ranking".into());
+                let mut fresh = missing.remove(proof.as_str());
+                if let Some(ids) = &mut fresh {
+                    OrderIds::compact(&mut ids.assigned);
+                    OrderIds::compact(&mut ids.open);
                 }
-                item["assigned_ids"] = Value::Array(assigned);
-                item["open_ids"] = Value::Array(open);
+                let ids = fresh.as_ref().unwrap_or(&g.ids);
+                item["assigned_ids"] = OrderIds::render(&ids.assigned, g.assigned_count, packed)?;
+                item["open_ids"] = OrderIds::render(&ids.open, g.orders - g.assigned_count, packed)?;
                 if let Some(ids) = fresh
                     && ids.capacity() <= room
                 {
@@ -2827,27 +2906,44 @@ fn demand_retains_only_complete_bounded_ids_and_drops_equal_value_replacements()
     );
     let prefix = "복".repeat(60);
     for i in 0..300 {
-        data += &format!("offer {prefix}{i} p 10 {z}\n");
+        data += &format!("offer {i}{prefix} p 10 {z}\n");
     }
     std::fs::write(&path, &data).unwrap();
     let mut m = Market::connect(dir.to_str().unwrap());
     let ledger = m.deals.read().unwrap();
     let before = ledger.demand_marker("m");
     let mut rank = plan_work(ledger, "m", None, false).unwrap();
-    let first = rank.page(ledger, "m", 0, 3, true).unwrap();
+    let first = rank.page(ledger, "m", 0, 3, true, false).unwrap();
     assert_eq!(first["items"][0]["assigned_ids"], json!(["old"]));
     assert_eq!(first["items"][1]["open_ids"].as_array().unwrap().len(), 300);
     assert!(rank.rows.iter().map(|(_, g)| g.ids.capacity()).sum::<usize>() <= 32768);
     assert_eq!(rank.rows[1].1.ids.capacity(), 0);
-    assert_eq!(rank.page(ledger, "m", 0, 3, true).unwrap(), first);
+    assert_eq!(rank.page(ledger, "m", 0, 3, true, false).unwrap(), first);
     writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "cancel old p\noffer new p 20 m {x}")
         .unwrap();
     let ledger = m.deals.read().unwrap();
     rank.refresh(ledger, &before, &ledger.demand_marker("m")).unwrap();
     assert_eq!(rank.rows[0].1.ids.capacity(), 0);
     assert_eq!(rank.rows[2].1.ids.open, "steady ");
-    let next = rank.page(ledger, "m", 0, 3, true).unwrap();
+    let next = rank.page(ledger, "m", 0, 3, true, false).unwrap();
     assert_eq!(next["items"][0]["assigned_ids"], json!(["new"]));
-    assert_eq!(next, plan_work(ledger, "m", None, false).unwrap().page(ledger, "m", 0, 3, true).unwrap());
+    assert_eq!(next, plan_work(ledger, "m", None, false).unwrap().page(ledger, "m", 0, 3, true, false).unwrap());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn packed_demand_keeps_nonempty_suffixes_at_unicode_boundaries() {
+    let stem = "공통-🪐".repeat(16);
+    for tails in [["가", "각", "가나"], ["🧪", "🧫", "🧬"], ["", "a", "abcd"], ["a", "", "b"]] {
+        let names = tails.map(|tail| format!("{stem}{tail}"));
+        let mut list = names.join(" ") + " ";
+        let bytes = list.len() + 2 * names.len();
+        OrderIds::compact(&mut list);
+        let (prefix, suffixes) = OrderIds::parts(&list);
+        assert!(!prefix.is_empty());
+        assert!(suffixes.split_terminator(' ').all(name));
+        assert_eq!(OrderIds::bytes(&list, names.len()), bytes);
+        assert_eq!(OrderIds::render(&list, names.len(), false).unwrap(), json!(names));
+        assert!(OrderIds::render(&list, 2, true).is_err());
+    }
 }
