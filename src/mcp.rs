@@ -2288,12 +2288,13 @@ impl<P: Ord + Clone + AsRef<str>> DraftRank<P> {
         }
     }
 
-    fn floor(&self) -> u64 {
+    fn floor(&self) -> (u64, std::cmp::Reverse<&str>) {
+        use std::cmp::Reverse;
         if self.best.len() < self.capacity {
-            return 1;
+            return (0, Reverse(""));
         }
-        let std::cmp::Reverse((earned, ..)) = self.best.peek().unwrap().0;
-        earned
+        let Reverse((earned, Reverse(id), ..)) = &self.best.peek().unwrap().0;
+        (*earned, Reverse(id.as_str()))
     }
 
     // Each price bucket is in ID order. Rounding can leave the next
@@ -2871,10 +2872,10 @@ impl DraftGroup {
                 }
             }
         };
-        // Probe only when the sample spans all payers and the uncovered
+        // Probe only when the sample spans all competitive payers and the uncovered
         // IDs are sparse. Otherwise a sequential walk can cost less.
         if !samples.is_empty()
-            && samples.len() == self.payer_bound
+            && samples.len() <= 64
             && samples.iter().filter(|(p, _)| !covered.contains_key(*p)).map(|(_, jobs)| jobs.len()).sum::<usize>()
                 <= self.scanned / 8
         {
@@ -2997,6 +2998,7 @@ fn draft_above(
                 // Prices may increase with ID. Start at the higher-paying end of
                 // each block to reduce replacements without changing the tie break.
                 const BLOCK: usize = 512;
+                let mut cutoff = None;
                 let mut matches = rows
                     .filter(|(id, c)| {
                         if c.proof == proof {
@@ -3010,13 +3012,20 @@ fn draft_above(
                     .map(|(id, c)| {
                         let (fee, payout) = count_reward(c.reward);
                         if track_payers && samples.len() <= 64 && payout.earned > 0 {
-                            let jobs = samples.entry(c.payer).or_default();
-                            if compare {
-                                let next = Reverse((payout.earned, Reverse(id)));
-                                if jobs.len() < 64 {
-                                    jobs.push(next);
-                                } else if jobs.peek().is_some_and(|worst| next < *worst) {
-                                    *jobs.peek_mut().unwrap() = next;
+                            let next = Reverse((payout.earned, Reverse(id)));
+                            if cutoff.is_none_or(|last| next < last) {
+                                let jobs = samples.entry(c.payer).or_default();
+                                if compare {
+                                    if jobs.len() < 64 {
+                                        jobs.push(next);
+                                    } else if jobs.peek().is_some_and(|worst| next < *worst) {
+                                        *jobs.peek_mut().unwrap() = next;
+                                    }
+                                    // Once 64 distinct payers have better jobs, no cap can
+                                    // select a worse job. Freeze this bound for this scan.
+                                    if cutoff.is_none() && samples.len() == 64 {
+                                        cutoff = samples.values().filter_map(|jobs| jobs.iter().min()).copied().max();
+                                    }
                                 }
                             }
                         }
@@ -3030,7 +3039,7 @@ fn draft_above(
                     if max_per_payer < 64 {
                         floor = floor.min(rank.floor());
                     }
-                    block.extend(matches.by_ref().filter(|row| row.1.earned >= floor).take(BLOCK));
+                    block.extend(matches.by_ref().filter(|row| (row.1.earned, Reverse(row.0)) > floor).take(BLOCK));
                     let done = block.len() < BLOCK;
                     if block.first().zip(block.last()).is_some_and(|(a, b)| a.1.earned < b.1.earned) {
                         block.reverse();
@@ -3048,7 +3057,7 @@ fn draft_above(
                 if let Some(batch) = sweep {
                     batch.save(&mut session.draft, &marker, who, scope, None);
                 }
-                if track_payers && samples.len() <= 64 {
+                if track_payers && samples.len() <= 64 && cutoff.is_none() {
                     payer_bound = samples.len();
                 }
             } else {

@@ -4907,13 +4907,15 @@ fn draft_comparison_keeps_late_payer_winners_and_falls_back_at_the_payer_limit()
         data += &format!("offer {id} {payer} {reward}{by} {proof}\n");
         ids.push(id);
     }
-    for i in 0..=63 {
+    for i in 0..=64 {
         if i > 0 {
             let id = format!("z{i:02}");
-            data += &format!("deposit p{i} 100\noffer {id} p{i} 20 m {proof}\n");
+            // The 65th payer loses the tie. The 66th beats the frozen cutoff.
+            let reward = if i == 64 { 70 } else { 20 };
+            data += &format!("deposit p{i} 100\noffer {id} p{i} {reward} m {proof}\n");
             ids.push(id);
         }
-        if ![0, 61, 62, 63].contains(&i) {
+        if ![0, 61, 62, 63, 64].contains(&i) {
             continue;
         }
         fs::write(&path, &data).unwrap();
@@ -4933,5 +4935,10 @@ fn draft_comparison_keeps_late_payer_winners_and_falls_back_at_the_payer_limit()
         }
         assert_eq!(replies[0]["result"]["structuredContent"]["ids"][1], "j0960");
         assert_eq!(replies[2]["result"]["structuredContent"]["ids"][63], "j0991");
+        if i >= 63 {
+            let ids = &replies[0]["result"]["structuredContent"]["ids"];
+            assert_eq!(ids[2], if i == 64 { "z64" } else { "z01" });
+            assert_eq!(ids[63], if i == 64 { "z61" } else { "z62" });
+        }
     }
 }
