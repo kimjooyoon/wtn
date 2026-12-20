@@ -6123,3 +6123,28 @@ fn saved_policy_tracks_original_indices_and_only_replaces_on_success() {
     assert_eq!(replies[15]["result"]["isError"], true);
     assert_eq!(fs::read_to_string(path).unwrap(), data);
 }
+
+#[test]
+fn shared_summary_prefix_commit_pays_only_the_shorter_ticket_once() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-short-payment-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let h = format!("sha256-{}", deals::hash(b"x"));
+    let mut data = format!("deposit p 500000\noffer src p 10 {h}\nprove src m 78\n");
+    for i in 0..1024 {
+        data.push_str(&format!("offer j{i:04} p 30 {h}\n"));
+    }
+    fs::write(&path, &data).unwrap();
+    let prepare = |n| ("reuse_exact", json!({"prepare":true,"unit_cost":1,"min_margin":1,"summary":true,"limit":n}));
+    let fresh = session(&dir.0, &["--as", "m"], vec![prepare(863)]);
+    let ticket = &fresh[0]["result"]["structuredContent"]["ticket"];
+    let commit = ("commit_exact", json!({"ticket":ticket,"summary":true}));
+    let replies = session(&dir.0, &["--as", "m"], vec![prepare(1024), prepare(863), commit.clone(), commit]);
+    assert_eq!(fresh[0]["result"], replies[1]["result"]);
+    assert_eq!(replies[2]["result"]["structuredContent"]["earnings"]["counts"]["paid"], 863);
+    assert_eq!(replies[3]["result"]["isError"], true);
+    for i in 0..863 {
+        data.push_str(&format!("reuse j{i:04} m src\n"));
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), data);
+}

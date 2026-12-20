@@ -1505,7 +1505,15 @@ impl Tool {
                 }
                 let batch = session.pending.take().unwrap();
                 let mut result = json!({"ticket":batch.ticket});
-                let next = publish_exact(m, &mut result, &batch.revision, who, &batch.events.text, batch.cost, args)?;
+                let next = publish_exact(
+                    m,
+                    &mut result,
+                    &batch.revision,
+                    who,
+                    &batch.events.text[..batch.end],
+                    batch.cost,
+                    args,
+                )?;
                 // Only this revision-checked payment advances the retained prefix.
                 if let Some(terms) = batch.retained
                     && let Some(set) = &mut session.retained
@@ -4412,12 +4420,149 @@ struct Prepared {
     ticket: String,
     revision: String,
     events: Rc<BatchEvents>,
+    end: usize,
     summary: Option<Rc<BatchSummary>>,
 }
 
 struct BatchEvents {
     text: String,
     hash: String,
+    prefixes: std::cell::OnceCell<Box<PrefixIndex>>,
+}
+
+// A run contains consecutive scan positions with equal rewards and event
+// widths. Keep cumulative values at the end, so any earlier cut is exact.
+struct PrefixRun {
+    count: usize,
+    scanned: usize,
+    end: usize,
+    width: usize,
+    amount: u64,
+    gross: u64,
+    fee: u64,
+}
+
+struct PrefixIndex {
+    revision: String,
+    runs: Vec<PrefixRun>,
+    hashes: Vec<sha2::Sha256>,
+}
+
+impl BatchEvents {
+    const BLOCK: usize = 16384;
+
+    fn index(&self, ledger: &deals::Ledger, who: &str, revision: &str) -> &PrefixIndex {
+        use sha2::{Digest, Sha256};
+        self.prefixes.get_or_init(|| {
+            let mut runs: Vec<PrefixRun> = Vec::new();
+            let mut candidates = ledger.proof_views(who, "").take(131072).enumerate();
+            let (mut end, mut gross, mut fee) = (0, 0, 0);
+            for (i, line) in self.text.split_inclusive('\n').enumerate() {
+                let Some(id) = line.split(' ').nth(1) else { break };
+                let Some((pos, (_, _, claim))) = candidates.find(|(_, (_, key, _))| key.as_str() == id) else { break };
+                let charge = deals::fee(claim.amount);
+                // Mixed funding can reorder payouts relative to the price index.
+                if claim.reward.split_fee().1.earned != claim.amount - charge {
+                    break;
+                }
+                let width = line.len();
+                let scanned = pos + 1;
+                if runs.last().is_some_and(|r| r.scanned + 1 == scanned && r.width == width && r.amount == claim.amount)
+                {
+                    runs.pop();
+                } else if runs.len() == 256 {
+                    break;
+                }
+                end += width;
+                gross += claim.amount;
+                fee += charge;
+                runs.push(PrefixRun { count: i + 1, scanned, end, width, amount: claim.amount, gross, fee });
+            }
+            let mut hash = Sha256::new();
+            let hashes = self.text.as_bytes()[..end]
+                .as_chunks::<{ Self::BLOCK }>()
+                .0
+                .iter()
+                .map(|block| {
+                    hash.update(block);
+                    hash.clone()
+                })
+                .collect();
+            Box::new(PrefixIndex { revision: revision.to_owned(), runs, hashes })
+        })
+    }
+
+    fn digest(&self, end: usize) -> Cow<'_, str> {
+        use sha2::Digest;
+        if end == self.text.len() {
+            return Cow::Borrowed(&self.hash);
+        }
+        let blocks = end / Self::BLOCK;
+        let mut hash =
+            if blocks == 0 { sha2::Sha256::new() } else { self.prefixes.get().unwrap().hashes[blocks - 1].clone() };
+        hash.update(&self.text.as_bytes()[blocks * Self::BLOCK..end]);
+        Cow::Owned(lines::to_hex(&hash.finalize()))
+    }
+}
+
+impl Prepared {
+    fn prefix(
+        &self,
+        ledger: &deals::Ledger,
+        who: &str,
+        limit: usize,
+        budget: Option<usize>,
+        unit: u64,
+        minimum: u64,
+    ) -> Option<(Rc<BatchSummary>, usize)> {
+        let summary = self.summary.as_ref()?;
+        if limit >= summary.totals.count
+            || budget != summary.budget
+            || summary.totals.count < 32
+            || summary.totals.scanned > summary.totals.count * 4
+        {
+            return None;
+        }
+        let index = self.events.index(ledger, who, &self.revision);
+        // The same event text may be interned across ledger revisions.
+        if index.revision != self.revision {
+            return None;
+        }
+        let run = index.runs.get(index.runs.partition_point(|r| r.count < limit))?;
+        let charge = deals::fee(run.amount);
+        let last_reward = run.amount - charge;
+        if unit >= last_reward {
+            return None;
+        }
+        let tail = run.count - limit;
+        let end = run.end - tail * run.width;
+        let gross = run.gross - tail as u64 * run.amount;
+        let fee = run.fee - tail as u64 * charge;
+        // The longer result proves there is another candidate. Its gross
+        // upper bound cannot beat the last fully earned reward at this cut.
+        let totals = BatchTotals {
+            count: limit,
+            scanned: run.scanned - tail + 1,
+            gross,
+            fee,
+            earned: gross - fee,
+            event_bytes: budget.map(|_| end),
+            next_event_bytes: None,
+        };
+        Some((
+            Rc::new(BatchSummary {
+                totals,
+                revision: self.revision.clone(),
+                limit,
+                budget,
+                policy: None,
+                unit,
+                minimum,
+                last_reward,
+            }),
+            end,
+        ))
+    }
 }
 
 // Keep only the numeric facts needed to quote the same orders again.
@@ -4891,28 +5036,38 @@ fn reuse_exact(
     let pending = || peers.0.iter().chain(peers.1).filter_map(|s| s.pending.as_ref());
     if reusable {
         for batch in previous.iter().chain(peers.0.iter().chain(peers.1).filter_map(|s| s.pending.as_ref())) {
-            if batch.revision == revision
-                && let Some(summary) = &batch.summary
-                && summary.covers(rank_limit, budget)
-                && let Some(terms @ (_, price, required)) = summary.reprice(unit, minimum, saved.as_deref())
+            if batch.revision != revision {
+                continue;
+            }
+            let Some(summary) = &batch.summary else { continue };
+            let (summary, end, terms) = if summary.covers(rank_limit, budget) {
+                let Some(terms) = summary.reprice(unit, minimum, saved.as_deref()) else { continue };
+                (summary.clone(), batch.end, terms)
+            } else if saved.is_none()
+                && let Some((shorter, end)) = batch.prefix(ledger, who, rank_limit, budget, unit, minimum)
             {
-                let mut result = summary.render(who, ledger.day, terms, saved.is_some());
-                if result["eligible"] != true {
-                    session.declined = Some(summary.clone());
-                    return Ok(result);
-                }
-                let ticket = exact_ticket(&revision, price, required, &batch.events.hash, session.slot);
-                result["ticket"] = json!(ticket);
-                session.pending = Some(Prepared {
-                    retained: None,
-                    ticket,
-                    revision,
-                    cost: result["cost"].as_i64().unwrap(),
-                    events: batch.events.clone(),
-                    summary: Some(summary.clone()),
-                });
+                (shorter, end, (0, unit, minimum))
+            } else {
+                continue;
+            };
+            let (_, price, required) = terms;
+            let mut result = summary.render(who, ledger.day, terms, saved.is_some());
+            if result["eligible"] != true {
+                session.declined = Some(summary);
                 return Ok(result);
             }
+            let ticket = exact_ticket(&revision, price, required, &batch.events.digest(end), session.slot);
+            result["ticket"] = json!(ticket);
+            session.pending = Some(Prepared {
+                retained: None,
+                ticket,
+                revision,
+                cost: result["cost"].as_i64().unwrap(),
+                events: batch.events.clone(),
+                end,
+                summary: Some(summary),
+            });
+            return Ok(result);
         }
         // A declined preview owns no events. It can rule work out but
         // never supply a ticket, even if a lower minimum now qualifies.
@@ -5265,13 +5420,14 @@ fn reuse_exact(
         let events = pending()
             .find(|b| b.events.hash == hash && b.events.text == events)
             .map(|b| b.events.clone())
-            .unwrap_or_else(|| Rc::new(BatchEvents { text: events, hash }));
+            .unwrap_or_else(|| Rc::new(BatchEvents { text: events, hash, prefixes: Default::default() }));
         result["ticket"] = json!(ticket);
         session.pending = Some(Prepared {
             retained: from_retained.then_some(RetainedBatch { count, unit, minimum, limit, budget }),
             ticket,
             revision,
             events,
+            end: event_bytes,
             summary,
             cost: cost as i64,
         });
@@ -7243,4 +7399,40 @@ fn shared_summary_limit_changes_require_a_proven_end_of_scan() {
     summary.limit = 2;
     assert!(!summary.covers(512, Some(100)));
     assert!(summary.covers(2, Some(100)));
+}
+
+#[test]
+fn shared_summary_shorter_tickets_match_fresh_selection_and_hash_only_their_events() {
+    let dir = std::env::temp_dir().join(format!("wtn-shorter-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let h = format!("sha256-{}", deals::hash(b"x"));
+    let mut text = format!("deposit p 500000\ndeposit m 50000\noffer src p 10 {h}\nprove src m 78\n");
+    for i in 0..1400 {
+        let payer = if i % 41 == 0 { "m" } else { "p" };
+        text.push_str(&format!("offer j{i:04} {payer} {} {h}\n", 80 - i / 100));
+    }
+    std::fs::write(&path, &text).unwrap();
+    let mut m = Market::connect(dir.to_str().unwrap());
+    let mut sessions: [Session; 2] =
+        std::array::from_fn(|i| Session { ready: true, slot: Some(i as u8), ..Session::default() });
+    let mut ask = |sessions: &mut [Session], slot: usize, limit: usize| {
+        let args = json!({"prepare":true,"summary":true,"limit":limit,"unit_cost":slot+1,"min_margin":1,"max_event_bytes":1048576});
+        let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"reuse_exact","arguments":args,"_meta":{"io.github.kimjooyoon/session":slot}}});
+        reply(&mut m, Some("m"), false, sessions, request).unwrap()["result"]["structuredContent"].take()
+    };
+    let long = ask(&mut sessions, 0, 1300);
+    assert_eq!(long["count"], 1300);
+    for limit in [1, 39, 40, 41, 96, 97, 98, 512, 862, 863, 1100, 1299] {
+        let short = ask(&mut sessions, 1, limit);
+        let first = sessions[0].pending.as_ref().unwrap();
+        let second = sessions[1].pending.as_ref().unwrap();
+        assert!(Rc::ptr_eq(&first.events, &second.events));
+        assert!(second.end < first.end);
+        assert_eq!(second.events.text[..second.end].lines().count(), limit);
+        assert_eq!(second.events.digest(second.end), deals::hash(&second.events.text.as_bytes()[..second.end]));
+        let mut clean = [Session::default(), Session { ready: true, slot: Some(1), ..Session::default() }];
+        assert_eq!(short, ask(&mut clean, 1, limit));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
