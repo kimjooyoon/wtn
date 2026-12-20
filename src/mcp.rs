@@ -1329,7 +1329,7 @@ fn reuse_costs(
             add(reward);
         }
     } else {
-        for (_, _, reward, _) in ledger.ranked_exact(who, floor, limit).1 {
+        for reward in ledger.exact_rewards(who, floor, limit) {
             add(reward);
         }
     }
