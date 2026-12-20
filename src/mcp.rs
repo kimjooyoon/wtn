@@ -2424,7 +2424,9 @@ impl DraftGroup {
                 }
             }
         };
-        if let Some(rows) = ledger.dense_offers(who, public, assigned, Some(self.scanned)) {
+        // Both walks visit all proofs on the selected sides. A small
+        // individual proof can still belong to a dense market.
+        if let Some(rows) = ledger.dense_offers(who, public, assigned, None) {
             for (id, c) in rows {
                 consider(id, c);
             }
@@ -2498,13 +2500,16 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
             let matches = counts.map(|n| (0..2).filter(|&i| sides[i]).map(|i| n[i]).sum());
             let mut payer_bound = usize::MAX;
             if let Some(rows) = ledger.dense_offers(who, public, assigned, matches) {
+                // A parked group can return with payer comparison enabled.
+                // Remember small payer sets while the rows are already in hand.
+                let track_payers = compare || !session.draft.recent.is_empty();
                 let mut payers = std::collections::HashSet::new();
                 // Prices may increase with ID. Start at the higher-paying end of
                 // each block to reduce replacements without changing the tie break.
                 const BLOCK: usize = 512;
                 let mut matches = rows.filter(|(_, c)| c.proof == proof).map(|(id, c)| {
                     let (fee, payout) = count_reward(c.reward);
-                    if compare && payers.len() < 64 && payout.earned > 0 {
+                    if track_payers && payers.len() < 64 && payout.earned > 0 {
                         payers.insert(c.payer);
                     }
                     (id, payout, fee, c.payer, !c.by.is_empty())
@@ -2532,7 +2537,7 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                         break;
                     }
                 }
-                if compare && payers.len() < 64 {
+                if track_payers && payers.len() < 64 {
                     payer_bound = payers.len();
                 }
             } else {
