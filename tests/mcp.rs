@@ -1621,3 +1621,48 @@ fn compact_ids_preserve_positions_and_reject_ambiguous_lists_before_replacing_a_
     }
     assert_eq!(page(end)["changes"], json!({"cancelled":[0,3]}));
 }
+
+#[test]
+fn phase_ranges_share_a_cursor_with_flat_updates_and_keep_sparse_groups_flat() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-ranges-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let initial = "deposit p 100\ndeposit m 100\noffer a p 10\noffer b p 10 m\n";
+    let ids = (0..32768)
+        .map(|i| match i {
+            5 | 7 => "b",
+            10 => "missing",
+            _ => "a",
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let start = ("watch_phases", json!({"ids":ids}));
+    fs::write(&path, initial).unwrap();
+    let first = session(&dir.0, &[], vec![start.clone()]);
+    let token = &first[0]["result"]["structuredContent"]["watch"];
+    let poll = |flag: Value| ("phase_changes", json!({"watch":token,"ranges":flag}));
+    let run = |flag: bool| {
+        fs::write(&path, initial).unwrap();
+        session_after(
+            &dir.0,
+            &[],
+            vec![start.clone(), poll(json!("true")), poll(json!(flag)), poll(json!(true))],
+            |i| {
+                if i == 0 {
+                    writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "cancel a p\nclaim b m")
+                        .unwrap();
+                }
+            },
+        )
+    };
+    let flat = run(false);
+    let compact = run(true);
+    assert_eq!(compact[1]["error"]["code"], -32602);
+    let a = &flat[2]["result"]["structuredContent"];
+    let b = &compact[2]["result"]["structuredContent"];
+    assert_eq!(a["watch"], b["watch"]);
+    assert_eq!(a["revision"], b["revision"]);
+    assert_eq!(a["changes"]["cancelled"].as_array().unwrap().len(), 32765);
+    assert_eq!(b["changes"], json!({"cancelled":{"ranges":[[0,5],[6,7],[8,10],[11,32768]]},"open":[5,7]}));
+    assert_eq!(compact[3]["result"]["isError"], true);
+}

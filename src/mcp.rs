@@ -138,7 +138,15 @@ const TOOLS: &[Tool] = &[
     Tool(
         "phase_changes",
         "Poll with the last watch token. Apply changes grouped by phase to zero-based positions, then save the returned watch. On watch_expired restart watch_phases.",
-        &[("watch", Name)],
+        &[
+            ("watch", Name),
+            (
+                "ranges",
+                Flag(
+                    "Each phase in changes may return {ranges:[[start,end],...]} instead of an index list. Apply zero-based slices with end excluded.",
+                ),
+            ),
+        ],
         false,
     ),
     Tool(
@@ -386,7 +394,12 @@ impl Tool {
                 let (watch, changes) = ledger
                     .phase_changes(first, &current)
                     .ok_or("watch_expired: restart watch_phases with the original IDs")?;
-                Ok(json!({"day":ledger.day,"revision":current,"watch":watch,"changes":changes}))
+                let mut result = json!({"day":ledger.day,"revision":current,"watch":watch,"changes":{}});
+                let ranges = args["ranges"] == true;
+                for (label, positions) in changes {
+                    result["changes"][label] = if ranges { change_ranges(positions) } else { Value::from(positions) };
+                }
+                Ok(result)
             }
             "phases" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
@@ -960,6 +973,18 @@ fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
         receipt["free"] = json!(gross - fee - earned);
     }
     Ok(receipt)
+}
+
+fn change_ranges(positions: Vec<usize>) -> Value {
+    // Keep scattered positions flat. Check density before allocating any JSON pairs.
+    let runs = || positions.chunk_by(|a, b| *a + 1 == *b);
+    if positions.len() < 16 || runs().nth(positions.len() / 4).is_some() {
+        return Value::from(positions);
+    }
+    let pairs = runs().map(|run| json!([run[0], run[0] + run.len()])).collect();
+    let mut result = json!({});
+    result["ranges"] = Value::Array(pairs);
+    result
 }
 
 fn encode_phases(result: &mut Value, phases: impl Iterator<Item = Option<&'static str>>) {
