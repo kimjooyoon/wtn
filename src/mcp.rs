@@ -172,8 +172,18 @@ const TOOLS: &[Tool] = &[
     DRAFT_PLAN,
     Tool(
         "draft_plans",
-        "Check independent draft_plan alternatives at one ledger state. Returns items in input order. IDs can overlap. Do not sum payouts. No publication or reservation.",
-        &[("who", Name), ("plans", Drafts), ("revision", Revision)],
+        "Check independent draft_plan alternatives at one ledger state. By default returns items in input order. IDs can overlap. Do not sum payouts. No publication or reservation.",
+        &[
+            ("who", Name),
+            ("plans", Drafts),
+            (
+                "best_only",
+                Flag(
+                    "Return only the first plan with the highest strictly positive margin after fees and cost. Zero-based index and item are null if none qualify. Conditional earnings only.",
+                ),
+            ),
+            ("revision", Revision),
+        ],
         false,
     ),
     Tool(
@@ -974,18 +984,36 @@ impl Tool {
             "draft_plans" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let plans = args["plans"].as_array().unwrap();
-                let mut items = Vec::with_capacity(plans.len());
-                let mut remaining = LIMIT / 2 - 128;
-                for (i, plan) in plans.iter().enumerate() {
-                    let item = draft_plan(ledger, first, plan, session).map_err(|e| format!("plans[{i}]: {e}"))?;
-                    remaining = remaining
-                        .checked_sub(item.to_string().len() + 1)
-                        .ok_or("Draft response too large. Reduce limits or split plans.")?;
-                    items.push(item);
+                if args["best_only"] == true {
+                    let mut best = Value::Null;
+                    let mut index = Value::Null;
+                    let mut margin = 0;
+                    for (i, plan) in plans.iter().enumerate() {
+                        if let Some(item) =
+                            draft_above(ledger, first, plan, session, margin).map_err(|e| format!("plans[{i}]: {e}"))?
+                        {
+                            margin = item["margin"].as_i64().unwrap();
+                            index = json!(i);
+                            best = item;
+                        }
+                    }
+                    let mut result = json!({"index":index});
+                    result["item"] = best;
+                    Ok(result)
+                } else {
+                    let mut items = Vec::with_capacity(plans.len());
+                    let mut remaining = LIMIT / 2 - 128;
+                    for (i, plan) in plans.iter().enumerate() {
+                        let item = draft_plan(ledger, first, plan, session).map_err(|e| format!("plans[{i}]: {e}"))?;
+                        remaining = remaining
+                            .checked_sub(item.to_string().len() + 1)
+                            .ok_or("Draft response too large. Reduce limits or split plans.")?;
+                        items.push(item);
+                    }
+                    let mut result = json!({});
+                    result["items"] = Value::Array(items);
+                    Ok(result)
                 }
-                let mut result = json!({});
-                result["items"] = Value::Array(items);
-                Ok(result)
             }
             "match_work" | "match_paid" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
@@ -2580,6 +2608,16 @@ impl DraftGroup {
 }
 
 fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Session) -> Result<Value, String> {
+    Ok(draft_above(ledger, who, args, session, i64::MIN)?.unwrap())
+}
+
+fn draft_above(
+    ledger: &deals::Ledger,
+    who: &str,
+    args: &Value,
+    session: &mut Session,
+    above: i64,
+) -> Result<Option<Value>, String> {
     use std::cmp::Reverse;
     let mut accepts = ledger.draft(args["text"].as_str().unwrap())?;
     let cost = args["cost"].as_i64().unwrap();
@@ -2794,18 +2832,19 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
         orders
     };
     let (mut earned, mut fee, mut free) = (0u64, 0u64, 0u64);
-    let chosen: Vec<_> = orders
-        .iter()
-        .map(|(Reverse((e, Reverse(id), charge, f)), ..)| {
-            earned += e;
-            fee += charge;
-            free += f;
-            id
-        })
-        .collect();
+    for (Reverse((e, _, charge, f)), ..) in orders {
+        earned += e;
+        fee += charge;
+        free += f;
+    }
+    let margin = earned as i64 - cost;
+    if margin <= above {
+        return Ok(None);
+    }
+    let chosen: Vec<_> = orders.iter().map(|(Reverse((_, Reverse(id), ..)), ..)| id).collect();
     let mut result = json!({"who":who,"day":ledger.day,"ids":chosen,"scanned":scanned,"eligible":eligible,
         "skipped_programs":programs,"gross":earned+fee+free,"fee":fee,"free":free,"earned":earned,
-        "cost":cost,"margin":earned as i64-cost});
+        "cost":cost,"margin":margin});
     if args["compare_payers"] == true {
         result["payer_comparison"] = json!(comparison);
     }
@@ -2824,7 +2863,7 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
         result["assigned_without_largest"] = json!(remaining);
         result["assigned_margin_without_largest"] = json!(remaining as i64 - cost);
     }
-    Ok(result)
+    Ok(Some(result))
 }
 
 #[derive(Default)]

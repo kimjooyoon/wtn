@@ -4388,3 +4388,47 @@ fn alternative_drafts_share_one_read_and_preserve_order() {
     }
     assert_eq!(fs::read_to_string(path).unwrap(), data);
 }
+
+#[test]
+fn best_draft_keeps_the_first_positive_maximum_and_checks_every_plan() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-best-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let proof = format!("check-{}", deals::hash(b"starts he"));
+    let data = format!("deposit p 1000\ncheck 737461727473206865\noffer a p 10 m {proof}\noffer b p 20 {proof}\n");
+    let path = dir.0.join("market.deals");
+    fs::write(&path, &data).unwrap();
+    let a = json!({"ids":["a"],"text":"hello","cost":1,"payer_summary":true});
+    let b = json!({"ids":{"scope":"both","proof":proof},"text":"hey","cost":3,"compare_payers":true,"limit":2});
+    let mut tied = b.clone();
+    tied["payer_summary"] = json!(true);
+    let mut no = b.clone();
+    no["min_total_earned"] = json!(100);
+    let mut costly = b.clone();
+    costly["cost"] = json!(27);
+    let mut zero = a.clone();
+    zero["cost"] = json!(9);
+    let best = |plans: Value| ("draft_plans", json!({"plans":plans,"who":"m","revision":"latest","best_only":true}));
+    let replies = session(
+        &dir.0,
+        &[],
+        vec![
+            ("draft_plans", json!({"plans":[a,b,tied],"who":"m","revision":"latest","best_only":false})),
+            best(json!([a, b, tied])),
+            best(json!([no, costly, a])),
+            best(json!([zero,no,{"ids":"a","text":"wrong","cost":10}])),
+            best(json!([b,{"ids":["a","a"],"text":"hey","cost":0}])),
+            ("draft_plans", json!({"plans":[a],"who":"m","best_only":1})),
+            best(json!(vec![&a; 128])),
+        ],
+    );
+    let read = |i: usize| &replies[i]["result"]["structuredContent"];
+    let r = read(0);
+    assert_eq!(r["items"][1]["margin"], 25);
+    for (i, index, source) in [(1, 1, 1), (2, 2, 0), (6, 0, 0)] {
+        assert_eq!(*read(i), json!({"index":index,"item":r["items"][source],"revision":r["revision"]}));
+    }
+    assert_eq!(*read(3), json!({"index":null,"item":null,"revision":r["revision"]}));
+    assert!(replies[4]["result"]["isError"] == true && replies[4].to_string().contains("plans[1]"));
+    assert_eq!(replies[5]["error"]["code"], -32602);
+    assert_eq!(fs::read_to_string(path).unwrap(), data);
+}
