@@ -44,7 +44,7 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
         match options.first() {
             None => 32,
             Some(&"--sponsor") => 34,
-            _ => 39,
+            _ => 40,
         }
     );
     let replies = calls
@@ -2238,4 +2238,60 @@ fn exact_candidates_never_expand_to_the_whole_market() {
     assert_eq!(paid[0]["result"]["structuredContent"]["ids"], preview["ids"]);
     assert_eq!(paid[1]["result"]["isError"], true);
     assert_eq!(fs::read_to_string(&path).unwrap(), format!("{data}reuse k m b\nreuse j m a\n"));
+}
+
+#[test]
+fn prepared_exact_is_scoped_consumed_and_pinned_to_the_reviewed_revision() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-ticket-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let x = format!("sha256-{}", deals::hash(b"x"));
+    let data = format!("deposit p 500\noffer a p 10 {x}\nprove a m 78\noffer outside p 100 {x}\noffer j p 20 {x}\n");
+    fs::write(&path, &data).unwrap();
+    let run = |calls| session(&dir.0, &["--as", "m"], calls);
+    let prepare = |floor| ("reuse_exact", json!({"prepare":true,"unit_cost":2,"min_margin":floor,"candidates":["j"]}));
+    let preview = run(vec![prepare(17)])[0]["result"]["structuredContent"].clone();
+    assert_eq!(preview["ids"], json!(["j"]));
+    assert_eq!(preview["margin"], 17);
+    let pay = ("commit_exact", json!({"ticket":preview["ticket"]}));
+    let invalid = run(vec![
+        pay.clone(),
+        prepare(17),
+        prepare(18),
+        pay.clone(),
+        prepare(16),
+        pay.clone(),
+        ("commit_exact", json!({"ticket":preview["ticket"],"ids":["outside"]})),
+        ("reuse_exact", json!({"prepare":true,"unit_cost":2,"min_margin":0,"commit_revision":preview["revision"]})),
+    ]);
+    for i in [0, 3, 5] {
+        assert_eq!(invalid[i]["result"]["isError"], true);
+    }
+    assert!(invalid[2]["result"]["structuredContent"].get("ticket").is_none());
+    for i in [6, 7] {
+        assert_eq!(invalid[i]["error"]["code"], -32602);
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), data);
+    let paid = run(vec![prepare(17), ("commit_exact", json!({"ticket":"wrong"})), pay.clone(), pay]);
+    assert_eq!(paid[1]["result"]["isError"], true);
+    let receipt = &paid[2]["result"]["structuredContent"];
+    assert_eq!(receipt["status"], "paid");
+    assert_eq!(receipt["ticket"], preview["ticket"]);
+    assert_ne!(receipt["next_revision"], preview["revision"]);
+    assert_eq!(paid[3]["result"]["isError"], true);
+    let before = format!("{data}reuse j m a\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    let all = ("reuse_exact", json!({"prepare":true,"unit_cost":2,"min_margin":1}));
+    let ticket = run(vec![all.clone()])[0]["result"]["structuredContent"]["ticket"].clone();
+    let submit = ("commit_exact", json!({"ticket":ticket}));
+    let changed = format!("{before}deposit p 1\n");
+    let stale = session_after(&dir.0, &["--as", "m"], vec![all, submit.clone(), submit], |i| {
+        if i == 0 {
+            fs::write(&path, &changed).unwrap()
+        }
+    });
+    for (i, code) in [(1, "ledger_changed"), (2, "preview_expired")] {
+        assert!(stale[i]["result"]["content"][0]["text"].as_str().unwrap().starts_with(code));
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), changed);
 }
