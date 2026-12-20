@@ -820,15 +820,23 @@ impl Tool {
                 Ok(result)
             }
             "demand" => {
-                let (ledger, current) = m.deals.read_versioned()?;
+                let ledger = m.deals.read()?;
                 let screened = args["screened"] == true;
-                let rank = match &session.demand {
-                    Some(d) if d.revision == current && d.who == first && d.rank.screened == screened => &d.rank,
-                    _ => {
-                        session.demand = None;
-                        let rank = plan_work(ledger, first, None, screened)?;
-                        &session.demand.insert(Box::new(Demand { revision: current, who: first.into(), rank })).rank
-                    }
+                let current = ledger.demand_marker(first);
+                let rank = if let Some(d) = &mut session.demand
+                    && d.rank.screened == screened
+                    && let Some(delta) = current.skipped_since(&d.marker)
+                    && let Some(scanned) = d.rank.scanned.checked_add_signed(delta)
+                    && let Some(skipped) = d.rank.skipped.checked_add_signed(delta)
+                {
+                    d.rank.scanned = scanned;
+                    d.rank.skipped = skipped;
+                    d.marker = current;
+                    &d.rank
+                } else {
+                    session.demand = None;
+                    let rank = plan_work(ledger, first, None, screened)?;
+                    &session.demand.insert(Box::new(Demand { marker: current, rank })).rank
                 };
                 rank.page(ledger, first, args["cost"].as_i64().unwrap(), args["limit"].as_u64().unwrap_or(10) as usize)
             }
@@ -1129,8 +1137,7 @@ struct Group {
 }
 
 struct Demand {
-    revision: String,
-    who: lines::Name,
+    marker: deals::DemandMarker,
     rank: Ranking,
 }
 

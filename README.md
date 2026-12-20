@@ -172,7 +172,7 @@ Call `demand` with `{"who":"mina","cost":32,"limit":10}` to rank the top 1–50 
 
 Set `screened:true` to filter the whole market before limiting. Require two or more paying accounts, positive assigned-only margin and positive margin after removing the largest payer. The two tests are separate. Rank by the smaller of these margins, then total margin, then ascending proof ID. Read `matched` for the eligible group count before limiting and `groups` for all text groups. Accounts can share owners. These estimates do not establish cash value or guaranteed sales.
 
-Reuse one session for repeated `demand` calls with the same `who` and `screened`. Vary cost and limit freely. Each call checks the ledger revision. The session keeps at most 50 ranked groups and one numeric threshold per eligible screened group. A new revision, maker or screening mode rebuilds the ranking.
+Reuse one session for repeated `demand` calls with the same `who` and `screened`. Vary cost and limit freely. Each call refreshes the ledger. The session keeps at most 50 ranked groups and one numeric threshold per eligible screened group. Unrelated appends reuse the ranking. Changes to digest-only or self-funded proof offers adjust scanned and skipped counts. Changes to eligible check offers, maker, screening mode or ledger replacement trigger a fresh scan.
 
 Summary space scales with distinct checks and payer accounts. Above a key budget of 1 MiB (256 per check plus 16 and the account name bytes per check-payer pair), the tool returns an error. Use paged planning for high diversity or to retrieve IDs.
 

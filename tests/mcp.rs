@@ -3293,3 +3293,47 @@ fn demand_reprices_and_refreshes_for_maker_mode_and_external_changes() {
     assert_eq!(page(6)["day"].as_u64().unwrap(), page(5)["day"].as_u64().unwrap() + 1);
     assert_eq!(page(7)["groups"], 0);
 }
+
+#[test]
+fn demand_refreshes_counts_after_external_appends_and_replacement() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-demand-change-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let rule = format!("check-{}", deals::hash(b"has x"));
+    let digest = format!("sha256-{}", deals::hash(b"x"));
+    let data = format!("deposit p 500\ndeposit m 200\ncheck 6861732078\noffer a p 20 {rule}\noffer b p 10 {digest}\n");
+    fs::write(&path, &data).unwrap();
+    let updates = [
+        "cancel b p".into(),
+        format!("offer rival p 30 other {rule}"),
+        format!("offer own m 30 {rule}"),
+        format!("offer job p 40 m {digest}"),
+        "prove job m 78".into(),
+        format!("offer c p 20 m {rule}"),
+        "cancel a p".into(),
+    ];
+    let query = ("demand", json!({"who":"m","cost":2}));
+    let replies = session_after(&dir.0, &[], vec![query; 9], |i| {
+        if let Some(line) = updates.get(i) {
+            writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "{line}").unwrap();
+        } else if i == 7 {
+            fs::write(&path, data.replace("a p 20", "a p 70")).unwrap();
+        }
+    });
+    for (reply, (scanned, skipped, gross)) in replies.iter().zip([
+        (2, 1, 20),
+        (1, 0, 20),
+        (1, 0, 20),
+        (2, 1, 20),
+        (3, 2, 20),
+        (2, 1, 20),
+        (3, 1, 40),
+        (2, 1, 20),
+        (2, 1, 70),
+    ]) {
+        let v = &reply["result"]["structuredContent"];
+        assert_eq!(v["scanned"], scanned);
+        assert_eq!(v["skipped"], skipped);
+        assert_eq!(v["items"][0]["gross"], gross);
+    }
+}
