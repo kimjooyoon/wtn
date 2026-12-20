@@ -244,8 +244,8 @@ impl Tool {
                 Text | Cursor => json!({"type":"string","minLength":1}),
                 Cost => json!({"type":"integer","minimum":0,"maximum":256_000_000_000u64}),
                 Flag(description) => json!({"type":"boolean","default":false,"description":description}),
-                Revision => json!({"type":"string","pattern":"^(latest|[0-9a-f]{64})$",
-                    "description":"Send latest for a ledger revision. Repeat the returned revision on subsequent pages. On ledger_changed discard earlier pages and restart."}),
+                Revision => json!({"type":"string","pattern":"^(latest|snapshot|(snapshot-)?[0-9a-f]{64})$",
+                    "description":"Start with latest to detect changes or snapshot to ignore later appends in this session. Repeat the returned revision verbatim. Restart on ledger_changed or snapshot_expired. Refresh before acting."}),
                 ItemBytes => json!({"type":"integer","minimum":1,"maximum":LIMIT,
                     "description":"Byte budget for the compact JSON items array only. Try 131072. Omit to require all items."}),
                 Scan => json!({"type":"integer","minimum":1,"maximum":256,"default":256}),
@@ -277,7 +277,9 @@ impl Tool {
                     Revision => {
                         args.get(field).is_none()
                             || v.as_str().is_some_and(|r| {
-                                r == "latest" || r.len() == 64 && r.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+                                let digest = r.strip_prefix("snapshot-").unwrap_or(r);
+                                matches!(r, "latest" | "snapshot")
+                                    || digest.len() == 64 && digest.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
                             })
                     }
                     ItemBytes => {
@@ -492,7 +494,19 @@ fn snapshot<'a>(m: &'a mut Market, expected: &str, revision: &mut Option<String>
     if expected.is_empty() {
         return m.deals.read();
     }
+    if let Some(key) = expected.strip_prefix("snapshot-") {
+        let ledger = m
+            .deals
+            .retained(key)?
+            .ok_or("snapshot_expired: discard previous pages and restart with revision snapshot")?;
+        *revision = Some(expected.to_owned());
+        return Ok(ledger);
+    }
     let (ledger, current) = m.deals.read_versioned()?;
+    if expected == "snapshot" {
+        *revision = Some(format!("snapshot-{current}"));
+        return Ok(ledger);
+    }
     if expected != "latest" && expected != current {
         return Err("ledger_changed: discard previous pages and restart with revision latest".into());
     }

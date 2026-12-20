@@ -14,6 +14,10 @@ impl Drop for Sandbox {
 }
 
 fn session(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>) -> Vec<Value> {
+    session_after(dir, options, calls, |_| {})
+}
+
+fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut after: impl FnMut(usize)) -> Vec<Value> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_wtn"))
         .arg(dir)
         .arg("mcp")
@@ -55,6 +59,7 @@ fn session(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>) -> Vec<Value
             .unwrap();
             let r = receive();
             assert_eq!(r["id"], id);
+            after(id);
             r
         })
         .collect();
@@ -1376,4 +1381,62 @@ fn ledger_pages_share_a_revision_and_refuse_stale_continuations() {
     for r in &changed[11..] {
         assert_eq!(r["error"]["code"], -32602);
     }
+}
+
+#[test]
+fn snapshot_pages_stay_on_the_original_delivery_state_until_refresh() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-retain-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = deals::hash(b"x");
+    let data = format!(
+        "deposit p 100\noffer a p 10 sha256-{proof}\nprove a maker 78\noffer b p 10 sha256-{proof}\noffer c p 10 sha256-{proof}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let start = ("reads", json!({"ids":["a","b"],"max_bytes":5,"revision":"snapshot"}));
+    let r = session(&dir.0, &[], vec![start.clone()]);
+    let initial = &r[0]["result"]["structuredContent"];
+    assert_eq!(initial["next_index"], 1);
+    let token = initial["revision"].as_str().unwrap();
+    assert!(token.starts_with("snapshot-"));
+    let claims = |rev: &str| ("claims", json!({"ids":["a","b"],"include_text":true,"revision":rev}));
+    let r = session_after(
+        &dir.0,
+        &[],
+        vec![
+            claims(token),
+            start,
+            claims(token),
+            ("reads", json!({"ids":["b"],"revision":token})),
+            ("match_paid", json!({"source":"a","who":"maker","revision":token,"ids_only":true})),
+            claims("latest"),
+            claims(token),
+            claims("snapshot"),
+            claims("snapshot-bad"),
+        ],
+        |id| {
+            if id == 1 {
+                writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "reuse b maker a").unwrap();
+            }
+        },
+    );
+    for i in [0, 6] {
+        let fail = &r[i]["result"];
+        assert_eq!(fail["isError"], true);
+        assert!(fail["content"][0]["text"].as_str().unwrap().starts_with("snapshot_expired"));
+        assert!(fail.get("structuredContent").is_none());
+    }
+    let page = |i: usize| &r[i]["result"]["structuredContent"];
+    assert_eq!(page(1), initial);
+    assert_eq!(page(2)["revision"], token);
+    assert_eq!(page(2)["items"][0]["text"], "x");
+    assert_eq!(page(2)["items"][1]["phase"], "offered");
+    assert_eq!(page(2)["items"][1]["text"], Value::Null);
+    assert!(page(3)["items"][0]["error"].is_string());
+    assert_eq!(page(4)["ids"], json!(["b", "c"]));
+    assert_eq!(page(5)["items"][1]["phase"], "paid");
+    assert_eq!(page(5)["items"][1]["text"], 0);
+    assert_ne!(page(7)["revision"], token);
+    assert_eq!(page(7)["items"], page(5)["items"]);
+    assert_eq!(r[8]["error"]["code"], -32602);
 }

@@ -76,6 +76,8 @@ To limit memory, try `reads` with `{"ids":["guide","order"],"max_bytes":131072}`
 
 For consistent multi-page reads, pass `"revision":"latest"` on the first call. Send the returned `revision` unchanged on subsequent calls, together with the cursor or remaining IDs. This works across `claims`, `reads`, `offers`, `balance`, `plan_work`, `reuse_plan`, `match_paid` and `match_work` on the same ledger. If the tool reports `ledger_changed`, discard the partial set and restart from the beginning. Even an unrelated completed ledger event changes the revision. The check detects changes without locking future pages or reserving jobs. Omit it for live results.
 
+For a scan that can ignore later appends, start with `"revision":"snapshot"` and repeat the returned token verbatim in the same MCP session. The server reuses its single loaded ledger and verifies the original prefix if the file changes. It does not copy the ledger or lock out writers between calls. A refresh, write, restart or changed prefix can expire the view. On `snapshot_expired` discard prior pages and start over. These historical results can include orders already taken. Refresh with `latest` before acting.
+
 Each call reads the ledger once. The returned `items` follow input order, including duplicates. An item with `error` and `id` failed individually. Split a group if its combined items exceed 1 MiB. Quotes read the needs document separately, share no budget and reserve nothing. Check each `refused` and `quote_id` before buying. To check usage in a CLI snapshot, include `usage mina` on its own line.
 
 ### Deliver one public draft to several proof jobs
