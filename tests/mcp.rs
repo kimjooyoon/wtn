@@ -2684,3 +2684,63 @@ fn price_comparison_never_expands_the_prepared_batch() {
     assert_eq!(r[4]["result"]["isError"], true);
     assert_eq!(fs::read_to_string(path).unwrap(), data + "reuse a m src\n");
 }
+
+#[test]
+fn retained_candidates_stay_scoped_and_replace_the_previous_set() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-fixed-set-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    let data = format!(
+        "deposit p 5000\noffer src p 10 {proof}\nprove src m 78\noffer outside p 500 {proof}\noffer z p 20 {proof}\noffer a p 20 m {proof}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let run = |calls| session(&dir.0, &["--as", "m"], calls);
+    let keep =
+        |ids| ("reuse_exact", json!({"prepare":true,"retain":true,"candidates":ids,"unit_cost":19,"min_margin":0}));
+    let first = keep(json!(["z", "a"]));
+    let empty = keep(json!([]));
+    let r = run(vec![first.clone(), keep(json!(["a", "z"])), empty.clone()]);
+    let result = |i: usize| &r[i]["result"]["structuredContent"];
+    let token = &result(0)["resume"];
+    assert!(token.is_string() && result(0).get("ticket").is_none());
+    assert_eq!(token, &result(1)["resume"]);
+    let none = &result(2)["resume"];
+    assert_ne!(token, none);
+    let resume = |t: &Value| ("reuse_exact", json!({"resume":t,"unit_cost":0,"min_margin":0,"limit":1,"prepare":true}));
+    let preview = run(vec![first.clone(), resume(token)]);
+    let ticket = &preview[1]["result"]["structuredContent"]["ticket"];
+    let mut invalid = vec![];
+    for (key, value) in [
+        ("prepare", json!(false)),
+        ("limit", json!(513)),
+        ("candidates", json!(["z", "a", "z"])),
+        ("candidates", json!(["x".repeat(501)])),
+        ("candidates", json!(null)),
+    ] {
+        let mut args = first.1.clone();
+        args["compact"] = json!(true);
+        args[key] = value;
+        invalid.push(("reuse_exact", args));
+    }
+    for reply in run(invalid) {
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), data);
+    let replies = run(vec![
+        first,
+        resume(token),
+        ("commit_exact", json!({"ticket":ticket})),
+        resume(token),
+        empty,
+        resume(token),
+        resume(none),
+    ]);
+    let got = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(got(1)["ids"], json!(["a"]));
+    assert_eq!(got(2)["status"], "paid");
+    assert_eq!(got(3)["ids"], json!(["z"]));
+    assert!(replies[5].to_string().contains("arrivals_expired"));
+    assert_eq!(got(4)["ids"], json!([]));
+    assert_eq!(replies[6]["result"]["isError"], true);
+}

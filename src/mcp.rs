@@ -300,7 +300,12 @@ const TOOLS: &[Tool] = &[
             ("min_margin", BATCH_TOTAL),
             ("limit", Limit(32768)),
             ("candidates", Candidates),
-            ("retain", Flag("With since, save this arrival set and return a resume token. Replaces the previous set.")),
+            (
+                "retain",
+                Flag(
+                    "With since or candidates, prepare=true and limit up to 512, save up to 1024 IDs of at most 500 bytes each and return a resume token. Replaces the previous set.",
+                ),
+            ),
             ("resume", OptionalName),
             ("since", OptionalName),
             (
@@ -404,12 +409,14 @@ impl Tool {
             "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|ItemBytes|Revision|CommitRevision|IfRevision|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
     }
 
-    fn accepts(&self, args: &Value) -> bool {
+    fn accepts(&self, args: &mut Value) -> bool {
         if self.0 == "reuse_exact" {
             let since = args.get("since").is_some();
             let resume = args.get("resume").is_some();
             let limit = args["limit"].as_u64().unwrap_or(10);
-            if (args["retain"] == true && !since)
+            let retain = args["retain"] == true;
+            if (retain && !since && args.get("candidates").is_none())
+                || (retain && (args["prepare"] != true || limit > 512))
                 || (since && resume)
                 || ((since || resume) && (args["prepare"] != true || args.get("candidates").is_some() || limit > 512))
                 || (args.get("costs").is_some() && limit > 512)
@@ -419,19 +426,27 @@ impl Tool {
             {
                 return false;
             }
+            // Only candidates are a set. Sort in place for duplicate checks and reward ties.
+            if let Some(ids) = args.get_mut("candidates") {
+                let Some(ids) = ids.as_array_mut() else { return false };
+                if ids.len() > 1024
+                    || !ids.iter().all(|v| {
+                        v.as_str().is_some_and(|s| name(s) && (!retain || s.len() <= lines::events::LONG_NAME))
+                    })
+                {
+                    return false;
+                }
+                ids.sort_unstable_by(|a, b| a.as_str().cmp(&b.as_str()));
+                if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+                    return false;
+                }
+            }
         }
         args.as_object().is_some_and(|obj| obj.keys().all(|k| self.2.iter().any(|p| p.0 == k)))
             && self.2.iter().all(|&(field, kind)| {
                 let v = &args[field];
                 match kind {
-                    Candidates => {
-                        args.get(field).is_none()
-                            || v.as_array().is_some_and(|ids| {
-                                let mut seen = std::collections::BTreeSet::new();
-                                ids.len() <= 1024
-                                    && ids.iter().all(|id| id.as_str().is_some_and(|s| name(s) && seen.insert(s)))
-                            })
-                    }
+                    Candidates => true, // checked and ordered above
                     OptionalName => args.get(field).is_none() || v.as_str().is_some_and(name),
                     Name => v.as_str().is_some_and(name),
                     Cursor => args.get(field).is_none() || v.as_str().is_some_and(|s| !s.is_empty()),
@@ -1054,7 +1069,13 @@ fn reusable_arrivals(
     limit: usize,
     added: &std::collections::BTreeSet<lines::Name>,
 ) -> Value {
-    reuse_summary(ledger.day, who, unit, added.len(), rank_arrivals(ledger, who, unit, limit, added, false))
+    reuse_summary(
+        ledger.day,
+        who,
+        unit,
+        added.len(),
+        rank_arrivals(ledger, who, unit, limit, added.iter().map(|id| id.as_str()), false),
+    )
 }
 
 type ReuseOrder = (lines::Name, lines::Name, u64, bool);
@@ -1064,7 +1085,7 @@ fn rank_arrivals<'a>(
     who: &str,
     unit: u64,
     limit: usize,
-    added: &'a std::collections::BTreeSet<lines::Name>,
+    added: impl IntoIterator<Item = &'a str>,
     exact: bool,
 ) -> impl ExactSizeIterator<Item = ReuseOrder> + 'a {
     use std::cmp::Reverse;
@@ -1088,7 +1109,7 @@ fn rank_arrivals<'a>(
     }
     best.into_sorted_vec()
         .into_iter()
-        .map(|Reverse((earned, _, Reverse(id), src, assigned))| (src, id.clone(), earned, assigned))
+        .map(|Reverse((earned, _, Reverse(id), src, assigned))| (src, id.into(), earned, assigned))
 }
 
 fn reuse_summary(
@@ -1258,7 +1279,7 @@ struct Arrivals {
     token: String,
     ids: Vec<lines::Name>,
     revision: String,
-    // Offer watches hold at most 1024 IDs. Keep only their sorted positions across calls.
+    // Retained sets hold at most 1024 IDs. Keep only their sorted positions across calls.
     ranked: Vec<u16>,
     paid: usize,
 }
@@ -1272,7 +1293,7 @@ impl Arrivals {
                 let Ok(c) = proof_job(ledger, id, who) else { continue };
                 let earned = c.reward.split_fee().1.earned;
                 if earned > 0 && c.proof.starts_with("sha256-") && ledger.paid_source(who, &c.proof).is_some() {
-                    keys.push((Reverse(earned), Reverse(c.amount), u16::try_from(i).expect("bounded offer watch")));
+                    keys.push((Reverse(earned), Reverse(c.amount), u16::try_from(i).expect("bounded retained set")));
                 }
             }
             keys.sort_unstable();
@@ -1434,6 +1455,10 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
         costs
     });
     let floor = costs.iter().flatten().fold(unit, |low, c| low.min(c.as_u64().unwrap()));
+    let mut candidates = args.get_mut("candidates").map(|v| {
+        let Value::Array(ids) = v.take() else { unreachable!() };
+        ids
+    });
     let commit = args["commit_revision"].as_str();
     let prepare = args["prepare"] == true;
     if prepare {
@@ -1461,21 +1486,50 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
         }
     } else if let Some(token) = args["resume"].as_str() {
         Some(retained_set(&mut session.retained, token)?)
+    } else if args["retain"] == true {
+        let ids = candidates.as_ref().unwrap();
+        // IDs cannot contain whitespace. Bind the token to the canonical set and maker.
+        let mut key = format!("candidates {revision} {who}");
+        key.reserve_exact(ids.iter().map(|v| v.as_str().unwrap().len() + 1).sum());
+        for id in ids {
+            key.push(' ');
+            key.push_str(id.as_str().unwrap());
+        }
+        let token = deals::hash(key.as_bytes());
+        drop(key);
+        resume = Some(token.clone());
+        let ids = candidates
+            .take()
+            .unwrap()
+            .into_iter()
+            .map(|v| {
+                let Value::String(id) = v else { unreachable!() };
+                id.into()
+            })
+            .collect();
+        Some(session.retained.insert(Arrivals { token, ids, ..Arrivals::default() }))
     } else {
-        local = args.get("candidates").map(|ids| {
-            ids.as_array()
-                .unwrap()
-                .iter()
-                .map(|id| lines::Name::from(id.as_str().unwrap()))
-                .collect::<std::collections::BTreeSet<_>>()
-        });
         None
     };
     let from_retained = retained.is_some();
     let (scanned, orders): (_, Box<dyn Iterator<Item = ExactOrder>>) = if let Some(set) = retained {
         (set.ids.len(), Box::new(set.rank(ledger, &revision, who).take(limit).map(ExactOrder::Retained)))
-    } else if let Some(candidates) = &local {
-        (candidates.len(), Box::new(rank_arrivals(ledger, who, floor, limit, candidates, true).map(ExactOrder::Ranked)))
+    } else if let Some(added) = &local {
+        (
+            added.len(),
+            Box::new(
+                rank_arrivals(ledger, who, floor, limit, added.iter().map(|id| id.as_str()), true)
+                    .map(ExactOrder::Ranked),
+            ),
+        )
+    } else if let Some(ids) = &candidates {
+        (
+            ids.len(),
+            Box::new(
+                rank_arrivals(ledger, who, floor, limit, ids.iter().map(|id| id.as_str().unwrap()), true)
+                    .map(ExactOrder::Ranked),
+            ),
+        )
     } else {
         let (scanned, orders) = ledger.ranked_exact(who, floor, limit);
         (scanned, Box::new(orders.map(ExactOrder::Ranked)))
