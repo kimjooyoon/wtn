@@ -148,10 +148,12 @@ const TOOLS: &[Tool] = &[
             ),
             ("limit", Limit(64)),
             ("max_per_payer", Limit(64)),
+            ("min_total_earned", MinEarned(64_000_000_000)),
+            ("min_assigned_without_largest", MinEarned(64_000_000_000)),
             (
                 "compare_payers",
                 Flag(
-                    "In payer_comparison, counts, earned and assigned_without_largest follow caps 1 through limit in order. Only max_per_payer selects IDs.",
+                    "In payer_comparison, counts, earned and assigned_without_largest follow caps 1 through limit in order. Without floors, max_per_payer selects IDs.",
                 ),
             ),
             ("revision", Revision),
@@ -557,6 +559,15 @@ impl Tool {
             );
         }
         if self.0 == "draft_plan" {
+            for field in ["min_total_earned", "min_assigned_without_largest"] {
+                props[field].as_object_mut().unwrap().remove("default");
+            }
+            props["min_total_earned"]["description"] = json!(
+                "Minimum earned after fees before cost. Either floor selects the highest earning qualifying ranked plan across caps up to max_per_payer. Returns selected_max_per_payer or null with empty IDs. Recheck floors at delivery."
+            );
+            props["min_assigned_without_largest"]["description"] = json!(
+                "Minimum assigned earned after removing the largest assigned payer, before cost. Either floor enables cap selection. Ties prefer higher remaining assigned earnings, then smaller caps."
+            );
             props["max_per_payer"]["default"] = json!(64);
             props["max_per_payer"]["description"] = json!(
                 "At most this many selected jobs per paying account across all scopes. Eligible counts precede both limits. Accounts can share owners."
@@ -2082,18 +2093,7 @@ impl DraftGroup {
         if !complete && self.prefix.len() < 64 {
             return None;
         }
-        let mut counts = std::collections::HashMap::<&str, usize>::new();
-        let picks: Vec<_> = self
-            .prefix
-            .iter()
-            .filter(|(_, payer, _)| {
-                let count = counts.entry(payer).or_default();
-                *count += 1;
-                *count <= cap
-            })
-            .take(64)
-            .cloned()
-            .collect();
+        let picks = pick_cap(&self.prefix, cap, 64);
         (complete || picks.len() == 64).then_some(picks)
     }
 
@@ -2190,6 +2190,41 @@ impl DraftGroup {
     }
 }
 
+fn pick_cap(rows: &[DraftEntry], cap: usize, limit: usize) -> Vec<DraftEntry> {
+    let mut counts = std::collections::HashMap::<&str, usize>::new();
+    rows.iter()
+        .filter(|(_, payer, _)| {
+            let count = counts.entry(payer).or_default();
+            *count += 1;
+            *count <= cap
+        })
+        .take(limit)
+        .cloned()
+        .collect()
+}
+
+#[derive(serde::Serialize)]
+struct PayerComparison<'a> {
+    #[serde(skip)]
+    rows: Cow<'a, [DraftEntry]>,
+    counts: Vec<usize>,
+    earned: Vec<u64>,
+    assigned_without_largest: Vec<u64>,
+}
+
+impl PayerComparison<'_> {
+    fn choose(&self, cap: usize, minimum: u64, remaining: u64) -> Option<usize> {
+        // A larger cap may move jobs between assigned and public payers.
+        // The remaining earnings are not monotone, so test every allowed cap.
+        (0..cap.min(self.counts.len()))
+            .filter(|&i| {
+                self.counts[i] != 0 && self.earned[i] >= minimum && self.assigned_without_largest[i] >= remaining
+            })
+            .max_by_key(|&i| (self.earned[i], self.assigned_without_largest[i], std::cmp::Reverse(i)))
+            .map(|i| i + 1)
+    }
+}
+
 // The j-th job of a payer can only enter a delivery if fewer than
 // floor(limit / j) other payers already have j better jobs. At that
 // point those jobs and its own j-1 predecessors would fill the delivery.
@@ -2221,14 +2256,14 @@ impl DraftChoices {
         });
     }
 
-    fn compare(rows: &[DraftEntry], limit: usize) -> Value {
+    fn compare(rows: Cow<'_, [DraftEntry]>, limit: usize) -> PayerComparison<'_> {
         use std::cmp::Reverse;
         let mut counts = vec![0usize; limit];
         let mut earned = vec![0u64; limit];
         let mut assigned = vec![0u64; limit];
         let mut largest = vec![0u64; limit];
         let mut payers = std::collections::HashMap::new();
-        for (Reverse((amount, ..)), payer, by_maker) in rows {
+        for (Reverse((amount, ..)), payer, by_maker) in rows.iter() {
             let (prior, total) = payers.entry(payer).or_insert((0usize, 0u64));
             if *by_maker {
                 *total += amount;
@@ -2254,19 +2289,19 @@ impl DraftChoices {
         for (sum, top) in assigned.iter_mut().zip(largest) {
             *sum -= top;
         }
-        json!({"counts":counts,"earned":earned,"assigned_without_largest":assigned})
+        PayerComparison { rows, counts, earned, assigned_without_largest: assigned }
     }
 
-    fn finish(mut self, limit: usize) -> Value {
+    fn finish(mut self, limit: usize) -> PayerComparison<'static> {
         self.0.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        Self::compare(&self.0, limit)
+        Self::compare(Cow::Owned(self.0), limit)
     }
 }
 
 impl DraftGroup {
-    fn compare(&self, ledger: &deals::Ledger, who: &str, limit: usize) -> Value {
-        let result = DraftChoices::compare(&self.prefix, limit);
-        if self.prefix.len() == self.positive || result["counts"][0] == limit {
+    fn compare(&self, ledger: &deals::Ledger, who: &str, limit: usize) -> PayerComparison<'_> {
+        let result = DraftChoices::compare(Cow::Borrowed(&self.prefix), limit);
+        if self.prefix.len() == self.positive || result.counts[0] == limit {
             return result;
         }
         let public = self.scope != "assigned";
@@ -2307,14 +2342,17 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
     let max_per_payer = args["max_per_payer"].as_u64().unwrap_or(64) as usize;
     let mut rank = DraftRank::new(capacity, max_per_payer);
     let (mut scanned, mut eligible, mut programs) = (0usize, 0usize, 0usize);
-    let compare = args["compare_payers"] == true;
+    let minimum = args["min_total_earned"].as_u64();
+    let remaining = args["min_assigned_without_largest"].as_u64();
+    let choose = minimum.is_some() || remaining.is_some();
+    let compare = choose || args["compare_payers"] == true;
     let mut comparison = None;
     let explicit;
     let orders: &[DraftEntry] = if let Some(proof) = input["proof"].as_str() {
         let scope = input["scope"].as_str().unwrap();
         let marker = ledger.demand_marker(who);
         // Marker identity includes the maker and ledger. Digest and own orders cannot enter this group.
-        let group = if let Some(g) = session.draft.as_deref_mut()
+        if let Some(g) = session.draft.as_deref_mut()
             && g.proof == proof
             && g.scope == scope
             && let Some(arrivals) = g.refresh(ledger, who, &marker, max_per_payer)
@@ -2330,7 +2368,6 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                 }
                 g.orders = rank.sorted();
             }
-            g
         } else {
             let cached = session
                 .demand
@@ -2401,7 +2438,7 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
             }
             let prefix = prefix.sorted();
             let orders = if max_per_payer < 64 { rank.sorted() } else { prefix.iter().take(64).cloned().collect() };
-            session.draft.insert(Box::new(DraftGroup {
+            session.draft = Some(Box::new(DraftGroup {
                 marker,
                 proof: proof.into(),
                 scope: scope.into(),
@@ -2410,8 +2447,9 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                 max_per_payer,
                 orders,
                 prefix,
-            }))
-        };
+            }));
+        }
+        let group = session.draft.as_deref().unwrap();
         scanned = group.scanned;
         if group.positive > 0 {
             match accepts(proof) {
@@ -2421,8 +2459,11 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
             }
         }
         if compare {
-            comparison =
-                Some(if eligible == 0 { DraftChoices::compare(&[], limit) } else { group.compare(ledger, who, limit) });
+            comparison = Some(if eligible == 0 {
+                DraftChoices::compare(Cow::Borrowed(&[]), limit)
+            } else {
+                group.compare(ledger, who, limit)
+            });
         }
         &group.orders[..eligible.min(limit).min(group.orders.len())]
     } else {
@@ -2447,7 +2488,9 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                     if compare {
                         choices.add(id, fee.sum(), payout, c.payer, !c.by.is_empty(), limit);
                     }
-                    rank.add(id, fee.sum(), payout, c.payer, !c.by.is_empty());
+                    if !choose {
+                        rank.add(id, fee.sum(), payout, c.payer, !c.by.is_empty());
+                    }
                 }
                 None => programs += 1,
                 Some(false) => {}
@@ -2458,6 +2501,16 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
         }
         explicit = rank.sorted();
         &explicit
+    };
+    let mut selected = None;
+    let chosen_orders;
+    let orders = if choose {
+        let values = comparison.as_ref().unwrap();
+        selected = values.choose(max_per_payer, minimum.unwrap_or(0), remaining.unwrap_or(0));
+        chosen_orders = selected.map(|cap| pick_cap(&values.rows, cap, limit)).unwrap_or_default();
+        &chosen_orders[..]
+    } else {
+        orders
     };
     let (mut earned, mut fee, mut free) = (0u64, 0u64, 0u64);
     let chosen: Vec<_> = orders
@@ -2472,13 +2525,16 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
     let mut result = json!({"who":who,"day":ledger.day,"ids":chosen,"scanned":scanned,"eligible":eligible,
         "skipped_programs":programs,"gross":earned+fee+free,"fee":fee,"free":free,"earned":earned,
         "cost":cost,"margin":earned as i64-cost});
-    if let Some(values) = comparison {
-        result["payer_comparison"] = values;
+    if args["compare_payers"] == true {
+        result["payer_comparison"] = json!(comparison);
+    }
+    if choose {
+        result["selected_max_per_payer"] = json!(selected);
     }
     if args.get("max_per_payer").is_some() {
         result["max_per_payer"] = json!(max_per_payer);
     }
-    if args["payer_summary"] == true {
+    if choose || args["payer_summary"] == true {
         let mut assigned = AssignedPayout::default();
         for (Reverse((earned, ..)), payer, by_maker) in orders {
             assigned.add(payer, *by_maker, *earned);

@@ -4176,3 +4176,57 @@ fn draft_compares_every_payer_cap_without_changing_the_selected_jobs() {
     assert_eq!(r[4]["error"]["code"], -32602);
     assert_eq!(fs::read_to_string(path).unwrap(), data);
 }
+
+#[test]
+fn draft_selects_the_best_qualifying_cap_and_returns_no_ids_on_failure() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-choose-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let data = format!(
+        "check 6861732078\ndeposit a 500\ndeposit b 100\ndeposit c 100\noffer a1 a 100 m {proof}\noffer a2 a 90 m {proof}\noffer a3 a 80 {proof}\noffer b1 b 60 m {proof}\noffer c1 c 40 {proof}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let group = json!({"proof":proof,"scope":"both"});
+    let plan = |ids: Value, total, remaining, cap, compare| {
+        (
+            "draft_plan",
+            json!({"who":"m","text":"x","ids":ids,"limit":3,"cost":18,"min_total_earned":total,"min_assigned_without_largest":remaining,"max_per_payer":cap,"compare_payers":compare}),
+        )
+    };
+    let r = session(
+        &dir.0,
+        &[],
+        vec![
+            plan(group.clone(), 237, 57, 64, true),
+            plan(json!("c1 a3 a2 a1 b1"), 237, 57, 64, true),
+            plan(group.clone(), 238, 57, 64, false),
+            plan(group.clone(), 0, 58, 64, false),
+            plan(group.clone(), 0, 0, 1, false),
+            plan(group.clone(), 0, 0, 64, false),
+            plan(group.clone(), -1, 0, 64, false),
+            plan(group, 0, -1, 64, false),
+        ],
+    );
+    let page = |i: usize| &r[i]["result"]["structuredContent"];
+    assert_eq!(page(0), page(1));
+    assert_eq!(page(0)["selected_max_per_payer"], 2);
+    assert_eq!(page(0)["ids"], json!(["a1", "a2", "b1"]));
+    assert_eq!(page(0)["earned"], 237);
+    assert_eq!(page(0)["assigned_margin_without_largest"], 39);
+    assert_eq!(page(0)["payer_comparison"]["earned"], json!([190, 237, 256]));
+    for i in [2, 3] {
+        assert_eq!(page(i).get("selected_max_per_payer"), Some(&Value::Null));
+        assert_eq!(page(i)["ids"], json!([]));
+        assert_eq!(page(i)["earned"], 0);
+        assert_eq!(page(i)["eligible"], 5);
+    }
+    assert_eq!(page(4)["selected_max_per_payer"], 1);
+    assert_eq!(page(4)["earned"], 190);
+    assert_eq!(page(5)["selected_max_per_payer"], 3);
+    assert_eq!(page(5)["earned"], 256);
+    for i in [6, 7] {
+        assert_eq!(r[i]["error"]["code"], -32602);
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), data);
+}
