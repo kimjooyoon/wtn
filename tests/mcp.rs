@@ -5002,7 +5002,7 @@ fn decimal_ranges_match_explicit_ids_and_enforce_width_and_repeat_limits() {
     calls.push(("phases", json!({"ids":{"prefix":"","first":"999999999","count":1}})));
     calls.push(("phases", json!({"ids":{"prefix":"a".repeat(495),"first":"00000","count":32768},"counts_only":true})));
     calls.push(("phases", json!({"ids":range,"repeat":10923})));
-    calls.push(("watch_phases", json!({"ids":range})));
+    calls.push(("watch_phases", json!({"ids":range,"repeat":10923})));
     for ids in [
         json!({"prefix":"","first":"999999999","count":2}),
         json!({"prefix":"","first":"99","count":2}),
@@ -5017,6 +5017,7 @@ fn decimal_ranges_match_explicit_ids_and_enforce_width_and_repeat_limits() {
         json!({"prefix":"","first":"1","count":2,"suffixes":"a b"}),
         json!({"first":"1","count":2}),
     ] {
+        calls.push(("watch_phases", json!({"ids":ids})));
         calls.push(("phases", json!({"ids":ids})));
         calls.push(("draft_plan", json!({"who":"m","ids":ids,"text":"x","cost":2})));
         calls.push(("earnings", json!({"who":"m","cost":0,"ids":ids})));
@@ -5229,4 +5230,25 @@ fn shared_draft_sets_preserve_all_caps_when_new_payers_and_proofs_arrive() {
             .collect();
         assert_eq!(compare(plans), 64);
     }
+}
+
+#[test]
+fn decimal_watch_matches_expanded_tokens_counts_and_codes() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-decimal-watch-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    fs::write(dir.0.join("market.deals"), "deposit p 1000\noffer 일-98 p 30\noffer 일-102 p 30\ncancel 일-102 p\n")
+        .unwrap();
+    let mut calls = Vec::new();
+    for ids in [json!({"prefix":"일-","first":"98","count":3,"step":2,"grow":true}), json!("일-98 일-100 일-102")] {
+        calls.push(("watch_phases", json!({"ids":ids,"repeat":2})));
+        calls.push(("watch_phases", json!({"ids":ids,"repeat":2,"counts_only":true})));
+    }
+    calls.push(("watch_phases", json!({"ids":{"prefix":"","first":"00000","count":32768},"counts_only":true})));
+    let replies = session(&dir.0, &[], calls);
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["codes"], "ABCABC", "{replies:?}");
+    assert_eq!(page(1)["counts"]["missing"], 2);
+    assert_eq!(page(0), page(2));
+    assert_eq!(page(1), page(3));
+    assert_eq!(page(4)["counts"]["missing"], 32768);
 }

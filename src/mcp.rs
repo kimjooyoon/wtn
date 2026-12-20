@@ -723,7 +723,7 @@ impl Tool {
                 "description":"Use a demand proof ID. Select all matching offers at this read, including new arrivals."
             }));
         }
-        if matches!(self.0, "earnings" | "draft_plan" | "phases") {
+        if matches!(self.0, "earnings" | "draft_plan" | "phases" | "watch_phases") {
             props["ids"]["oneOf"].as_array_mut().unwrap().push(json!({
                 "type":"object","required":["prefix","first","count"],"additionalProperties":false,
                 "properties":{"prefix":{"type":"string"},"first":{"type":"string","pattern":"^[0-9]{1,9}$"},
@@ -867,7 +867,8 @@ impl Tool {
                             })
                     }
                     CompactIds(_) if v.get("first").is_some() => {
-                        matches!(self.0, "earnings" | "draft_plan" | "phases") && job_range(v).is_some()
+                        matches!(self.0, "earnings" | "draft_plan" | "phases" | "watch_phases")
+                            && job_range(v).is_some()
                     }
                     CompactIds(_) if !v.is_array() => compact_ids(v).is_some_and(|(prefix, text)| {
                         (prefix.is_empty() || name(prefix))
@@ -980,18 +981,32 @@ impl Tool {
             }
             "watch_phases" => {
                 let (ledger, current) = m.deals.read_versioned()?;
-                let (prefix, ids) = id_parts(&args["ids"]);
                 let repeat = args["repeat"].as_u64().unwrap_or(1) as usize;
                 let totals = args["counts_only"] == true;
                 let mut phases = Vec::new();
-                let (watch, counts) = ledger
-                    .watch_repeated_phases(prefix, &ids, &current, repeat, (!totals).then_some(&mut phases))
-                    .ok_or("invalid watch block")?;
+                let mut encoded = None;
+                let (watch, counts) = if let Some((prefix, digits, numbers)) = job_range(&args["ids"]) {
+                    encoded = (!totals).then(|| PhaseCodes::new(numbers.len()));
+                    ledger.watch_numbered_phases(prefix, digits, numbers, &current, repeat, |label| {
+                        if let Some(codes) = &mut encoded {
+                            codes.push(label);
+                        }
+                    })
+                } else {
+                    let (prefix, ids) = id_parts(&args["ids"]);
+                    ledger.watch_repeated_phases(prefix, &ids, &current, repeat, (!totals).then_some(&mut phases))
+                }
+                .ok_or("invalid watch block")?;
                 if totals {
                     return Ok(json!({"day":ledger.day,"revision":current,"watch":watch,"counts":counts}));
                 }
                 let mut result = json!({"day":ledger.day,"revision":current,"watch":watch});
-                if !args["ids"].is_array() {
+                if let Some(mut codes) = encoded {
+                    if repeat > 1 {
+                        codes.codes = codes.codes.repeat(repeat);
+                    }
+                    codes.finish(&mut result);
+                } else if !args["ids"].is_array() {
                     encode_labels(&mut result, phases.into_iter());
                 } else {
                     let items = args["ids"].as_array_mut().unwrap();
@@ -4522,11 +4537,25 @@ fn change_ranges(positions: Vec<usize>) -> Value {
 }
 
 fn encode_labels(result: &mut Value, phases: impl Iterator<Item = Option<&'static str>>) {
-    // Phase and earnings labels fit in A–Z. Assign codes in first-seen order.
-    let mut labels = Vec::new();
-    let mut legend = json!({});
-    let mut codes = String::with_capacity(phases.size_hint().0);
+    let mut encoded = PhaseCodes::new(phases.size_hint().0);
     for label in phases {
+        encoded.push(label);
+    }
+    encoded.finish(result);
+}
+
+struct PhaseCodes {
+    labels: Vec<Option<&'static str>>,
+    legend: Value,
+    codes: String,
+}
+impl PhaseCodes {
+    fn new(capacity: usize) -> Self {
+        Self { labels: Vec::new(), legend: json!({}), codes: String::with_capacity(capacity) }
+    }
+    // Phase and earnings labels fit in A–Z. Assign codes in first-seen order.
+    fn push(&mut self, label: Option<&'static str>) {
+        let Self { labels, legend, codes } = self;
         let index = labels.iter().position(|&l| l == label).unwrap_or_else(|| {
             let i = labels.len();
             labels.push(label);
@@ -4535,8 +4564,10 @@ fn encode_labels(result: &mut Value, phases: impl Iterator<Item = Option<&'stati
         });
         codes.push(char::from(b'A' + index as u8));
     }
-    result["codes"] = Value::String(codes);
-    result["legend"] = legend;
+    fn finish(self, result: &mut Value) {
+        result["codes"] = Value::String(self.codes);
+        result["legend"] = self.legend;
+    }
 }
 
 fn set_phase(item: &mut Value, phase: Option<&str>) {
