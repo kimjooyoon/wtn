@@ -704,7 +704,7 @@ impl Tool {
                 };
                 if self.0 == "preview" { preview(first) } else { many(&args["ids"], preview) }
             }
-            "reuse_costs" => reuse_costs(m, actor, first, args, session),
+            "reuse_costs" => reuse_costs(m, actor, args, session),
             "reuse_exact" => reuse_exact(m, actor.ok_or("read-only session")?, args, session),
             "commit_exact" => {
                 if session.pending.as_ref().is_none_or(|batch| batch.ticket != first) {
@@ -1296,27 +1296,33 @@ fn retained_set<'a>(session: &'a mut Session, token: &str) -> Result<&'a mut Arr
         .ok_or_else(|| "arrivals_expired: reconcile outstanding offers before restarting the watch".into())
 }
 
-fn reuse_costs(
-    m: &mut Market,
-    actor: Option<&str>,
-    who: &str,
-    args: &Value,
-    session: &mut Session,
-) -> Result<Value, String> {
+// The difference between adjacent cumulative totals is one descending reward.
+// Find the first reward that does not strictly cover the uniform cost.
+fn profitable_prefix(totals: &[u64], unit: u64) -> (usize, u64) {
+    let sum = |count: usize| if count == 0 { 0 } else { totals[count - 1] };
+    let (mut low, mut high) = (0, totals.len());
+    while low < high {
+        let mid = (low + high) / 2;
+        if totals[mid] - sum(mid) > unit {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    (low, sum(low))
+}
+
+fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &mut Session) -> Result<Value, String> {
+    // Tool validation guarantees a nonempty array. Replace each consumed cost with its count.
+    let Value::Array(mut costs) = args["costs"].take() else { unreachable!() };
+    let who = args["who"].as_str().unwrap();
     lines::events::name(who, lines::events::LONG_NAME)?;
-    let costs = args["costs"].as_array().unwrap();
     let floor = costs.iter().map(|n| n.as_u64().unwrap()).min().unwrap();
     let limit = args["limit"].as_u64().unwrap_or(10) as usize;
     let minimum = args["min_margin"].as_u64().unwrap_or(0);
     let (ledger, revision) = m.deals.read_versioned()?;
-    // Higher uniform costs can only shorten the same descending list of rewards.
-    let mut prefix = Vec::new();
-    let mut total = 0;
-    let mut add = |reward: u64| {
-        total += reward;
-        prefix.push((reward, total));
-    };
-    if let Some(token) = args["resume"].as_str() {
+    let mut totals: Vec<u64> = if let Some(token) = args["resume"].as_str() {
+        let mut rewards = Vec::new();
         if actor != Some(who) {
             return Err("Use resume only for this session's maker".into());
         }
@@ -1326,29 +1332,31 @@ fn reuse_costs(
             if reward <= floor {
                 break;
             }
-            add(reward);
+            rewards.push(reward);
         }
+        rewards
     } else {
-        for reward in ledger.exact_rewards(who, floor, limit) {
-            add(reward);
-        }
+        ledger.exact_rewards(who, floor, limit).collect()
+    };
+    let mut sum = 0;
+    for reward in &mut totals {
+        sum += *reward;
+        *reward = sum;
     }
     let mut result = json!({"who":who,"revision":revision,"day":ledger.day,"limit":limit,"min_margin":minimum});
-    let mut counts = Vec::with_capacity(costs.len());
     let mut earned = Vec::with_capacity(costs.len());
     let mut margins = Vec::with_capacity(costs.len());
     let mut eligible = Vec::with_capacity(costs.len());
-    for cost in costs {
+    for cost in &mut costs {
         let unit = cost.as_u64().unwrap();
-        let n = prefix.partition_point(|&(reward, _)| reward > unit);
-        let amount = if n == 0 { 0 } else { prefix[n - 1].1 };
+        let (n, amount) = profitable_prefix(&totals, unit);
         let margin = amount - unit * n as u64;
-        counts.push(Value::from(n));
+        *cost = Value::from(n);
         earned.push(Value::from(amount));
         margins.push(Value::from(margin));
         eligible.push(Value::Bool(n > 0 && margin >= minimum));
     }
-    result["counts"] = Value::Array(counts);
+    result["counts"] = Value::Array(costs);
     result["earned"] = Value::Array(earned);
     result["margins"] = Value::Array(margins);
     result["eligible"] = Value::Array(eligible);
@@ -1870,4 +1878,19 @@ fn retained_rank_keeps_the_last_position_and_rebuilds_after_cancellation() {
     let mut ranked = arrivals.rank(&ledger, "two", "m");
     assert_eq!(ranked.next().unwrap(), "j0000");
     assert_eq!(ranked.count(), 1022);
+}
+
+#[test]
+fn profitable_prefix_matches_every_linear_cut_including_equal_rewards() {
+    let mut totals = Vec::new();
+    let mut rewards = Vec::new();
+    for n in 0..=512 {
+        for cost in (0..=130).chain([999_999_999, 1_000_000_000, MAX_COST]) {
+            let active = rewards.iter().copied().take_while(|&v| v > cost);
+            assert_eq!(profitable_prefix(&totals, cost), (active.clone().count(), active.sum()), "n={n} cost={cost}");
+        }
+        let next = if n < 4 { 1_000_000_000 } else { 129 - n / 4 };
+        rewards.push(next);
+        totals.push(totals.last().copied().unwrap_or(0) + next);
+    }
 }
