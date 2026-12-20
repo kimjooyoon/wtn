@@ -827,7 +827,7 @@ fn open_offers(
     known: &Known,
     cancelled: &HashSet<(String, String)>,
 ) -> Result<Vec<String>, String> {
-    let buyer = document.get(need, |need, _| need.by.to_string()).unwrap_or_default();
+    let (buyer, budget) = document.get(need, |need, _| (need.by.to_string(), need.budget)).unwrap_or_default();
     let offer = |product: &Statement| {
         let cost = product.cost.unwrap_or(0).max(deals::least());
         let proof = proof(deals, product).map(|proof| format!(" {proof}")).unwrap_or_default();
@@ -893,6 +893,14 @@ fn open_offers(
     });
     // (who won a dispute isn't told how to buy from the same maker again)
     let open: Vec<String> = open.chain(failed.into_iter().filter(|why| why.contains(": add "))).collect();
+    // The ledger's minimum payable amount can exceed the catalog price.
+    // Check the final offers before suggesting, quoting or publishing them.
+    if let Some(limit) = budget {
+        let total = u128::from(held.cost) + u128::from(Price::of(&open).cost);
+        if total > u128::from(limit) {
+            return Err(format!("this costs {total}, and {buyer} has {limit} for it"));
+        }
+    }
     if comes_back
         && let Some(offer) = open.iter().find(|offer| offer.starts_with("offer ") && offer.split(' ').count() > 5)
     {

@@ -1754,3 +1754,24 @@ fn poll_shares_delivery_with_wait_and_never_acts() {
     assert!(market.ask("wait", "eve 0").unwrap().contains("read n.p"));
     assert_eq!(market.ask("poll", "eve").unwrap(), "{}");
 }
+
+#[test]
+fn minimum_payable_prices_respect_the_budget_including_outstanding_orders() {
+    let folder = Folder::new("minimum-budget");
+    let mut market = folder.market(
+        "product p by bob gives x cost=1\nneed n by ann wants x cost<=1\n",
+        "deposit ann 100\ndeposit bob 100\n",
+    );
+    assert!(!market.ask("next", "ann").unwrap().contains("buy n #"));
+    for verb in ["quote", "buy"] {
+        assert!(market.ask(verb, "n").unwrap_err().contains("this costs 2, and ann has 1"));
+    }
+    assert!(market.ledger().find("n.p").is_none());
+    let other = Folder::new("minimum-outstanding");
+    let mut existing = other.market(
+        "product p by bob gives x cost=1\nproduct q by bob gives y cost=5\nneed n by ann wants x y cost<=6\n",
+        "deposit ann 100\ndeposit bob 100\noffer n.q ann 5 bob\n",
+    );
+    assert!(existing.ask("buy", "n").unwrap_err().contains("this costs 7, and ann has 6"));
+    assert!(existing.ledger().find("n.p").is_none());
+}
