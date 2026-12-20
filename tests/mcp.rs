@@ -461,8 +461,10 @@ fn overlapping_signed_deliveries_pay_only_one_group() {
     for id in ["a", "b", "c"] {
         market(&["want", id, "buyer", "11", "starts ok"]);
     }
-    let submit =
-        |ids| session(&dir.0, &["--as", "maker"], vec![("give_many", json!({"ids":ids,"text":"ok"}))]).remove(0);
+    let submit = |ids| {
+        session(&dir.0, &["--as", "maker"], vec![("give_many", json!({"ids":ids,"text":"ok","min_total_earned":20}))])
+            .remove(0)
+    };
     let replies = std::thread::scope(|scope| {
         let r = scope.spawn(|| submit(["a", "b"]));
         let s = submit(["c", "b"]);
@@ -762,4 +764,70 @@ fn demand_rejects_excess_keys_instead_of_ranking_a_partial_scan() {
     assert_eq!(result[0]["result"]["isError"], true);
     assert!(result[0]["result"]["content"][0]["text"].as_str().unwrap().contains("plan_work"));
     assert_eq!(result[1]["result"]["structuredContent"]["scanned"], 2);
+}
+
+#[test]
+fn delivery_floor_survives_cancellation_and_excludes_free_rewards() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-floor-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("sha256-{}", deals::hash(b"report"));
+    let before = format!(
+        "deposit p 30\noffer a p 10 maker {proof}\noffer b p 10 {proof}\noffer c p 10 {proof}\ngrant q 100\noffer gift q 100 {proof}\ncancel a p\n"
+    );
+    fs::write(&path, &before).unwrap();
+    let run = |calls| session(&dir.0, &["--as", "maker"], calls);
+    let give = |ids: Value, floor: Value| ("give_many", json!({"ids":ids,"text":"report","min_total_earned":floor}));
+    let ids = json!(["b", "c", "gift"]);
+    let denied = run(vec![
+        give(json!(["a", "b", "c"]), json!(20)),
+        give(json!(["b", "c"]), json!(20)),
+        give(ids.clone(), json!(19)),
+        give(json!(["gift"]), json!(1)),
+        give(json!(["b", "b"]), json!(18)),
+        ("give_many", json!({"ids":["b"],"text":"wrong","min_total_earned":9})),
+        give(ids.clone(), json!(-1)),
+        give(ids.clone(), json!(0.5)),
+        give(ids.clone(), Value::Null),
+        give(ids.clone(), json!(64_000_000_001u64)),
+        ("match_work", json!({"who":"maker","text":"report","min_earned":1_000_000_001})),
+    ]);
+    assert!(denied[..6].iter().all(|r| r["result"]["isError"] == true));
+    assert!(denied[6..].iter().all(|r| r["error"]["code"] == -32602));
+    for r in &denied[1..3] {
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("earns 18 after fees"));
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    let paid = run(vec![
+        give(ids.clone(), json!(18)),
+        give(ids.clone(), json!(18)),
+        ("earnings", json!({"who":"maker","cost":18,"ids":ids})),
+    ]);
+    let receipt = &paid[0]["result"]["structuredContent"];
+    assert_eq!(
+        *receipt,
+        json!({"who":"maker","ids":ids,"status":"paid","gross":120,"fee":7,"net":113,"earned":18,"free":95})
+    );
+    assert_eq!(paid[1]["result"]["isError"], true);
+    for key in ["gross", "fee", "net", "earned", "free"] {
+        assert_eq!(receipt[key], paid[2]["result"]["structuredContent"][key]);
+    }
+    assert_eq!(fs::read_to_string(path).unwrap().lines().filter(|s| s.starts_with("prove ")).count(), 3);
+}
+
+#[test]
+fn delivery_floor_checks_all_64_rewards_without_truncation() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-floor-max-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let ids: Vec<_> = (0..64).map(|i| format!("j{i}")).collect();
+    let proof = deals::hash(b"x");
+    let data: String =
+        ids.iter().map(|id| format!("deposit p 1000000000\noffer {id} p 1000000000 sha256-{proof}\n")).collect();
+    fs::write(&path, data).unwrap();
+    let give = |floor: u64| ("give_many", json!({"ids":ids,"text":"x","min_total_earned":floor}));
+    let replies =
+        session(&dir.0, &["--as", "maker"], vec![give(64_000_000_000), give(60_800_000_001), give(60_800_000_000)]);
+    assert!(replies[..2].iter().all(|r| r["result"]["isError"] == true));
+    assert_eq!(replies[2]["result"]["structuredContent"]["earned"], 60_800_000_000u64);
 }

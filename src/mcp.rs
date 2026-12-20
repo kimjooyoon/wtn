@@ -15,7 +15,7 @@ enum Kind {
     Cost,
     Scan,
     Limit,
-    MinEarned,
+    MinEarned(u64),
     Names(usize),
     Cursor,
     OptionalName,
@@ -40,7 +40,13 @@ const TOOLS: &[Tool] = &[
     Tool(
         "match_work",
         "Find jobs accepting this draft without publication. Checks up to 256 candidates, skips programs. Filter by earned units after fees per job. Follow next_cursor even on empty pages.",
-        &[("who", Name), ("text", Text), ("limit", Limit), ("min_earned", MinEarned), ("cursor", Cursor)],
+        &[
+            ("who", Name),
+            ("text", Text),
+            ("limit", Limit),
+            ("min_earned", MinEarned(1_000_000_000)),
+            ("cursor", Cursor),
+        ],
         false,
     ),
     Tool(
@@ -154,8 +160,8 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "give_many",
-        "Publish identical public text to up to 64 distinct proof jobs. All must validate. No judged jobs or bonds.",
-        &[("ids", Names(64)), ("text", Text)],
+        "Publish identical public text to up to 64 distinct proof jobs. All must validate. Set min_total_earned to reject the batch before publication if earned rewards after fees fall short. Free units excluded.",
+        &[("ids", Names(64)), ("text", Text), ("min_total_earned", MinEarned(64_000_000_000))],
         true,
     ),
     Tool(
@@ -187,7 +193,7 @@ impl Tool {
                 Text | Cursor => json!({"type":"string","minLength":1}),
                 Cost => json!({"type":"integer","minimum":0,"maximum":256_000_000_000u64}),
                 Scan => json!({"type":"integer","minimum":1,"maximum":256,"default":256}),
-                MinEarned => json!({"type":"integer","minimum":0,"maximum":1000000000,"default":0}),
+                MinEarned(max) => json!({"type":"integer","minimum":0,"maximum":max,"default":0}),
                 Limit => json!({"type":"integer","minimum":1,"maximum":50,"default":10}),
                 Amount => json!({"type":"integer","minimum":2,"maximum":1000000000}),
                 Names(max) => {
@@ -198,7 +204,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|OptionalName|Limit|MinEarned|Scan)).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
+            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|OptionalName|Limit|MinEarned(_)|Scan)).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
     }
 
     fn accepts(&self, args: &Value) -> bool {
@@ -212,7 +218,7 @@ impl Tool {
                     Text => v.as_str().is_some_and(|s| !s.is_empty()),
                     Cost => v.as_u64().is_some_and(|n| n <= 256_000_000_000),
                     Scan => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=256).contains(&n)),
-                    MinEarned => args.get(field).is_none() || v.as_u64().is_some_and(|n| n <= 1_000_000_000),
+                    MinEarned(max) => args.get(field).is_none() || v.as_u64().is_some_and(|n| n <= max),
                     Limit => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=50).contains(&n)),
                     Amount => v.as_u64().is_some_and(|n| (2..=1_000_000_000).contains(&n)),
                     Names(max) => v.as_array().is_some_and(|names| {
@@ -323,7 +329,13 @@ impl Tool {
                 };
                 if self.0 == "preview" { preview(first) } else { many(&args["ids"], preview) }
             }
-            "give_many" => give_many(m, actor.ok_or("read-only session")?, &args["ids"], arg("text")),
+            "give_many" => give_many(
+                m,
+                actor.ok_or("read-only session")?,
+                &args["ids"],
+                arg("text"),
+                args["min_total_earned"].as_u64(),
+            ),
             "next" => Ok(json!({"instructions":m.next(first,market::SHOWN)?.lines().collect::<Vec<_>>()})),
             "quotes" | "quote" => {
                 let (doc, ledger) = (m.needs.read()?, m.deals.read()?);
@@ -614,12 +626,12 @@ fn proof_job(ledger: &deals::Ledger, id: &str, who: &str) -> Result<deals::Claim
     Ok(c)
 }
 
-fn give_many(m: &mut Market, who: &str, ids: &Value, text: &str) -> Result<Value, String> {
+fn give_many(m: &mut Market, who: &str, ids: &Value, text: &str, minimum: Option<u64>) -> Result<Value, String> {
     use std::fmt::Write;
     let mut events = String::new();
     let content = market::hex(text);
     let mut seen = std::collections::BTreeSet::new();
-    let mut totals = (0u64, 0u64);
+    let (mut gross, mut fee, mut earned) = (0u64, 0u64, 0u64);
     for id in ids.as_array().unwrap().iter().filter_map(Value::as_str) {
         if !seen.insert(id) {
             return Err("Duplicate job ID".into());
@@ -632,13 +644,24 @@ fn give_many(m: &mut Market, who: &str, ids: &Value, text: &str) -> Result<Value
     m.deals.add_if(&events, |ledger| {
         for id in seen {
             let c = proof_job(ledger, id, who)?;
-            totals.0 += c.amount;
-            totals.1 += deals::fee(c.amount);
+            let (charge, payout) = c.reward.split_fee();
+            gross += c.amount;
+            fee += charge.sum();
+            earned += payout.earned;
+        }
+        if let Some(floor) = minimum
+            && earned < floor
+        {
+            return Err(format!("Batch earns {earned} after fees, below min_total_earned {floor}. Nothing published."));
         }
         Ok(())
     })?;
-    let (gross, fee) = totals;
-    Ok(json!({"status":"paid","ids":ids,"who":who,"gross":gross,"fee":fee,"net":gross-fee}))
+    let mut receipt = json!({"status":"paid","ids":ids,"who":who,"gross":gross,"fee":fee,"net":gross-fee});
+    if minimum.is_some() {
+        receipt["earned"] = json!(earned);
+        receipt["free"] = json!(gross - fee - earned);
+    }
+    Ok(receipt)
 }
 
 fn many(ids: &Value, mut query: impl FnMut(&str) -> Result<Value, String>) -> Result<Value, String> {
