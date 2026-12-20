@@ -19,6 +19,7 @@ enum Kind {
     Names(usize),
     Cursor,
     OptionalName,
+    Reuse,
 }
 
 struct Tool(&'static str, &'static str, &'static [(&'static str, Kind)], bool);
@@ -160,8 +161,8 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "give_many",
-        "Publish identical public text to up to 64 distinct proof jobs. All must validate. Set min_total_earned to reject the batch before publication if earned rewards after fees fall short. Free units excluded.",
-        &[("ids", Names(64)), ("text", Text), ("min_total_earned", MinEarned(64_000_000_000))],
+        "Publish identical public text to up to 64 distinct proof jobs. All must validate. Set min_total_earned to reject the batch before publication if earned rewards after fees fall short. Free units excluded. Set reuse only if all readers support reuse events.",
+        &[("ids", Names(64)), ("text", Text), ("min_total_earned", MinEarned(64_000_000_000)), ("reuse", Reuse)],
         true,
     ),
     Tool(
@@ -192,6 +193,9 @@ impl Tool {
                 }
                 Text | Cursor => json!({"type":"string","minLength":1}),
                 Cost => json!({"type":"integer","minimum":0,"maximum":256_000_000_000u64}),
+                Reuse => {
+                    json!({"type":"boolean","default":false,"description":"Store one public copy per proof ID. Requires upgraded readers."})
+                }
                 Scan => json!({"type":"integer","minimum":1,"maximum":256,"default":256}),
                 MinEarned(max) => json!({"type":"integer","minimum":0,"maximum":max,"default":0}),
                 Limit => json!({"type":"integer","minimum":1,"maximum":50,"default":10}),
@@ -204,7 +208,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|OptionalName|Limit|MinEarned(_)|Scan)).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
+            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|OptionalName|Limit|MinEarned(_)|Scan|Reuse)).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}})
     }
 
     fn accepts(&self, args: &Value) -> bool {
@@ -217,6 +221,7 @@ impl Tool {
                     Cursor => args.get(field).is_none() || v.as_str().is_some_and(|s| !s.is_empty()),
                     Text => v.as_str().is_some_and(|s| !s.is_empty()),
                     Cost => v.as_u64().is_some_and(|n| n <= 256_000_000_000),
+                    Reuse => args.get(field).is_none() || v.is_boolean(),
                     Scan => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=256).contains(&n)),
                     MinEarned(max) => args.get(field).is_none() || v.as_u64().is_some_and(|n| n <= max),
                     Limit => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=50).contains(&n)),
@@ -335,6 +340,7 @@ impl Tool {
                 &args["ids"],
                 arg("text"),
                 args["min_total_earned"].as_u64(),
+                args["reuse"] == true,
             ),
             "next" => Ok(json!({"instructions":m.next(first,market::SHOWN)?.lines().collect::<Vec<_>>()})),
             "quotes" | "quote" => {
@@ -652,20 +658,39 @@ fn proof_job(ledger: &deals::Ledger, id: &str, who: &str) -> Result<deals::Claim
     Ok(c)
 }
 
-fn give_many(m: &mut Market, who: &str, ids: &Value, text: &str, minimum: Option<u64>) -> Result<Value, String> {
+fn give_many(
+    m: &mut Market,
+    who: &str,
+    ids: &Value,
+    text: &str,
+    minimum: Option<u64>,
+    reuse: bool,
+) -> Result<Value, String> {
     use std::fmt::Write;
     let mut events = String::new();
     let content = market::hex(text);
+    // This read only selects source IDs. Each event validates its source and target under the write lock.
+    let snapshot = if reuse { Some(m.deals.read()?) } else { None };
+    let mut sources = std::collections::BTreeMap::new();
     let mut seen = std::collections::BTreeSet::new();
     let (mut gross, mut fee, mut earned) = (0u64, 0u64, 0u64);
     for id in ids.as_array().unwrap().iter().filter_map(Value::as_str) {
         if !seen.insert(id) {
             return Err("Duplicate job ID".into());
         }
-        if events.len() + id.len() + who.len() + content.len() + 9 > LIMIT {
+        let mut event = "prove";
+        let mut body = content.as_str();
+        if let Some(ledger) = snapshot {
+            let source = *sources.entry(proof_job(ledger, id, who)?.proof).or_insert(id);
+            if source != id {
+                event = "reuse";
+                body = source;
+            }
+        }
+        if events.len() + id.len() + who.len() + body.len() + 9 > LIMIT {
             return Err("Combined deliveries exceed 1 MiB".into());
         }
-        writeln!(events, "prove {id} {who} {content}").unwrap();
+        writeln!(events, "{event} {id} {who} {body}").unwrap();
     }
     m.deals.add_if(&events, |ledger| {
         for id in seen {

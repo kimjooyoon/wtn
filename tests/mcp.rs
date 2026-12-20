@@ -462,8 +462,12 @@ fn overlapping_signed_deliveries_pay_only_one_group() {
         market(&["want", id, "buyer", "11", "starts ok"]);
     }
     let submit = |ids| {
-        session(&dir.0, &["--as", "maker"], vec![("give_many", json!({"ids":ids,"text":"ok","min_total_earned":20}))])
-            .remove(0)
+        session(
+            &dir.0,
+            &["--as", "maker"],
+            vec![("give_many", json!({"ids":ids,"text":"ok","min_total_earned":20,"reuse":true}))],
+        )
+        .remove(0)
     };
     let replies = std::thread::scope(|scope| {
         let r = scope.spawn(|| submit(["a", "b"]));
@@ -477,7 +481,9 @@ fn overlapping_signed_deliveries_pay_only_one_group() {
     );
     assert_eq!(replies.iter().filter(|r| r["result"]["isError"] == true).count(), 1);
     let file = fs::read_to_string(dir.0.join("market.deals")).unwrap();
-    assert_eq!(file.lines().filter(|s| s.starts_with("prove ") && s.contains(" ~")).count(), 2);
+    for event in ["prove ", "reuse "] {
+        assert_eq!(file.lines().filter(|s| s.starts_with(event) && s.contains(" ~")).count(), 1);
+    }
     let r =
         session(&dir.0, &[], vec![("claims", json!({"ids":["a","b","c"]})), ("balances", json!({"people":["maker"]}))]);
     let rows = r[0]["result"]["structuredContent"]["items"].as_array().unwrap();
@@ -861,4 +867,55 @@ fn demand_payer_order_matches_sparse_planning_for_mixed_funding() {
         data += &format!("offer z{i} p{i} 10 other {proof}\noffer j{i} p{i} 10\n");
     }
     assert_eq!(query(&data), dense);
+}
+
+#[test]
+fn compact_delivery_groups_by_proof_and_replays_after_restart() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-reuse-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let text = "x한글".repeat(500);
+    let digest = deals::hash(text.as_bytes());
+    let check = deals::hash(b"has x");
+    let data = format!(
+        "check 6861732078\ndeposit p 100\ngrant q 10\noffer a p 10 maker check-{check}\noffer b p 10 sha256-{digest}\noffer c q 10 check-{check}\noffer d p 10 sha256-{digest}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let ids = json!(["a", "b", "c", "d"]);
+    let give = |body: &str, minimum: u64, reuse: Value| {
+        ("give_many", json!({"ids":ids,"text":body,"reuse":reuse,"min_total_earned":minimum}))
+    };
+    let maker = &["--as", "maker"][..];
+    let bad = session(
+        &dir.0,
+        maker,
+        vec![give(&text, 28, json!(true)), give("x", 27, json!(true)), give(&text, 0, json!("true"))],
+    );
+    assert_eq!(bad[0]["result"]["isError"], true);
+    assert_eq!(bad[1]["result"]["isError"], true);
+    assert_eq!(bad[2]["error"]["code"], -32602);
+    assert_eq!(fs::read_to_string(&path).unwrap(), data);
+    let paid = session(&dir.0, maker, vec![give(&text, 27, json!(true)), give(&text, 27, json!(true))]);
+    assert_eq!(paid[0]["result"]["structuredContent"]["earned"], 27);
+    assert_eq!(paid[0]["result"]["structuredContent"]["free"], 9);
+    assert_eq!(paid[1]["result"]["isError"], true);
+    let file = fs::read_to_string(&path).unwrap();
+    assert_eq!(file.lines().filter(|l| l.starts_with("prove ")).count(), 2);
+    assert!(file.ends_with("reuse c maker a\nreuse d maker b\n"));
+    let replay = Sandbox(dir.0.join("copy"));
+    fs::create_dir(&replay.0).unwrap();
+    fs::write(replay.0.join("market.deals"), file).unwrap();
+    let results = session(
+        &replay.0,
+        &[],
+        vec![
+            ("read", json!({"id":"c"})),
+            ("read", json!({"id":"d"})),
+            ("earnings", json!({"ids":ids,"who":"maker","cost":27})),
+        ],
+    );
+    for result in &results[..2] {
+        assert_eq!(result["result"]["structuredContent"]["value"], text);
+    }
+    assert_eq!(results[2]["result"]["structuredContent"]["margin"], 0);
 }

@@ -265,6 +265,8 @@ pub mod Upstream
 --
 -- In a session started with `--as mina`, call `give_many` with `{"ids":["guide","order"],"text":"hello"}` only for the jobs selected for public delivery. Supply 1–64 distinct IDs. Each job must still be available and accept the exact text. Judged work requires `give`. The combined unsigned ledger lines must fit in 1 MiB.
 --
+-- Set `"reuse":true` only after upgrading every ledger reader. The first job per exact proof ID stores and checks the draft. Later jobs in that group sign a `reuse` reference to the paid source. Each job still checks eligibility and pays separately. All copies remain public. The default is false to preserve compatibility with older readers.
+--
 -- To require at least 20 earned units for the entire batch, use `{"ids":["guide","order"],"text":"hello","min_total_earned":20}`. The optional floor (0–64,000,000,000) counts only earned rewards after each order’s fee. When supplied, the receipt also reports `earned` and `free`. Use one ID to guard a single proof job. Keep the floor when retrying fewer IDs. This guards publication in one call. It cannot reserve rewards, recover production costs or combine guarantees across calls.
 --
 -- The server validates the group under one write lock. A validation failure appends nothing. Success returns `status`, `ids`, `who`, `gross`, `fee` and `net` in ledger units. Each job incurs its own rounded fee. After a lost response, crash or sync error, check `claims` before retrying. Local publication does not imply chain finality.
