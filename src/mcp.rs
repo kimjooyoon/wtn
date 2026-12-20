@@ -3139,6 +3139,7 @@ impl DraftCutoff {
         self.prior = open;
     }
 
+    #[inline(always)]
     fn consider(
         &mut self,
         choices: &mut DraftChoices,
@@ -3549,6 +3550,9 @@ fn draft_above(
             if compare && choices.0.len() >= limit {
                 cutoff.reduce(&mut choices.0, limit);
             }
+            // Consecutive jobs often repeat a proof. Keep its tri-state
+            // verdict only for this draft and snapshot.
+            let mut previous = None;
             let mut buffer = prefix.to_owned();
             while let Some(suffix) = ids.next() {
                 scanned += 1;
@@ -3558,7 +3562,15 @@ fn draft_above(
                 if payout.earned == 0 || c.proof.is_empty() {
                     continue;
                 }
-                match accepts(c.proof) {
+                let accepted = match previous {
+                    Some((proof, accepted)) if proof == c.proof => accepted,
+                    _ => {
+                        let result = accepts(c.proof);
+                        previous = Some((c.proof, result));
+                        result
+                    }
+                };
+                match accepted {
                     Some(true) => {
                         eligible += 1;
                         if compare {
@@ -5570,4 +5582,32 @@ fn shared_draft_sets_keep_exactly_the_union_of_winners_across_caps() {
             assert!(cutoff.seen.len() <= limit);
         }
     }
+}
+
+#[test]
+fn shared_draft_sets_do_not_reuse_verdicts_across_rules_or_texts() {
+    use crate::tests::{CHECK, CHECK_HASH};
+    let dir = std::env::temp_dir().join(format!("wtn-verdicts-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let x = format!("check-{}", deals::hash(b"has x"));
+    let y = format!("sha256-{}", deals::hash(b"y"));
+    let program = format!("check-{CHECK_HASH}");
+    let mut data = format!("deposit p 10000\ncheck {CHECK}\ncheck 6861732078\n");
+    for (i, proof) in [&x, &x, &program, &program, &y, &y, &x, &program].into_iter().enumerate() {
+        data += &format!("offer j{i} p 100 m {proof}\n");
+    }
+    std::fs::write(dir.join("market.deals"), data).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let ledger = market.deals.read().unwrap();
+    let mut session = Session::default();
+    for (text, ids) in [("x", json!(["j0", "j1", "j6"])), ("y", json!(["j4", "j5"])), ("z", json!([]))] {
+        for compare in [false, true] {
+            let args = json!({"ids":"j0 j1 j2 j3 j4 j5 j6 j7","text":text,"cost":1,"compare_payers":compare});
+            let result = draft_plan(ledger, "m", &args, &mut session).unwrap();
+            assert_eq!(result["ids"], ids);
+            assert_eq!(result["skipped_programs"], 3);
+            assert_eq!(result["scanned"], 8);
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

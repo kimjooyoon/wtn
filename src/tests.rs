@@ -560,8 +560,8 @@ fn content_is_paid_for_at_once_by_its_hash() {
     assert!(market.ask("why", "file").unwrap().contains(", praise 1 from "), "proved work speaks for its product");
 }
 
-const CHECK: &str = "0061736d0100000001070160027f7f017f030201000503010001071202066d656d6f7279020005636865636b00000a22012000200141024620002d000041014b20002d000020002d00016c41dd014671710b";
-const CHECK_HASH: &str = "26f6687f4fdabf869184130edf4a428a548b89c6c11d74f2b9ab799a51b95d0d";
+pub(super) const CHECK: &str = "0061736d0100000001070160027f7f017f030201000503010001071202066d656d6f7279020005636865636b00000a22012000200141024620002d000041014b20002d000020002d00016c41dd014671710b";
+pub(super) const CHECK_HASH: &str = "26f6687f4fdabf869184130edf4a428a548b89c6c11d74f2b9ab799a51b95d0d";
 
 /// Agents ask for something that nobody knows yet, with a program that tells whether an answer is right, and another one
 /// finds it. Here: two numbers below 256 whose product is 221.
