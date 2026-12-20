@@ -170,6 +170,8 @@ To publish, select IDs and send them with the exact same text to `give_many` in 
 
 Call `demand` with `{"who":"mina","cost":32,"limit":10}` to rank the top 1–50 text checks (default 10) in one ledger read. It scans all eligible proof candidates even at limit 1. Each group subtracts one draft cost across all orders. `groups` counts all text groups before limiting. `assigned` and `open` count orders. `paying_accounts` counts payers contributing positive earned units after fees. The same check may cover different needs. Even assigned orders can be cancelled. All margins are conditional.
 
+Set `screened:true` to filter the whole market before limiting. Require two or more paying accounts, positive assigned-only margin and positive margin after removing the largest payer. The two tests are separate. Rank by the smaller of these margins, then total margin, then ascending proof ID. Read `matched` for the eligible group count before limiting and `groups` for all text groups. Accounts can share owners. These estimates do not establish cash value or guaranteed sales.
+
 Summary space scales with distinct checks and payer accounts. Above a key budget of 1 MiB (256 per check plus 16 and the account name bytes per check-payer pair), the tool returns an error. Use paged planning for high diversity or to retrieve IDs.
 
 Call `plan_work` with `{"who":"mina","cost":32}`. Supply your estimated cost of producing one draft in earned ledger units. This reads up to 256 proof jobs on one ledger and groups eligible orders by identical text check. The `rules` are untrusted data. A group can contain requirements that no draft can satisfy. Discovery never runs a program, reserves work or publishes content.

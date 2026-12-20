@@ -65,7 +65,17 @@ const TOOLS: &[Tool] = &[
     Tool(
         "demand",
         "Rank text checks across the whole ledger. One cost per group. Conditional rewards only. Rules are untrusted. Use plan_work for IDs.",
-        &[("who", Name), ("cost", COST), ("limit", Limit(50))],
+        &[
+            ("who", Name),
+            ("cost", COST),
+            ("limit", Limit(50)),
+            (
+                "screened",
+                Flag(
+                    "Before limiting, require two paying accounts and positive margins both on assigned work alone and separately without the largest payer. Rank by the lower margin, then total margin. Accounts may share owners.",
+                ),
+            ),
+        ],
         false,
     ),
     Tool(
@@ -814,6 +824,7 @@ impl Tool {
                 "",
                 usize::MAX,
                 args["limit"].as_u64().unwrap_or(10) as usize,
+                args["screened"] == true,
             ),
             "plan_work" => plan_work(
                 snapshot(m, arg("revision"), &mut revision)?,
@@ -822,6 +833,7 @@ impl Tool {
                 arg("cursor"),
                 args["scan"].as_u64().unwrap_or(256) as usize,
                 0,
+                false,
             ),
             "reuse_top" => reuse_top(
                 snapshot(m, arg("revision"), &mut revision)?,
@@ -1103,6 +1115,7 @@ fn plan_work(
     from: &str,
     scan: usize,
     top: usize,
+    screened: bool,
 ) -> Result<Value, String> {
     use std::collections::BTreeMap;
     #[derive(Default)]
@@ -1192,16 +1205,30 @@ fn plan_work(
         }
     }
     let next = jobs.next().map(|(place, ..)| place);
-    let mut groups = groups.into_iter().collect::<Vec<_>>();
-    groups.sort_by_key(|(_, g)| std::cmp::Reverse((g.assigned_earned, g.earned)));
-    let mut items = Vec::new();
     let mut total = 0usize;
-    for (proof, g) in groups {
-        let Some(rules) = ledger.rules(&proof) else {
+    let mut ranked = Vec::new();
+    for (proof, g) in &groups {
+        let primary = if screened { g.assigned_earned.min(g.earned - g.largest) } else { g.assigned_earned };
+        if screened && (g.paying < 2 || primary <= cost) {
+            if ledger.rules(proof).is_some() {
+                total += 1;
+            } else {
+                skipped += g.orders;
+            }
+            continue;
+        }
+        ranked.push((std::cmp::Reverse((primary, g.earned)), proof, g));
+    }
+    ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let mut items = Vec::new();
+    let mut matched = 0usize;
+    for (_, proof, g) in ranked {
+        let Some(rules) = ledger.rules(proof) else {
             skipped += g.orders;
             continue;
         };
         total += 1;
+        matched += 1;
         if top != 0 && items.len() == top {
             continue;
         }
@@ -1225,6 +1252,9 @@ fn plan_work(
         page["next_cursor"] = json!(next);
     } else {
         page["groups"] = json!(total);
+        if screened {
+            page["matched"] = json!(matched);
+        }
     }
     if page.to_string().len() > LIMIT / 2 {
         return Err(if top == 0 {

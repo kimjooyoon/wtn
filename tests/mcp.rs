@@ -3200,3 +3200,58 @@ fn summary_receipts_match_exact_tickets_and_reconcile_distinct_jobs() {
     assert!(paid.get("ids").is_none());
     assert_eq!(fs::read_to_string(path).unwrap().matches("\nreuse ").count(), 3);
 }
+
+#[test]
+fn demand_screens_before_limiting_and_ranks_by_the_weaker_margin() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-screen-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let mut data = String::from("deposit a 100000\ndeposit b 100000\ngrant pool 1000\n");
+    for i in 0..56 {
+        let rule = format!("starts report{i}");
+        let hex = rule.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let proof = format!("check-{}", deals::hash(rule.as_bytes()));
+        data += &format!("check {hex}\n");
+        let orders: &[&str] = match i {
+            50 => &["a 100 maker", "b 40 maker"],
+            51 => &["a 50 maker", "b 50 maker"],
+            52 => &["a 300 maker", "pool 200 maker"],
+            53 => &["a 90", "b 90"],
+            54 => &["a 200 maker", "b 20 maker"],
+            55 => &["a 20 maker", "a 80", "b 90"],
+            _ => &["a 500 maker"],
+        };
+        for (j, order) in orders.iter().enumerate() {
+            data += &format!("offer j{i}-{j} {order} {proof}\n");
+        }
+    }
+    fs::write(&path, &data).unwrap();
+    let args = json!({"who":"maker","cost":19,"limit":50});
+    let mut off = args.clone();
+    off["screened"] = json!(false);
+    let query = |cost, limit| ("demand", json!({"who":"maker","cost":cost,"limit":limit,"screened":true}));
+    let replies = session(
+        &dir.0,
+        &[],
+        vec![
+            ("demand", args),
+            ("demand", off),
+            query(19, 1),
+            query(19, 50),
+            query(47, 1),
+            ("demand", json!({"who":"maker","cost":19,"screened":1})),
+        ],
+    );
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0), page(1));
+    assert!(page(0)["items"].as_array().unwrap().iter().all(|v| v["paying_accounts"] == 1));
+    assert_eq!(page(2)["groups"], 56);
+    assert_eq!(page(2)["matched"], 2);
+    assert_eq!(page(2)["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page(2)["items"][0]["rules"], "starts report51");
+    assert_eq!(page(3)["items"][1]["rules"], "starts report50");
+    assert_eq!(page(4)["matched"], 0);
+    assert_eq!(page(4)["items"], json!([]));
+    assert_eq!(replies[5]["error"]["code"], -32602);
+    assert_eq!(fs::read_to_string(path).unwrap(), data);
+}
