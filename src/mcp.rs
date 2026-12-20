@@ -984,14 +984,15 @@ impl Tool {
             "draft_plans" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let plans = args["plans"].as_array().unwrap();
-                session.draft.prepare(ledger, first, plans);
+                // Only a failed incremental refresh needs a shared pass.
+                let mut batch = Some(plans.as_slice());
                 if args["best_only"] == true {
                     let mut best = Value::Null;
                     let mut index = Value::Null;
                     let mut margin = 0;
                     for (i, plan) in plans.iter().enumerate() {
-                        if let Some(item) =
-                            draft_above(ledger, first, plan, session, margin).map_err(|e| format!("plans[{i}]: {e}"))?
+                        if let Some(item) = draft_above(ledger, first, plan, session, margin, &mut batch)
+                            .map_err(|e| format!("plans[{i}]: {e}"))?
                         {
                             margin = item["margin"].as_i64().unwrap();
                             index = json!(i);
@@ -1005,7 +1006,9 @@ impl Tool {
                     let mut items = Vec::with_capacity(plans.len());
                     let mut remaining = LIMIT / 2 - 128;
                     for (i, plan) in plans.iter().enumerate() {
-                        let item = draft_plan(ledger, first, plan, session).map_err(|e| format!("plans[{i}]: {e}"))?;
+                        let item = draft_above(ledger, first, plan, session, i64::MIN, &mut batch)
+                            .map_err(|e| format!("plans[{i}]: {e}"))?
+                            .unwrap();
                         remaining = remaining
                             .checked_sub(item.to_string().len() + 1)
                             .ok_or("Draft response too large. Reduce limits or split plans.")?;
@@ -2250,18 +2253,18 @@ struct DraftCache {
 }
 
 impl DraftCache {
-    // Cold batches tell us which proofs to rank before we touch any offers.
+    // Batches tell us which proofs to rank before we touch any offers.
     // Repeated proofs share the largest requested page, even for different texts.
-    fn prepare(&mut self, ledger: &deals::Ledger, who: &str, plans: &[Value]) {
-        if plans.len() < 2 || self.active.is_some() || !self.recent.is_empty() {
-            return;
+    fn prepare(&mut self, ledger: &deals::Ledger, who: &str, plans: &[Value], current: &str) -> bool {
+        if plans.len() < 2 {
+            return false;
         }
-        let Some(scope) = plans[0]["ids"]["scope"].as_str() else { return };
+        let Some(scope) = plans[0]["ids"]["scope"].as_str() else { return false };
         let mut sweep = DraftSweep::default();
         for plan in plans {
-            let Some(proof) = plan["ids"]["proof"].as_str() else { return };
+            let Some(proof) = plan["ids"]["proof"].as_str() else { return false };
             if plan["ids"]["scope"] != scope || plan["max_per_payer"].as_u64().unwrap_or(64) != 64 {
-                return;
+                return false;
             }
             let n = if plan["compare_payers"] == true
                 || plan.get("min_total_earned").is_some()
@@ -2277,15 +2280,31 @@ impl DraftCache {
             }
         }
         if sweep.0.len() < 2 || sweep.0.values().flatten().map(|g| g.rank.capacity).sum::<usize>() > SWEEP_SLOTS {
-            return;
+            return false;
         }
-        let Some(rows) = ledger.dense_offers(who, scope != "assigned", scope != "open", None) else { return };
+        let Some(rows) = ledger.dense_offers(who, scope != "assigned", scope != "open", None) else { return false };
         for (id, c) in rows {
             if let Some(group) = sweep.0.get_mut(c.proof) {
                 DraftSweep::collect(group, id, &c);
             }
         }
-        sweep.save(self, &ledger.demand_marker(who), who, scope, plans[0]["ids"]["proof"].as_str());
+        // select() has already detached the missed group. Discard its
+        // partially refreshed state and any superseded copies before saving.
+        self.active = None;
+        let mut old = std::mem::take(&mut self.recent);
+        old.retain(|(_, g)| g.scope != scope || !sweep.0.contains_key(g.proof.as_str()));
+        sweep.save(self, &ledger.demand_marker(who), who, scope, Some(current));
+        let mut left = LIMIT - self.recent.iter().map(|(n, _)| n).sum::<usize>();
+        for (bytes, group) in old.into_iter().rev() {
+            if self.recent.len() == DRAFT_GROUPS - 1 {
+                break;
+            }
+            if bytes <= left {
+                self.recent.push_front((bytes, group));
+                left -= bytes;
+            }
+        }
+        self.active.is_some()
     }
 
     // Charge groups on the way out, after any changes to their candidates.
@@ -2661,7 +2680,7 @@ impl DraftGroup {
 }
 
 fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Session) -> Result<Value, String> {
-    Ok(draft_above(ledger, who, args, session, i64::MIN)?.unwrap())
+    Ok(draft_above(ledger, who, args, session, i64::MIN, &mut None)?.unwrap())
 }
 
 fn draft_above(
@@ -2670,6 +2689,7 @@ fn draft_above(
     args: &Value,
     session: &mut Session,
     above: i64,
+    batch: &mut Option<&[Value]>,
 ) -> Result<Option<Value>, String> {
     use std::cmp::Reverse;
     let mut accepts = ledger.draft(args["text"].as_str().unwrap())?;
@@ -2704,7 +2724,18 @@ fn draft_above(
                 }
                 g.orders = rank.sorted();
             }
-        } else {
+        } else if !batch
+            .take_if(|_| {
+                // One cancellation can invalidate only its own proof. Leave
+                // the shared pass available for an unrelated miss later.
+                !session.draft.active.as_ref().is_some_and(|g| {
+                    ledger.demand_edits_since(&g.marker, &marker).is_some_and(|mut edits| {
+                        edits.next().is_some_and(|(_, e)| !e.added && e.proof == proof) && edits.next().is_none()
+                    })
+                })
+            })
+            .is_some_and(|plans| session.draft.prepare(ledger, who, plans, proof))
+        {
             let cached = session
                 .demand
                 .as_ref()
@@ -4459,7 +4490,7 @@ fn cold_batch_only_seeds_requested_proofs_at_their_largest_page() {
     let mut market = Market::connect(dir.to_str().unwrap());
     let ledger = market.deals.read().unwrap();
     let mut s = Session::default();
-    s.draft.prepare(ledger, "m", &plans);
+    assert!(s.draft.prepare(ledger, "m", &plans, plans[0]["ids"]["proof"].as_str().unwrap()));
     assert_eq!(s.draft.active.as_ref().unwrap().prefix.len(), 17);
     assert_eq!(s.draft.recent.len(), 79);
     assert_eq!(s.draft.recent.iter().map(|(_, g)| g.prefix.len()).sum::<usize>(), 78);
@@ -4479,8 +4510,62 @@ fn cold_batch_only_seeds_requested_proofs_at_their_largest_page() {
             }
         }
         let mut cache = DraftCache::default();
-        cache.prepare(ledger, "m", &mixed);
+        assert!(!cache.prepare(ledger, "m", &mixed, mixed[0]["ids"]["proof"].as_str().unwrap()));
         assert!(cache.active.is_none() && cache.recent.is_empty());
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn warm_batches_reuse_disjoint_pages_and_rebuild_after_cancellations() {
+    let dir = std::env::temp_dir().join(format!("wtn-warm-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let mut data = String::from("deposit p 1000000\n");
+    let mut plans = Vec::new();
+    for i in 0..128 {
+        let rule = format!("has term{i}");
+        let proof = format!("check-{}", deals::hash(rule.as_bytes()));
+        data += &format!("check {}\n", lines::to_hex(rule.as_bytes()));
+        for j in 0..32 {
+            data += &format!("offer j{i}-{j:02} p 20 m {proof}\n");
+        }
+        plans.push(json!({"text":format!("term{i}"),"ids":{"scope":"assigned","proof":proof},"limit":1,"cost":5}));
+    }
+    std::fs::write(&path, data).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let tool = TOOLS.iter().find(|t| t.0 == "draft_plans").unwrap();
+    let mut session = Session::default();
+    let mut read = |start: usize, changed: bool, best: bool| {
+        let mut args = json!({"who":"m","plans":&plans[start..start+64],"best_only":best});
+        let r = tool.run(&mut market, None, &mut args, &mut session).unwrap();
+        if best {
+            assert_eq!(r["index"], 0);
+            assert_eq!(r["item"]["ids"], json!([format!("j{start}-00")]));
+        } else {
+            for i in start..start + 64 {
+                let j = usize::from(changed && (1..64).contains(&i));
+                assert_eq!(r["items"][i - start]["ids"], json!([format!("j{i}-{j:02}")]));
+            }
+        }
+        let cache = &session.draft;
+        let mut seen = std::collections::HashSet::new();
+        for g in cache.recent.iter().map(|(_, g)| g).chain(cache.active.iter()) {
+            assert!(seen.insert(&g.proof));
+            assert_eq!(g.prefix.len(), 1);
+        }
+        assert!(cache.recent.iter().map(|x| x.0).sum::<usize>() <= LIMIT);
+        seen.len()
+    };
+    assert_eq!(read(0, false, false), 64);
+    assert_eq!(read(64, false, true), 128);
+    assert_eq!(read(0, false, true), 128);
+    let mut out = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    for i in 1..64 {
+        writeln!(out, "cancel j{i}-00 p").unwrap();
+    }
+    assert_eq!(read(0, true, false), 128);
+    assert_eq!(read(64, true, false), 128);
+    assert_eq!(read(0, true, false), 128);
     std::fs::remove_dir_all(dir).unwrap();
 }
