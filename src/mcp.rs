@@ -2658,10 +2658,7 @@ impl DraftGroup {
                 if let Some(choices) = self.alternatives.get_mut()
                     && choices.0.iter().any(removed)
                 {
-                    // With 64 better jobs from this payer still in the prefix, every cap
-                    // admits the same number from this payer before reaching the tail.
-                    // Restore all prefix contenders, including previously discarded ties.
-                    if self.prefix.iter().filter(|(_, payer, _)| payer == c.payer).take(64).count() == 64 {
+                    if prefix_covers_removal(&self.prefix, &c.payer) {
                         let last = &self.prefix.last().unwrap().0;
                         choices.0.retain(|row| !removed(row) && row.0 > *last);
                         choices.0.extend_from_slice(&self.prefix);
@@ -2694,17 +2691,28 @@ impl DraftGroup {
     }
 }
 
-fn pick_cap(rows: &[DraftEntry], cap: usize, limit: usize) -> Vec<DraftEntry> {
+// Caps up to n still take the same number from the changed payer before
+// reaching the tail. At n+1 and above the prefix must fill the whole page.
+fn prefix_covers_removal(prefix: &[DraftEntry], payer: &str) -> bool {
+    if prefix.len() < 64 {
+        return false;
+    }
+    let n = prefix.iter().filter(|(_, p, _)| p == payer).take(32).count();
+    // With 32 from this payer, even concentrating the rest in one other payer suffices.
+    n == 32 || capped(prefix, n + 1).nth(63).is_some()
+}
+
+fn capped(rows: &[DraftEntry], cap: usize) -> impl Iterator<Item = &DraftEntry> {
     let mut counts = std::collections::HashMap::<&str, usize>::new();
-    rows.iter()
-        .filter(|(_, payer, _)| {
-            let count = counts.entry(payer).or_default();
-            *count += 1;
-            *count <= cap
-        })
-        .take(limit)
-        .cloned()
-        .collect()
+    rows.iter().filter(move |(_, payer, _)| {
+        let count = counts.entry(payer).or_default();
+        *count += 1;
+        *count <= cap
+    })
+}
+
+fn pick_cap(rows: &[DraftEntry], cap: usize, limit: usize) -> Vec<DraftEntry> {
+    capped(rows, cap).take(limit).cloned().collect()
 }
 
 #[derive(serde::Serialize)]
@@ -4226,6 +4234,24 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
             output.write_all(&line).and_then(|_| output.flush()).map_err(|e| e.to_string())?;
             if line.capacity() > LIMIT {
                 line = Vec::new();
+            }
+        }
+    }
+}
+
+#[test]
+fn prefix_coverage_agrees_with_checking_every_payer_cap() {
+    use std::cmp::Reverse;
+    let entry = |payer: &str| (Reverse((1, Reverse("id".into()), 1, 0)), payer.into(), false);
+    for size in [63, 64, 65, 96, 127, 128] {
+        for a in 0..=size {
+            for b in 0..=size - a {
+                let c = size - a - b;
+                let mut prefix = vec![entry("a"); a];
+                prefix.resize(a + b, entry("b"));
+                prefix.resize(size, entry("c"));
+                let safe = (1..=64).all(|cap| a >= cap || a + b.min(cap) + c.min(cap) >= 64);
+                assert_eq!(prefix_covers_removal(&prefix, "a"), safe, "{a}, {b}, {c}");
             }
         }
     }
