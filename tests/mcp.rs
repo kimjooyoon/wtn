@@ -3356,6 +3356,11 @@ fn demand_matches_fresh_scans_after_payer_turnover_and_history_gaps() {
         "cancel b2 b\ncancel y1 a\ncancel y2 b\n".into(),
         (0..64).map(|i| format!("cancel j{i} a\n")).collect(),
         (64..129).map(|i| format!("cancel j{i} a\n")).collect(),
+        (0..1024).map(|i| format!("offer run{i} b 21 m {x}\n")).collect(),
+        (1024..1153).map(|i| format!("offer run{i} b 21 m {x}\n")).collect(),
+        (0..1153).map(|i| format!("cancel run{i} b\n")).collect(),
+        (0..256).map(|i| format!("offer mix{i} b {} m {x}\n", 20 + i % 2)).collect(),
+        (256..513).map(|i| format!("offer mix{i} b {} m {x}\n", 20 + i % 2)).collect(),
         format!("offer back b 100 m {x}\n"),
         "season\n".into(),
     ];

@@ -1273,22 +1273,23 @@ impl Group {
         }
     }
 
-    fn update(&mut self, c: &deals::DemandChange) -> Option<()> {
+    fn update(&mut self, c: &deals::DemandChange, orders: isize) -> Option<()> {
+        // Fees round per offer, even when the input is a run of identical offers.
         let (fee, payout) = c.reward.split_fee();
-        let sign = if c.added { 1 } else { -1 };
-        let earned = payout.earned as i64 * sign;
+        let sign = orders as i64;
+        let earned = sign.checked_mul(payout.earned as i64)?;
         let (value, count) = self.payers.entry(c.payer.clone()).or_default();
-        *count = count.checked_add_signed(sign as isize)?;
+        *count = count.checked_add_signed(orders)?;
         *value += earned;
         if *count == 0 {
             self.payers.remove(&c.payer);
         }
-        self.orders = self.orders.checked_add_signed(sign as isize)?;
-        self.gross = self.gross.checked_add_signed(sign * c.reward.sum() as i64)?;
-        self.fee = self.fee.checked_add_signed(sign * fee.sum() as i64)?;
+        self.orders = self.orders.checked_add_signed(orders)?;
+        self.gross = self.gross.checked_add_signed(sign.checked_mul(c.reward.sum() as i64)?)?;
+        self.fee = self.fee.checked_add_signed(sign.checked_mul(fee.sum() as i64)?)?;
         self.earned += earned;
         if c.assigned {
-            self.assigned_count = self.assigned_count.checked_add_signed(sign as isize)?;
+            self.assigned_count = self.assigned_count.checked_add_signed(orders)?;
             self.assigned_earned += earned;
         }
         self.accounts = self.payers.len();
@@ -1315,11 +1316,11 @@ impl Ranking {
         previous: &deals::DemandMarker,
         current: &deals::DemandMarker,
     ) -> Option<()> {
-        let (delta, changes) = ledger.demand_changes_since(previous, current)?;
+        let (delta, changes) = ledger.demand_runs_since(previous, current)?;
         self.scanned = self.scanned.checked_add_signed(delta)?;
         self.skipped = self.skipped.checked_add_signed(delta)?;
         let mut changed = false;
-        for c in changes {
+        for (c, n) in changes {
             if !self.incremental {
                 return None;
             }
@@ -1334,8 +1335,10 @@ impl Ranking {
                     self.rows.len() - 1
                 }
             };
-            self.scanned = self.scanned.checked_add_signed(if c.added { 1 } else { -1 })?;
-            self.rows[i].1.update(c)?;
+            let count = isize::try_from(n).ok()?;
+            let orders = if c.added { count } else { -count };
+            self.scanned = self.scanned.checked_add_signed(orders)?;
+            self.rows[i].1.update(c, orders)?;
             if self.rows[i].1.orders == 0 {
                 self.rows.swap_remove(i);
             }
