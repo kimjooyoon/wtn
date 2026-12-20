@@ -1288,9 +1288,8 @@ struct Prepared {
     events: String,
 }
 
-fn retained_set<'a>(session: &'a mut Session, token: &str) -> Result<&'a mut Arrivals, String> {
-    session
-        .retained
+fn retained_set<'a>(retained: &'a mut Option<Arrivals>, token: &str) -> Result<&'a mut Arrivals, String> {
+    retained
         .as_mut()
         .filter(|set| set.token == token)
         .ok_or_else(|| "arrivals_expired: reconcile outstanding offers before restarting the watch".into())
@@ -1312,6 +1311,24 @@ fn profitable_prefix(totals: &[u64], unit: u64) -> (usize, u64) {
     (low, sum(low))
 }
 
+// One descending prefix per session. No order IDs, sources or prepared events.
+struct RewardCurve {
+    revision: String,
+    who: String,
+    resume: Option<String>,
+    floor: u64,
+    limit: usize,
+    totals: Vec<u64>,
+}
+
+impl RewardCurve {
+    fn covers(&self, floor: u64, limit: usize) -> bool {
+        // A full requested prefix already contains the best rewards at any lower cost.
+        // Otherwise we need proof the previous search exhausted this price range.
+        limit <= self.totals.len() || (self.totals.len() < self.limit && floor >= self.floor)
+    }
+}
+
 fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &mut Session) -> Result<Value, String> {
     // Tool validation guarantees a nonempty array. Replace each consumed cost with its count.
     let Value::Array(mut costs) = args["costs"].take() else { unreachable!() };
@@ -1321,35 +1338,55 @@ fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &
     let limit = args["limit"].as_u64().unwrap_or(10) as usize;
     let minimum = args["min_margin"].as_u64().unwrap_or(0);
     let (ledger, revision) = m.deals.read_versioned()?;
-    let mut totals: Vec<u64> = if let Some(token) = args["resume"].as_str() {
-        let mut rewards = Vec::new();
+    let resume = args["resume"].as_str();
+    let retained = if let Some(token) = resume {
         if actor != Some(who) {
             return Err("Use resume only for this session's maker".into());
         }
-        let set = retained_set(session, token)?;
-        for id in set.rank(ledger, &revision, who).take(limit) {
-            let reward = proof_job(ledger, id, who)?.reward.split_fee().1.earned;
-            if reward <= floor {
-                break;
-            }
-            rewards.push(reward);
-        }
-        rewards
+        Some(retained_set(&mut session.retained, token)?)
     } else {
-        ledger.exact_rewards(who, floor, limit).collect()
+        None
     };
-    let mut sum = 0;
-    for reward in &mut totals {
-        sum += *reward;
-        *reward = sum;
+    if !session.curve.as_ref().is_some_and(|c| {
+        c.revision == revision && c.who == who && c.resume.as_deref() == resume && c.covers(floor, limit)
+    }) {
+        session.curve = None;
+        let mut totals: Vec<u64> = if let Some(set) = retained {
+            let mut rewards = Vec::new();
+            for id in set.rank(ledger, &revision, who).take(limit) {
+                let reward = proof_job(ledger, id, who)?.reward.split_fee().1.earned;
+                if reward <= floor {
+                    break;
+                }
+                rewards.push(reward);
+            }
+            rewards
+        } else {
+            ledger.exact_rewards(who, floor, limit).collect()
+        };
+        let mut sum = 0;
+        for reward in &mut totals {
+            sum += *reward;
+            *reward = sum;
+        }
+        session.curve = Some(Box::new(RewardCurve {
+            revision: revision.clone(),
+            who: who.into(),
+            resume: resume.map(str::to_owned),
+            floor,
+            limit,
+            totals,
+        }));
     }
+    let totals = &session.curve.as_ref().unwrap().totals;
+    let totals = &totals[..limit.min(totals.len())];
     let mut result = json!({"who":who,"revision":revision,"day":ledger.day,"limit":limit,"min_margin":minimum});
     let mut earned = Vec::with_capacity(costs.len());
     let mut margins = Vec::with_capacity(costs.len());
     let mut eligible = Vec::with_capacity(costs.len());
     for cost in &mut costs {
         let unit = cost.as_u64().unwrap();
-        let (n, amount) = profitable_prefix(&totals, unit);
+        let (n, amount) = profitable_prefix(totals, unit);
         let margin = amount - unit * n as u64;
         *cost = Value::from(n);
         earned.push(Value::from(amount));
@@ -1404,7 +1441,7 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value, session: &mut Session) -
             None
         }
     } else if let Some(token) = args["resume"].as_str() {
-        Some(retained_set(session, token)?)
+        Some(retained_set(&mut session.retained, token)?)
     } else {
         local = args.get("candidates").map(|ids| {
             ids.as_array()
@@ -1717,6 +1754,7 @@ struct Session {
     ready: bool,
     pending: Option<Prepared>,
     retained: Option<Arrivals>,
+    curve: Option<Box<RewardCurve>>,
 }
 
 fn reply(
@@ -1852,6 +1890,37 @@ fn structured_only_applies_to_one_successful_call() {
     assert_eq!(error["isError"], true);
     assert!(error["content"][0]["text"].as_str().unwrap().starts_with("watch_expired"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn covered_prices_match_a_fresh_search() {
+    let rewards = [15, 9, 9, 2, 1];
+    for floor in 0..=16 {
+        for limit in 1..=6 {
+            let mut sum = 0;
+            let totals = rewards
+                .iter()
+                .copied()
+                .take(limit)
+                .take_while(|&v| v > floor)
+                .map(|v| {
+                    sum += v;
+                    sum
+                })
+                .collect();
+            let curve = RewardCurve { revision: String::new(), who: String::new(), resume: None, floor, limit, totals };
+            for price in 0..=16 {
+                for n in 1..=6 {
+                    if curve.covers(price, n) {
+                        let best = &curve.totals[..n.min(curve.totals.len())];
+                        let expected =
+                            rewards.iter().take(n).filter(|&&v| v > price).fold((0, 0), |(k, s), v| (k + 1, s + v));
+                        assert_eq!(profitable_prefix(best, price), expected);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
