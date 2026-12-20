@@ -4432,3 +4432,45 @@ fn best_draft_keeps_the_first_positive_maximum_and_checks_every_plan() {
     assert_eq!(replies[5]["error"]["code"], -32602);
     assert_eq!(fs::read_to_string(path).unwrap(), data);
 }
+
+#[test]
+fn activity_joins_balances_in_input_order_at_one_revision() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-activity-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let initial = "deposit p 500\ndeposit m 100\noffer job p 20 m\nclaim job m\n".to_owned() + &"day\n".repeat(7);
+    fs::write(&path, &initial).unwrap();
+    let payers = ["p", "missing", "m", "p"];
+    let r = session(
+        &dir.0,
+        &[],
+        vec![
+            ("activity", json!({"payers":payers,"with_balances":true,"revision":"latest"})),
+            ("activity", json!({"payers":payers,"with_balances":false})),
+            ("balances", json!({"people":payers})),
+            ("activity", json!({"payers":vec!["p";1000],"with_balances":true})),
+            ("activity", json!({"payers":vec!["p";1001],"with_balances":true})),
+            ("activity", json!({"payers":["p"],"with_balances":1})),
+        ],
+    );
+    let result = |i: usize| &r[i]["result"]["structuredContent"];
+    let joined = result(0);
+    assert!(joined["revision"].is_string(), "{r:?}");
+    assert_eq!(joined["columns"], json!(["paid_jobs", "gross_rewards", "last_paid_day", "free", "earned"]));
+    assert_eq!(joined["day"], result(2)["day"]);
+    assert_eq!(joined["rows"].as_array().unwrap().len(), payers.len());
+    assert_eq!(joined["rows"][0][0], 1);
+    for (i, payer) in payers.iter().enumerate() {
+        let u = &result(1)["items"][i];
+        let b = &result(2)["accounts"][*payer];
+        assert_eq!(
+            joined["rows"][i],
+            json!([u["paid_jobs"], u["gross_rewards"], u["last_paid_day"], b["free"], b["earned"]])
+        );
+    }
+    assert_eq!(result(3)["rows"].as_array().unwrap().len(), 1000);
+    for reply in &r[4..] {
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), initial);
+}

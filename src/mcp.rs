@@ -258,7 +258,21 @@ const TOOLS: &[Tool] = &[
         &[("payer", Name)],
         false,
     ),
-    Tool("activity", "Paid work for up to 256 payers. Items follow input order.", &[("payers", Names(256))], false),
+    Tool(
+        "activity",
+        "Paid work for up to 1000 payers. Items or rows follow input order including duplicates.",
+        &[
+            ("payers", Names(1000)),
+            (
+                "with_balances",
+                Flag(
+                    "Return day, columns and compact rows of paid_jobs, gross_rewards, last_paid_day, free and earned at one ledger revision. Row i belongs to payers[i].",
+                ),
+            ),
+            ("revision", Revision),
+        ],
+        false,
+    ),
     Tool(
         "earnings",
         "Reconcile distinct job IDs for a maker. Array up to 256 returns ids_by_status. String or prefix/suffixes up to 32768 returns status codes including missing. Historical net rewards, free and earned split, earned minus one cost. Excludes transfers, dispute proceeds and bond movements.",
@@ -786,8 +800,27 @@ impl Tool {
                 args["review_id"].as_str(),
             ),
             "activity" => {
-                let ledger = m.deals.read()?;
-                many(&args["payers"], |payer| Ok(ledger.usage(payer)))
+                let ledger = snapshot(m, arg("revision"), &mut revision)?;
+                if args["with_balances"] == true {
+                    let payers = args["payers"].as_array().unwrap();
+                    let mut rows = Vec::with_capacity(payers.len());
+                    for payer in payers.iter().filter_map(Value::as_str) {
+                        let mut usage = ledger.usage(payer);
+                        let purse = ledger.purse(&deals::Place::Person(payer.into()));
+                        rows.push(json!([
+                            usage["paid_jobs"].take(),
+                            usage["gross_rewards"].take(),
+                            usage["last_paid_day"].take(),
+                            purse.free,
+                            purse.earned
+                        ]));
+                    }
+                    let mut result = json!({"day":ledger.day,"columns":["paid_jobs","gross_rewards","last_paid_day","free","earned"]});
+                    result["rows"] = Value::Array(rows);
+                    Ok(result)
+                } else {
+                    many(&args["payers"], |payer| Ok(ledger.usage(payer)))
+                }
             }
             "earnings" => earnings(
                 snapshot(m, arg("revision"), &mut revision)?,
