@@ -129,7 +129,7 @@ dependencies = [
 [[package]]
 name = "deals"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/deals#ad060a4b6690676dc61ef196ff59375bf8fa3135"
+source = "git+https://github.com/kimjooyoon/deals#d2499628be2d901294478be7aef5f0aeb14eed98"
 dependencies = [
  "lines",
  "serde",
