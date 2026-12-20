@@ -1710,3 +1710,77 @@ fn reuse_top_ranks_earned_units_and_keeps_earliest_ties() {
     }
     assert_eq!(replies[5]["result"]["structuredContent"]["matched"], 4);
 }
+
+#[test]
+fn reuse_top_reprices_groups_and_refreshes_on_changes() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-reprice-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let x = format!("sha256-{}", deals::hash(b"x"));
+    let y = format!("sha256-{}", deals::hash(b"y"));
+    let data = format!(
+        "deposit p 1000\ndeposit m 30\noffer sx p 10 {x}\nprove sx m 78\noffer sy p 10 {y}\nprove sy m 79\noffer a p 20 {x}\noffer b p 20 {x}\noffer c p 30 {y}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let query = |cost| ("reuse_top", json!({"who":"m","unit_cost":cost}));
+    let latest = ("reuse_top", json!({"who":"m","unit_cost":0,"revision":"latest"}));
+    let rev = session(&dir.0, &[], vec![latest.clone()])[0]["result"]["structuredContent"]["revision"].clone();
+    let responses = session_after(
+        &dir.0,
+        &[],
+        vec![
+            query(0),
+            query(11),
+            query(19),
+            query(18),
+            query(0),
+            ("reuse_top", json!({"who":"m","unit_cost":0,"limit":1})),
+            ("reuse_top", json!({"who":"other","unit_cost":0})),
+            latest.clone(),
+            ("reuse_top", json!({"who":"m","unit_cost":0,"revision":rev})),
+            latest,
+            query(0),
+        ],
+        |i| {
+            if i == 7 {
+                fs::write(&path, format!("{data}reuse c m sy\n")).unwrap()
+            }
+        },
+    );
+    let get = |i: usize| &responses[i]["result"]["structuredContent"];
+    assert_eq!(get(0)["items"][0]["source"], "sx");
+    assert_eq!(get(1)["items"][0]["source"], "sy");
+    assert_eq!(get(1)["margin"], 33);
+    assert_eq!(get(2)["matched"], 1);
+    assert_eq!(get(3)["matched"], 3);
+    assert_eq!(get(4), get(0));
+    assert_eq!(get(5)["matched"], 1);
+    assert_eq!(get(6)["matched"], 0);
+    assert_eq!(get(7)["matched"], 3);
+    assert_eq!(responses[8]["result"]["isError"], true);
+    assert_eq!(get(9)["matched"], 2);
+    assert_eq!(get(10)["matched"], 2);
+    assert!(get(10).get("revision").is_none());
+}
+
+#[test]
+fn reuse_top_resumes_at_first_match_and_rechecks_skipped_earnings() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-skip-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let hash = format!("sha256-{}", deals::hash(b"x"));
+    let miss = format!("sha256-{}", deals::hash(b"y"));
+    fs::write(dir.0.join("market.deals"),format!("deposit p 1000\ndeposit m 50\ngrant pool 90\ndeposit pool 10\noffer src p 10 {hash}\nprove src m 78\noffer mixed pool 100 {hash}\noffer miss p 90 m {miss}\noffer mine m 40 {hash}\noffer a p 20 m {hash}\noffer b p 20 {hash}\n")).unwrap();
+    let query = |cost, limit| ("reuse_top", json!({"who":"m","unit_cost":cost,"limit":limit,"revision":"latest"}));
+    let calls = vec![query(10, 2), query(11, 1), query(9, 3), query(38, 2), query(19, 1), query(18, 2)];
+    let answers = session(&dir.0, &[], calls.clone());
+    for (r, q) in answers.iter().zip(calls) {
+        assert_eq!(r["result"], session(&dir.0, &[], vec![q])[0]["result"]);
+    }
+    let get = |i: usize| &answers[i]["result"]["structuredContent"];
+    assert_eq!(get(0)["matched"], 2);
+    assert_eq!(get(1)["items"][0]["ids"], json!(["a"]));
+    assert_eq!(get(2)["matched"], 3);
+    assert_eq!(get(3)["scanned"], 3);
+    assert_eq!(get(4)["matched"], 0);
+    assert_eq!(get(5)["matched"], 2);
+}
