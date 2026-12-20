@@ -2746,3 +2746,50 @@ fn retained_candidates_stay_scoped_and_replace_the_previous_set() {
     assert_eq!(got(4)["ids"], json!([]));
     assert_eq!(replies[6]["result"]["isError"], true);
 }
+
+#[test]
+fn shared_prefix_orders_are_literal_bounded_and_match_array_tickets() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-prefix-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let hash = format!("sha256-{}", deals::hash(b"x"));
+    let data = format!(
+        "deposit p 5000\noffer src p 10 {hash}\nprove src m 78\noffer 건-1 p 20 {hash}\noffer 건-2 p 20 {hash}\noffer 건-10 p 500 {hash}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let query =
+        |ids| ("reuse_exact", json!({"candidates":ids,"unit_cost":1,"min_margin":0,"prepare":true,"retain":true}));
+    let compact = |prefix: &str, suffixes: &str| query(json!({"prefix":prefix,"suffixes":suffixes}));
+    let many = (0..1024).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
+    let long = "한".repeat(166);
+    let mut calls = vec![
+        query(json!(["건-2", "건-1"])),
+        compact("건-", "2 1"),
+        compact("", "건-1 건-2"),
+        compact(&long, "ab"),
+        compact("other-", &many),
+    ];
+    for text in ["", " 1", "1 ", "1  2", "2 1 2", "1\t2", "1\u{3000}2", "#", "\""] {
+        calls.push(compact("건-", text));
+    }
+    calls.extend([
+        compact("건 -", "1"),
+        compact(&long, "abc"),
+        compact("", &format!("{many} end")),
+        query(json!({"prefix":"건-","suffixes":"1","extra":true})),
+        query(json!({"prefix":"건-"})),
+        query(json!({"prefix":null,"suffixes":"1"})),
+    ]);
+    let r = session(&dir.0, &["--as", "m"], calls);
+    let result = |i: usize| &r[i]["result"]["structuredContent"];
+    assert_eq!(result(0)["ids"], json!(["건-1", "건-2"]));
+    assert!(result(0)["ticket"].is_string() && result(0)["resume"].is_string());
+    assert_eq!(result(0), result(1));
+    assert_eq!(result(0), result(2));
+    assert_eq!(result(3)["scanned"], 1);
+    assert_eq!(result(4)["scanned"], 1024);
+    for bad in &r[5..] {
+        assert_eq!(bad["error"]["code"], -32602);
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), data);
+}

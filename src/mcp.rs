@@ -361,6 +361,42 @@ fn name(s: &str) -> bool {
     !s.is_empty() && !s.contains(['#', '"']) && !s.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+// Both encodings must produce the same order for reward ties and resume tokens.
+fn normalize_candidates(value: &mut Value, retain: bool) -> bool {
+    if let Value::Object(fields) = value {
+        let (Some(prefix), Some(text)) =
+            (fields.get("prefix").and_then(Value::as_str), fields.get("suffixes").and_then(Value::as_str))
+        else {
+            return false;
+        };
+        if fields.len() != 2 || (!prefix.is_empty() && !name(prefix)) {
+            return false;
+        }
+        // Bound expansion and reject duplicates before allocating any full names.
+        let mut suffixes = Vec::new();
+        for suffix in text.split(' ') {
+            if suffixes.len() == 1024 || prefix.len() + suffix.len() > lines::events::LONG_NAME || !name(suffix) {
+                return false;
+            }
+            suffixes.push(suffix);
+        }
+        suffixes.sort_unstable();
+        if suffixes.windows(2).any(|pair| pair[0] == pair[1]) {
+            return false;
+        }
+        *value = Value::Array(suffixes.into_iter().map(|suffix| Value::String([prefix, suffix].concat())).collect());
+        return true;
+    }
+    let Some(ids) = value.as_array_mut() else { return false };
+    if ids.len() > 1024
+        || !ids.iter().all(|v| v.as_str().is_some_and(|s| name(s) && (!retain || s.len() <= lines::events::LONG_NAME)))
+    {
+        return false;
+    }
+    ids.sort_unstable_by(|a, b| a.as_str().cmp(&b.as_str()));
+    !ids.windows(2).any(|pair| pair[0] == pair[1])
+}
+
 impl Tool {
     fn schema(&self, actor: Option<&str>) -> Value {
         let mut props = json!({});
@@ -389,7 +425,10 @@ impl Tool {
                 Limit(max) => json!({"type":"integer","minimum":1,"maximum":max,"default":10}),
                 Amount => json!({"type":"integer","minimum":2,"maximum":1000000000}),
                 Candidates => {
-                    json!({"type":"array","items":{"type":"string","minLength":1},"maxItems":1024,"uniqueItems":true,
+                    json!({"oneOf":[{"type":"array","items":{"type":"string","minLength":1},"maxItems":1024,"uniqueItems":true},
+                        {"type":"object","required":["prefix","suffixes"],"additionalProperties":false,
+                         "properties":{"prefix":{"type":"string"},"suffixes":{"type":"string","minLength":1}},
+                         "description":"Prepend prefix literally to each of 1–1024 distinct suffixes joined with single ASCII spaces. Each resulting ID must fit in 500 bytes."}],
                     "description":"Rank only these IDs, e.g. offer_changes.added. Skip unavailable or ineligible jobs. Empty selects none. Omit for the whole market. Repeat the same list on commit."})
                 }
                 Names(max) | CompactIds(max) => {
@@ -426,20 +465,10 @@ impl Tool {
             {
                 return false;
             }
-            // Only candidates are a set. Sort in place for duplicate checks and reward ties.
-            if let Some(ids) = args.get_mut("candidates") {
-                let Some(ids) = ids.as_array_mut() else { return false };
-                if ids.len() > 1024
-                    || !ids.iter().all(|v| {
-                        v.as_str().is_some_and(|s| name(s) && (!retain || s.len() <= lines::events::LONG_NAME))
-                    })
-                {
-                    return false;
-                }
-                ids.sort_unstable_by(|a, b| a.as_str().cmp(&b.as_str()));
-                if ids.windows(2).any(|pair| pair[0] == pair[1]) {
-                    return false;
-                }
+            if let Some(ids) = args.get_mut("candidates")
+                && !normalize_candidates(ids, retain)
+            {
+                return false;
             }
         }
         args.as_object().is_some_and(|obj| obj.keys().all(|k| self.2.iter().any(|p| p.0 == k)))
