@@ -2,6 +2,7 @@
 use crate::market::{self, Market};
 use lines::Document as _;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
 
 const VERSION: &str = "2025-11-25";
@@ -384,7 +385,8 @@ fn normalize_candidates(value: &mut Value, retain: bool) -> bool {
         if suffixes.windows(2).any(|pair| pair[0] == pair[1]) {
             return false;
         }
-        *value = Value::Array(suffixes.into_iter().map(|suffix| Value::String([prefix, suffix].concat())).collect());
+        let sorted = suffixes.join(" ");
+        *fields.get_mut("suffixes").unwrap() = Value::String(sorted);
         return true;
     }
     let Some(ids) = value.as_array_mut() else { return false };
@@ -1103,24 +1105,36 @@ fn reusable_arrivals(
         who,
         unit,
         added.len(),
-        rank_arrivals(ledger, who, unit, limit, added.iter().map(|id| id.as_str()), false),
+        rank_arrivals(ledger, who, unit, limit, "", added.iter().map(|id| id.as_str()), false),
     )
 }
 
 type ReuseOrder = (lines::Name, lines::Name, u64, bool);
+
+// Keep only one expanded ID during a scan. Suffix order is full ID order for a fixed prefix.
+fn lookup_id<'a>(buffer: &'a mut String, prefix: &str, id: &'a str) -> &'a str {
+    if prefix.is_empty() {
+        return id;
+    }
+    buffer.truncate(prefix.len());
+    buffer.push_str(id);
+    buffer
+}
 
 fn rank_arrivals<'a>(
     ledger: &deals::Ledger,
     who: &str,
     unit: u64,
     limit: usize,
+    prefix: &'a str,
     added: impl IntoIterator<Item = &'a str>,
     exact: bool,
 ) -> impl ExactSizeIterator<Item = ReuseOrder> + 'a {
     use std::cmp::Reverse;
     let mut best = std::collections::BinaryHeap::new();
+    let mut buffer = prefix.to_owned();
     for id in added {
-        let Some(c) = available_offer(ledger, id, who) else { continue };
+        let Some(c) = available_offer(ledger, lookup_id(&mut buffer, prefix, id), who) else { continue };
         let earned = c.reward.split_fee().1.earned;
         if earned <= unit || c.proof.is_empty() || (exact && !c.proof.starts_with("sha256-")) {
             continue;
@@ -1136,9 +1150,9 @@ fn rank_arrivals<'a>(
             }
         }
     }
-    best.into_sorted_vec()
-        .into_iter()
-        .map(|Reverse((earned, _, Reverse(id), src, assigned))| (src, id.into(), earned, assigned))
+    best.into_sorted_vec().into_iter().map(move |Reverse((earned, _, Reverse(id), src, assigned))| {
+        (src, lookup_id(&mut buffer, prefix, id).into(), earned, assigned)
+    })
 }
 
 fn reuse_summary(
@@ -1310,6 +1324,7 @@ fn proof_job<'a>(ledger: &'a deals::Ledger, id: &str, who: &str) -> Result<deals
 #[derive(Default)]
 struct Arrivals {
     token: String,
+    prefix: String,
     ids: Vec<lines::Name>,
     revision: String,
     // Retained sets hold at most 1024 IDs. Keep only their sorted positions across calls.
@@ -1318,13 +1333,19 @@ struct Arrivals {
 }
 
 impl Arrivals {
-    fn rank(&mut self, ledger: &deals::Ledger, revision: &str, who: &str) -> impl Iterator<Item = &lines::Name> {
+    fn rank(
+        &mut self,
+        ledger: &deals::Ledger,
+        revision: &str,
+        who: &str,
+    ) -> impl Iterator<Item = Cow<'_, lines::Name>> {
         use std::cmp::Reverse;
         if self.revision != revision {
             let mut keys = Vec::new();
             let mut sources = [("", false); 4];
+            let mut buffer = self.prefix.clone();
             for (i, id) in self.ids.iter().enumerate() {
-                let Some(c) = available_offer(ledger, id, who) else { continue };
+                let Some(c) = available_offer(ledger, lookup_id(&mut buffer, &self.prefix, id), who) else { continue };
                 let earned = c.reward.split_fee().1.earned;
                 if earned == 0 || !c.proof.starts_with("sha256-") {
                     continue;
@@ -1347,12 +1368,19 @@ impl Arrivals {
             self.paid = 0;
             revision.clone_into(&mut self.revision);
         }
-        self.ranked[self.paid..].iter().map(|&i| &self.ids[usize::from(i)])
+        self.ranked[self.paid..].iter().map(|&i| {
+            let id = &self.ids[usize::from(i)];
+            if self.prefix.is_empty() {
+                Cow::Borrowed(id)
+            } else {
+                Cow::Owned([self.prefix.as_str(), id.as_str()].concat().into())
+            }
+        })
     }
 }
 
 enum ExactOrder<'a> {
-    Retained(&'a lines::Name),
+    Retained(Cow<'a, lines::Name>),
     Ranked(ReuseOrder),
 }
 
@@ -1430,7 +1458,7 @@ fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &
         let mut totals: Vec<u64> = if let Some(set) = retained {
             let mut rewards = Vec::new();
             for id in set.rank(ledger, &revision, who).take(limit) {
-                let reward = proof_job(ledger, id, who)?.reward.split_fee().1.earned;
+                let reward = proof_job(ledger, &id, who)?.reward.split_fee().1.earned;
                 if reward <= floor {
                     break;
                 }
@@ -1500,10 +1528,7 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
         costs
     });
     let floor = costs.iter().flatten().fold(unit, |low, c| low.min(c.as_u64().unwrap()));
-    let mut candidates = args.get_mut("candidates").map(|v| {
-        let Value::Array(ids) = v.take() else { unreachable!() };
-        ids
-    });
+    let mut candidates = args.get_mut("candidates").map(Value::take);
     let commit = args["commit_revision"].as_str();
     let prepare = args["prepare"] == true;
     if prepare {
@@ -1536,20 +1561,30 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
         // Hash the canonical, space-delimited set while moving IDs out of the request.
         let mut key = Sha256::new();
         key.update(format!("candidates {revision} {who}"));
-        let ids = candidates
-            .take()
-            .unwrap()
-            .into_iter()
-            .map(|v| {
-                let Value::String(id) = v else { unreachable!() };
-                key.update(b" ");
-                key.update(id.as_bytes());
-                id.into()
-            })
-            .collect();
+        let (prefix, ids) = match candidates.take().unwrap() {
+            Value::Array(ids) => (
+                String::new(),
+                ids.into_iter()
+                    .map(|v| {
+                        let Value::String(id) = v else { unreachable!() };
+                        lines::Name::from(id)
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            Value::Object(mut fields) => {
+                let Value::String(prefix) = fields.remove("prefix").unwrap() else { unreachable!() };
+                (prefix, fields["suffixes"].as_str().unwrap().split(' ').map(lines::Name::from).collect())
+            }
+            _ => unreachable!(),
+        };
+        for id in &ids {
+            key.update(b" ");
+            key.update(prefix.as_bytes());
+            key.update(id.as_bytes());
+        }
         let token = lines::to_hex(&key.finalize());
         resume = Some(token.clone());
-        Some(session.retained.insert(Arrivals { token, ids, ..Arrivals::default() }))
+        Some(session.retained.insert(Arrivals { token, prefix, ids, ..Arrivals::default() }))
     } else {
         None
     };
@@ -1560,15 +1595,22 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
         (
             added.len(),
             Box::new(
-                rank_arrivals(ledger, who, floor, limit, added.iter().map(|id| id.as_str()), true)
+                rank_arrivals(ledger, who, floor, limit, "", added.iter().map(|id| id.as_str()), true)
                     .map(ExactOrder::Ranked),
             ),
         )
-    } else if let Some(ids) = &candidates {
+    } else if let Some(Value::Object(fields)) = &candidates {
+        let prefix = fields["prefix"].as_str().unwrap();
+        let suffixes = fields["suffixes"].as_str().unwrap().split(' ');
+        (
+            suffixes.clone().count(),
+            Box::new(rank_arrivals(ledger, who, floor, limit, prefix, suffixes, true).map(ExactOrder::Ranked)),
+        )
+    } else if let Some(Value::Array(ids)) = &candidates {
         (
             ids.len(),
             Box::new(
-                rank_arrivals(ledger, who, floor, limit, ids.iter().map(|id| id.as_str().unwrap()), true)
+                rank_arrivals(ledger, who, floor, limit, "", ids.iter().map(|id| id.as_str().unwrap()), true)
                     .map(ExactOrder::Ranked),
             ),
         )
@@ -1586,9 +1628,8 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     let (mut id_text, mut source_text) = (String::new(), String::new());
     let (mut gross, mut fee, mut earned) = (0u64, 0u64, 0u64);
     for (i, order) in orders.enumerate() {
-        use std::borrow::Cow;
         let (id, known) = match order {
-            ExactOrder::Retained(id) => (Cow::Borrowed(id), None),
+            ExactOrder::Retained(id) => (id, None),
             ExactOrder::Ranked((source, id, reward, _)) => (Cow::Owned(id), Some((source, reward))),
         };
         let claim = proof_job(ledger, &id, who)?;
@@ -2065,15 +2106,15 @@ fn retained_rank_keeps_the_last_position_and_rebuilds_after_cancellation() {
         ledger.add(0, &format!("offer {id} p {amount} {proof}")).unwrap();
         arrivals.ids.push(id.into());
     }
-    let names = arrivals.rank(&ledger, "one", "m").map(|id| id.as_str()).collect::<Vec<_>>();
+    let names = arrivals.rank(&ledger, "one", "m").map(|id| id.into_owned().into_string()).collect::<Vec<_>>();
     assert_eq!(names.len(), 1024);
     assert_eq!(&names[..3], &["j1023", "j0000", "j0001"]);
     assert_eq!(std::mem::size_of_val(arrivals.ranked.as_slice()), 2048);
     arrivals.paid = 1023;
-    assert_eq!(arrivals.rank(&ledger, "one", "m").next().unwrap(), "j1022");
+    assert_eq!(arrivals.rank(&ledger, "one", "m").next().unwrap().as_str(), "j1022");
     ledger.add(0, "cancel j1023 p").unwrap();
     let mut ranked = arrivals.rank(&ledger, "two", "m");
-    assert_eq!(ranked.next().unwrap(), "j0000");
+    assert_eq!(ranked.next().unwrap().as_str(), "j0000");
     assert_eq!(ranked.count(), 1022);
 }
 
@@ -2090,4 +2131,29 @@ fn profitable_prefix_matches_every_linear_cut_including_equal_rewards() {
         rewards.push(next);
         totals.push(totals.last().copied().unwrap_or(0) + next);
     }
+}
+
+#[test]
+fn retained_prefix_stays_shared_across_repricing_and_rebuilds() {
+    let prefix = "한".repeat(165);
+    let mut ledger = deals::Ledger::default();
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    for event in ["deposit p 1000", &format!("offer src p 10 {proof}"), "prove src m 78"] {
+        ledger.add(0, event).unwrap();
+    }
+    let mut set =
+        Arrivals { prefix: prefix.clone(), ids: vec!["1".into(), "1가".into(), "2".into()], ..Default::default() };
+    for suffix in ["1가", "2"] {
+        ledger.add(0, &format!("offer {prefix}{suffix} p 20 {proof}")).unwrap();
+    }
+    let rank = |set: &mut Arrivals, l: &deals::Ledger, rev: &str| {
+        set.rank(l, rev, "m").map(|id| id.into_owned().into_string()).collect::<Vec<_>>()
+    };
+    let first = rank(&mut set, &ledger, "one");
+    assert_eq!(first, [format!("{prefix}1가"), format!("{prefix}2")]);
+    assert_eq!(rank(&mut set, &ledger, "one"), first);
+    ledger.add(0, &format!("cancel {prefix}1가 p")).unwrap();
+    ledger.add(0, &format!("offer {prefix}1 p 40 {proof}")).unwrap();
+    assert_eq!(rank(&mut set, &ledger, "two"), [format!("{prefix}1"), format!("{prefix}2")]);
+    assert_eq!(set.ids, ["1", "1가", "2"]);
 }
