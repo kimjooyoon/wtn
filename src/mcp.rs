@@ -1064,6 +1064,7 @@ impl Tool {
         actor: Option<&str>,
         args: &mut Value,
         session: &mut Session,
+        peers: (&[Session], &[Session]),
     ) -> Result<Value, String> {
         let arg = |key: &str| args[key].as_str().unwrap_or_default();
         let first = self.2.first().map_or("", |p| arg(p.0));
@@ -1490,7 +1491,7 @@ impl Tool {
                 if self.0 == "preview" { preview(first) } else { many(&args["ids"], preview) }
             }
             "reuse_costs" => reuse_costs(m, actor, args, session),
-            "reuse_exact" => reuse_exact(m, actor.ok_or("read-only session")?, args, session),
+            "reuse_exact" => reuse_exact(m, actor.ok_or("read-only session")?, args, session, peers),
             "commit_exact" => {
                 let batch = session
                     .pending
@@ -1504,7 +1505,7 @@ impl Tool {
                 }
                 let batch = session.pending.take().unwrap();
                 let mut result = json!({"ticket":batch.ticket});
-                let next = publish_exact(m, &mut result, &batch.revision, who, &batch.events, batch.cost, args)?;
+                let next = publish_exact(m, &mut result, &batch.revision, who, &batch.events.text, batch.cost, args)?;
                 // Only this revision-checked payment advances the retained prefix.
                 if let Some(terms) = batch.retained
                     && let Some(set) = &mut session.retained
@@ -1517,7 +1518,7 @@ impl Tool {
                         let mut request = json!({"resume":set.token,"if_revision":set.revision,
                             "unit_cost":terms.unit,"min_margin":terms.minimum,"limit":terms.limit,
                             "max_event_bytes":terms.budget,"packed":true,"prepare":true});
-                        match reuse_exact(m, who, &mut request, session) {
+                        match reuse_exact(m, who, &mut request, session, peers) {
                             Ok(plan) => result["next"] = plan,
                             Err(error) => result["next_error"] = Value::String(error),
                         }
@@ -4410,7 +4411,29 @@ struct Prepared {
     cost: i64,
     ticket: String,
     revision: String,
-    events: String,
+    events: Rc<BatchEvents>,
+    summary: Option<Rc<BatchSummary>>,
+}
+
+struct BatchEvents {
+    text: String,
+    hash: String,
+}
+
+struct BatchSummary {
+    request: Value,
+    preview: Value,
+    unit: u64,
+    minimum: u64,
+}
+
+fn exact_ticket(revision: &str, unit: u64, minimum: u64, hash: &str, slot: Option<u8>) -> String {
+    use std::fmt::Write;
+    let mut binding = format!("{revision} {unit} {minimum} {hash}");
+    if let Some(slot) = slot {
+        write!(binding, " session {slot}").unwrap();
+    }
+    deals::hash(binding.as_bytes())
 }
 
 fn retained_set<'a>(retained: &'a mut Option<Arrivals>, token: &str) -> Result<&'a mut Arrivals, String> {
@@ -4717,7 +4740,13 @@ impl SavedPolicy {
     }
 }
 
-fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Session) -> Result<Value, String> {
+fn reuse_exact(
+    m: &mut Market,
+    who: &str,
+    args: &mut Value,
+    session: &mut Session,
+    peers: (&[Session], &[Session]),
+) -> Result<Value, String> {
     use std::fmt::Write;
     let saved = if let Some(token) = args["policy"].as_str() {
         Some(
@@ -4753,13 +4782,44 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     let commit = args["commit_revision"].as_str();
     let prepare = args["prepare"] == true;
     let watch = args["watch"].as_str();
-    if prepare && watch.is_none() {
-        session.pending = None;
-    }
+    // Only whole-market summaries are pure for a fixed revision. Validate
+    // the local policy first, never replay cursor consumption or a save.
+    let reusable = prepare
+        && args["summary"] == true
+        && policies.is_none()
+        && costs.is_none()
+        && candidates.is_none()
+        && watch.is_none()
+        && args.get("since").is_none()
+        && args.get("resume").is_none();
+    let previous = if prepare && watch.is_none() { session.pending.take() } else { None };
     let (ledger, revision) = session.watch_view(m)?;
     if commit.or_else(|| args["if_revision"].as_str()).is_some_and(|r| r != revision) {
         return Err("ledger_changed: reconcile before submitting another batch".into());
     }
+    let pending = || peers.0.iter().chain(peers.1).filter_map(|s| s.pending.as_ref());
+    if reusable {
+        for batch in previous.iter().chain(peers.0.iter().chain(peers.1).filter_map(|s| s.pending.as_ref())) {
+            if batch.revision == revision
+                && let Some(summary) = &batch.summary
+                && summary.request == *args
+            {
+                let ticket = exact_ticket(&revision, summary.unit, summary.minimum, &batch.events.hash, session.slot);
+                let mut result = summary.preview.clone();
+                result["ticket"] = json!(ticket);
+                session.pending = Some(Prepared {
+                    retained: None,
+                    ticket,
+                    revision,
+                    cost: batch.cost,
+                    events: batch.events.clone(),
+                    summary: Some(summary.clone()),
+                });
+                return Ok(result);
+            }
+        }
+    }
+    drop(previous);
     let day = ledger.day;
     let mut resume = None;
     let mut local = None;
@@ -5077,18 +5137,24 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     }
     if prepare && eligible {
         // Bind the ticket to the exact ordered events and the reviewed economic terms.
-        let mut binding = format!("{revision} {unit} {minimum} {}", deals::hash(events.as_bytes()));
-        if let Some(slot) = session.slot {
-            write!(binding, " session {slot}").unwrap();
-        }
-        let ticket = deals::hash(binding.as_bytes());
+        let hash = deals::hash(events.as_bytes());
+        let ticket = exact_ticket(&revision, unit, minimum, &hash, session.slot);
         debug_assert_eq!(events.len(), event_bytes);
+        // Different scopes and economic terms may still produce identical
+        // event bytes. Compare bytes before sharing, keeping all terms local.
+        let events = pending()
+            .find(|b| b.events.hash == hash && b.events.text == events)
+            .map(|b| b.events.clone())
+            .unwrap_or_else(|| Rc::new(BatchEvents { text: events, hash }));
+        let summary =
+            reusable.then(|| Rc::new(BatchSummary { request: args.clone(), preview: result.clone(), unit, minimum }));
         result["ticket"] = json!(ticket);
         session.pending = Some(Prepared {
             retained: from_retained.then_some(RetainedBatch { count, unit, minimum, limit, budget }),
             ticket,
             revision,
             events,
+            summary,
             cost: cost as i64,
         });
         return Ok(result);
@@ -5722,7 +5788,9 @@ fn reply(
             let response = if tool.0 == "phase_alerts" {
                 phase_alerts(m, sessions, args)
             } else {
-                tool.run(m, actor, args, session)
+                let (left, rest) = sessions.split_at_mut(slot);
+                let (current, right) = rest.split_first_mut().unwrap();
+                tool.run(m, actor, args, current, (left, right))
             };
             match response {
                 Ok(value) => {
@@ -6461,7 +6529,7 @@ fn warm_batches_reuse_disjoint_pages_and_rebuild_after_cancellations() {
     let mut session = Session::default();
     let mut read = |start: usize, changed: bool, best: bool| {
         let mut args = json!({"who":"m","plans":&plans[start..start+64],"best_only":best});
-        let r = tool.run(&mut market, None, &mut args, &mut session).unwrap();
+        let r = tool.run(&mut market, None, &mut args, &mut session, (&[], &[])).unwrap();
         if best {
             assert_eq!(r["index"], 0);
             assert_eq!(r["item"]["ids"], json!([format!("j{start}-00")]));
@@ -6890,4 +6958,53 @@ fn retained_rank_matches_full_sort_and_preserves_deep_pages() {
     assert_eq!(set.rank(&ledger, "c", "m").count(), expected.len() - 10);
     assert_eq!(set.ranked, expected);
     assert_eq!(set.paid, 10);
+}
+
+#[test]
+fn shared_summary_keeps_ticket_terms_and_revision_local() {
+    let dir = std::env::temp_dir().join(format!("wtn-shared-summary-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let h = format!("sha256-{}", deals::hash(b"x"));
+    let text = format!("deposit p 5000\noffer src p 10 {h}\nprove src m 78\noffer a p 30 {h}\n");
+    std::fs::write(&path, &text).unwrap();
+    let mut m = Market::connect(dir.to_str().unwrap());
+    let mut sessions: [Session; 3] =
+        std::array::from_fn(|i| Session { ready: true, slot: Some(i as u8), ..Session::default() });
+    let mut ask = |sessions: &mut [Session], i: usize, args: Value| {
+        let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"reuse_exact","arguments":args,"_meta":{"io.github.kimjooyoon/session":i}}});
+        let mut response = reply(&mut m, Some("m"), false, sessions, request).unwrap();
+        response["result"].take()
+    };
+    let args = json!({"prepare":true,"summary":true,"unit_cost":1,"min_margin":1});
+    let a = ask(&mut sessions, 0, args.clone());
+    let b = ask(&mut sessions, 1, args.clone());
+    assert_ne!(a["structuredContent"]["ticket"], b["structuredContent"]["ticket"]);
+    let first = sessions[0].pending.as_ref().unwrap();
+    let second = sessions[1].pending.as_ref().unwrap();
+    assert!(Rc::ptr_eq(&first.events, &second.events));
+    assert!(Rc::ptr_eq(first.summary.as_ref().unwrap(), second.summary.as_ref().unwrap()));
+    let mut other = args.clone();
+    other["unit_cost"] = json!(2);
+    let c = ask(&mut sessions, 2, other);
+    assert_eq!(c["structuredContent"]["margin"], 26);
+    let third = sessions[2].pending.as_ref().unwrap();
+    assert!(Rc::ptr_eq(&sessions[0].pending.as_ref().unwrap().events, &third.events));
+    assert_eq!(third.cost, 2);
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "offer b p 20 {h}").unwrap();
+    let fresh = ask(&mut sessions, 1, args.clone());
+    assert_eq!(fresh["structuredContent"]["count"], 2);
+    assert_eq!(fresh["structuredContent"]["margin"], 45);
+    assert!(!Rc::ptr_eq(&sessions[0].pending.as_ref().unwrap().events, &sessions[1].pending.as_ref().unwrap().events));
+    let mut stale = args.clone();
+    stale["if_revision"] = a["structuredContent"]["revision"].clone();
+    assert_eq!(ask(&mut sessions, 0, stale)["isError"], true);
+    assert!(sessions[0].pending.is_none());
+    let mut scoped = args;
+    scoped["candidates"] = json!(["a"]);
+    let scoped = ask(&mut sessions, 0, scoped);
+    assert_eq!(scoped["structuredContent"]["count"], 1);
+    assert!(sessions[0].pending.as_ref().unwrap().summary.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
 }
