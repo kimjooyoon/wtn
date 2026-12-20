@@ -2048,19 +2048,34 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                 .filter(|d| (!d.rank.assigned_only || scope == "assigned") && marker.skipped_since(&d.marker).is_some())
                 .and_then(|d| d.rank.rows.iter().find(|(p, _)| p == proof).map(|(_, g)| g));
             let mut positive = 0;
-            for assigned in [false, true] {
-                if (assigned && scope == "open") || (!assigned && scope == "assigned") {
-                    continue;
+            let mut consider = |id: &str, reward: deals::Purse, payer| {
+                scanned += 1;
+                let (fee, payout) = reward.split_fee();
+                if payout.earned > 0 {
+                    positive += 1;
+                    rank(id, fee.sum(), payout, payer);
                 }
-                let count = cached
-                    .map_or(usize::MAX, |g| if assigned { g.assigned_count } else { g.orders - g.assigned_count });
-                let offers = ledger.proof_offers(who, assigned, cached.map_or(u64::MAX, |g| g.most));
-                for (id, c) in offers.filter(|(_, c)| c.proof == proof).take(count) {
-                    scanned += 1;
-                    let (fee, payout) = c.reward.split_fee();
-                    if payout.earned > 0 {
-                        positive += 1;
-                        rank(&id, fee.sum(), payout, c.payer);
+            };
+            let public = scope != "assigned";
+            let assigned = scope != "open";
+            let counts = cached.map(|g| [g.orders - g.assigned_count, g.assigned_count]);
+            let sides = [public, assigned];
+            let matches = counts.map(|n| (0..2).filter(|&i| sides[i]).map(|i| n[i]).sum());
+            if let Some(rows) = ledger.dense_offers(who, public, assigned, matches) {
+                for (id, c) in rows {
+                    if c.proof == proof {
+                        consider(id, c.reward, c.payer);
+                    }
+                }
+            } else {
+                for (i, enabled) in sides.into_iter().enumerate() {
+                    let count = counts.map_or(usize::MAX, |n| n[i]);
+                    if !enabled || count == 0 {
+                        continue;
+                    }
+                    let offers = ledger.proof_offers(who, i == 1, cached.map_or(u64::MAX, |g| g.most));
+                    for (id, c) in offers.filter(|(_, c)| c.proof == proof).take(count) {
+                        consider(&id, c.reward, c.payer);
                     }
                 }
             }
