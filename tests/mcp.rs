@@ -5512,3 +5512,89 @@ fn gap_ids_reject_noncanonical_gaps_overflow_and_excess_repeats_before_replacing
     }
     assert_eq!(replies.last().unwrap()["result"]["structuredContent"]["watch"], token);
 }
+
+#[test]
+fn watched_exact_poll_is_scoped_atomic_and_matches_explicit_tickets() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-watched-exact-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    let baseline = format!(
+        "deposit p 50000\noffer src p 10 {proof}\nprove src m 78\noffer old p 600 {proof}\noffer gone p 40 {proof}\n"
+    );
+    let additions = format!(
+        "offer outside p 900 {proof}\noffer j98 p 40 {proof}\noffer j100 p 40 {proof}\noffer private p 250 other {proof}\ncancel gone p\n"
+    );
+    fs::write(&path, &baseline).unwrap();
+    let start = ("watch_phases", json!({"ids":"old gone j98 j100 j98 private","repeat":2,"counts_only":true}));
+    let options = &["--as", "m"];
+    let r = session(&dir.0, options, vec![start.clone()]);
+    let token = r[0]["result"]["structuredContent"]["watch"].clone();
+    let mut args = json!({"watch":token,"unit_cost":2,"min_margin":1,"limit":1,"prepare":true,"costs":[1,5,90]});
+    let mut calls = vec![start];
+    for (key, value) in [
+        ("since", json!("other")),
+        ("resume", json!("other")),
+        ("candidates", json!([])),
+        ("prepare", json!(false)),
+        ("commit_revision", json!("0".repeat(64))),
+        ("limit", json!(513)),
+    ] {
+        let mut bad = args.clone();
+        bad[key] = value;
+        calls.push(("reuse_exact", bad));
+    }
+    let mut stale = args.clone();
+    stale["if_revision"] = json!("0".repeat(64));
+    calls.push(("reuse_exact", stale));
+    calls.push(("reuse_exact", args.clone()));
+    calls.push(("reuse_exact", args.clone()));
+    args.as_object_mut().unwrap().remove("watch");
+    args["candidates"] = json!(["j98", "private", "j100"]);
+    calls.push(("reuse_exact", args));
+    let replies = session_after(&dir.0, options, calls, |i| {
+        if i == 0 {
+            write!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "{additions}").unwrap();
+        }
+    });
+    for r in &replies[1..7] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    for (i, code) in [(7, "ledger_changed"), (9, "watch_expired")] {
+        assert!(replies[i]["result"]["content"][0]["text"].as_str().unwrap().starts_with(code));
+    }
+    let mut actual = replies[8]["result"]["structuredContent"].clone();
+    assert_eq!(actual["ids"], json!(["j100"]));
+    assert_eq!(actual["scanned"], 3);
+    assert_eq!(actual["other_changes"], json!({"cancelled":["gone"]}));
+    assert_eq!(actual["counts"], json!({"offered":10,"cancelled":2}));
+    assert!(actual["resume"].is_string() && actual["watch"] != token);
+    for key in ["watch", "resume", "counts", "other_changes"] {
+        actual.as_object_mut().unwrap().remove(key);
+    }
+    assert_eq!(actual, replies[10]["result"]["structuredContent"]);
+    assert_eq!(fs::read_to_string(path).unwrap(), baseline + &additions);
+}
+
+#[test]
+fn watched_exact_empty_poll_never_falls_back_to_market() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-watched-empty-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    fs::write(
+        dir.0.join("market.deals"),
+        format!("deposit p 5000\noffer src p 10 {proof}\nprove src m 78\noffer outside p 500 {proof}\n"),
+    )
+    .unwrap();
+    let start = ("watch_phases", json!({"ids":"outside missing","counts_only":true}));
+    let options = &["--as", "m"];
+    let token = session(&dir.0, options, vec![start.clone()])[0]["result"]["structuredContent"]["watch"].clone();
+    let poll = ("reuse_exact", json!({"watch":token,"prepare":true,"unit_cost":0,"min_margin":0}));
+    let replies = session(&dir.0, options, vec![start, poll]);
+    let result = &replies[1]["result"]["structuredContent"];
+    assert_eq!(result["watch"], token);
+    assert_eq!(result["scanned"], 0);
+    assert_eq!(result["eligible"], false);
+    assert_eq!(result["other_changes"], json!({}));
+    assert!(result.get("ticket").is_none() && result.get("resume").is_none());
+}

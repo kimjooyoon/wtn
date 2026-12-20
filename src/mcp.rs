@@ -542,6 +542,7 @@ const TOOLS: &[Tool] = &[
             ("min_margin", BATCH_TOTAL),
             ("limit", Limit(32768)),
             ("candidates", Candidates),
+            ("watch", OptionalName),
             (
                 "retain",
                 Flag(
@@ -777,6 +778,11 @@ impl Tool {
                 "description":"Use a demand proof ID. Select all matching offers at this read, including new arrivals."
             }));
         }
+        if self.0 == "reuse_exact" {
+            props["watch"]["description"] = json!(
+                "Last watch_phases token. With prepare=true, consume all phase changes, rank only newly offered watched IDs, return watch, counts and packed other_changes. Nonempty offers replace the retained set and return resume. Excludes candidates, since and resume. Limit up to 512."
+            );
+        }
         if matches!(self.0, "earnings" | "draft_plan" | "phases" | "watch_phases" | "reuse_exact") {
             let (field, max) = if self.0 == "reuse_exact" { ("candidates", 1024) } else { ("ids", 32768) };
             let forms = props[field]["oneOf"].as_array_mut().unwrap();
@@ -829,6 +835,7 @@ impl Tool {
             }
         }
         if self.0 == "reuse_exact" {
+            let watch = args.get("watch").is_some();
             let since = args.get("since").is_some();
             let resume = args.get("resume").is_some();
             let limit = args["limit"].as_u64().unwrap_or(10);
@@ -836,10 +843,12 @@ impl Tool {
             let formats = ["compact", "packed", "summary"].iter().filter(|&&field| args[field] == true).count();
             if (args.get("max_event_bytes").is_some() && (args["prepare"] != true || (since && !retain)))
                 || (args["with_earnings"] == true && args.get("commit_revision").is_none())
-                || (retain && !since && args.get("candidates").is_none())
+                || (retain && !watch && !since && args.get("candidates").is_none())
                 || (retain && (args["prepare"] != true || limit > 512))
+                || (watch && (since || resume))
                 || (since && resume)
-                || ((since || resume) && (args["prepare"] != true || args.get("candidates").is_some() || limit > 512))
+                || ((watch || since || resume)
+                    && (args["prepare"] != true || args.get("candidates").is_some() || limit > 512))
                 || (args.get("costs").is_some() && limit > 512)
                 || ((args["prepare"] == true || args.get("costs").is_some() || args.get("if_revision").is_some())
                     && args.get("commit_revision").is_some())
@@ -3976,7 +3985,7 @@ struct Arrivals {
     ids: Vec<lines::Name>,
     revision: String,
     marker: Option<deals::ExactMarker>,
-    // Retained sets hold at most 1024 IDs. Keep only their sorted positions across calls.
+    // Watched sets have at most 32768 IDs. Store their sorted positions across calls.
     ranked: Vec<u16>,
     paid: usize,
 }
@@ -3999,6 +4008,35 @@ impl<'a> RetainedId<'a> {
 }
 
 impl Arrivals {
+    fn watched(group: deals::PhaseIds, token: String) -> Self {
+        let (prefix, ids) = match group {
+            deals::PhaseIds::Names { mut prefix, mut tails } => {
+                // A watch can store the entire shortest ID as its prefix.
+                // Packed previews need a nonempty suffix for every order.
+                if tails.first().is_some_and(String::is_empty)
+                    && let Some(last) = prefix.pop()
+                {
+                    for tail in &mut tails {
+                        tail.insert(0, last);
+                    }
+                }
+                (prefix, tails.into_iter().map(lines::Name::from).collect())
+            }
+            deals::PhaseIds::Numbers { prefix, first, step, ranks } => {
+                let width = first.len();
+                let start = first.parse::<i64>().unwrap();
+                let mut ids: Vec<_> = ranks
+                    .into_iter()
+                    .map(|rank| lines::name!("{:0width$}", start + step * rank as i64, width = width))
+                    .collect();
+                // Reward ties are resolved lexically even when padding grows.
+                ids.sort_unstable();
+                (prefix, ids)
+            }
+        };
+        Self { token, prefix, ids, ..Self::default() }
+    }
+
     fn rank(&mut self, ledger: &deals::Ledger, revision: &str, who: &str) -> impl Iterator<Item = RetainedId<'_>> {
         use std::cmp::Reverse;
         // An unrelated append still changes the ticket revision, even when the rank is reusable.
@@ -4249,7 +4287,8 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     let mut candidates = args.get_mut("candidates").map(Value::take);
     let commit = args["commit_revision"].as_str();
     let prepare = args["prepare"] == true;
-    if prepare {
+    let watch = args["watch"].as_str();
+    if prepare && watch.is_none() {
         session.pending = None;
     }
     let (ledger, revision) = m.deals.read_versioned()?;
@@ -4259,7 +4298,25 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
     let day = ledger.day;
     let mut resume = None;
     let mut local = None;
-    let retained = if let Some(since) = args["since"].as_str() {
+    let mut poll = None;
+    let retained = if let Some(previous) = watch {
+        let mut delta = ledger
+            .packed_phase_ids(previous, &revision, true)
+            .ok_or("watch_expired: restart watch_phases with the original IDs")?;
+        session.pending = None;
+        let offers = delta.changes.remove("offered");
+        let set = if let Some(group) = offers {
+            let token = deals::hash(format!("watched {who} {previous} {}", delta.watch).as_bytes());
+            resume = Some(token.clone());
+            Some(session.retained.insert(Arrivals::watched(group, token)))
+        } else {
+            // Never fall through to the market-wide scan on an empty change set.
+            candidates = Some(Value::Array(Vec::new()));
+            None
+        };
+        poll = Some(delta);
+        set
+    } else if let Some(since) = args["since"].as_str() {
         // Consume only after validation. Even 512 events with three 500-byte names fit in 1 MiB.
         let (added, _) = ledger
             .offer_changes(Some(since), &revision)
@@ -4483,6 +4540,14 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
         let mut comparison = json!({"limit":limit,"min_margin":minimum});
         compare_costs(&mut comparison, costs, &totals, minimum);
         result["comparison"] = comparison;
+    }
+    if let Some(delta) = poll {
+        result["watch"] = Value::String(delta.watch);
+        result["counts"] = json!(delta.counts);
+        result["other_changes"] = json!({});
+        for (label, group) in delta.changes {
+            result["other_changes"][label] = pack_phase_ids(group);
+        }
     }
     if let Some(token) = resume {
         result["resume"] = json!(token);
