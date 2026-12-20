@@ -4421,10 +4421,67 @@ struct BatchEvents {
 }
 
 struct BatchSummary {
-    request: Value,
     preview: Value,
+    limit: usize,
+    budget: Option<usize>,
+    policy: Option<String>,
     unit: u64,
     minimum: u64,
+    last_reward: u64,
+}
+
+impl BatchSummary {
+    // A filled prefix is independent of price below its lowest payout.
+    // Both scans reach the same cutoff: until the heap fills with better
+    // payouts the gross upper bound cannot stop either scan. A shorter
+    // prefix may hide cheaper orders or the next event past a byte cap.
+    fn reprice(&self, unit: u64, minimum: u64, saved: Option<&SavedPolicy>) -> Option<(Value, u64, u64)> {
+        let count = self.preview["count"].as_u64().unwrap();
+        let earned = self.preview["earned"].as_u64().unwrap();
+        let full = count == self.limit as u64;
+        let (index, price, required) = if let Some(policy) = saved {
+            if self.policy.as_ref() == Some(&policy.token) {
+                return Some((self.preview.clone(), self.unit, self.minimum));
+            }
+            if !full {
+                return None;
+            }
+            // Stop at the first term whose shorter prefix is unknown.
+            let mut selected = policy.choices[0];
+            for &terms @ (_, cost, floor) in &policy.choices {
+                if cost >= self.last_reward {
+                    return None;
+                }
+                if earned - count * cost >= floor {
+                    selected = terms;
+                    break;
+                }
+            }
+            selected
+        } else {
+            if !(self.policy.is_none() && self.unit == unit || full && unit < self.last_reward) {
+                return None;
+            }
+            (0, unit, minimum)
+        };
+        let mut result = self.preview.clone();
+        if saved.is_some() {
+            result["policy_index"] = json!(index);
+            result["unit_cost"] = json!(price);
+            result["min_margin"] = json!(required);
+        } else if self.policy.is_some() {
+            let fields = result.as_object_mut().unwrap();
+            fields.remove("policy_index");
+            fields.remove("unit_cost");
+            fields.remove("min_margin");
+        }
+        let cost = count * price;
+        let margin = earned - cost;
+        result["cost"] = json!(cost);
+        result["margin"] = json!(margin);
+        result["eligible"] = json!(margin >= required);
+        Some((result, price, required))
+    }
 }
 
 fn exact_ticket(revision: &str, unit: u64, minimum: u64, hash: &str, slot: Option<u8>) -> String {
@@ -4797,21 +4854,26 @@ fn reuse_exact(
     if commit.or_else(|| args["if_revision"].as_str()).is_some_and(|r| r != revision) {
         return Err("ledger_changed: reconcile before submitting another batch".into());
     }
+    let budget = args["max_event_bytes"].as_u64().map(|v| v as usize);
     let pending = || peers.0.iter().chain(peers.1).filter_map(|s| s.pending.as_ref());
     if reusable {
         for batch in previous.iter().chain(peers.0.iter().chain(peers.1).filter_map(|s| s.pending.as_ref())) {
             if batch.revision == revision
                 && let Some(summary) = &batch.summary
-                && summary.request == *args
+                && summary.limit == limit
+                && summary.budget == budget
+                && let Some((mut result, price, required)) = summary.reprice(unit, minimum, saved.as_deref())
             {
-                let ticket = exact_ticket(&revision, summary.unit, summary.minimum, &batch.events.hash, session.slot);
-                let mut result = summary.preview.clone();
+                if result["eligible"] != true {
+                    return Ok(result);
+                }
+                let ticket = exact_ticket(&revision, price, required, &batch.events.hash, session.slot);
                 result["ticket"] = json!(ticket);
                 session.pending = Some(Prepared {
                     retained: None,
                     ticket,
                     revision,
-                    cost: batch.cost,
+                    cost: result["cost"].as_i64().unwrap(),
                     events: batch.events.clone(),
                     summary: Some(summary.clone()),
                 });
@@ -4905,7 +4967,6 @@ fn reuse_exact(
         String::new()
     };
     let from_retained = retained.is_some();
-    let budget = args["max_event_bytes"].as_u64().map(|v| v as usize);
     // At least one byte each for target and source. Include one overflow row.
     let rank_limit = budget.map_or(limit, |bytes| limit.min(bytes / ("reuse   \n".len() + who.len() + 2) + 1));
     let (scanned, orders): (_, Box<dyn Iterator<Item = ExactOrder>>) = if let Some(set) = retained {
@@ -4970,6 +5031,7 @@ fn reuse_exact(
     let summary = args["summary"] == true;
     let compact = args["compact"] == true;
     let mut event_bytes = 0;
+    let mut last_reward = 0;
     let mut ranked_bytes = 0;
     let mut next_event_bytes = None;
     let mut events = String::new();
@@ -5033,6 +5095,7 @@ fn reuse_exact(
         gross += claim.amount;
         fee += deals::fee(claim.amount);
         earned += reward;
+        last_reward = reward;
         // Without an explicit budget, preserve all-or-nothing overflow rejection.
         event_bytes += line_bytes;
         if event_bytes > LIMIT {
@@ -5146,8 +5209,17 @@ fn reuse_exact(
             .find(|b| b.events.hash == hash && b.events.text == events)
             .map(|b| b.events.clone())
             .unwrap_or_else(|| Rc::new(BatchEvents { text: events, hash }));
-        let summary =
-            reusable.then(|| Rc::new(BatchSummary { request: args.clone(), preview: result.clone(), unit, minimum }));
+        let summary = reusable.then(|| {
+            Rc::new(BatchSummary {
+                limit,
+                budget,
+                policy: args["policy"].as_str().map(str::to_owned),
+                preview: result.clone(),
+                unit,
+                minimum,
+                last_reward,
+            })
+        });
         result["ticket"] = json!(ticket);
         session.pending = Some(Prepared {
             retained: from_retained.then_some(RetainedBatch { count, unit, minimum, limit, budget }),
@@ -6991,6 +7063,20 @@ fn shared_summary_keeps_ticket_terms_and_revision_local() {
     let third = sessions[2].pending.as_ref().unwrap();
     assert!(Rc::ptr_eq(&sessions[0].pending.as_ref().unwrap().events, &third.events));
     assert_eq!(third.cost, 2);
+    let mut repriced = args.clone();
+    repriced["min_margin"] = json!(28);
+    let rejected = ask(&mut sessions, 2, repriced.clone());
+    assert_eq!(rejected["structuredContent"]["eligible"], false);
+    assert!(rejected["structuredContent"].get("ticket").is_none());
+    assert!(sessions[2].pending.is_none());
+    repriced["min_margin"] = json!(27);
+    let accepted = ask(&mut sessions, 2, repriced);
+    assert_eq!(accepted["structuredContent"]["margin"], 27);
+    assert_ne!(accepted["structuredContent"]["ticket"], a["structuredContent"]["ticket"]);
+    assert!(Rc::ptr_eq(
+        sessions[0].pending.as_ref().unwrap().summary.as_ref().unwrap(),
+        sessions[2].pending.as_ref().unwrap().summary.as_ref().unwrap()
+    ));
     let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
     writeln!(file, "offer b p 20 {h}").unwrap();
     let fresh = ask(&mut sessions, 1, args.clone());
@@ -7001,6 +7087,21 @@ fn shared_summary_keeps_ticket_terms_and_revision_local() {
     stale["if_revision"] = a["structuredContent"]["revision"].clone();
     assert_eq!(ask(&mut sessions, 0, stale)["isError"], true);
     assert!(sessions[0].pending.is_none());
+    let mut full = args.clone();
+    full["limit"] = json!(2);
+    ask(&mut sessions, 0, full.clone());
+    full["unit_cost"] = json!(18);
+    let changed = ask(&mut sessions, 2, full.clone());
+    assert_eq!(changed["structuredContent"]["margin"], 11);
+    assert_eq!(sessions[2].pending.as_ref().unwrap().cost, 36);
+    assert!(Rc::ptr_eq(
+        sessions[0].pending.as_ref().unwrap().summary.as_ref().unwrap(),
+        sessions[2].pending.as_ref().unwrap().summary.as_ref().unwrap()
+    ));
+    full["unit_cost"] = json!(19);
+    let cut = ask(&mut sessions, 2, full);
+    assert_eq!(cut["structuredContent"]["count"], 1);
+    assert_eq!(cut["structuredContent"]["margin"], 9);
     let mut scoped = args;
     scoped["candidates"] = json!(["a"]);
     let scoped = ask(&mut sessions, 0, scoped);
