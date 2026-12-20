@@ -38,9 +38,9 @@ fn session(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>) -> Vec<Value
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 22,
-            Some(&"--sponsor") => 24,
-            _ => 27,
+            None => 23,
+            Some(&"--sponsor") => 25,
+            _ => 28,
         }
     );
     let replies = calls
@@ -600,6 +600,19 @@ fn plan_separates_contested_orders_and_aggregates_each_payer_before_costs() {
     assert_eq!(page(2)["items"][0]["margin"], -255_999_999_958i64);
     assert!(result[3..9].iter().all(|r| r["error"]["code"] == -32602));
     assert_eq!(page(9)["items"], json!([]));
+    let demand = run(vec![
+        ("demand", json!({"who":"maker","cost":32,"limit":1})),
+        ("demand", json!({"who":"maker","cost":32,"cursor":"bad"})),
+        ("demand", json!({"who":"maker","cost":32,"limit":0})),
+    ]);
+    assert_eq!(
+        demand[0]["result"]["structuredContent"],
+        json!({"day":0,"who":"maker","cost":32,
+        "scanned":7,"skipped":2,"groups":2,"items":[{"proof":rule,"rules":"starts report",
+        "assigned":2,"open":2,"paying_accounts":2,"payers":3,"gross":83,"fee":7,"net":76,
+        "earned":42,"margin":10,"assigned_margin":0,"margin_without_largest_payer":-19}]})
+    );
+    assert!(demand[1..].iter().all(|r| r["error"]["code"] == -32602));
     let rest = run(vec![("plan_work", json!({"who":"maker","cost":32,"cursor":page(9)["next_cursor"]}))]);
     assert_eq!(rest[0]["result"]["structuredContent"]["items"], page(0)["items"]);
     assert_eq!(fs::read_to_string(&path).unwrap(), data);
@@ -644,6 +657,34 @@ fn plans_keep_large_rewards_and_repeated_payers_across_pages() {
     assert_eq!(b["margin"], 949_999_999);
     assert_eq!(a["margin_without_largest_payer"], -1);
     assert_eq!(b["proof"], a["proof"]);
+    let reply = session(&dir.0, &[], vec![("demand", json!({"who":"maker","cost":1}))]);
+    let g = &reply[0]["result"]["structuredContent"]["items"][0];
+    assert_eq!(g["margin"], 244_149_999_999u64);
+    assert_eq!(g["margin_without_largest_payer"], -1);
+    assert_eq!(g["open"], 257);
+}
+
+#[test]
+fn demand_charges_once_across_pages_and_refreshes_after_cancellation() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-demand-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = deals::hash(b"has x");
+    let mut data = "check 6861732078\n".to_string();
+    for n in 0..257 {
+        data += &format!("deposit p{n} 10\noffer j{n} p{n} 10 check-{proof}\n");
+    }
+    for (orders, margin) in [(257, 313), (256, 304)] {
+        fs::write(&path, &data).unwrap();
+        let reply = session(&dir.0, &[], vec![("demand", json!({"who":"maker","cost":2000}))]);
+        let g = &reply[0]["result"]["structuredContent"]["items"][0];
+        assert_eq!(g["open"], orders);
+        assert_eq!(g["paying_accounts"], orders);
+        assert_eq!(g["margin"], margin);
+        assert_eq!(g["margin_without_largest_payer"], margin - 9);
+        assert_eq!(fs::read_to_string(&path).unwrap(), data);
+        data += "cancel j0 p0\n";
+    }
 }
 
 #[test]
@@ -697,4 +738,28 @@ fn earnings_replay_only_the_selected_makers_settled_rewards() {
     assert_eq!(receipt["margin"], 3);
     assert_eq!(receipt["ids_by_status"]["paid"], json!(["a", "pending", "b"]));
     assert_eq!(updated[1]["result"]["structuredContent"]["items"][4]["paid"]["day"], 1);
+}
+
+#[test]
+fn demand_rejects_excess_keys_instead_of_ranking_a_partial_scan() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-diverse-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let mut data = "deposit p 100000\n".to_string();
+    for n in 0..4096 {
+        let rule = format!("has x{n}");
+        let hex = rule.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        data += &format!("check {hex}\noffer j{n} p 10 check-{}\n", deals::hash(rule.as_bytes()));
+    }
+    fs::write(dir.0.join("market.deals"), data).unwrap();
+    let result = session(
+        &dir.0,
+        &[],
+        vec![
+            ("demand", json!({"who":"maker","cost":1,"limit":1})),
+            ("plan_work", json!({"who":"maker","cost":1,"scan":2})),
+        ],
+    );
+    assert_eq!(result[0]["result"]["isError"], true);
+    assert!(result[0]["result"]["content"][0]["text"].as_str().unwrap().contains("plan_work"));
+    assert_eq!(result[1]["result"]["structuredContent"]["scanned"], 2);
 }

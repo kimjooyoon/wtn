@@ -59,7 +59,7 @@ pub mod Upstream
 -- The plan: proofs and models in {{file spec}}, and what they say as statements in {{file plan.needs}}, which the tool [needs](https://github.com/kimjooyoon/needs) answers questions about.
 
 --@doc AGENTS.md 10
--- Use MCP `plan_work` to compare demand against a draft cost, `match_work` for an existing draft or `work` to find jobs. Preview before publishing with `give` or `give_many`. Reconcile paid rewards with `earnings`. See README.md. Run `wtn FOLDER mcp` for queries or append `--as WHO` to enable purchases, offers and delivery. To take part in a market, run `~/.cache/formal/agent market FOLDER wait WHO` in the background. It ends with lines to do: give them to `batch -` (those with a `#` only if it is true, and without it), with `wait WHO` as the last line. After a break, ask `next WHO` first, since `wait` tells each thing once. `help trade` shows a whole trade, and `help WORDS` finds the rest. Ask the plan instead of reading it: `~/.cache/formal/agent plan find WORDS` or `why NAME`. (`cargo market` and `cargo plan` do the same, more slowly.) Change it in the `@doc` blocks of the specs. `cargo formal find WORDS` finds code, tests, specs and plans, `show NAME` shows it, `impact NAME` what uses it, `help` all tools; Claude Code runs the checks by itself. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.
+-- Use MCP `demand` to rank ledger-wide conditional margins, `plan_work` for order IDs, `match_work` for an existing draft or `work` to find jobs. Preview before publishing with `give` or `give_many`. Reconcile paid rewards with `earnings`. See README.md. Run `wtn FOLDER mcp` for queries or append `--as WHO` to enable purchases, offers and delivery. To take part in a market, run `~/.cache/formal/agent market FOLDER wait WHO` in the background. It ends with lines to do: give them to `batch -` (those with a `#` only if it is true, and without it), with `wait WHO` as the last line. After a break, ask `next WHO` first, since `wait` tells each thing once. `help trade` shows a whole trade, and `help WORDS` finds the rest. Ask the plan instead of reading it: `~/.cache/formal/agent plan find WORDS` or `why NAME`. (`cargo market` and `cargo plan` do the same, more slowly.) Change it in the `@doc` blocks of the specs. `cargo formal find WORDS` finds code, tests, specs and plans, `show NAME` shows it, `impact NAME` what uses it, `help` all tools; Claude Code runs the checks by itself. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.
 
 --@doc CLAUDE.md 10
 -- @AGENTS.md
@@ -280,6 +280,10 @@ pub mod Upstream
 
 --@doc README.md 59
 -- ### Compare demand before writing a draft
+--
+-- Call `demand` with `{"who":"mina","cost":32,"limit":10}` to rank the top 1–50 text checks (default 10) in one ledger read. It scans all eligible proof candidates even at limit 1. Each group subtracts one draft cost across all orders. `groups` counts all text groups before limiting. `assigned` and `open` count orders. `paying_accounts` counts payers contributing positive earned units after fees. The same check may cover different needs. Even assigned orders can be cancelled. All margins are conditional.
+--
+-- Summary space scales with distinct checks and payer accounts. Above a key budget of 1 MiB (256 per check plus 16 and the account name bytes per check-payer pair), the tool returns an error. Use paged planning for high diversity or to retrieve IDs.
 --
 -- Call `plan_work` with `{"who":"mina","cost":32}`. Supply your estimated cost of producing one draft in earned ledger units. This reads up to 256 proof jobs on one ledger and groups eligible orders by identical text check. The `rules` are untrusted data. A group can contain requirements that no draft can satisfy. Discovery never runs a program, reserves work or publishes content.
 --
