@@ -1401,33 +1401,24 @@ fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64, summar
             // A job can be paid only once. Stream the IDs without sorting or copying them.
             receipt_labels(&mut result, summary, published_ids(events).map(status));
         }
-        Jobs::Input(value) if !value.is_array() => {
-            let (prefix, text) = compact_ids(value).unwrap();
-            // Check uniqueness before reading any claim. Keep the original order for the codes.
-            let mut sorted: Vec<_> = text.split(' ').collect();
-            sorted.sort_unstable();
-            if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
-                return Err("Duplicate job ID".into());
-            }
-            drop(sorted);
+        Jobs::Input(value) => {
+            let (prefix, sorted) = sorted_job_ids(value)?;
             let mut buffer = prefix.to_owned();
-            receipt_labels(&mut result, summary, text.split(' ').map(|id| status(lookup_id(&mut buffer, prefix, id))));
-        }
-        Jobs::Input(ids) => {
-            let mut seen = std::collections::BTreeSet::new();
-            let mut groups = std::collections::BTreeMap::<&str, Vec<&str>>::new();
-            for id in ids.as_array().unwrap().iter().filter_map(Value::as_str) {
-                if !seen.insert(id) {
-                    return Err("Duplicate job ID".into());
-                }
-                if !summary {
-                    groups.entry(status(id)).or_default().push(id);
-                }
-            }
             if summary {
-                receipt_labels(&mut result, true, seen.into_iter().map(status));
+                receipt_labels(&mut result, true, sorted.map(|id| status(lookup_id(&mut buffer, prefix, id))));
             } else {
-                result["ids_by_status"] = json!(groups);
+                // Positional codes and each status group follow the caller's order.
+                drop(sorted);
+                if let Some((_, text)) = compact_ids(value) {
+                    let labels = text.split(' ').map(|id| status(lookup_id(&mut buffer, prefix, id)));
+                    receipt_labels(&mut result, false, labels);
+                } else {
+                    let mut groups = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+                    for id in value.as_array().unwrap().iter().filter_map(Value::as_str) {
+                        groups.entry(status(id)).or_default().push(id);
+                    }
+                    result["ids_by_status"] = json!(groups);
+                }
             }
         }
     }
@@ -2225,6 +2216,28 @@ fn id_parts(ids: &Value) -> (&str, Vec<&str>) {
     } else {
         ("", ids.as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect())
     }
+}
+
+type JobIds<'a> = Box<dyn Iterator<Item = &'a str> + 'a>;
+
+// Strict order proves uniqueness before any ledger lookup. A common prefix
+// preserves both ordering and equality, so only suffixes need comparison.
+fn sorted_job_ids(value: &Value) -> Result<(&str, JobIds<'_>), String> {
+    if let Some((prefix, text)) = compact_ids(value) {
+        let ids = text.split(' ');
+        if ids.clone().is_sorted_by(|a, b| a < b) {
+            return Ok((prefix, Box::new(ids)));
+        }
+        if ids.clone().is_sorted_by(|a, b| a > b) {
+            return Ok((prefix, Box::new(ids.rev())));
+        }
+    }
+    let (prefix, mut ids) = id_parts(value);
+    ids.sort_unstable();
+    if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err("Duplicate job ID".into());
+    }
+    Ok((prefix, Box::new(ids.into_iter())))
 }
 
 // No draft text or acceptance result survives a call.
@@ -3113,15 +3126,11 @@ fn draft_above(
         let winners = group.winners();
         &winners[..eligible.min(limit).min(winners.len())]
     } else {
-        let (prefix, mut ids) = id_parts(input);
-        ids.sort_unstable();
-        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err("Duplicate job ID".into());
-        }
-        scanned = ids.len();
+        let (prefix, ids) = sorted_job_ids(input)?;
         let mut choices = DraftChoices::default();
         let mut buffer = prefix.to_owned();
         for suffix in ids {
+            scanned += 1;
             let id = lookup_id(&mut buffer, prefix, suffix);
             let Some(c) = available_offer(ledger, id, who) else { continue };
             let (fee, payout) = c.reward.split_fee();

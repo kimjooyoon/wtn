@@ -4942,3 +4942,37 @@ fn draft_comparison_keeps_late_payer_winners_and_falls_back_at_the_payer_limit()
         }
     }
 }
+
+#[test]
+fn compact_jobs_keep_status_order_and_reject_duplicates_before_ranking() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-ordered-jobs-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let data = format!(
+        "deposit p 1000\ncheck 6861732078\noffer 일-a p 30 m {proof}\noffer 일-b p 30 m {proof}\nprove 일-b m 78\n"
+    );
+    fs::write(dir.0.join("market.deals"), data).unwrap();
+    let mut calls = Vec::new();
+    for suffixes in ["a b c", "c b a", "b c a", "a b a", "b b a", "c b a c"] {
+        let ids = json!({"prefix":"일-","suffixes":suffixes});
+        calls.push(("earnings", json!({"who":"m","ids":ids,"cost":2})));
+        calls.push(("earnings", json!({"who":"m","ids":ids,"cost":2,"summary":true})));
+        calls.push(("draft_plan", json!({"who":"m","ids":ids,"cost":2,"text":"x"})));
+    }
+    let replies = session(&dir.0, &[], calls);
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    for (i, order) in [["offered", "paid", "missing"], ["missing", "paid", "offered"], ["paid", "missing", "offered"]]
+        .iter()
+        .enumerate()
+    {
+        let receipt = page(i * 3);
+        assert_eq!(receipt["codes"], "ABC");
+        assert_eq!(receipt["legend"], json!({"A":order[0],"B":order[1],"C":order[2]}));
+        assert_eq!(page(i * 3 + 1), page(1));
+        assert_eq!(page(i * 3 + 2)["ids"], json!(["일-a"]));
+        assert_eq!(page(i * 3 + 2)["scanned"], 3);
+    }
+    for reply in &replies[9..] {
+        assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("Duplicate job ID"));
+    }
+}
