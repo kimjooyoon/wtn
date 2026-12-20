@@ -723,6 +723,14 @@ impl Tool {
                 "description":"Use a demand proof ID. Select all matching offers at this read, including new arrivals."
             }));
         }
+        if matches!(self.0, "earnings" | "draft_plan" | "phases") {
+            props["ids"]["oneOf"].as_array_mut().unwrap().push(json!({
+                "type":"object","required":["prefix","first","count"],"additionalProperties":false,
+                "properties":{"prefix":{"type":"string"},"first":{"type":"string","pattern":"^[0-9]{1,9}$"},
+                    "count":{"type":"integer","minimum":1,"maximum":32768}},
+                "description":"Consecutive IDs. Prefix plus first, increasing by one with the same decimal width. Last number must fit. Full IDs up to 500 bytes. Decode codes in ascending order."
+            }));
+        }
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
@@ -828,7 +836,9 @@ impl Tool {
                                     return false;
                                 }
                                 let limit = 32768 / n as usize;
-                                if let Some((prefix, ids)) = compact_ids(&args["ids"]) {
+                                if let Some((_, _, numbers)) = job_range(&args["ids"]) {
+                                    numbers.end() - numbers.start() < limit as u32
+                                } else if let Some((prefix, ids)) = compact_ids(&args["ids"]) {
                                     ids.split(' ').enumerate().all(|(i, id)| {
                                         i < limit && (n == 1 || prefix.len() + id.len() <= lines::events::LONG_NAME)
                                     })
@@ -853,6 +863,9 @@ impl Tool {
                             && v["proof"].as_str().and_then(|p| p.strip_prefix("check-")).is_some_and(|p| {
                                 p.len() == 64 && p.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
                             })
+                    }
+                    CompactIds(_) if v.get("first").is_some() => {
+                        matches!(self.0, "earnings" | "draft_plan" | "phases") && job_range(v).is_some()
                     }
                     CompactIds(_) if !v.is_array() => compact_ids(v).is_some_and(|(prefix, text)| {
                         (prefix.is_empty() || name(prefix))
@@ -1012,9 +1025,9 @@ impl Tool {
                 if args["counts_only"] == true {
                     let mut counts = std::collections::BTreeMap::<_, usize>::new();
                     let mut count = |id: &str| *counts.entry(phase(id).unwrap_or("missing")).or_default() += repeat;
-                    if let Some((prefix, ids)) = compact_ids(&args["ids"]) {
+                    if let Some((prefix, mut ids)) = compact_jobs(&args["ids"]) {
                         let mut buffer = prefix.to_owned();
-                        for id in ids.split(' ') {
+                        while let Some(id) = ids.next() {
                             count(lookup_id(&mut buffer, prefix, id));
                         }
                     } else {
@@ -1023,9 +1036,11 @@ impl Tool {
                         }
                     }
                     result["counts"] = json!(counts);
-                } else if let Some((prefix, ids)) = compact_ids(&args["ids"]) {
+                } else if !args["ids"].is_array() {
+                    let (prefix, mut ids) = compact_jobs(&args["ids"]).unwrap();
                     let mut buffer = prefix.to_owned();
-                    encode_labels(&mut result, ids.split(' ').map(|id| phase(lookup_id(&mut buffer, prefix, id))));
+                    let labels = std::iter::from_fn(|| ids.next().map(|id| phase(lookup_id(&mut buffer, prefix, id))));
+                    encode_labels(&mut result, labels);
                     if repeat > 1 {
                         result["codes"] = Value::String(result["codes"].as_str().unwrap().repeat(repeat));
                     }
@@ -1402,10 +1417,14 @@ fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64, summar
             receipt_labels(&mut result, summary, published_ids(events).map(status));
         }
         Jobs::Input(value) => {
-            let (prefix, sorted) = sorted_job_ids(value)?;
+            let (prefix, mut sorted) = sorted_job_ids(value)?;
             let mut buffer = prefix.to_owned();
-            if summary {
-                receipt_labels(&mut result, true, sorted.map(|id| status(lookup_id(&mut buffer, prefix, id))));
+            if summary || value.get("first").is_some() {
+                receipt_labels(
+                    &mut result,
+                    summary,
+                    std::iter::from_fn(|| sorted.next().map(|id| status(lookup_id(&mut buffer, prefix, id)))),
+                );
             } else {
                 // Positional codes and each status group follow the caller's order.
                 drop(sorted);
@@ -2218,18 +2237,103 @@ fn id_parts(ids: &Value) -> (&str, Vec<&str>) {
     }
 }
 
-type JobIds<'a> = Box<dyn Iterator<Item = &'a str> + 'a>;
+fn job_range(value: &Value) -> Option<(&str, usize, std::ops::RangeInclusive<u32>)> {
+    let fields = value.as_object()?;
+    let first = fields.get("first")?.as_str()?;
+    let prefix = fields.get("prefix")?.as_str()?;
+    let count = fields.get("count")?.as_u64()?;
+    if fields.len() != 3
+        || !(1..=32768).contains(&count)
+        || !(1..=9).contains(&first.len())
+        || !first.bytes().all(|b| b.is_ascii_digit())
+        || prefix.len() + first.len() > lines::events::LONG_NAME
+        || (!prefix.is_empty() && !name(prefix))
+    {
+        return None;
+    }
+    let start = first.parse::<u32>().ok()?;
+    let end = start + count as u32 - 1;
+    (end < 10u32.pow(first.len() as u32)).then_some((prefix, first.len(), start..=end))
+}
+
+fn compact_jobs(value: &Value) -> Option<(&str, JobIds<'_>)> {
+    if let Some((prefix, text)) = compact_ids(value) {
+        return Some((prefix, JobIds::Borrowed(Box::new(text.split(' ')))));
+    }
+    let (prefix, width, numbers) = job_range(value)?;
+    Some(("", JobIds::Sequence { id: prefix.to_owned(), start: prefix.len(), width, numbers }))
+}
+
+enum JobIds<'a> {
+    Borrowed(Box<dyn Iterator<Item = &'a str> + 'a>),
+    Sequence { id: String, start: usize, width: usize, numbers: std::ops::RangeInclusive<u32> },
+}
+
+impl JobIds<'_> {
+    fn next(&mut self) -> Option<&str> {
+        use std::fmt::Write;
+        match self {
+            Self::Borrowed(ids) => ids.next(),
+            Self::Sequence { id, start, width, numbers } => {
+                let n = numbers.next()?;
+                id.truncate(*start);
+                write!(id, "{n:0width$}", width = *width).unwrap();
+                Some(id)
+            }
+        }
+    }
+}
+
+// Prove that a shuffled batch is a complete fixed-width decimal interval.
+// Distinct residues prove uniqueness. Any collision, gap or mixed format
+// falls back to exact string sorting, never a duplicate verdict.
+fn job_sequence(text: &str) -> Option<JobIds<'_>> {
+    let first = text.split(' ').next()?;
+    let width = first.bytes().rev().take(9).take_while(u8::is_ascii_digit).count();
+    if width == 0 {
+        return None;
+    }
+    let start = first.len() - width;
+    let stem = &first[..start];
+    let mut seen = [0u64; 512];
+    let (mut low, mut high, mut count) = (u32::MAX, 0, 0);
+    for id in text.split(' ') {
+        let digits = id.strip_prefix(stem)?;
+        if digits.len() != width || !digits.as_bytes()[0].is_ascii_digit() {
+            return None;
+        }
+        let n = digits.parse::<u32>().ok()?;
+        let word = &mut seen[n as usize / 64 % seen.len()];
+        let bit = 1 << (n % 64);
+        if *word & bit != 0 {
+            return None;
+        }
+        *word |= bit;
+        low = low.min(n);
+        high = high.max(n);
+        count += 1;
+    }
+    (high - low + 1 == count).then(|| JobIds::Sequence { id: first.into(), start, width, numbers: low..=high })
+}
 
 // Strict order proves uniqueness before any ledger lookup. A common prefix
 // preserves both ordering and equality, so only suffixes need comparison.
 fn sorted_job_ids(value: &Value) -> Result<(&str, JobIds<'_>), String> {
+    if value.get("first").is_some() {
+        return compact_jobs(value).ok_or_else(|| "Invalid job range".into());
+    }
     if let Some((prefix, text)) = compact_ids(value) {
         let ids = text.split(' ');
         if ids.clone().is_sorted_by(|a, b| a < b) {
-            return Ok((prefix, Box::new(ids)));
+            return Ok((prefix, JobIds::Borrowed(Box::new(ids))));
         }
         if ids.clone().is_sorted_by(|a, b| a > b) {
-            return Ok((prefix, Box::new(ids.rev())));
+            return Ok((prefix, JobIds::Borrowed(Box::new(ids.rev()))));
+        }
+        if text.len() >= 4096
+            && let Some(sequence) = job_sequence(text)
+        {
+            return Ok((prefix, sequence));
         }
     }
     let (prefix, mut ids) = id_parts(value);
@@ -2237,7 +2341,7 @@ fn sorted_job_ids(value: &Value) -> Result<(&str, JobIds<'_>), String> {
     if ids.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err("Duplicate job ID".into());
     }
-    Ok((prefix, Box::new(ids.into_iter())))
+    Ok((prefix, JobIds::Borrowed(Box::new(ids.into_iter()))))
 }
 
 // No draft text or acceptance result survives a call.
@@ -3126,10 +3230,10 @@ fn draft_above(
         let winners = group.winners();
         &winners[..eligible.min(limit).min(winners.len())]
     } else {
-        let (prefix, ids) = sorted_job_ids(input)?;
+        let (prefix, mut ids) = sorted_job_ids(input)?;
         let mut choices = DraftChoices::default();
         let mut buffer = prefix.to_owned();
-        for suffix in ids {
+        while let Some(suffix) = ids.next() {
             scanned += 1;
             let id = lookup_id(&mut buffer, prefix, suffix);
             let Some(c) = available_offer(ledger, id, who) else { continue };
@@ -5020,4 +5124,25 @@ fn draft_refill_restores_the_next_page_across_successive_departures() {
         market.deals.add(&format!("cancel j{i:03} {payer}")).unwrap();
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shuffled_decimal_jobs_prove_completeness_before_reconstructing_a_range() {
+    let mut keys = (0..32768).map(|i| format!("일-{:06}", 31000 + (i * 997) % 32768)).collect::<Vec<_>>();
+    let text = keys.join(" ");
+    let mut sequence = job_sequence(&text).unwrap();
+    for i in 31000..63768 {
+        assert_eq!(sequence.next().unwrap(), format!("일-{i:06}"));
+    }
+    assert!(sequence.next().is_none());
+    let first = keys[0].clone();
+    for replacement in ["일-063769", "일-+31000", "일-31000", "일-03100a", "월-031000"] {
+        keys[0] = replacement.into();
+        let input = json!(keys.join(" "));
+        assert!(job_sequence(input.as_str().unwrap()).is_none());
+        assert!(sorted_job_ids(&input).is_ok());
+    }
+    keys[0] = first;
+    keys[32767] = keys[0].clone();
+    assert!(sorted_job_ids(&json!(keys.join(" "))).is_err());
 }

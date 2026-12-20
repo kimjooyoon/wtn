@@ -4976,3 +4976,64 @@ fn compact_jobs_keep_status_order_and_reject_duplicates_before_ranking() {
         assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("Duplicate job ID"));
     }
 }
+
+#[test]
+fn decimal_ranges_match_explicit_ids_and_enforce_width_and_repeat_limits() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-decimal-jobs-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let data = format!(
+        "deposit p 1000\ncheck 6861732078\noffer 일-098 p 30 m {proof}\noffer 일-100 p 30 m {proof}\nprove 일-100 m 78\n"
+    );
+    fs::write(dir.0.join("market.deals"), &data).unwrap();
+    let mut calls = Vec::new();
+    let range = json!({"prefix":"일-","first":"098","count":3});
+    for ids in [&range, &json!("일-098 일-099 일-100")] {
+        let plan = json!({"ids":ids,"text":"x","cost":2});
+        calls.extend([
+            ("phases", json!({"ids":ids,"repeat":2})),
+            ("phases", json!({"ids":ids,"counts_only":true,"repeat":2})),
+            ("earnings", json!({"who":"m","cost":0,"ids":ids})),
+            ("earnings", json!({"who":"m","cost":0,"ids":ids,"summary":true})),
+            ("draft_plan", json!({"who":"m","ids":ids,"text":"x","cost":2})),
+            ("draft_plans", json!({"who":"m","plans":[plan]})),
+        ]);
+    }
+    calls.push(("phases", json!({"ids":{"prefix":"","first":"999999999","count":1}})));
+    calls.push(("phases", json!({"ids":{"prefix":"a".repeat(495),"first":"00000","count":32768},"counts_only":true})));
+    calls.push(("phases", json!({"ids":range,"repeat":10923})));
+    calls.push(("watch_phases", json!({"ids":range})));
+    for ids in [
+        json!({"prefix":"","first":"999999999","count":2}),
+        json!({"prefix":"","first":"99","count":2}),
+        json!({"prefix":"","first":"0000000000","count":1}),
+        json!({"prefix":"","first":"+1","count":1}),
+        json!({"prefix":"","first":"１","count":1}),
+        json!({"prefix":"","first":1,"count":2}),
+        json!({"prefix":"","first":"1","count":0}),
+        json!({"prefix":"","first":"00000","count":32769}),
+        json!({"prefix":"a".repeat(496),"first":"00000","count":2}),
+        json!({"prefix":"a b","first":"1","count":2}),
+        json!({"prefix":"","first":"1","count":2,"suffixes":"a b"}),
+        json!({"first":"1","count":2}),
+    ] {
+        calls.push(("phases", json!({"ids":ids})));
+        calls.push(("draft_plan", json!({"who":"m","ids":ids,"text":"x","cost":2})));
+        calls.push(("earnings", json!({"who":"m","cost":0,"ids":ids})));
+    }
+    let replies = session(&dir.0, &[], calls);
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    for (i, reply) in replies.iter().take(6).enumerate() {
+        assert!(page(i).is_object(), "{reply}");
+        assert_eq!(page(i), page(i + 6));
+    }
+    assert_eq!(page(0)["codes"], "ABCABC");
+    assert_eq!(page(1)["counts"]["missing"], 2);
+    assert_eq!(page(4)["ids"], json!(["일-098"]));
+    assert_eq!(page(12)["codes"], "A");
+    assert_eq!(page(13)["counts"]["missing"], 32768);
+    for reply in &replies[14..] {
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    assert_eq!(fs::read_to_string(dir.0.join("market.deals")).unwrap(), data);
+}
