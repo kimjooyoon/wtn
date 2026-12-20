@@ -1091,16 +1091,16 @@ fn rank_arrivals<'a>(
     use std::cmp::Reverse;
     let mut best = std::collections::BinaryHeap::new();
     for id in added {
-        let Ok(c) = proof_job(ledger, id, who) else { continue };
+        let Some(c) = available_offer(ledger, id, who) else { continue };
         let earned = c.reward.split_fee().1.earned;
-        if earned <= unit || (exact && !c.proof.starts_with("sha256-")) {
+        if earned <= unit || c.proof.is_empty() || (exact && !c.proof.starts_with("sha256-")) {
             continue;
         }
         // Match reuse_top ties by gross reward then ascending ID. Arrivals already follow ID order.
         if best.len() == limit && best.peek().is_some_and(|Reverse((e, g, _, _, _))| (earned, c.amount) <= (*e, *g)) {
             continue;
         }
-        if let Some(source) = ledger.paid_source(who, &c.proof) {
+        if let Some(source) = ledger.paid_source(who, c.proof) {
             best.push(Reverse((earned, c.amount, Reverse(id), source, !c.by.is_empty())));
             if best.len() > limit {
                 best.pop();
@@ -1263,11 +1263,15 @@ fn work(ledger: &deals::Ledger, who: &str, limit: usize) -> Result<Value, String
 }
 
 // A shared proof says nothing about which maker can collect a particular reward.
-fn proof_job(ledger: &deals::Ledger, id: &str, who: &str) -> Result<deals::Claim, String> {
-    let c = ledger.find(id).ok_or("unknown job")?;
-    if c.phase != deals::Phase::Offered || c.payer == who || !c.by.is_empty() && c.by != who {
-        return Err("Job unavailable to this maker".into());
-    }
+fn available_offer<'a>(ledger: &'a deals::Ledger, id: &str, who: &str) -> Option<deals::ClaimView<'a>> {
+    ledger
+        .active_claim(id)
+        .filter(|c| c.phase == deals::Phase::Offered && c.payer != who && (c.by.is_empty() || c.by == who))
+}
+
+fn proof_job<'a>(ledger: &'a deals::Ledger, id: &str, who: &str) -> Result<deals::ClaimView<'a>, String> {
+    let c = available_offer(ledger, id, who)
+        .ok_or_else(|| if ledger.has(id) { "Job unavailable to this maker" } else { "unknown job" })?;
     if c.proof.is_empty() {
         return Err(format!("{id} has no hash, so people have to judge it"));
     }
@@ -1289,19 +1293,22 @@ impl Arrivals {
         use std::cmp::Reverse;
         if self.revision != revision {
             let mut keys = Vec::new();
-            let mut confirmed = None;
+            let mut sources = [("", false); 4];
             for (i, id) in self.ids.iter().enumerate() {
-                let Ok(c) = proof_job(ledger, id, who) else { continue };
+                let Some(c) = available_offer(ledger, id, who) else { continue };
                 let earned = c.reward.split_fee().1.earned;
                 if earned == 0 || !c.proof.starts_with("sha256-") {
                     continue;
                 }
-                // Only reuse a positive match within this maker's immutable ledger view.
-                if confirmed.as_ref() != Some(&c.proof) {
-                    if ledger.paid_source(who, &c.proof).is_none() {
-                        continue;
-                    }
-                    confirmed = Some(c.proof);
+                // Hits and misses expire together at the end of this maker's scan.
+                let paid = sources.iter().find(|p| p.0 == c.proof).map(|p| p.1).unwrap_or_else(|| {
+                    let paid = ledger.paid_source(who, c.proof).is_some();
+                    sources.rotate_right(1);
+                    sources[0] = (c.proof, paid);
+                    paid
+                });
+                if !paid {
+                    continue;
                 }
                 keys.push((Reverse(earned), Reverse(c.amount), u16::try_from(i).expect("bounded retained set")));
             }
@@ -1564,7 +1571,7 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
             if reward <= floor {
                 break;
             }
-            let source = ledger.paid_source(who, &claim.proof).ok_or("Retained proof unavailable")?;
+            let source = ledger.paid_source(who, claim.proof).ok_or("Retained proof unavailable")?;
             (source, reward)
         };
         if costs.is_some() {
