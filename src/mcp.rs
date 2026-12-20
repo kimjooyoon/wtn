@@ -135,7 +135,7 @@ const TOOLS: &[Tool] = &[
     Tool("activity", "Paid work for up to 256 payers. Items follow input order.", &[("payers", Names(256))], false),
     Tool(
         "earnings",
-        "Reconcile distinct job IDs for a maker. Array up to 256 returns ids_by_status. Space-separated string up to 32768 returns status codes including missing. Historical net rewards, free and earned split, earned minus one cost. Excludes transfers, dispute proceeds and bond movements.",
+        "Reconcile distinct job IDs for a maker. Array up to 256 returns ids_by_status. String or prefix/suffixes up to 32768 returns status codes including missing. Historical net rewards, free and earned split, earned minus one cost. Excludes transfers, dispute proceeds and bond movements.",
         &[("who", Name), ("ids", CompactIds(256)), ("cost", BATCH_TOTAL), ("revision", Revision)],
         false,
     ),
@@ -147,7 +147,7 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "watch_phases",
-        "Replace this session's one watch. Returns phases (codes for string IDs) in input order and a watch token for phase_changes. Up to 32768 IDs within 1 MiB.",
+        "Replace this session's one watch. Returns phases (codes for string or prefixed IDs) in input order and a watch token for phase_changes. Up to 32768 IDs within 1 MiB.",
         &[("ids", CompactIds(32768))],
         false,
     ),
@@ -368,6 +368,17 @@ fn name(s: &str) -> bool {
     !s.is_empty() && !s.contains(['#', '"']) && !s.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+// Keep order and repetitions intact for positional replies.
+fn compact_ids(value: &Value) -> Option<(&str, &str)> {
+    match value {
+        Value::String(text) => Some(("", text)),
+        Value::Object(fields) if fields.len() == 2 => {
+            Some((fields.get("prefix")?.as_str()?, fields.get("suffixes")?.as_str()?))
+        }
+        _ => None,
+    }
+}
+
 // Both encodings must produce the same order for reward ties and resume tokens.
 fn normalize_candidates(value: &mut Value, retain: bool) -> bool {
     if let Value::Object(fields) = value {
@@ -443,7 +454,10 @@ impl Tool {
                     let array =
                         json!({"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":max});
                     if matches!(kind, CompactIds(_)) {
-                        json!({"oneOf":[array,{"type":"string","minLength":1,"description":"Join up to 32768 IDs with single ASCII spaces. Read legend[codes[i]] for each ID using this reply’s legend. Missing IDs map to null for phases and to missing for earnings."}]})
+                        json!({"oneOf":[array,{"type":"string","minLength":1,"description":"Join up to 32768 IDs with single ASCII spaces. Read legend[codes[i]] for each ID using this reply’s legend. Missing IDs map to null for phases and to missing for earnings."},
+                        {"type":"object","required":["prefix","suffixes"],"additionalProperties":false,
+                        "properties":{"prefix":{"type":"string"},"suffixes":{"type":"string","minLength":1}},
+                        "description":"Pass prefix and nonempty suffixes from packed reuse_exact. Up to 32768 suffixes separated by single ASCII spaces, 500 bytes per full ID. Read legend[codes[i]] in input order."}]})
                     } else {
                         array
                     }
@@ -516,9 +530,14 @@ impl Tool {
                     MinEarned(max) => args.get(field).is_none() || v.as_u64().is_some_and(|n| n <= max),
                     Limit(max) => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=max).contains(&n)),
                     Amount => v.as_u64().is_some_and(|n| (2..=1_000_000_000).contains(&n)),
-                    CompactIds(_) if v.is_string() => {
-                        v.as_str().unwrap().split(' ').enumerate().all(|(i, id)| i < 32768 && name(id))
-                    }
+                    CompactIds(_) if !v.is_array() => compact_ids(v).is_some_and(|(prefix, text)| {
+                        (prefix.is_empty() || name(prefix))
+                            && text.split(' ').enumerate().all(|(i, id)| {
+                                i < 32768
+                                    && (!v.is_object() || prefix.len() + id.len() <= lines::events::LONG_NAME)
+                                    && name(id)
+                            })
+                    }),
                     Names(max) | CompactIds(max) => v.as_array().is_some_and(|names| {
                         (1..=max).contains(&names.len()) && names.iter().all(|n| n.as_str().is_some_and(name))
                     }),
@@ -610,15 +629,15 @@ impl Tool {
             }
             "watch_phases" => {
                 let (ledger, current) = m.deals.read_versioned()?;
-                let ids: Vec<_> = match &args["ids"] {
-                    Value::String(s) => s.split(' ').collect(),
-                    Value::Array(items) => items.iter().map(|v| v.as_str().unwrap()).collect(),
-                    _ => unreachable!(),
+                let (watch, phases) = if let Some((prefix, text)) = compact_ids(&args["ids"]) {
+                    let suffixes: Vec<_> = text.split(' ').collect();
+                    ledger.watch_prefixed_phases(prefix, &suffixes, &current)
+                } else {
+                    let ids: Vec<_> = args["ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+                    ledger.watch_phases(&ids, &current)
                 };
-                let (watch, phases) = ledger.watch_phases(&ids, &current);
-                drop(ids);
                 let mut result = json!({"day":ledger.day,"revision":current,"watch":watch});
-                if args["ids"].is_string() {
+                if !args["ids"].is_array() {
                     encode_labels(&mut result, phases.into_iter());
                 } else {
                     for (item, phase) in args["ids"].as_array_mut().unwrap().iter_mut().zip(phases) {
@@ -644,8 +663,9 @@ impl Tool {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let phase = |id: &str| ledger.find(id).map(|c| c.phase_name());
                 let mut result = json!({"day":ledger.day});
-                if let Some(ids) = args["ids"].as_str() {
-                    encode_labels(&mut result, ids.split(' ').map(phase));
+                if let Some((prefix, ids)) = compact_ids(&args["ids"]) {
+                    let mut buffer = prefix.to_owned();
+                    encode_labels(&mut result, ids.split(' ').map(|id| phase(lookup_id(&mut buffer, prefix, id))));
                 } else {
                     for item in args["ids"].as_array_mut().unwrap() {
                         set_phase(item, phase(item.as_str().unwrap()));
@@ -925,7 +945,8 @@ fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64) -> Res
             // A job can be paid only once. Stream the IDs without sorting or copying them.
             encode_labels(&mut result, events.lines().map(|line| line.split(' ').nth(1).map(&mut status)));
         }
-        Jobs::Input(Value::String(text)) => {
+        Jobs::Input(value) if !value.is_array() => {
+            let (prefix, text) = compact_ids(value).unwrap();
             // Check uniqueness before reading any claim. Keep the original order for the codes.
             let mut sorted: Vec<_> = text.split(' ').collect();
             sorted.sort_unstable();
@@ -933,7 +954,8 @@ fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64) -> Res
                 return Err("Duplicate job ID".into());
             }
             drop(sorted);
-            encode_labels(&mut result, text.split(' ').map(|id| Some(status(id))));
+            let mut buffer = prefix.to_owned();
+            encode_labels(&mut result, text.split(' ').map(|id| Some(status(lookup_id(&mut buffer, prefix, id)))));
         }
         Jobs::Input(ids) => {
             let mut seen = std::collections::BTreeSet::new();

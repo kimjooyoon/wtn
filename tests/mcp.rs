@@ -2847,3 +2847,58 @@ fn packed_orders_round_trip_shared_and_mixed_sources_without_changing_the_ticket
     assert_eq!(resumed["suffixes"], result(1)["suffixes"]);
     assert_eq!(more[2]["result"]["structuredContent"]["status"], "paid");
 }
+
+#[test]
+fn prefixed_reconciliation_and_phase_queries_match_literal_ids() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-reconcile-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    fs::write(
+        &path,
+        format!(
+            "deposit p 5000\noffer 건-1 p 20 {proof}\nprove 건-1 m 78\noffer 건-나 p 30 {proof}\noffer 2 p 50 {proof}\n"
+        ),
+    )
+    .unwrap();
+    let ids = |s: &str| json!({"prefix":"건-","suffixes":s});
+    let earn = |v: Value| ("earnings", json!({"who":"m","ids":v,"cost":2,"revision":"latest"}));
+    let phase = |v: Value| ("phases", json!({"ids":v}));
+    let watch = |v: Value| ("watch_phases", json!({"ids":v}));
+    let full = json!("건-나 건-2 건-1 건-나");
+    let dup = ids("나 2 1 나");
+    let long = "한".repeat(166);
+    let r = session(
+        &dir.0,
+        &[],
+        vec![
+            earn(json!("건-나 건-2 건-1")),
+            earn(ids("나 2 1")),
+            earn(dup.clone()),
+            phase(full.clone()),
+            phase(dup.clone()),
+            watch(full),
+            watch(dup),
+            phase(json!({"prefix":long,"suffixes":"ab"})),
+            phase(json!({"prefix":long,"suffixes":"abc"})),
+            watch(ids("a  b")),
+            watch(ids("")),
+            watch(ids("a\tb")),
+            watch(ids("a #")),
+            watch(json!({"prefix":"건-","suffixes":"1","extra":true})),
+            earn(json!({"suffixes":"1"})),
+            phase(ids(&vec!["1"; 32769].join(" "))),
+        ],
+    );
+    let page = |i: usize| &r[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["earned"], 19);
+    assert_eq!(page(0), page(1));
+    assert_eq!(r[2]["result"]["isError"], true);
+    assert_eq!(page(3), page(4));
+    assert_eq!(page(5), page(6));
+    assert!(page(6)["watch"].is_string());
+    assert_eq!(page(7)["codes"], "A");
+    for bad in &r[8..] {
+        assert_eq!(bad["error"]["code"], -32602);
+    }
+}
