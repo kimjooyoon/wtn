@@ -187,8 +187,13 @@ const TOOLS: &[Tool] = &[
     Tool("audit", "Check conservation of issued tokens.", &[], false),
     Tool(
         "offer_changes",
-        "Omit since to start or reset tracking of outstanding offer IDs. Then pass the last revision as since to get net added and removed ID arrays. One watch per session. On offer_watch_expired restart and rebuild from offers.",
-        &[("since", OptionalName)],
+        "Omit since to start or reset tracking of outstanding offer IDs. Then pass the last revision as since to get net added and removed ID arrays. On polls include who to rank reusable arrivals only, subtracting unit_cost per order (default 0). Review before reuse_many. One watch per session. On offer_watch_expired restart and rebuild from offers.",
+        &[
+            ("since", OptionalName),
+            ("who", OptionalName),
+            ("unit_cost", MinEarned(256_000_000_000)),
+            ("limit", Limit(64)),
+        ],
         false,
     ),
     Tool(
@@ -403,11 +408,25 @@ impl Tool {
             }
             "earnings" => earnings(m.deals.read()?, first, &args["ids"], args["cost"].as_i64().unwrap()),
             "offer_changes" => {
+                let maker = args["who"].as_str();
+                if let Some(who) = maker {
+                    if who.len() > lines::events::LONG_NAME || args.get("since").is_none() {
+                        return Err("Rank arrivals with since and a maker of at most 500 bytes".into());
+                    }
+                } else if args["unit_cost"].as_u64().unwrap_or(0) != 0 || args["limit"].as_u64().unwrap_or(10) != 10 {
+                    return Err("Pass who to rank reusable arrivals".into());
+                }
                 let (ledger, current) = m.deals.read_versioned()?;
                 let (added, removed) = ledger
                     .offer_changes(args["since"].as_str(), &current)
                     .ok_or("offer_watch_expired: restart offer_changes without since and rebuild from offers")?;
-                Ok(json!({"revision":current,"added":added,"removed":removed}))
+                let mut page = json!({"revision":current,"added":added,"removed":removed});
+                if let Some(who) = maker {
+                    let unit = args["unit_cost"].as_u64().unwrap_or(0);
+                    let limit = args["limit"].as_u64().unwrap_or(10) as usize;
+                    page["reuse"] = reusable_arrivals(ledger, who, unit, limit, &added);
+                }
+                Ok(page)
             }
             "offers" if args["ids_only"] == true => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
@@ -856,8 +875,51 @@ fn plan_work(
 }
 
 fn reuse_top(ledger: &deals::Ledger, who: &str, unit_cost: u64, limit: usize) -> Result<Value, String> {
-    use std::cmp::Reverse;
     let (scanned, orders) = ledger.ranked_reuse(who, unit_cost, limit);
+    Ok(reuse_summary(ledger.day, who, unit_cost, scanned, orders))
+}
+
+fn reusable_arrivals(
+    ledger: &deals::Ledger,
+    who: &str,
+    unit: u64,
+    limit: usize,
+    added: &std::collections::BTreeSet<lines::Name>,
+) -> Value {
+    use std::cmp::Reverse;
+    let mut best = std::collections::BinaryHeap::new();
+    for id in added {
+        let Ok(c) = proof_job(ledger, id, who) else { continue };
+        let earned = c.reward.split_fee().1.earned;
+        if earned <= unit {
+            continue;
+        }
+        // Match reuse_top ties by gross reward then ascending ID. Arrivals already follow ID order.
+        if best.len() == limit && best.peek().is_some_and(|Reverse((e, g, _, _, _))| (earned, c.amount) <= (*e, *g)) {
+            continue;
+        }
+        if let Some(source) = ledger.paid_source(who, &c.proof) {
+            best.push(Reverse((earned, c.amount, Reverse(id), source, !c.by.is_empty())));
+            if best.len() > limit {
+                best.pop();
+            }
+        }
+    }
+    let orders = best
+        .into_sorted_vec()
+        .into_iter()
+        .map(|Reverse((earned, _, Reverse(id), src, assigned))| (src, id.clone(), earned, assigned));
+    reuse_summary(ledger.day, who, unit, added.len(), orders)
+}
+
+fn reuse_summary(
+    day: u64,
+    who: &str,
+    unit_cost: u64,
+    scanned: usize,
+    orders: impl ExactSizeIterator<Item = (lines::Name, lines::Name, u64, bool)>,
+) -> Value {
+    use std::cmp::Reverse;
     let matched = orders.len();
     let mut total = 0u64;
     let mut batches = std::collections::BTreeMap::new();
@@ -876,8 +938,8 @@ fn reuse_top(ledger: &deals::Ledger, who: &str, unit_cost: u64, limit: usize) ->
         })
         .collect();
     items.sort_by_key(|b| Reverse(b["margin"].as_u64()));
-    Ok(json!({"who":who,"day":ledger.day,"scanned":scanned,"matched":matched,"items":items,
-        "unit_cost":unit_cost,"earned":total,"margin":total-unit_cost*matched as u64}))
+    json!({"who":who,"day":day,"scanned":scanned,"matched":matched,"items":items,
+        "unit_cost":unit_cost,"earned":total,"margin":total-unit_cost*matched as u64})
 }
 
 fn reuse_plan(ledger: &deals::Ledger, who: &str, from: &str, minimum: u64) -> Result<Value, String> {

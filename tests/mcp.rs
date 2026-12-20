@@ -2038,3 +2038,42 @@ fn offer_changes_reconcile_snapshot_appends_and_reject_lost_sessions() {
     assert_eq!(page(8)["added"], json!([]));
     assert_eq!(page(8)["revision"], page(5)["revision"]);
 }
+
+#[test]
+fn offer_changes_rank_only_arrivals_and_invalid_options_do_not_drain_the_watch() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-arrivals-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let hash = format!("sha256-{}", deals::hash(b"x"));
+    let other = format!("sha256-{}", deals::hash(b"y"));
+    fs::write(&path,format!("deposit p 5000\ndeposit maker 100\ngrant pool 90\ndeposit pool 10\noffer src p 10 {hash}\nprove src maker 78\noffer old p 500 {hash}\n")).unwrap();
+    let start = ("offer_changes", json!({}));
+    let initial = session(&dir.0, &[], vec![start.clone()]);
+    let rev = &initial[0]["result"]["structuredContent"]["revision"];
+    let calls = vec![
+        start,
+        ("offer_changes", json!({"since":rev,"unit_cost":1})),
+        ("offer_changes", json!({"who":"maker"})),
+        ("offer_changes", json!({"since":rev,"who":"maker","limit":65})),
+        ("offer_changes", json!({"since":rev,"who":"maker","unit_cost":9,"limit":2})),
+        ("reuse_top", json!({"who":"maker","unit_cost":9,"limit":1})),
+    ];
+    let result = session_after(&dir.0, &[], calls, |i| {
+        if i == 0 {
+            writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(),
+            "offer mixed pool 100 {hash}\noffer z p 30 maker {hash}\noffer b p 20 {hash}\noffer a p 20 {hash}\noffer low p 10 {hash}\noffer miss p 100 {other}\noffer self maker 40 {hash}\noffer private p 60 rival {hash}\noffer judge p 90\noffer gone p 99 {hash}\ncancel gone p").unwrap();
+        }
+    });
+    for r in &result[1..3] {
+        assert_eq!(r["result"]["isError"], true);
+    }
+    assert_eq!(result[3]["error"]["code"], -32602);
+    let page = &result[4]["result"]["structuredContent"];
+    assert_eq!(page["added"], json!(["a", "b", "judge", "low", "miss", "mixed", "private", "self", "z"]));
+    assert_eq!(
+        page["reuse"],
+        json!({"who":"maker","day":0,"unit_cost":9,"matched":2,"scanned":9,"margin":29,"earned":47,
+        "items":[{"source":"src","ids":["z","a"],"earned":47,"margin":29,"assigned":1}]})
+    );
+    assert_eq!(result[5]["result"]["structuredContent"]["items"][0]["ids"], json!(["old"]));
+}
