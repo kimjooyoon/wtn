@@ -2902,3 +2902,53 @@ fn prefixed_reconciliation_and_phase_queries_match_literal_ids() {
         assert_eq!(bad["error"]["code"], -32602);
     }
 }
+
+#[test]
+fn repricing_reuses_only_current_opportunities_and_refreshes_tickets() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-exact-marker-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    fs::write(&path, format!("deposit p 5000\noffer src p 10 {proof}\noffer old p 20 {proof}\n")).unwrap();
+    let costs = ("reuse_costs", json!({"who":"m","costs":[0,19]}));
+    let prep =
+        ("reuse_exact", json!({"unit_cost":0,"min_margin":1,"prepare":true,"retain":true,"candidates":["old","new"]}));
+    let seed = session(&dir.0, &["--as", "m"], vec![prep.clone()]);
+    let token = &seed[0]["result"]["structuredContent"]["resume"];
+    let resume = ("reuse_exact", json!({"unit_cost":0,"min_margin":1,"prepare":true,"resume":token}));
+    let calls = vec![
+        prep,
+        costs.clone(),
+        costs.clone(),
+        resume.clone(),
+        resume.clone(),
+        costs.clone(),
+        resume.clone(),
+        costs.clone(),
+        resume,
+        costs,
+    ];
+    let r = session_after(&dir.0, &["--as", "m"], calls, |i| {
+        let line = match i {
+            1 => "prove src m 78".to_owned(),
+            3 => "deposit p 10".to_owned(),
+            5 => format!("offer new p 40 {proof}"),
+            7 => "cancel new p".to_owned(),
+            _ => return,
+        };
+        writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "{line}").unwrap();
+    });
+    let a = |i: usize| &r[i]["result"]["structuredContent"];
+    assert_eq!(a(1)["earned"], json!([0, 0]));
+    assert_eq!(a(2)["earned"], json!([19, 0]));
+    assert_eq!(a(3)["ids"], json!(["old"]));
+    assert_eq!(a(4)["ids"], a(3)["ids"]);
+    assert_ne!(a(4)["revision"], a(3)["revision"]);
+    assert_ne!(a(4)["ticket"], a(3)["ticket"]);
+    assert_eq!(a(5)["revision"], a(4)["revision"]);
+    assert_eq!(a(5)["earned"], a(2)["earned"]);
+    assert_eq!(a(6)["ids"], json!(["new", "old"]));
+    assert_eq!(a(7)["earned"], json!([57, 38]));
+    assert_eq!(a(8)["ids"], json!(["old"]));
+    assert_eq!(a(9)["earned"], a(2)["earned"]);
+}

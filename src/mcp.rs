@@ -1356,6 +1356,7 @@ struct Arrivals {
     prefix: String,
     ids: Vec<lines::Name>,
     revision: String,
+    marker: Option<deals::ExactMarker>,
     // Retained sets hold at most 1024 IDs. Keep only their sorted positions across calls.
     ranked: Vec<u16>,
     paid: usize,
@@ -1381,7 +1382,9 @@ impl<'a> RetainedId<'a> {
 impl Arrivals {
     fn rank(&mut self, ledger: &deals::Ledger, revision: &str, who: &str) -> impl Iterator<Item = RetainedId<'_>> {
         use std::cmp::Reverse;
-        if self.revision != revision {
+        // An unrelated append still changes the ticket revision, even when the rank is reusable.
+        let marker = ledger.exact_marker(who);
+        if self.revision != revision && self.marker.as_ref() != Some(&marker) {
             let mut keys = Vec::new();
             let mut sources = [("", false); 4];
             let mut buffer = self.prefix.clone();
@@ -1407,6 +1410,9 @@ impl Arrivals {
             self.ranked.clear();
             self.ranked.extend(keys.into_iter().map(|(_, _, i)| i));
             self.paid = 0;
+        }
+        self.marker = Some(marker);
+        if self.revision != revision {
             revision.clone_into(&mut self.revision);
         }
         self.ranked[self.paid..].iter().map(|&i| RetainedId { prefix: &self.prefix, suffix: &self.ids[usize::from(i)] })
@@ -1451,8 +1457,7 @@ fn profitable_prefix(totals: &[u64], unit: u64) -> (usize, u64) {
 
 // One descending prefix per session. No order IDs, sources or prepared events.
 struct RewardCurve {
-    revision: String,
-    who: String,
+    marker: deals::ExactMarker,
     resume: Option<String>,
     floor: u64,
     limit: usize,
@@ -1485,9 +1490,12 @@ fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &
     } else {
         None
     };
-    if !session.curve.as_ref().is_some_and(|c| {
-        c.revision == revision && c.who == who && c.resume.as_deref() == resume && c.covers(floor, limit)
-    }) {
+    let marker = ledger.exact_marker(who);
+    if !session
+        .curve
+        .as_ref()
+        .is_some_and(|c| c.marker == marker && c.resume.as_deref() == resume && c.covers(floor, limit))
+    {
         session.curve = None;
         let mut totals: Vec<u64> = if let Some(set) = retained {
             let mut rewards = Vec::new();
@@ -1508,14 +1516,7 @@ fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &
             sum += *reward;
             *reward = sum;
         }
-        session.curve = Some(Box::new(RewardCurve {
-            revision: revision.clone(),
-            who: who.into(),
-            resume: resume.map(str::to_owned),
-            floor,
-            limit,
-            totals,
-        }));
+        session.curve = Some(Box::new(RewardCurve { marker, resume: resume.map(str::to_owned), floor, limit, totals }));
     }
     let totals = &session.curve.as_ref().unwrap().totals;
     let totals = &totals[..limit.min(totals.len())];
@@ -2152,7 +2153,8 @@ fn covered_prices_match_a_fresh_search() {
                     sum
                 })
                 .collect();
-            let curve = RewardCurve { revision: String::new(), who: String::new(), resume: None, floor, limit, totals };
+            let curve =
+                RewardCurve { marker: deals::Ledger::default().exact_marker("m"), resume: None, floor, limit, totals };
             for price in 0..=16 {
                 for n in 1..=6 {
                     if curve.covers(price, n) {
