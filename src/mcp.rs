@@ -6026,7 +6026,11 @@ impl Quotes {
                 let saved: market::Quote = serde_json::from_str(text).expect("internally serialized quote");
                 return Ok(saved.response(id));
             }
-            let reply = market::Quote::plan(doc, ledger, id);
+            let reply = self
+                .entries
+                .back()
+                .and_then(|(old, packed)| market::Quote::rebind(doc, ledger, old, id, packed.as_ref().ok()?))
+                .map_or_else(|| market::Quote::plan(doc, ledger, id), Ok);
             let packed = reply
                 .as_ref()
                 .map(|q| serde_json::to_string(q).unwrap().into_boxed_str())
@@ -7654,5 +7658,32 @@ fn one_router_slot_keeps_a_full_page_of_small_quotes() {
     assert!(cache.bytes <= 8192);
     assert_eq!(cache.answer(&mut m, &args, 1).unwrap(), first);
     assert!(first["items"].as_array().unwrap().iter().all(|q| q["cost"] == 3 && q["quote_id"].is_string()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_fresh_matching_needs_can_share_a_plan() {
+    let dir = std::env::temp_dir().join(format!("wtn-rebind-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let data = "product p by bob gives x cost=3\nproduct q by cy takes x gives y cost=2\nneed n by ann wants y\nneed nn by ann wants y\nneed used by ann wants y\nneed other by cy wants y\nneed limited by ann wants y cost<=4\nneed rated by ann wants y liked=2\nneed owned by ann has x wants y\nneed daily by ann wants y every=1\nneed gone by ann wants y\nretract gone by ann\n";
+    std::fs::write(dir.join("market.needs"), data).unwrap();
+    std::fs::write(
+        dir.join("market.deals"),
+        "deposit ann 100\ndeposit bob 100\ndeposit cy 100\noffer used.p ann 3 bob\n",
+    )
+    .unwrap();
+    let mut m = Market::connect(dir.to_str().unwrap());
+    let doc = m.needs.read().unwrap();
+    let ledger = m.deals.read().unwrap();
+    let pack = |name| serde_json::to_string(&market::Quote::plan(doc, ledger, name).unwrap()).unwrap();
+    let first = pack("n");
+    let rebind = |name| market::Quote::rebind(doc, ledger, "n", name, &first);
+    let next = rebind("nn").unwrap().response("nn");
+    assert_eq!(next, market::Quote::plan(doc, ledger, "nn").unwrap().response("nn"));
+    assert_ne!(next["quote_id"], market::Quote::plan(doc, ledger, "n").unwrap().response("n")["quote_id"]);
+    for id in ["used", "other", "limited", "rated", "owned", "daily", "gone", "unknown", "p"] {
+        assert!(rebind(id).is_none(), "{id}");
+    }
+    assert!(market::Quote::rebind(doc, ledger, "used", "nn", &pack("used")).is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }

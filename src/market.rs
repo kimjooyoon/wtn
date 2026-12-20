@@ -641,6 +641,33 @@ pub(crate) struct Quote {
 }
 
 impl Quote {
+    // Only the order names may differ. History can change prerequisites,
+    // retries and budget, and comments can contain need-specific advice.
+    pub(crate) fn rebind(document: &Document, deals: &Ledger, old: &str, need: &str, packed: &str) -> Option<Self> {
+        let same = document.get(old, |previous, _| {
+            document.get(need, |next, _| {
+                let mut next = next.clone();
+                next.name = previous.name;
+                next == *previous
+            })
+        })??;
+        if !same || deals.called(old).next().is_some() || deals.called(need).next().is_some() {
+            return None;
+        }
+        let mut quote: Self = serde_json::from_str(packed).ok()?;
+        for line in &mut quote.offers {
+            let (product, terms) =
+                line.strip_prefix("offer ")?.strip_prefix(old)?.strip_prefix('.')?.split_once(' ')?;
+            if product.contains('.') {
+                return None;
+            }
+            *line = format!("offer {} {terms}", free_name(deals, need, product));
+        }
+        let price = Price { cost: quote.cost, stake: quote.stake };
+        quote.refused = price.refused(deals, &quote.offers, &quote.payer, quote.balance);
+        Some(quote)
+    }
+
     pub(crate) fn plan(document: &Document, deals: &Ledger, need: &str) -> Result<Self, String> {
         let Order { offers, payer, price } = Order::plan(document, deals, need)?;
         let purse = deals.purse(&deals::Place::Person(payer.as_str().into()));
