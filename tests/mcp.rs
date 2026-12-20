@@ -5161,3 +5161,57 @@ fn shared_draft_sets_match_independent_pages_and_fallback() {
         assert_eq!(*item, single["result"]["structuredContent"]);
     }
 }
+
+#[test]
+fn shared_draft_sets_preserve_all_caps_when_new_payers_and_proofs_arrive() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-caps-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let mut data = String::new();
+    for i in 0..100 {
+        data.push_str(&format!("deposit p{i} 5000000\n"));
+    }
+    for group in 0..9 {
+        let letter = b'a' + group;
+        let proof = deals::hash(format!("has {}", char::from(letter)).as_bytes());
+        data.push_str(&format!("check 68617320{letter:02x}\n"));
+        for j in 0..640 {
+            // A late, cheaper job can still win at cap one. The ninth
+            // proof forces the remaining jobs to merge with a ranked prefix.
+            let payer = if j < 512 { j % [1, 3, 9, 64, 96, 17, 4, 2, 10][group as usize] } else { j % 100 };
+            let reward = if group == 8 {
+                250
+            } else if j < 512 {
+                200 - j % 5
+            } else {
+                100
+            };
+            let assigned = if j % 3 == 0 { "m " } else { "" };
+            let id = group as usize * 640 + j;
+            data.push_str(&format!("offer j{id:04} p{payer} {reward} {assigned}check-{proof}\n"));
+        }
+    }
+    fs::write(dir.0.join("market.deals"), data).unwrap();
+    for (count, text) in [(640, "a"), (5120, "abcdefgh"), (5760, "abcdefghi")] {
+        let plans: Vec<_> = (1..=64)
+            .map(|cap| {
+                json!({
+                    "ids":{"prefix":"j","first":"0000","count":count},"text":text,"cost":1,
+                    "limit":64,"max_per_payer":cap,"compare_payers":true,"payer_summary":true
+                })
+            })
+            .collect();
+        let mut calls = vec![("draft_plans", json!({"who":"m","plans":plans}))];
+        calls.extend(plans.into_iter().map(|mut plan| {
+            plan["who"] = json!("m");
+            ("draft_plan", plan)
+        }));
+        let replies = session(&dir.0, &[], calls);
+        let items = replies[0]["result"]["structuredContent"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 64);
+        assert_eq!(items[0]["eligible"], count);
+        assert_eq!(items[0]["ids"].as_array().unwrap().len(), 64);
+        for (item, single) in items.iter().zip(&replies[1..]) {
+            assert_eq!(*item, single["result"]["structuredContent"]);
+        }
+    }
+}

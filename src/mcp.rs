@@ -1160,7 +1160,13 @@ impl Tool {
                     if i == 0 || plans[i - 1]["ids"] != *ids {
                         shared = None;
                         if ids.get("proof").is_none() && plans.get(i + 1).is_some_and(|next| next["ids"] == *ids) {
-                            shared = DraftSet::collect(ledger, first, ids);
+                            let limit = plans[i..]
+                                .iter()
+                                .take_while(|p| p["ids"] == *ids)
+                                .map(|p| p["limit"].as_u64().unwrap_or(10) as usize)
+                                .max()
+                                .unwrap();
+                            shared = DraftSet::collect(ledger, first, ids, limit);
                         }
                     }
                     draft_above(ledger, first, &plans[i], session, above, &mut batch, shared.as_ref())
@@ -3116,9 +3122,54 @@ impl DraftGroup {
     }
 }
 
+// Find the smallest cap k that fills a page. Jobs worse than this
+// prefix lose at every cap >= k. If their payer already has k-1 jobs
+// in the prefix, they cannot enter at any smaller cap either.
+#[derive(Default)]
+struct DraftCutoff {
+    end: usize,
+    prior: usize,
+    seen: std::collections::HashMap<lines::Name, usize>,
+}
+
+impl DraftCutoff {
+    fn new(rows: &[DraftEntry], limit: usize) -> Self {
+        let mut seen = std::collections::HashMap::new();
+        let mut ranks = [0; 64];
+        for (i, (_, payer, _)) in rows.iter().enumerate() {
+            let count = seen.entry(payer.clone()).or_insert(0usize);
+            ranks[*count] += 1;
+            *count += 1;
+            if seen.len() == limit {
+                return Self { end: i + 1, ..Self::default() };
+            }
+        }
+        // ranks[j] is the number of additional jobs admitted at cap j+1.
+        let mut total = 0;
+        let prior = ranks
+            .iter()
+            .position(|n| {
+                total += n;
+                total >= limit
+            })
+            .unwrap();
+        Self { end: rows.len(), prior, seen }
+    }
+
+    fn excludes(&self, rows: &[DraftEntry], payer: &str, earned: u64, id: &str) -> bool {
+        use std::cmp::Reverse;
+        if self.end == 0 {
+            return false;
+        }
+        let Reverse((amount, Reverse(last), ..)) = &rows[self.end - 1].0;
+        (earned, Reverse(id)) < (*amount, Reverse(last.as_str()))
+            && (self.prior == 0 || self.seen.get(payer).is_some_and(|&n| n >= self.prior))
+    }
+}
+
 // One snapshot and maker, one consecutive run of identical explicit IDs.
-// Within a (proof, payer) pair every draft accepts all or none. The 65th
-// order cannot enter a page of 64 under any payer cap, even on ties.
+// A draft accepts all or none of a proof. Merging other accepted proofs
+// can only add competition for each job, including within its payer.
 struct DraftSet<'a> {
     complete: bool,
     scanned: usize,
@@ -3126,7 +3177,7 @@ struct DraftSet<'a> {
 }
 
 impl<'a> DraftSet<'a> {
-    fn collect(ledger: &'a deals::Ledger, who: &str, input: &Value) -> Option<Self> {
+    fn collect(ledger: &'a deals::Ledger, who: &str, input: &Value, limit: usize) -> Option<Self> {
         // The normal path reports invalid IDs in the original error order.
         let (prefix, mut ids) = distinct_job_ids(input).ok()?;
         let mut buffer = prefix.to_owned();
@@ -3141,8 +3192,7 @@ impl<'a> DraftSet<'a> {
             if payout.earned == 0 || c.proof.is_empty() {
                 continue;
             }
-            let key = (c.proof, c.payer);
-            let i = groups.iter().position(|(k, _, _)| *k == key).unwrap_or(groups.len());
+            let i = groups.iter().position(|(proof, _, _, _)| *proof == c.proof).unwrap_or(groups.len());
             if i == groups.len() {
                 // Bound temporary storage even for unrelated orders.
                 if i == 8 {
@@ -3152,13 +3202,27 @@ impl<'a> DraftSet<'a> {
                     complete = false;
                     break;
                 }
-                groups.push((key, 0usize, DraftRank::<&str>::new(64, 64)));
+                groups.push((c.proof, 0usize, DraftChoices::default(), DraftCutoff::default()));
             }
-            let (_, count, rank) = &mut groups[i];
+            let (_, count, choices, cutoff) = &mut groups[i];
             *count += 1;
-            rank.add(id, fee.sum(), payout, c.payer, !c.by.is_empty());
+            if !cutoff.excludes(&choices.0, c.payer, payout.earned, id) {
+                choices.add(id, fee.sum(), payout, c.payer, !c.by.is_empty(), limit);
+                // At most sum(floor(limit/j)) < 5 * limit survive for limit <= 64.
+                if choices.0.len() == 8 * limit {
+                    choices.reduce(limit);
+                    *cutoff = DraftCutoff::new(&choices.0, limit);
+                }
+            }
         }
-        let groups = groups.into_iter().map(|((proof, _), count, rank)| (proof, count, rank.sorted())).collect();
+        let groups = groups
+            .into_iter()
+            .map(|(proof, count, mut choices, _)| {
+                choices.reduce(limit);
+                choices.0.shrink_to_fit();
+                (proof, count, choices.0)
+            })
+            .collect();
         Some(Self { scanned, groups, complete })
     }
 }
@@ -3378,10 +3442,8 @@ fn draft_above(
                 match accepts(proof) {
                     Some(true) => {
                         eligible += count;
-                        let take = if compare { limit } else { limit.min(max_per_payer) };
-                        let page = &orders[..orders.len().min(take)];
                         if !set.complete && !choose {
-                            for (Reverse((earned, Reverse(id), fee, free)), payer, assigned) in page {
+                            for (Reverse((earned, Reverse(id), fee, free)), payer, assigned) in orders {
                                 rank.add(
                                     id.as_str(),
                                     *fee,
@@ -3392,7 +3454,10 @@ fn draft_above(
                             }
                         }
                         if compare || set.complete {
-                            choices.0.extend_from_slice(page);
+                            choices.0.extend_from_slice(orders);
+                            if choices.0.len() >= 1024 {
+                                choices.reduce(limit);
+                            }
                         }
                     }
                     None => programs += count,
