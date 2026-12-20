@@ -780,8 +780,9 @@ fn earnings_replay_only_the_selected_makers_settled_rewards() {
 fn demand_rejects_excess_keys_instead_of_ranking_a_partial_scan() {
     let dir = Sandbox(std::env::temp_dir().join(format!("wtn-diverse-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
-    let mut data = "deposit p 100000\n".to_string();
-    for n in 0..4096 {
+    let mut data = "deposit p 200000\n".to_string();
+    // At least one partition must exceed the budget, regardless of the hash distribution.
+    for n in 0..16000 {
         let rule = format!("has x{n}");
         let hex = rule.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
         data += &format!("check {hex}\noffer j{n} p 10 check-{}\n", deals::hash(rule.as_bytes()));
@@ -3786,4 +3787,47 @@ fn demand_revision_pins_the_draft_and_expires_after_a_live_refresh() {
     assert_eq!(page(6)["matched_by_cost"], json!([0, 0]));
     assert_eq!(replies[8]["error"]["code"], -32602);
     assert_eq!(fs::read_to_string(&path).unwrap(), format!("{data}cancel b1 b\n"));
+}
+
+#[test]
+fn wide_demand_merges_ties_counts_and_order_ids_across_partitions() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-wide-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let mut data = String::from("deposit a 1000000\ndeposit b 1000000\ndeposit maker 1000\n");
+    let mut proofs = Vec::new();
+    for i in 0..4096 {
+        let rule = format!("starts report{i}");
+        let hex = rule.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let proof = format!("check-{}", deals::hash(rule.as_bytes()));
+        data += &format!("check {hex}\noffer a{i} a 20 maker {proof}\noffer b{i} b 20 maker {proof}\n");
+        proofs.push((proof, i));
+    }
+    proofs.sort();
+    data += &format!("offer own maker 100 {}\n", proofs[0].0);
+    fs::write(dir.0.join("market.deals"), data).unwrap();
+    let args = json!({"who":"maker","cost":0,"screened":true,"limit":50,"include_ids":true,"costs":[0,100,0]});
+    let replies = session(
+        &dir.0,
+        &[],
+        vec![
+            ("demand", args),
+            ("demand", json!({"who":"maker","cost":100,"screened":true})),
+            ("demand", json!({"who":"maker","cost":100,"limit":1})),
+        ],
+    );
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert!(!page(0).is_null(), "{}", replies[0]);
+    assert_eq!(page(0)["scanned"], 8193);
+    assert_eq!(page(0)["skipped"], 1);
+    assert_eq!(page(0)["groups"], 4096);
+    assert_eq!(page(0)["matched_by_cost"], json!([4096, 0, 4096]));
+    let items = page(0)["items"].as_array().unwrap();
+    assert_eq!(items.len(), 50);
+    for (item, (proof, i)) in items.iter().zip(&proofs) {
+        assert_eq!(item["proof"], *proof);
+        assert_eq!(item["assigned_ids"], json!([format!("a{i}"), format!("b{i}")]));
+        assert_eq!(item["paying_accounts"], 2);
+    }
+    assert_eq!(page(1)["items"], json!([]));
+    assert_eq!(page(2)["items"][0]["proof"], proofs[0].0);
 }

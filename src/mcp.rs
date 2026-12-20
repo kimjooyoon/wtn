@@ -1289,6 +1289,38 @@ fn plan_work(
     range: Option<(&str, usize)>,
     screened: bool,
 ) -> Result<Ranking, String> {
+    if let Some(rank) = scan_work(ledger, who, range, screened, None)? {
+        return Ok(rank);
+    }
+    // A proof belongs to exactly one partition. Its payer totals never need
+    // merging, and a global top-50 result must be in its local top 50.
+    let part = |i| {
+        scan_work(ledger, who, range, screened, Some(i))?
+            .ok_or_else(|| "Too many distinct demand keys. Page with plan_work.".to_string())
+    };
+    let mut rank = part(0)?;
+    for i in 1..4 {
+        let other = part(i)?;
+        rank.scanned += other.scanned;
+        rank.skipped += other.skipped;
+        rank.total += other.total;
+        rank.rows.extend(other.rows);
+        rank.thresholds.extend(other.thresholds);
+    }
+    rank.sort_rows();
+    rank.rows.truncate(DEMAND_LIMIT);
+    rank.rows.shrink_to_fit();
+    rank.thresholds.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(rank)
+}
+
+fn scan_work(
+    ledger: &deals::Ledger,
+    who: &str,
+    range: Option<(&str, usize)>,
+    screened: bool,
+    partition: Option<u8>,
+) -> Result<Option<Ranking>, String> {
     let summary = range.is_none();
     let (from, scan) = range.unwrap_or(("", usize::MAX));
     let streaming;
@@ -1311,6 +1343,17 @@ fn plan_work(
     let (mut scanned, mut skipped) = (0, 0);
     let mut bytes = 0;
     for (_, id, c) in jobs.by_ref().take(scan) {
+        if let Some(part) = partition {
+            let bucket = match c.proof.as_bytes().get(6) {
+                Some(b'0'..=b'3') => 0,
+                Some(b'4'..=b'7') => 1,
+                Some(b'8'..=b'b') => 2,
+                _ => 3,
+            };
+            if bucket != part {
+                continue;
+            }
+        }
         scanned += 1;
         if c.payer == who || !c.proof.starts_with("check-") {
             skipped += 1;
@@ -1377,7 +1420,7 @@ fn plan_work(
         *subtotal += earned;
         g.largest = g.largest.max(*subtotal);
         if bytes > LIMIT {
-            return Err("Too many distinct demand keys. Page with plan_work.".into());
+            return Ok(None);
         }
         g.orders += 1;
         let fee = charge.sum();
@@ -1392,7 +1435,7 @@ fn plan_work(
     let next = jobs.next().map(|(place, ..)| place);
     // Keep payer counts only on dense, bounded markets. Streaming scans
     // deliberately discarded payer identities and cannot undo a withdrawal.
-    let mut incremental = summary && !streaming && scanned >= 256;
+    let mut incremental = summary && partition.is_none() && !streaming && scanned >= 256;
     rows.retain(|(proof, g)| {
         if ledger.rules(proof).is_some() {
             return true;
@@ -1449,7 +1492,7 @@ fn plan_work(
             tail.bytes -= kept;
         }
     }
-    Ok(rank)
+    Ok(Some(rank))
 }
 
 fn fits_demand_cache(groups: usize, pairs: usize, key_budget: usize) -> bool {
@@ -1506,9 +1549,13 @@ impl Ranking {
         (pairs, self.rows.len() * 256 + pairs * 16 + names)
     }
 
-    fn sort(&mut self) {
+    fn sort_rows(&mut self) {
         let key = |g: &Group| std::cmp::Reverse(g.score(self.screened));
         self.rows.sort_unstable_by(|(a, x), (b, y)| key(x).cmp(&key(y)).then_with(|| a.cmp(b)));
+    }
+
+    fn sort(&mut self) {
+        self.sort_rows();
         if self.screened {
             // A partial refresh changes only the prefix. Keep the rest for matched_by_cost.
             self.thresholds.resize(self.total, 0);
