@@ -519,7 +519,17 @@ const TOOLS: &[Tool] = &[
     Tool(
         "commit_exact",
         "Publish only the prepared reuse_exact events at their reviewed revision. Supply the preview ticket once in this session. Reconcile with preview IDs and next_revision.",
-        &[("ticket", Name), WITH_EARNINGS, SUMMARY],
+        &[
+            ("ticket", Name),
+            WITH_EARNINGS,
+            SUMMARY,
+            (
+                "prepare_next",
+                Flag(
+                    "Retained tickets only. Return a packed next preview at next_revision with the same unit cost, minimum margin, limit and byte budget. Review each new ticket. A next_error never reverses payment.",
+                ),
+            ),
+        ],
         true,
     ),
     Tool(
@@ -1376,25 +1386,42 @@ impl Tool {
             "reuse_costs" => reuse_costs(m, actor, args, session),
             "reuse_exact" => reuse_exact(m, actor.ok_or("read-only session")?, args, session),
             "commit_exact" => {
-                if session.pending.as_ref().is_none_or(|batch| batch.ticket != first) {
-                    return Err("preview_expired: reconcile before preparing another batch".into());
-                }
+                let batch = session
+                    .pending
+                    .as_ref()
+                    .filter(|b| b.ticket == first)
+                    .ok_or("preview_expired: reconcile before preparing another batch")?;
                 let who = actor.ok_or("read-only session")?;
+                let prepare_next = args["prepare_next"] == true;
+                if prepare_next && batch.retained.is_none() {
+                    return Err("prepare_next requires a retained preview. Ticket unchanged.".into());
+                }
                 let batch = session.pending.take().unwrap();
                 let next = m.deals.add_at(&batch.events, &batch.revision)?;
-                // Only this revision-checked reuse batch can advance its own ranked prefix.
-                // Reuse pays the selected jobs without introducing a new original proof.
-                if batch.retained_count > 0
-                    && let Some(set) = &mut session.retained
-                    && set.revision == batch.revision
-                {
-                    set.paid += batch.retained_count;
-                    next.clone_into(&mut set.revision);
-                }
                 let mut result = json!({"status":"paid","ticket":batch.ticket,"next_revision":next});
                 let summary = args["summary"] == true;
                 if summary || args["with_earnings"] == true {
-                    attach_earnings(m, &mut result, next, who, &batch.events, batch.cost, summary);
+                    attach_earnings(m, &mut result, next.clone(), who, &batch.events, batch.cost, summary);
+                }
+                // Only this revision-checked payment advances the retained prefix.
+                if let Some(terms) = batch.retained
+                    && let Some(set) = &mut session.retained
+                    && set.revision == batch.revision
+                {
+                    set.paid += terms.count;
+                    set.revision = next;
+                    if prepare_next && result.get("earnings_error").is_none() && result.get("reconcile_ids").is_none() {
+                        // Never publish a second batch or turn a failed preview into a failed payment.
+                        let mut request = json!({"resume":set.token,"if_revision":set.revision,
+                            "unit_cost":terms.unit,"min_margin":terms.minimum,"limit":terms.limit,
+                            "max_event_bytes":terms.budget,"packed":true,"prepare":true});
+                        match reuse_exact(m, who, &mut request, session) {
+                            Ok(plan) => result["next"] = plan,
+                            Err(error) => result["next_error"] = Value::String(error),
+                        }
+                    }
+                } else if prepare_next {
+                    result["next_error"] = json!("Retained set unavailable. Reconcile before preparing again.");
                 }
                 Ok(result)
             }
@@ -4172,8 +4199,16 @@ enum ExactOrder<'a> {
     Ranked(ReuseOrder),
 }
 
+struct RetainedBatch {
+    count: usize,
+    unit: u64,
+    minimum: u64,
+    limit: usize,
+    budget: Option<usize>,
+}
+
 struct Prepared {
-    retained_count: usize,
+    retained: Option<RetainedBatch>,
     cost: i64,
     ticket: String,
     revision: String,
@@ -4669,7 +4704,7 @@ fn reuse_exact(m: &mut Market, who: &str, args: &mut Value, session: &mut Sessio
         debug_assert_eq!(events.len(), event_bytes);
         result["ticket"] = json!(ticket);
         session.pending = Some(Prepared {
-            retained_count: if from_retained { count } else { 0 },
+            retained: from_retained.then_some(RetainedBatch { count, unit, minimum, limit, budget }),
             ticket,
             revision,
             events,

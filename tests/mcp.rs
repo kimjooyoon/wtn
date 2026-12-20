@@ -5598,3 +5598,69 @@ fn watched_exact_empty_poll_never_falls_back_to_market() {
     assert_eq!(result["other_changes"], json!({}));
     assert!(result.get("ticket").is_none() && result.get("resume").is_none());
 }
+
+#[test]
+fn retained_commit_prepares_only_the_next_reviewed_scope_at_the_same_terms() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-next-ticket-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let hash = format!("sha256-{}", deals::hash(b"x"));
+    let initial = format!(
+        "deposit p 1000\noffer src p 10 {hash}\nprove src m 78\noffer a p 80 {hash}\noffer b p 60 {hash}\noffer c p 20 {hash}\noffer other p 200 {hash}\n"
+    );
+    let run = |calls| {
+        fs::write(&path, &initial).unwrap();
+        session(&dir.0, &["--as", "m"], calls)
+    };
+    let plan = (
+        "reuse_exact",
+        json!({"prepare":true,"retain":true,"candidates":["c","a","b"],
+        "unit_cost":2,"min_margin":30,"limit":3,"max_event_bytes":14,"costs":[1,3]}),
+    );
+    let first = run(vec![plan.clone()]);
+    let first = &first[0]["result"]["structuredContent"];
+    assert_eq!(first["ids"], json!(["a"]));
+    let pay = ("commit_exact", json!({"ticket":first["ticket"],"prepare_next":true,"summary":true}));
+    let explicit = (
+        "reuse_exact",
+        json!({"prepare":true,"resume":first["resume"],"unit_cost":2,"min_margin":30,
+        "limit":3,"max_event_bytes":14,"packed":true}),
+    );
+    let result = run(vec![plan.clone(), pay.clone(), explicit]);
+    let paid = &result[1]["result"]["structuredContent"];
+    let next = &paid["next"];
+    assert_eq!(next, &result[2]["result"]["structuredContent"]);
+    assert_eq!(next["revision"], paid["next_revision"]);
+    assert_eq!(paid["earnings"]["counts"]["paid"], 1);
+    assert_eq!(next["suffixes"], "b");
+    assert!(next.get("comparison").is_none());
+    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{initial}reuse a m src\n"));
+    let second = ("commit_exact", json!({"ticket":next["ticket"],"prepare_next":true}));
+    let result = run(vec![plan, pay.clone(), pay, second]);
+    assert_eq!(result[2]["result"]["isError"], true);
+    let last = &result[3]["result"]["structuredContent"]["next"];
+    assert_eq!(last["eligible"], false);
+    assert_eq!(last["suffixes"], "c");
+    assert!(last.get("ticket").is_none());
+    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{initial}reuse a m src\nreuse b m src\n"));
+}
+
+#[test]
+fn prepare_next_rejects_non_retained_tickets_before_payment() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-no-next-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let hash = format!("sha256-{}", deals::hash(b"x"));
+    fs::write(&path, format!("deposit p 100\noffer src p 10 {hash}\nprove src m 78\noffer a p 20 {hash}\n")).unwrap();
+    let plan = ("reuse_exact", json!({"prepare":true,"unit_cost":1,"min_margin":0}));
+    let run = |calls| session(&dir.0, &["--as", "m"], calls);
+    let ticket = run(vec![plan.clone()])[0]["result"]["structuredContent"]["ticket"].clone();
+    let responses = run(vec![
+        plan,
+        ("commit_exact", json!({"ticket":ticket,"prepare_next":true})),
+        ("commit_exact", json!({"ticket":ticket})),
+    ]);
+    assert_eq!(responses[1]["result"]["isError"], true);
+    assert_eq!(responses[2]["result"]["structuredContent"]["status"], "paid");
+    assert_eq!(fs::read_to_string(path).unwrap().matches("reuse a m src").count(), 1);
+}
