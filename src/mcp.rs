@@ -1249,8 +1249,6 @@ struct Group {
     assigned_count: usize,
     ids: OrderIds,
     payers: std::collections::BTreeMap<lines::Name, (i64, usize)>,
-    last: lines::Name,
-    subtotal: i64,
     accounts: usize,
     paying: usize,
     largest: i64,
@@ -1295,7 +1293,12 @@ fn plan_work(
     };
     // Keep the lookup table small and sort the dense rows only after aggregation.
     let mut index = std::collections::HashMap::new();
-    let mut rows = Vec::new();
+    // Borrow the first two payer names during the scan. Most groups never need a tree.
+    let mut local = Vec::new();
+    let mut rows: Vec<(lines::Name, Group)> = Vec::new();
+    // A mapped proof has a stable address during this read. Addresses only
+    // select hints. Check the entire key and fall back to the map on collisions.
+    let mut hints = [u16::MAX; 4096];
     let (mut scanned, mut skipped) = (0, 0);
     let mut bytes = 0;
     for (_, id, c) in jobs.by_ref().take(scan) {
@@ -1304,10 +1307,19 @@ fn plan_work(
             skipped += 1;
             continue;
         }
-        let slot = *index.entry(c.proof).or_insert_with(|| {
-            rows.push((lines::Name::from(c.proof), Group::default()));
-            rows.len() - 1
-        });
+        let bucket = (c.proof.as_ptr().addr() >> 3) % hints.len();
+        let hint = &mut hints[bucket];
+        let slot = if rows.get(usize::from(*hint)).is_some_and(|(p, _)| p == c.proof) {
+            usize::from(*hint)
+        } else {
+            let slot = *index.entry(c.proof).or_insert_with(|| {
+                local.push([("", (0i64, 0usize)); 2]);
+                rows.push((lines::Name::from(c.proof), Group::default()));
+                rows.len() - 1
+            });
+            *hint = u16::try_from(slot).unwrap_or(u16::MAX);
+            slot
+        };
         let g = &mut rows[slot].1;
         g.most = g.most.max(c.amount);
         let (charge, payout) = c.reward.split_fee();
@@ -1323,23 +1335,27 @@ fn plan_work(
         }
         // Both traversal orders charge the same key budget, even if we can discard past payers.
         let len = c.payer.len();
-        let (subtotal, first) = if streaming {
-            let first = g.last != c.payer;
-            if first {
-                g.last.clear();
-                g.last.push_str(c.payer);
-                g.subtotal = 0;
+        let [a, b] = &mut local[slot];
+        let (subtotal, count) = if streaming {
+            // The payer index makes each account contiguous, even across interleaved groups.
+            if a.0 != c.payer {
+                *a = (c.payer, (0, 0));
             }
-            (&mut g.subtotal, first)
+            &mut a.1
+        } else if a.0 == c.payer || a.0.is_empty() {
+            a.0 = c.payer;
+            &mut a.1
+        } else if b.0 == c.payer || b.0.is_empty() {
+            b.0 = c.payer;
+            &mut b.1
         } else {
-            let (value, count) = match g.payers.get_mut(c.payer) {
+            match g.payers.get_mut(c.payer) {
                 Some(pair) => pair,
                 None => g.payers.entry(c.payer.into()).or_default(),
-            };
-            let first = *count == 0;
-            *count += 1;
-            (value, first)
+            }
         };
+        let first = *count == 0;
+        *count += 1;
         if first {
             g.accounts += 1;
             if summary {
@@ -1372,6 +1388,17 @@ fn plan_work(
         && scanned >= 256
         && fits_demand_cache(rows.len(), rows.iter().map(|(_, g)| g.accounts).sum(), bytes);
     drop(index);
+    // Only paged replies and incremental updates need owned per-payer details.
+    if !summary || incremental {
+        for ((_, group), pairs) in rows.iter_mut().zip(&local) {
+            for &(payer, pair) in pairs {
+                if pair.1 != 0 {
+                    group.payers.insert(payer.into(), pair);
+                }
+            }
+        }
+    }
+    drop(local);
     rows.retain(|(proof, g)| {
         if ledger.rules(proof).is_some() {
             return true;
@@ -1387,7 +1414,6 @@ fn plan_work(
         rank.rows.truncate(DEMAND_LIMIT);
         for (_, g) in &mut rank.rows {
             g.payers.clear();
-            g.last = lines::Name::default();
         }
         rank.rows.shrink_to_fit();
     }

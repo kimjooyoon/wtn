@@ -3699,3 +3699,38 @@ fn repeated_group_plans_recheck_each_draft_and_replace_equal_rewards() {
     assert_eq!(page(5)["ids"][63], "job63");
     assert_eq!(fs::read_to_string(path).unwrap(), data);
 }
+
+#[test]
+fn demand_retains_payer_totals_across_the_third_account_and_cancellations() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-third-payer-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let mut data = "check 6861732078\ndeposit a 10000\ndeposit b 10000\ndeposit c 10000\ngrant pool 5000\n".to_string();
+    for i in 0..300 {
+        let payer = ["a", "b", "c", "pool"][i % 4];
+        data += &format!("offer j{i} {payer} 20 maker {proof}\n");
+    }
+    fs::write(&path, &data).unwrap();
+    let query = ("demand", json!({"who":"maker","cost":0,"screened":true}));
+    let replies = session_after(&dir.0, &[], vec![query.clone(), query.clone(), query.clone(), query.clone()], |i| {
+        if i < 3 {
+            let mut out = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            for j in (i..300).step_by(4) {
+                writeln!(out, "cancel j{j} {}", ["a", "b", "c"][i]).unwrap();
+            }
+        }
+    });
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    for i in 0..2 {
+        let item = &page(i)["items"][0];
+        assert_eq!(item["payers"], 4 - i);
+        assert_eq!(item["paying_accounts"], 3 - i);
+        assert_eq!(item["earned"], (3 - i) * 75 * 19);
+        assert_eq!(item["margin_without_largest_payer"], (2 - i) * 75 * 19);
+    }
+    assert_eq!(page(2)["matched"], 0);
+    assert_eq!(page(3)["matched"], 0);
+    let plan = session(&dir.0, &[], vec![("plan_work", json!({"who":"maker","cost":0}))]);
+    assert_eq!(plan[0]["result"]["structuredContent"]["items"][0]["earned_by_payer"], json!({"pool":0}));
+}
