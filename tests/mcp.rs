@@ -2394,3 +2394,64 @@ fn exact_arrivals_consume_only_a_valid_poll_and_match_explicit_candidates() {
     assert!(empty.get("ticket").is_none());
     assert_eq!(fs::read_to_string(&path).unwrap(), format!("{before}{delta}reuse a m src\nreuse z m src\n"));
 }
+
+#[test]
+fn retained_arrivals_reprice_after_payment_without_consuming_later_offers() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-retained-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let x = format!("sha256-{}", deals::hash(b"x"));
+    let before = format!("deposit p 5000\noffer src p 10 {x}\nprove src m 78\noffer old p 800 {x}\n");
+    let delta = format!("offer a p 40 {x}\noffer b p 20 {x}\noffer c p 30 {x}\n");
+    let start = ("offer_changes", json!({}));
+    fs::write(&path, &before).unwrap();
+    let first = session(&dir.0, &[], vec![start.clone()])[0]["result"]["structuredContent"]["revision"].clone();
+    let poll = |rev: &Value| {
+        ("reuse_exact", json!({"since":rev,"retain":true,"unit_cost":25,"min_margin":1,"limit":1,"prepare":true}))
+    };
+    let append = |s: &str| write!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "{s}").unwrap();
+    let run = |calls| {
+        fs::write(&path, &before).unwrap();
+        session_after(&dir.0, &["--as", "m"], calls, |i| match i {
+            0 => append(&delta),
+            2 => append(&format!("cancel c p\noffer new p 900 {x}\n")),
+            _ => {}
+        })
+    };
+    let initial = run(vec![start.clone(), poll(&first)]);
+    let a = &initial[1]["result"]["structuredContent"];
+    assert_eq!(a["ids"], json!(["a"]));
+    let resume = ("reuse_exact", json!({"resume":a["resume"],"unit_cost":2,"min_margin":1,"prepare":true}));
+    let replies = run(vec![
+        start,
+        poll(&first),
+        ("commit_exact", json!({"ticket":a["ticket"]})),
+        resume.clone(),
+        poll(&a["revision"]),
+        resume.clone(),
+    ]);
+    assert_eq!(replies[2]["result"]["structuredContent"]["status"], "paid");
+    let b = &replies[3]["result"]["structuredContent"];
+    assert_eq!(b["ids"], json!(["b"]));
+    assert_eq!(b["margin"], 17);
+    assert_eq!(b["scanned"], 3);
+    assert_eq!(replies[4]["result"]["structuredContent"]["ids"], json!(["new"]));
+    assert!(replies[5]["result"].to_string().contains("arrivals_expired"));
+    let mut invalid = vec![resume.clone()];
+    for (key, value) in [
+        ("candidates", json!([])),
+        ("since", first),
+        ("retain", json!(true)),
+        ("prepare", json!(false)),
+        ("commit_revision", a["revision"].clone()),
+    ] {
+        let mut query = resume.clone();
+        query.1[key] = value;
+        invalid.push(query);
+    }
+    let fresh = session(&dir.0, &["--as", "m"], invalid);
+    assert!(fresh[0]["result"].to_string().contains("arrivals_expired"));
+    for r in &fresh[1..] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+}

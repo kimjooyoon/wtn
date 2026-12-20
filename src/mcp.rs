@@ -278,12 +278,14 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "reuse_exact",
-        "Rank profitable exact-hash jobs across paid sources. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact=true. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. No candidates, limit at most 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
+        "Rank profitable exact-hash jobs across paid sources. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact=true. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. Alternatively pass resume from a retained poll to reprice only that set at the latest revision with prepare=true. Both modes exclude candidates and cap limit at 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
         &[
             ("unit_cost", COST),
             ("min_margin", BATCH_TOTAL),
             ("limit", Limit(32768)),
             ("candidates", Candidates),
+            ("retain", Flag("With since, save this arrival set and return a resume token. Replaces the previous set.")),
+            ("resume", OptionalName),
             ("since", OptionalName),
             (
                 "prepare",
@@ -380,19 +382,18 @@ impl Tool {
     }
 
     fn accepts(&self, args: &Value) -> bool {
-        if self.0 == "reuse_exact"
-            && args.get("since").is_some()
-            && (args["prepare"] != true
-                || args.get("candidates").is_some()
-                || args["limit"].as_u64().is_some_and(|n| n > 512))
-        {
-            return false;
-        }
-        if self.0 == "reuse_exact" && args["prepare"] == true && args.get("commit_revision").is_some() {
-            return false;
-        }
-        if self.0 == "reuse_exact" && args["compact"] != true && args["limit"].as_u64().is_some_and(|n| n > 256) {
-            return false;
+        if self.0 == "reuse_exact" {
+            let since = args.get("since").is_some();
+            let resume = args.get("resume").is_some();
+            let limit = args["limit"].as_u64().unwrap_or(10);
+            if (args["retain"] == true && !since)
+                || (since && resume)
+                || ((since || resume) && (args["prepare"] != true || args.get("candidates").is_some() || limit > 512))
+                || (args["prepare"] == true && args.get("commit_revision").is_some())
+                || (args["compact"] != true && limit > 256)
+            {
+                return false;
+            }
         }
         args.as_object().is_some_and(|obj| obj.keys().all(|k| self.2.iter().any(|p| p.0 == k)))
             && self.2.iter().all(|&(field, kind)| {
@@ -448,7 +449,7 @@ impl Tool {
         m: &mut Market,
         actor: Option<&str>,
         args: &mut Value,
-        pending: &mut Option<Prepared>,
+        session: &mut Session,
     ) -> Result<Value, String> {
         let arg = |key: &str| args[key].as_str().unwrap_or_default();
         let first = self.2.first().map_or("", |p| arg(p.0));
@@ -684,13 +685,13 @@ impl Tool {
                 };
                 if self.0 == "preview" { preview(first) } else { many(&args["ids"], preview) }
             }
-            "reuse_exact" => reuse_exact(m, actor.ok_or("read-only session")?, args, pending),
+            "reuse_exact" => reuse_exact(m, actor.ok_or("read-only session")?, args, session),
             "commit_exact" => {
-                if pending.as_ref().is_none_or(|batch| batch.ticket != first) {
+                if session.pending.as_ref().is_none_or(|batch| batch.ticket != first) {
                     return Err("preview_expired: reconcile before preparing another batch".into());
                 }
                 let who = actor.ok_or("read-only session")?;
-                let batch = pending.take().unwrap();
+                let batch = session.pending.take().unwrap();
                 let next = m.deals.add_at(&batch.events, &batch.revision)?;
                 let mut result = json!({"status":"paid","ticket":batch.ticket,"next_revision":next});
                 if args["with_earnings"] == true {
@@ -1220,7 +1221,7 @@ struct Prepared {
     events: String,
 }
 
-fn reuse_exact(m: &mut Market, who: &str, args: &Value, pending: &mut Option<Prepared>) -> Result<Value, String> {
+fn reuse_exact(m: &mut Market, who: &str, args: &Value, session: &mut Session) -> Result<Value, String> {
     use std::fmt::Write;
     let unit = args["unit_cost"].as_u64().unwrap();
     let minimum = args["min_margin"].as_u64().unwrap();
@@ -1228,24 +1229,44 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value, pending: &mut Option<Pre
     let commit = args["commit_revision"].as_str();
     let prepare = args["prepare"] == true;
     if prepare {
-        *pending = None;
+        session.pending = None;
     }
     let (ledger, revision) = m.deals.read_versioned()?;
     if commit.is_some_and(|r| r != revision) {
         return Err("ledger_changed: reconcile before submitting another batch".into());
     }
     let day = ledger.day;
+    let local;
+    let mut resume = None;
     let candidates = if let Some(since) = args["since"].as_str() {
         // Consume only after validation. Even 512 events with three 500-byte names fit in 1 MiB.
         let (added, _) = ledger
             .offer_changes(Some(since), &revision)
             .ok_or("offer_watch_expired: restart offer_changes without since and rebuild from offers")?;
-        Some(added)
+        if args["retain"] == true {
+            // Keep just the bounded net additions. Eligibility and money are never cached.
+            let token = deals::hash(format!("arrivals {since} {revision}").as_bytes());
+            let (key, ids) = session.retained.insert((token, added));
+            resume = Some(key.as_str());
+            Some(&*ids)
+        } else {
+            local = Some(added);
+            local.as_ref()
+        }
+    } else if let Some(token) = args["resume"].as_str() {
+        let (_, ids) = session
+            .retained
+            .as_ref()
+            .filter(|(key, _)| key == token)
+            .ok_or("arrivals_expired: reconcile outstanding offers before restarting the watch")?;
+        Some(ids)
     } else {
-        args.get("candidates")
-            .map(|ids| ids.as_array().unwrap().iter().map(|id| lines::Name::from(id.as_str().unwrap())).collect())
+        local = args
+            .get("candidates")
+            .map(|ids| ids.as_array().unwrap().iter().map(|id| lines::Name::from(id.as_str().unwrap())).collect());
+        local.as_ref()
     };
-    let (scanned, orders): (_, Box<dyn ExactSizeIterator<Item = ReuseOrder>>) = if let Some(candidates) = &candidates {
+    let (scanned, orders): (_, Box<dyn ExactSizeIterator<Item = ReuseOrder>>) = if let Some(candidates) = candidates {
         (candidates.len(), Box::new(rank_arrivals(ledger, who, unit, limit, candidates, true)))
     } else {
         let (scanned, orders) = ledger.ranked_exact(who, unit, limit);
@@ -1297,13 +1318,16 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value, pending: &mut Option<Pre
         result["sources"] = json!(sources);
     }
     drop((ids, sources));
+    if let Some(token) = resume {
+        result["resume"] = json!(token);
+    }
     if prepare && eligible {
         // Bind the ticket to the exact ordered events and the reviewed economic terms.
         let binding = format!("{revision} {unit} {minimum} {}", deals::hash(events.as_bytes()));
         let ticket = deals::hash(binding.as_bytes());
         debug_assert_eq!(events.len(), event_bytes);
         result["ticket"] = json!(ticket);
-        *pending = Some(Prepared { ticket, revision, events, cost: cost as i64 });
+        session.pending = Some(Prepared { ticket, revision, events, cost: cost as i64 });
         return Ok(result);
     }
     if commit.is_some() {
@@ -1512,6 +1536,7 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
 struct Session {
     ready: bool,
     pending: Option<Prepared>,
+    retained: Option<(String, std::collections::BTreeSet<lines::Name>)>,
 }
 
 fn reply(
@@ -1537,7 +1562,7 @@ fn reply(
     });
     let result = match method.unwrap() {
         "initialize" => {
-            *session = Session { ready: true, pending: None };
+            *session = Session { ready: true, ..Session::default() };
             json!({"protocolVersion":VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"wtn","version":env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
@@ -1557,7 +1582,7 @@ fn reply(
                     &format!("Invalid arguments for {}. Expected {}", tool.0, tool.schema(actor)["inputSchema"]),
                 ));
             }
-            match tool.run(m, actor, args, &mut session.pending) {
+            match tool.run(m, actor, args, session) {
                 Ok(value) => {
                     let mut result = if structured_only {
                         json!({"content":[]})
@@ -1629,7 +1654,7 @@ fn structured_only_applies_to_one_successful_call() {
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("market.deals"), "").unwrap();
     let mut market = Market::connect(dir.to_str().unwrap());
-    let mut session = Session { ready: true, pending: None };
+    let mut session = Session { ready: true, ..Session::default() };
     let mut call = |flag: Value, name: &str, args: Value| {
         let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,
             "params":{"name":name,"arguments":args,"_meta":{"io.github.kimjooyoon/structuredOnly":flag}}});
