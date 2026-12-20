@@ -4420,70 +4420,97 @@ struct BatchEvents {
     hash: String,
 }
 
+// Keep only the numeric facts needed to quote the same orders again.
+// Render both cold and reused previews through the same path.
+struct BatchTotals {
+    count: usize,
+    scanned: usize,
+    gross: u64,
+    fee: u64,
+    earned: u64,
+    event_bytes: Option<usize>,
+    next_event_bytes: Option<usize>,
+}
+
+impl BatchTotals {
+    fn preview(&self, who: &str, revision: &str, day: u64, unit: u64, minimum: u64) -> (Value, u64, u64, bool) {
+        let cost = unit * self.count as u64;
+        let margin = self.earned - cost;
+        let eligible = self.count > 0 && margin >= minimum;
+        let net = self.gross - self.fee;
+        let mut result = json!({"status":"preview","revision":revision,"who":who,"day":day,"scanned":self.scanned,
+            "gross":self.gross,"fee":self.fee,"net":net,"earned":self.earned,
+            "free":net-self.earned,"cost":cost,"margin":margin,"eligible":eligible});
+        if let Some(bytes) = self.event_bytes {
+            result["event_bytes"] = json!(bytes);
+        }
+        if let Some(bytes) = self.next_event_bytes {
+            result["next_event_bytes"] = json!(bytes);
+        }
+        (result, cost, margin, eligible)
+    }
+}
+
 struct BatchSummary {
-    preview: Value,
+    totals: BatchTotals,
+    revision: String,
     limit: usize,
     budget: Option<usize>,
-    policy: Option<String>,
+    policy: Option<(String, usize)>,
     unit: u64,
     minimum: u64,
     last_reward: u64,
 }
 
 impl BatchSummary {
+    // When the scalar scan ran out of orders before either cap, neither
+    // cap raised the scan floor. A byte cutoff or policy can hide a tail.
+    fn covers(&self, limit: usize, budget: Option<usize>) -> bool {
+        self.budget == budget
+            && (limit == self.limit
+                || (self.policy.is_none()
+                    && self.totals.next_event_bytes.is_none()
+                    && self.totals.count < self.limit.min(limit)))
+    }
+
     // A filled prefix is independent of price below its lowest payout.
     // Both scans reach the same cutoff: until the heap fills with better
-    // payouts the gross upper bound cannot stop either scan. A shorter
-    // prefix may hide cheaper orders or the next event past a byte cap.
-    fn reprice(&self, unit: u64, minimum: u64, saved: Option<&SavedPolicy>) -> Option<(Value, u64, u64)> {
-        if saved.is_none() && self.policy.is_none() && unit == self.unit && minimum == self.minimum {
-            return Some((self.preview.clone(), unit, minimum));
-        }
-        let count = self.preview["count"].as_u64().unwrap();
-        let earned = self.preview["earned"].as_u64().unwrap();
-        let full = count == self.limit as u64;
-        let (index, price, required) = if let Some(policy) = saved {
-            if self.policy.as_ref() == Some(&policy.token) {
-                return Some((self.preview.clone(), self.unit, self.minimum));
-            }
-            if !full {
-                return None;
-            }
-            // Stop at the first term whose shorter prefix is unknown.
-            let mut selected = policy.choices[0];
-            for &terms @ (_, cost, floor) in &policy.choices {
-                if cost >= self.last_reward {
-                    return None;
-                }
-                if earned - count * cost >= floor {
-                    selected = terms;
-                    break;
-                }
-            }
-            selected
-        } else {
-            if !(self.policy.is_none() && self.unit == unit || full && unit < self.last_reward) {
-                return None;
-            }
-            (0, unit, minimum)
+    // payouts the gross upper bound cannot stop either scan.
+    fn reprice(&self, unit: u64, minimum: u64, saved: Option<&SavedPolicy>) -> Option<Terms> {
+        let count = self.totals.count as u64;
+        let full = self.totals.count == self.limit;
+        let Some(policy) = saved else {
+            return (self.policy.is_none() && self.unit == unit || full && unit < self.last_reward)
+                .then_some((0, unit, minimum));
         };
-        let mut result = self.preview.clone();
-        if saved.is_some() {
-            result["policy_index"] = json!(index);
-            result["unit_cost"] = json!(price);
-            result["min_margin"] = json!(required);
-        } else if self.policy.is_some() {
-            let fields = result.as_object_mut().unwrap();
-            fields.remove("policy_index");
-            fields.remove("unit_cost");
-            fields.remove("min_margin");
+        if let Some((token, index)) = &self.policy
+            && *token == policy.token
+        {
+            return Some((*index, self.unit, self.minimum));
         }
-        let cost = count * price;
-        let margin = earned - cost;
-        result["cost"] = json!(cost);
-        result["margin"] = json!(margin);
-        result["eligible"] = json!(count > 0 && margin >= required);
-        Some((result, price, required))
+        if !full {
+            return None;
+        }
+        for &terms @ (_, cost, floor) in &policy.choices {
+            if cost >= self.last_reward {
+                return None;
+            }
+            if self.totals.earned - count * cost >= floor {
+                return Some(terms);
+            }
+        }
+        Some(policy.choices[0])
+    }
+
+    fn render(&self, who: &str, day: u64, (index, unit, minimum): Terms, policy: bool) -> Value {
+        let mut result = self.totals.preview(who, &self.revision, day, unit, minimum).0;
+        result["count"] = json!(self.totals.count);
+        if policy {
+            result["policy_index"] = json!(index);
+            result["unit_cost"] = json!(unit);
+            result["min_margin"] = json!(minimum);
+        }
+        result
     }
 }
 
@@ -4859,15 +4886,17 @@ fn reuse_exact(
         return Err("ledger_changed: reconcile before submitting another batch".into());
     }
     let budget = args["max_event_bytes"].as_u64().map(|v| v as usize);
+    // At least one byte each for target and source. Include one overflow row.
+    let rank_limit = budget.map_or(limit, |bytes| limit.min(bytes / ("reuse   \n".len() + who.len() + 2) + 1));
     let pending = || peers.0.iter().chain(peers.1).filter_map(|s| s.pending.as_ref());
     if reusable {
         for batch in previous.iter().chain(peers.0.iter().chain(peers.1).filter_map(|s| s.pending.as_ref())) {
             if batch.revision == revision
                 && let Some(summary) = &batch.summary
-                && summary.limit == limit
-                && summary.budget == budget
-                && let Some((mut result, price, required)) = summary.reprice(unit, minimum, saved.as_deref())
+                && summary.covers(rank_limit, budget)
+                && let Some(terms @ (_, price, required)) = summary.reprice(unit, minimum, saved.as_deref())
             {
+                let mut result = summary.render(who, ledger.day, terms, saved.is_some());
                 if result["eligible"] != true {
                     session.declined = Some(summary.clone());
                     return Ok(result);
@@ -4888,11 +4917,11 @@ fn reuse_exact(
         // A declined preview owns no events. It can rule work out but
         // never supply a ticket, even if a lower minimum now qualifies.
         for summary in declined.iter().chain(peers.0.iter().chain(peers.1).filter_map(|s| s.declined.as_ref())) {
-            if summary.limit == limit
-                && summary.budget == budget
-                && summary.preview["revision"] == revision
-                && let Some((result, _, _)) = summary.reprice(unit, minimum, saved.as_deref())
+            if summary.covers(rank_limit, budget)
+                && summary.revision == revision
+                && let Some(terms) = summary.reprice(unit, minimum, saved.as_deref())
             {
+                let result = summary.render(who, ledger.day, terms, saved.is_some());
                 if result["eligible"] == true {
                     // All matching summaries agree. Rank once to obtain the events.
                     break;
@@ -4990,8 +5019,6 @@ fn reuse_exact(
         String::new()
     };
     let from_retained = retained.is_some();
-    // At least one byte each for target and source. Include one overflow row.
-    let rank_limit = budget.map_or(limit, |bytes| limit.min(bytes / ("reuse   \n".len() + who.len() + 2) + 1));
     let (scanned, orders): (_, Box<dyn Iterator<Item = ExactOrder>>) = if let Some(set) = retained {
         (set.ids.len(), Box::new(set.rank(ledger, &revision, who).take(rank_limit).map(ExactOrder::Retained)))
     } else if let Some(added) = &local {
@@ -5164,18 +5191,9 @@ fn reuse_exact(
             sources.push(Value::String(source.into_owned().into_string()));
         }
     }
-    let cost = unit * count as u64;
-    let margin = earned - cost;
-    let eligible = count > 0 && margin >= minimum;
-    let mut result = json!({"status":"preview","revision":revision,"who":who,"day":day,"scanned":scanned,
-        "gross":gross,"fee":fee,"net":gross-fee,"earned":earned,
-        "free":gross-fee-earned,"cost":cost,"margin":margin,"eligible":eligible});
-    if budget.is_some() {
-        result["event_bytes"] = json!(event_bytes);
-        if let Some(bytes) = next_event_bytes {
-            result["next_event_bytes"] = json!(bytes);
-        }
-    }
+    let facts =
+        BatchTotals { count, scanned, gross, fee, earned, event_bytes: budget.map(|_| event_bytes), next_event_bytes };
+    let (mut result, cost, margin, eligible) = facts.preview(who, &revision, day, unit, minimum);
     if summary {
         result["count"] = json!(count);
     } else if packed {
@@ -5224,10 +5242,11 @@ fn reuse_exact(
     if prepare {
         let summary = reusable.then(|| {
             Rc::new(BatchSummary {
-                limit,
+                limit: rank_limit,
                 budget,
-                policy: args["policy"].as_str().map(str::to_owned),
-                preview: result.clone(),
+                policy: args["policy"].as_str().map(|token| (token.to_owned(), selection.unwrap())),
+                totals: facts,
+                revision: revision.clone(),
                 unit,
                 minimum,
                 last_reward,
@@ -7084,6 +7103,14 @@ fn shared_summary_keeps_ticket_terms_and_revision_local() {
     let second = sessions[1].pending.as_ref().unwrap();
     assert!(Rc::ptr_eq(&first.events, &second.events));
     assert!(Rc::ptr_eq(first.summary.as_ref().unwrap(), second.summary.as_ref().unwrap()));
+    let mut larger = args.clone();
+    larger["limit"] = json!(256);
+    let same = ask(&mut sessions, 1, larger);
+    assert_eq!(same, b);
+    assert!(Rc::ptr_eq(
+        sessions[0].pending.as_ref().unwrap().summary.as_ref().unwrap(),
+        sessions[1].pending.as_ref().unwrap().summary.as_ref().unwrap()
+    ));
     let mut other = args.clone();
     other["unit_cost"] = json!(2);
     let c = ask(&mut sessions, 2, other);
@@ -7179,4 +7206,41 @@ fn shared_summary_declined_previews_never_authorize_a_payment() {
     assert_eq!(fresh["eligible"], true);
     assert_ne!(fresh["revision"], low["revision"]);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shared_summary_limit_changes_require_a_proven_end_of_scan() {
+    let mut summary = BatchSummary {
+        totals: BatchTotals {
+            count: 2,
+            scanned: 5,
+            gross: 50,
+            fee: 3,
+            earned: 47,
+            event_bytes: Some(28),
+            next_event_bytes: None,
+        },
+        revision: "r".into(),
+        limit: 4,
+        budget: Some(100),
+        policy: None,
+        unit: 0,
+        minimum: 0,
+        last_reward: 19,
+    };
+    assert!(summary.covers(3, Some(100)));
+    assert!(summary.covers(512, Some(100)));
+    assert!(!summary.covers(2, Some(100)));
+    assert!(!summary.covers(1, Some(100)));
+    assert!(!summary.covers(4, None));
+    assert!(!summary.covers(4, Some(101)));
+    summary.totals.next_event_bytes = Some(80);
+    assert!(!summary.covers(512, Some(100)));
+    summary.totals.next_event_bytes = None;
+    summary.policy = Some(("policy".into(), 0));
+    assert!(!summary.covers(512, Some(100)));
+    summary.policy = None;
+    summary.limit = 2;
+    assert!(!summary.covers(512, Some(100)));
+    assert!(summary.covers(2, Some(100)));
 }
