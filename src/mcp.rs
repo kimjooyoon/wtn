@@ -718,7 +718,8 @@ impl Tool {
             "phases" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let repeat = args["repeat"].as_u64().unwrap_or(1) as usize;
-                let phase = |id: &str| ledger.find(id).map(|c| c.phase_name());
+                let mut read = ledger.claim_views();
+                let mut phase = |id: &str| read(id).map(|c| c.phase_name());
                 let mut result = json!({"day":ledger.day});
                 if args["counts_only"] == true {
                     let mut counts = std::collections::BTreeMap::<_, usize>::new();
@@ -767,9 +768,10 @@ impl Tool {
                     }
                     Ok(Value::String(value))
                 };
+                let mut claims = ledger.claim_views();
                 let mut item = |index: usize, id: &str| {
                     if self.0 == "reads" {
-                        return read(index, id, ledger.find(id).and_then(|c| c.content));
+                        return read(index, id, claims(id).and_then(|c| c.content));
                     }
                     let (c, mut answer) = ledger.inspect(id)?;
                     if args["include_text"] == true {
@@ -1029,7 +1031,8 @@ fn receipt_labels(result: &mut Value, summary: bool, labels: impl Iterator<Item 
 fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64, summary: bool) -> Result<Value, String> {
     use deals::Phase;
     let (mut gross, mut earned, mut free) = (0u64, 0u64, 0u64);
-    let mut status = |id: &str| match ledger.find(id) {
+    let mut read = ledger.claim_views();
+    let mut status = |id: &str| match read(id) {
         None => "missing",
         Some(c) => match c.phase {
             Phase::Given => "transfer",
