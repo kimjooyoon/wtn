@@ -2007,9 +2007,15 @@ impl<'a> DraftRank<'a> {
         // Replace the weakest job from a full account before considering
         // the global cutoff. Only the selected jobs need payer identities.
         if max_per_payer < capacity && best.len() >= max_per_payer {
-            let same = best.iter().filter(|(_, account, _)| *account == payer);
-            if same.clone().count() == max_per_payer {
-                let (worst, ..) = same.max().unwrap();
+            let mut seen = 0;
+            let worst = best
+                .iter()
+                .filter(|(_, account, _)| *account == payer)
+                .take(max_per_payer)
+                .inspect(|_| seen += 1)
+                .max();
+            if seen == max_per_payer {
+                let (worst, ..) = worst.unwrap();
                 if !beats(worst) {
                     return;
                 }
@@ -2017,10 +2023,20 @@ impl<'a> DraftRank<'a> {
                 best.retain(|(job, ..)| *job != remove);
             }
         }
+        let job = (Reverse((payout.earned, Reverse(lines::Name::from(id)), fee, payout.free)), payer, assigned);
         if best.len() == capacity {
-            best.pop();
+            *best.peek_mut().unwrap() = job;
+        } else {
+            best.push(job);
         }
-        best.push((Reverse((payout.earned, Reverse(lines::Name::from(id)), fee, payout.free)), payer, assigned));
+    }
+
+    fn floor(&self) -> u64 {
+        if self.best.len() < self.capacity {
+            return 1;
+        }
+        let std::cmp::Reverse((earned, ..)) = self.best.peek().unwrap().0;
+        earned
     }
 
     // Each price bucket is in ID order. Rounding can leave the next
@@ -2208,16 +2224,11 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                 .and_then(|d| d.rank.rows.iter().find(|(p, _)| p == proof).map(|(_, g)| g));
             let mut positive = 0;
             let mut prefix = DraftRank::new(128, 128);
-            let mut consider = |id: &str, reward: deals::Purse, payer, assigned| {
+            let mut count_reward = |reward: deals::Purse| {
                 scanned += 1;
                 let (fee, payout) = reward.split_fee();
-                if payout.earned > 0 {
-                    positive += 1;
-                    prefix.add(id, fee.sum(), payout, payer, assigned);
-                    if max_per_payer < 64 {
-                        rank.add(id, fee.sum(), payout, payer, assigned);
-                    }
-                }
+                positive += usize::from(payout.earned > 0);
+                (fee.sum(), payout)
             };
             let public = scope != "assigned";
             let assigned = scope != "open";
@@ -2228,17 +2239,28 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                 // Prices may increase with ID. Start at the higher-paying end of
                 // each block to reduce replacements without changing the tie break.
                 const BLOCK: usize = 512;
-                let mut matches =
-                    rows.filter(|(_, c)| c.proof == proof).map(|(id, c)| (id, c.reward, c.payer, !c.by.is_empty()));
+                let mut matches = rows.filter(|(_, c)| c.proof == proof).map(|(id, c)| {
+                    let (fee, payout) = count_reward(c.reward);
+                    (id, payout, fee, c.payer, !c.by.is_empty())
+                });
                 let mut block = Vec::with_capacity(BLOCK);
                 loop {
-                    block.extend(matches.by_ref().take(BLOCK));
+                    // Both cutoffs can only rise during this scan. Count every
+                    // order but buffer only those still able to enter either heap.
+                    let mut floor = prefix.floor();
+                    if max_per_payer < 64 {
+                        floor = floor.min(rank.floor());
+                    }
+                    block.extend(matches.by_ref().filter(|row| row.1.earned >= floor).take(BLOCK));
                     let done = block.len() < BLOCK;
                     if block.first().zip(block.last()).is_some_and(|(a, b)| a.1.earned < b.1.earned) {
                         block.reverse();
                     }
-                    for (id, reward, payer, assigned) in block.drain(..) {
-                        consider(id, reward, payer, assigned);
+                    for (id, payout, fee, payer, assigned) in block.drain(..) {
+                        prefix.add(id, fee, payout, payer, assigned);
+                        if max_per_payer < 64 {
+                            rank.add(id, fee, payout, payer, assigned);
+                        }
                     }
                     if done {
                         break;
@@ -2252,7 +2274,13 @@ fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Ses
                     }
                     let offers = ledger.proof_offers(who, i == 1, cached.map_or(u64::MAX, |g| g.most));
                     for (id, c) in offers.filter(|(_, c)| c.proof == proof).take(count) {
-                        consider(&id, c.reward, c.payer, !c.by.is_empty());
+                        let (fee, payout) = count_reward(c.reward);
+                        if payout.earned > 0 {
+                            prefix.add(&id, fee, payout, c.payer, !c.by.is_empty());
+                            if max_per_payer < 64 {
+                                rank.add(&id, fee, payout, c.payer, !c.by.is_empty());
+                            }
+                        }
                     }
                 }
             }

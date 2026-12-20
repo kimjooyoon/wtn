@@ -4103,3 +4103,33 @@ fn draft_prefix_never_bridges_an_unknown_gap_after_cancellations() {
     assert_eq!(page(4)["ids"][63], "j127");
     assert_eq!(page(4)["assigned_without_largest"], 95);
 }
+
+#[test]
+fn draft_scans_past_a_full_prefix_for_lower_rewards_from_other_payers() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-rank-floor-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let mut data = format!("check 6861732078\ndeposit rich 1000000\ngrant free 1000\noffer zero free 1000 {proof}\n");
+    for i in 0..1024 {
+        data += &format!("offer a{i:04} rich 100 m {proof}\n");
+    }
+    for i in 0..64 {
+        data += &format!("deposit p{i} 100\noffer b{i:02} p{i} 20 m {proof}\n");
+    }
+    fs::write(dir.0.join("market.deals"), data).unwrap();
+    let plan = |cap| {
+        (
+            "draft_plan",
+            json!({"who":"m","text":"x","ids":{"proof":proof,"scope":"both"},"limit":64,"cost":0,"max_per_payer":cap,"payer_summary":true}),
+        )
+    };
+    let replies = session(&dir.0, &[], vec![plan(1), plan(64), plan(1)]);
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["scanned"], 1089);
+    assert_eq!(page(0)["eligible"], 1088);
+    assert_eq!(page(0)["ids"][0], "a0000");
+    assert_eq!(page(0)["ids"][63], "b62");
+    assert_eq!(page(0)["assigned_without_largest"], 63 * 19);
+    assert_eq!(page(1)["ids"][63], "a0063");
+    assert_eq!(page(0), page(2));
+}
