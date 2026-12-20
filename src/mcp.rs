@@ -4436,6 +4436,9 @@ impl BatchSummary {
     // payouts the gross upper bound cannot stop either scan. A shorter
     // prefix may hide cheaper orders or the next event past a byte cap.
     fn reprice(&self, unit: u64, minimum: u64, saved: Option<&SavedPolicy>) -> Option<(Value, u64, u64)> {
+        if saved.is_none() && self.policy.is_none() && unit == self.unit && minimum == self.minimum {
+            return Some((self.preview.clone(), unit, minimum));
+        }
         let count = self.preview["count"].as_u64().unwrap();
         let earned = self.preview["earned"].as_u64().unwrap();
         let full = count == self.limit as u64;
@@ -4479,7 +4482,7 @@ impl BatchSummary {
         let margin = earned - cost;
         result["cost"] = json!(cost);
         result["margin"] = json!(margin);
-        result["eligible"] = json!(margin >= required);
+        result["eligible"] = json!(count > 0 && margin >= required);
         Some((result, price, required))
     }
 }
@@ -4849,7 +4852,8 @@ fn reuse_exact(
         && watch.is_none()
         && args.get("since").is_none()
         && args.get("resume").is_none();
-    let previous = if prepare && watch.is_none() { session.pending.take() } else { None };
+    let (previous, declined) =
+        if prepare && watch.is_none() { (session.pending.take(), session.declined.take()) } else { (None, None) };
     let (ledger, revision) = session.watch_view(m)?;
     if commit.or_else(|| args["if_revision"].as_str()).is_some_and(|r| r != revision) {
         return Err("ledger_changed: reconcile before submitting another batch".into());
@@ -4865,6 +4869,7 @@ fn reuse_exact(
                 && let Some((mut result, price, required)) = summary.reprice(unit, minimum, saved.as_deref())
             {
                 if result["eligible"] != true {
+                    session.declined = Some(summary.clone());
                     return Ok(result);
                 }
                 let ticket = exact_ticket(&revision, price, required, &batch.events.hash, session.slot);
@@ -4880,7 +4885,24 @@ fn reuse_exact(
                 return Ok(result);
             }
         }
+        // A declined preview owns no events. It can rule work out but
+        // never supply a ticket, even if a lower minimum now qualifies.
+        for summary in declined.iter().chain(peers.0.iter().chain(peers.1).filter_map(|s| s.declined.as_ref())) {
+            if summary.limit == limit
+                && summary.budget == budget
+                && summary.preview["revision"] == revision
+                && let Some((result, _, _)) = summary.reprice(unit, minimum, saved.as_deref())
+            {
+                if result["eligible"] == true {
+                    // All matching summaries agree. Rank once to obtain the events.
+                    break;
+                }
+                session.declined = Some(summary.clone());
+                return Ok(result);
+            }
+        }
     }
+    drop(declined);
     drop(previous);
     let day = ledger.day;
     let mut resume = None;
@@ -4891,6 +4913,7 @@ fn reuse_exact(
             .packed_phase_ids(previous, &revision, true)
             .ok_or("watch_expired: restart watch_phases with the original IDs")?;
         session.pending = None;
+        session.declined = None;
         let offers = delta.changes.remove("offered");
         let set = if let Some(group) = offers {
             let token = deals::hash(format!("watched {who} {previous} {}", delta.watch).as_bytes());
@@ -5198,17 +5221,7 @@ fn reuse_exact(
         result["policy"] = json!(policy.token);
         session.policy = Some(Rc::new(policy));
     }
-    if prepare && eligible {
-        // Bind the ticket to the exact ordered events and the reviewed economic terms.
-        let hash = deals::hash(events.as_bytes());
-        let ticket = exact_ticket(&revision, unit, minimum, &hash, session.slot);
-        debug_assert_eq!(events.len(), event_bytes);
-        // Different scopes and economic terms may still produce identical
-        // event bytes. Compare bytes before sharing, keeping all terms local.
-        let events = pending()
-            .find(|b| b.events.hash == hash && b.events.text == events)
-            .map(|b| b.events.clone())
-            .unwrap_or_else(|| Rc::new(BatchEvents { text: events, hash }));
+    if prepare {
         let summary = reusable.then(|| {
             Rc::new(BatchSummary {
                 limit,
@@ -5220,6 +5233,20 @@ fn reuse_exact(
                 last_reward,
             })
         });
+        if !eligible {
+            session.declined = summary;
+            return Ok(result);
+        }
+        // Bind the ticket to the exact ordered events and the reviewed economic terms.
+        let hash = deals::hash(events.as_bytes());
+        let ticket = exact_ticket(&revision, unit, minimum, &hash, session.slot);
+        debug_assert_eq!(events.len(), event_bytes);
+        // Different scopes and economic terms may still produce identical
+        // event bytes. Compare bytes before sharing, keeping all terms local.
+        let events = pending()
+            .find(|b| b.events.hash == hash && b.events.text == events)
+            .map(|b| b.events.clone())
+            .unwrap_or_else(|| Rc::new(BatchEvents { text: events, hash }));
         result["ticket"] = json!(ticket);
         session.pending = Some(Prepared {
             retained: from_retained.then_some(RetainedBatch { count, unit, minimum, limit, budget }),
@@ -5735,6 +5762,7 @@ struct Session {
     slot: Option<u8>,
     reset_watches: bool,
     pending: Option<Prepared>,
+    declined: Option<Rc<BatchSummary>>,
     receipt: Option<Box<RangeReceipt>>,
     retained: Option<Arrivals>,
     curve: Option<Box<RewardCurve>>,
@@ -7107,5 +7135,48 @@ fn shared_summary_keeps_ticket_terms_and_revision_local() {
     let scoped = ask(&mut sessions, 0, scoped);
     assert_eq!(scoped["structuredContent"]["count"], 1);
     assert!(sessions[0].pending.as_ref().unwrap().summary.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shared_summary_declined_previews_never_authorize_a_payment() {
+    let dir = std::env::temp_dir().join(format!("wtn-declined-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let h = format!("sha256-{}", deals::hash(b"x"));
+    std::fs::write(&path, format!("deposit p 5000\noffer src p 10 {h}\nprove src m 78\n")).unwrap();
+    let mut m = Market::connect(dir.to_str().unwrap());
+    let mut sessions: [Session; 2] =
+        std::array::from_fn(|i| Session { ready: true, slot: Some(i as u8), ..Session::default() });
+    let mut ask = |sessions: &mut [Session], slot: usize, unit: u64, minimum: u64| {
+        let args = json!({"prepare":true,"summary":true,"limit":1,"unit_cost":unit,"min_margin":minimum});
+        let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"reuse_exact","arguments":args,"_meta":{"io.github.kimjooyoon/session":slot}}});
+        reply(&mut m, Some("m"), false, sessions, request).unwrap()["result"]["structuredContent"].take()
+    };
+    let empty = ask(&mut sessions, 0, 0, 1);
+    let zero = ask(&mut sessions, 1, 0, 0);
+    assert_eq!(zero, empty);
+    assert_eq!(zero["eligible"], false);
+    assert!(Rc::ptr_eq(sessions[0].declined.as_ref().unwrap(), sessions[1].declined.as_ref().unwrap()));
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "offer a p 30 {h}").unwrap();
+    let low = ask(&mut sessions, 0, 0, 29);
+    assert_eq!(low["margin"], 28);
+    let lower = ask(&mut sessions, 1, 9, 20);
+    assert_eq!(lower["margin"], 19);
+    assert!(lower.get("ticket").is_none());
+    assert!(sessions.iter().all(|s| s.pending.is_none()));
+    assert!(Rc::ptr_eq(sessions[0].declined.as_ref().unwrap(), sessions[1].declined.as_ref().unwrap()));
+    let hit = ask(&mut sessions, 1, 9, 19);
+    assert!(hit["ticket"].is_string());
+    assert!(sessions[1].declined.is_none());
+    let events = Rc::downgrade(&sessions[1].pending.as_ref().unwrap().events);
+    assert_eq!(ask(&mut sessions, 1, 9, 20)["eligible"], false);
+    assert!(events.upgrade().is_none());
+    assert!(sessions[1].pending.is_none());
+    writeln!(file, "offer b p 50 {h}").unwrap();
+    let fresh = ask(&mut sessions, 0, 0, 29);
+    assert_eq!(fresh["eligible"], true);
+    assert_ne!(fresh["revision"], low["revision"]);
     std::fs::remove_dir_all(dir).unwrap();
 }
