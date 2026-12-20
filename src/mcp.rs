@@ -13,6 +13,7 @@ enum Kind {
     Text,
     Amount,
     Cost(u64),
+    Costs(u64),
     Scan,
     ItemBytes,
     Revision,
@@ -30,7 +31,8 @@ enum Kind {
 struct Tool(&'static str, &'static str, &'static [(&'static str, Kind)], bool);
 use Kind::*;
 
-const COST: Kind = Cost(256_000_000_000);
+const MAX_COST: u64 = 256_000_000_000;
+const COST: Kind = Cost(MAX_COST);
 const BATCH_TOTAL: Kind = Cost(32_768_000_000_000);
 
 const TOOLS: &[Tool] = &[
@@ -277,6 +279,18 @@ const TOOLS: &[Tool] = &[
         true,
     ),
     Tool(
+        "reuse_costs",
+        "Compare exact reuse for one maker at one ledger revision. Parallel counts, earned, margins and eligible arrays follow costs in input order. Optional resume restricts to that maker's retained arrivals. No IDs, ticket, reservation or payment. Preview the chosen cost with reuse_exact before acting.",
+        &[
+            ("who", Name),
+            ("costs", Costs(MAX_COST)),
+            ("limit", Limit(512)),
+            ("min_margin", MinEarned(32_768_000_000_000)),
+            ("resume", OptionalName),
+        ],
+        false,
+    ),
+    Tool(
         "reuse_exact",
         "Rank profitable exact-hash jobs across paid sources. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact=true. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. Alternatively pass resume from a retained poll to reprice only that set at the latest revision with prepare=true. Both modes exclude candidates and cap limit at 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
         &[
@@ -347,6 +361,8 @@ impl Tool {
                     json!({"type":"string","minLength":1,"description":"One identifier without whitespace, quotes or #"})
                 }
                 Text | Cursor => json!({"type":"string","minLength":1}),
+                Costs(max) => json!({"type":"array","minItems":1,"maxItems":256,
+                    "items":{"type":"integer","minimum":0,"maximum":max}}),
                 Cost(max) => json!({"type":"integer","minimum":0,"maximum":max}),
                 Flag(description) => json!({"type":"boolean","default":false,"description":description}),
                 CommitRevision => {
@@ -411,6 +427,9 @@ impl Tool {
                     Name => v.as_str().is_some_and(name),
                     Cursor => args.get(field).is_none() || v.as_str().is_some_and(|s| !s.is_empty()),
                     Text => v.as_str().is_some_and(|s| !s.is_empty()),
+                    Costs(max) => v.as_array().is_some_and(|a| {
+                        (1..=256).contains(&a.len()) && a.iter().all(|x| x.as_u64().is_some_and(|n| n <= max))
+                    }),
                     Cost(max) => v.as_u64().is_some_and(|n| n <= max),
                     Flag(_) => args.get(field).is_none() || v.is_boolean(),
                     CommitRevision => {
@@ -685,6 +704,7 @@ impl Tool {
                 };
                 if self.0 == "preview" { preview(first) } else { many(&args["ids"], preview) }
             }
+            "reuse_costs" => reuse_costs(m, actor, first, args, session),
             "reuse_exact" => reuse_exact(m, actor.ok_or("read-only session")?, args, session),
             "commit_exact" => {
                 if session.pending.as_ref().is_none_or(|batch| batch.ticket != first) {
@@ -1268,6 +1288,73 @@ struct Prepared {
     events: String,
 }
 
+fn retained_set<'a>(session: &'a mut Session, token: &str) -> Result<&'a mut Arrivals, String> {
+    session
+        .retained
+        .as_mut()
+        .filter(|set| set.token == token)
+        .ok_or_else(|| "arrivals_expired: reconcile outstanding offers before restarting the watch".into())
+}
+
+fn reuse_costs(
+    m: &mut Market,
+    actor: Option<&str>,
+    who: &str,
+    args: &Value,
+    session: &mut Session,
+) -> Result<Value, String> {
+    lines::events::name(who, lines::events::LONG_NAME)?;
+    let costs = args["costs"].as_array().unwrap();
+    let floor = costs.iter().map(|n| n.as_u64().unwrap()).min().unwrap();
+    let limit = args["limit"].as_u64().unwrap_or(10) as usize;
+    let minimum = args["min_margin"].as_u64().unwrap_or(0);
+    let (ledger, revision) = m.deals.read_versioned()?;
+    // Higher uniform costs can only shorten the same descending list of rewards.
+    let mut prefix = Vec::new();
+    let mut total = 0;
+    let mut add = |reward: u64| {
+        total += reward;
+        prefix.push((reward, total));
+    };
+    if let Some(token) = args["resume"].as_str() {
+        if actor != Some(who) {
+            return Err("Use resume only for this session's maker".into());
+        }
+        let set = retained_set(session, token)?;
+        for id in set.rank(ledger, &revision, who).take(limit) {
+            let reward = proof_job(ledger, id, who)?.reward.split_fee().1.earned;
+            if reward <= floor {
+                break;
+            }
+            add(reward);
+        }
+    } else {
+        for (_, _, reward, _) in ledger.ranked_exact(who, floor, limit).1 {
+            add(reward);
+        }
+    }
+    let mut result = json!({"who":who,"revision":revision,"day":ledger.day,"limit":limit,"min_margin":minimum});
+    let mut counts = Vec::with_capacity(costs.len());
+    let mut earned = Vec::with_capacity(costs.len());
+    let mut margins = Vec::with_capacity(costs.len());
+    let mut eligible = Vec::with_capacity(costs.len());
+    for cost in costs {
+        let unit = cost.as_u64().unwrap();
+        let n = prefix.partition_point(|&(reward, _)| reward > unit);
+        let amount = if n == 0 { 0 } else { prefix[n - 1].1 };
+        let margin = amount - unit * n as u64;
+        counts.push(Value::from(n));
+        earned.push(Value::from(amount));
+        margins.push(Value::from(margin));
+        eligible.push(Value::Bool(n > 0 && margin >= minimum));
+    }
+    result["counts"] = Value::Array(counts);
+    result["earned"] = Value::Array(earned);
+    result["margins"] = Value::Array(margins);
+    result["eligible"] = Value::Array(eligible);
+    Ok(result)
+}
+
 // Bound geometric growth by the estimated bytes left in this batch. Mixed widths
 // can outgrow the estimate, so always allow at least the next complete record.
 fn reserve_record(text: &mut String, bytes: usize, index: usize, total: usize) {
@@ -1309,13 +1396,7 @@ fn reuse_exact(m: &mut Market, who: &str, args: &Value, session: &mut Session) -
             None
         }
     } else if let Some(token) = args["resume"].as_str() {
-        Some(
-            session
-                .retained
-                .as_mut()
-                .filter(|set| set.token == token)
-                .ok_or("arrivals_expired: reconcile outstanding offers before restarting the watch")?,
-        )
+        Some(retained_set(session, token)?)
     } else {
         local = args.get("candidates").map(|ids| {
             ids.as_array()

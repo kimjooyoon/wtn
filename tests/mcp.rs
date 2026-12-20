@@ -42,9 +42,9 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 32,
-            Some(&"--sponsor") => 34,
-            _ => 40,
+            None => 33,
+            Some(&"--sponsor") => 35,
+            _ => 41,
         }
     );
     let replies = calls
@@ -2584,4 +2584,42 @@ fn mixed_width_exact_previews_keep_the_same_events_in_both_encodings() {
         fs::read_to_string(path).unwrap(),
         format!("{data}reuse {long} m s\nreuse 한글 m {source}\nreuse b m {source}\n")
     );
+}
+
+#[test]
+fn reuse_costs_matches_previews_and_leaves_the_prepared_ticket_intact() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-compare-costs-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    let data = format!(
+        "deposit p 5000\noffer src p 10 {proof}\nprove src m 78\noffer a p 20 {proof}\noffer b p 10 {proof}\noffer private p 80 rival {proof}\ngrant q 100\noffer free q 60 {proof}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let costs = json!([9, 2, 9, 19, 0, 256000000000u64]);
+    let compare = ("reuse_costs", json!({"who":"m","costs":costs,"min_margin":10}));
+    let replies = session(&dir.0, &[], vec![compare.clone()]);
+    let result = &replies[0]["result"]["structuredContent"];
+    assert_eq!(result["counts"], json!([1, 2, 1, 0, 2, 0]));
+    assert_eq!(result["earned"], json!([19, 28, 19, 0, 28, 0]));
+    assert_eq!(result["margins"], json!([10, 24, 10, 0, 28, 0]));
+    assert_eq!(result["eligible"], json!([true, true, true, false, true, false]));
+    assert!(result.get("ticket").is_none());
+    let mut invalid = vec![];
+    for v in [json!([]), json!([-1]), json!([1.5]), json!([true]), json!([256000000001u64]), json!(vec![0; 257])] {
+        invalid.push(("reuse_costs", json!({"who":"m","costs":v})));
+    }
+    invalid.push(("reuse_costs", json!({"who":"m","costs":[0],"limit":513})));
+    for r in session(&dir.0, &[], invalid) {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), data);
+    let preview = ("reuse_exact", json!({"unit_cost":2,"min_margin":10,"prepare":true}));
+    let actor = &["--as", "m"];
+    let a = session(&dir.0, actor, vec![preview.clone()]);
+    let ticket = &a[0]["result"]["structuredContent"]["ticket"];
+    let r = session(&dir.0, actor, vec![preview, compare.clone(), ("commit_exact", json!({"ticket":ticket})), compare]);
+    assert_eq!(r[1]["result"]["structuredContent"], *result);
+    assert_eq!(r[2]["result"]["structuredContent"]["status"], "paid");
+    assert_eq!(r[3]["result"]["structuredContent"]["counts"], json!([0, 0, 0, 0, 0, 0]));
 }
