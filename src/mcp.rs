@@ -662,7 +662,7 @@ impl Tool {
                     json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Omit to preview. Supply a current ledger revision to commit this batch. Never retry with a fresh revision until reconciled."})
                 }
                 Revision => json!({"type":"string","pattern":"^(latest|snapshot|(snapshot-)?[0-9a-f]{64})$",
-                    "description":"latest detects changes. snapshot ignores later appends in-session. Reuse revision exactly. Restart if changed or expired. Refresh before acting."}),
+                    "description":"latest detects changes. snapshot ignores later appends here. Reuse revision. Restart on change/expiry. Refresh before acting."}),
                 EventBytes => json!({"type":"integer","minimum":1,"maximum":LIMIT,
                     "description":"With prepare=true, fit the longest ranked prefix within this unsigned event byte budget. Applies to cost comparisons too. Read event_bytes and optional next_event_bytes. With since also set retain=true."}),
                 ItemBytes => json!({"type":"integer","minimum":1,"maximum":LIMIT,
@@ -728,8 +728,9 @@ impl Tool {
                 "type":"object","required":["prefix","first","count"],"additionalProperties":false,
                 "properties":{"prefix":{"type":"string"},"first":{"type":"string","pattern":"^[0-9]{1,9}$"},
                     "count":{"type":"integer","minimum":1,"maximum":32768},
-                    "step":{"type":"integer","minimum":1,"maximum":999999999,"default":1}},
-                "description":"prefix + (first + i*step), i from 0. Keep decimal width. Max 500 bytes per ID. Codes in order."
+                    "step":{"type":"integer","minimum":1,"maximum":999999999,"default":1},
+                    "grow":{"type":"boolean","default":false}},
+                "description":"prefix + (first + i*step), i from 0. Width of first, grow allows up to 9 digits. Max 500 bytes per ID. Codes in order."
             }));
         }
         let description =
@@ -1418,17 +1419,17 @@ fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64, summar
             receipt_labels(&mut result, summary, published_ids(events).map(status));
         }
         Jobs::Input(value) => {
-            let (prefix, mut sorted) = sorted_job_ids(value)?;
+            let (prefix, mut distinct) = distinct_job_ids(value)?;
             let mut buffer = prefix.to_owned();
             if summary || value.get("first").is_some() {
                 receipt_labels(
                     &mut result,
                     summary,
-                    std::iter::from_fn(move || sorted.next().map(|id| status(lookup_id(&mut buffer, prefix, id)))),
+                    std::iter::from_fn(move || distinct.next().map(|id| status(lookup_id(&mut buffer, prefix, id)))),
                 );
             } else {
                 // Positional codes and each status group follow the caller's order.
-                drop(sorted);
+                drop(distinct);
                 if let Some((_, text)) = compact_ids(value) {
                     let labels = text.split(' ').map(|id| status(lookup_id(&mut buffer, prefix, id)));
                     receipt_labels(&mut result, false, labels);
@@ -2245,11 +2246,11 @@ fn job_range(value: &Value) -> Option<(&str, usize, JobNumbers)> {
     let first = fields.get("first")?.as_str()?;
     let prefix = fields.get("prefix")?.as_str()?;
     let count = fields.get("count")?.as_u64()?;
-    let step = match fields.get("step") {
-        Some(v) if fields.len() == 4 => v.as_u64()?,
-        None if fields.len() == 3 => 1,
-        _ => return None,
-    };
+    if fields.len() != 3 + usize::from(fields.contains_key("step")) + usize::from(fields.contains_key("grow")) {
+        return None;
+    }
+    let step = fields.get("step").map_or(Some(1), Value::as_u64)?;
+    let grow = fields.get("grow").map_or(Some(false), Value::as_bool)?;
     if !(1..=32768).contains(&count)
         || !(1..=999_999_999).contains(&step)
         || !(1..=9).contains(&first.len())
@@ -2261,7 +2262,8 @@ fn job_range(value: &Value) -> Option<(&str, usize, JobNumbers)> {
     }
     let start = first.parse::<u32>().ok()?;
     let last = u64::from(start) + (count - 1) * step;
-    if last >= 10u64.pow(first.len() as u32) {
+    let width = if grow { (lines::events::LONG_NAME - prefix.len()).min(9) } else { first.len() };
+    if last >= 10u64.pow(width as u32) {
         return None;
     }
     Some((prefix, first.len(), (start..last as u32 + 1).step_by(step as usize)))
@@ -2306,21 +2308,30 @@ impl JobIds<'_> {
 // bitmap for gaps, and reject collisions here for exact sorting below.
 fn job_sequence(text: &str) -> Option<JobIds<'_>> {
     let first = text.split(' ').next()?;
-    let width = first.bytes().rev().take(9).take_while(u8::is_ascii_digit).count();
+    let mut width = first.bytes().rev().take(9).take_while(u8::is_ascii_digit).count();
     if width == 0 {
         return None;
     }
     let start = first.len() - width;
     let stem = &first[..start];
     let mut storage = [0u64; JOB_WORDS];
-    // The fixed width predicts the count. Round to a power of two so
-    // wrapping both writes and reads uses the same mask.
+    // The first ID estimates the count. A small estimate can only send
+    // us back to exact sorting. Use a power of two for the residue mask.
     let words = ((text.len() + 1) / (first.len() + 1)).div_ceil(8).next_power_of_two().min(JOB_WORDS);
     let seen = &mut storage[..words];
     let (mut low, mut high, mut count) = (u32::MAX, 0, 0);
+    let mut padded = 0;
     for id in text.split(' ') {
         let digits = id.strip_prefix(stem)?;
-        if digits.len() != width || !digits.as_bytes()[0].is_ascii_digit() {
+        if !(1..=9).contains(&digits.len()) || !digits.as_bytes()[0].is_ascii_digit() {
+            return None;
+        }
+        // One minimum width must reproduce every suffix, including zeros.
+        width = width.min(digits.len());
+        if digits.starts_with('0') {
+            padded = padded.max(digits.len());
+        }
+        if padded > width {
             return None;
         }
         let n = digits.parse::<u32>().ok()?;
@@ -2342,9 +2353,24 @@ fn job_sequence(text: &str) -> Option<JobIds<'_>> {
     Some(JobIds::Sequence { id: first.into(), start, width, numbers: (low..high + 1).step_by(1), present })
 }
 
+// Only compare bytes while sorting. All boundaries come from the validated
+// space-separated input, so the final slices preserve the original UTF-8.
+fn ordered_slices<'a, T: Copy + 'a>(
+    text: &'a str,
+    mut positions: Vec<T>,
+    span: impl Fn(T) -> std::ops::Range<usize> + 'a,
+) -> Result<JobIds<'a>, String> {
+    let key = |i| &text.as_bytes()[span(i)];
+    positions.sort_unstable_by(|&a, &b| key(a).cmp(key(b)));
+    if positions.windows(2).any(|pair| key(pair[0]) == key(pair[1])) {
+        return Err("Duplicate job ID".into());
+    }
+    Ok(JobIds::Borrowed(Box::new(positions.into_iter().map(move |i| &text[span(i)]))))
+}
+
 // Strict order proves uniqueness before any ledger lookup. A common prefix
 // preserves both ordering and equality, so only suffixes need comparison.
-fn sorted_job_ids(value: &Value) -> Result<(&str, JobIds<'_>), String> {
+fn distinct_job_ids(value: &Value) -> Result<(&str, JobIds<'_>), String> {
     if value.get("first").is_some() {
         return compact_jobs(value).ok_or_else(|| "Invalid job range".into());
     }
@@ -2366,20 +2392,33 @@ fn sorted_job_ids(value: &Value) -> Result<(&str, JobIds<'_>), String> {
         let stride = width + 1;
         let count = (text.len() + 1) / stride;
         if (256..=32768).contains(&count) && text.split(' ').all(|s| s.len() == width) {
-            let key = |i: u16| {
+            let sorted = ordered_slices(text, (0..count as u16).collect(), move |i| {
                 let at = i as usize * stride;
-                &text.as_bytes()[at..at + width]
-            };
-            let mut positions: Vec<_> = (0..count as u16).collect();
-            positions.sort_unstable_by(|&a, &b| key(a).cmp(key(b)));
-            if positions.windows(2).any(|pair| key(pair[0]) == key(pair[1])) {
-                return Err("Duplicate job ID".into());
+                at..at + width
+            })?;
+            return Ok((prefix, sorted));
+        }
+        // The 1 MiB request bound leaves 12 bits for the byte length.
+        // Plain strings can contain longer IDs; keep the general path for them.
+        const LENGTH_BITS: u32 = 12;
+        const LENGTH_MASK: u32 = (1 << LENGTH_BITS) - 1;
+        if (1024..=1 << (u32::BITS - LENGTH_BITS)).contains(&text.len()) {
+            let mut at = 0usize;
+            let mut spans = Vec::new();
+            for id in text.split(' ') {
+                if id.len() > LENGTH_MASK as usize {
+                    break;
+                }
+                spans.push(((at << LENGTH_BITS) | id.len()) as u32);
+                at += id.len() + 1;
             }
-            let sorted = positions.into_iter().map(move |i| {
-                let at = i as usize * stride;
-                &text[at..at + width]
-            });
-            return Ok((prefix, JobIds::Borrowed(Box::new(sorted))));
+            if at == text.len() + 1 {
+                let sorted = ordered_slices(text, spans, |span| {
+                    let start = (span >> LENGTH_BITS) as usize;
+                    start..start + (span & LENGTH_MASK) as usize
+                })?;
+                return Ok((prefix, sorted));
+            }
         }
     }
     let (prefix, mut ids) = id_parts(value);
@@ -3276,7 +3315,7 @@ fn draft_above(
         let winners = group.winners();
         &winners[..eligible.min(limit).min(winners.len())]
     } else {
-        let (prefix, mut ids) = sorted_job_ids(input)?;
+        let (prefix, mut ids) = distinct_job_ids(input)?;
         let mut choices = DraftChoices::default();
         let mut buffer = prefix.to_owned();
         while let Some(suffix) = ids.next() {
@@ -5194,11 +5233,11 @@ fn shuffled_decimal_jobs_prove_completeness_before_reconstructing_a_range() {
         keys[0] = replacement.into();
         let input = json!(keys.join(" "));
         assert!(job_sequence(input.as_str().unwrap()).is_none());
-        assert!(sorted_job_ids(&input).is_ok());
+        assert!(distinct_job_ids(&input).is_ok());
     }
     keys[0] = first;
     keys[32767] = keys[0].clone();
-    assert!(sorted_job_ids(&json!(keys.join(" "))).is_err());
+    assert!(distinct_job_ids(&json!(keys.join(" "))).is_err());
 }
 
 #[test]
@@ -5208,13 +5247,39 @@ fn decimal_jobs_wrap_only_within_a_single_span_and_sort_fixed_width_fallbacks() 
         keys.rotate_left(n / 2);
         let value = json!(keys.join(" "));
         assert_eq!(job_sequence(value.as_str().unwrap()).is_some(), stride <= 8 && (n - 1) * stride < 65536);
-        let (_, mut ids) = sorted_job_ids(&value).unwrap();
+        let (_, mut ids) = distinct_job_ids(&value).unwrap();
         keys.sort_unstable();
         for expected in &keys {
             assert_eq!(ids.next(), Some(expected.as_str()));
         }
         assert!(ids.next().is_none());
         keys[0] = keys[n - 1].clone();
-        assert!(sorted_job_ids(&json!(keys.join(" "))).is_err());
+        assert!(distinct_job_ids(&json!(keys.join(" "))).is_err());
+    }
+}
+
+#[test]
+fn decimal_jobs_preserve_variable_width_names_and_long_utf8_boundaries() {
+    for width in [1, 3] {
+        let names = (0..2000).map(|i| format!("일-{:0width$}", (i * 997) % 2000)).collect::<Vec<_>>();
+        let text = names.join(" ");
+        let mut sequence = job_sequence(&text).unwrap();
+        for i in 0..2000 {
+            assert_eq!(sequence.next().unwrap(), format!("일-{i:0width$}"));
+        }
+        assert!(sequence.next().is_none());
+    }
+    for input in ["1 02 3", "01 2 3", "00 0 1", "001 02 003", "10 09 8"] {
+        assert!(job_sequence(input).is_none());
+    }
+    for bytes in [4095, 4096] {
+        let long = "한".repeat(bytes / 3) + &"a".repeat(bytes % 3);
+        let value = json!(format!("z {long} x 9 09"));
+        let (_, mut ids) = distinct_job_ids(&value).unwrap();
+        for key in ["09", "9", "x", "z", long.as_str()] {
+            assert_eq!(ids.next(), Some(key));
+        }
+        assert!(ids.next().is_none());
+        assert!(distinct_job_ids(&json!(format!("z {long} x {long}"))).is_err());
     }
 }
