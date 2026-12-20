@@ -20,7 +20,7 @@ enum Kind {
     Limit(u64),
     MinEarned(u64),
     Names(usize),
-    PhaseIds(usize),
+    CompactIds(usize),
     Cursor,
     OptionalName,
     Flag(&'static str),
@@ -126,20 +126,20 @@ const TOOLS: &[Tool] = &[
     Tool("activity", "Paid work for up to 256 payers. Items follow input order.", &[("payers", Names(256))], false),
     Tool(
         "earnings",
-        "Reconcile up to 256 distinct job IDs for a maker. Historical net rewards, free and earned split, earned minus one cost. Excludes transfers, dispute proceeds and bond movements.",
-        &[("who", Name), ("ids", Names(256)), ("cost", Cost)],
+        "Reconcile distinct job IDs for a maker. Array up to 256 returns ids_by_status. Space-separated string up to 32768 returns status codes including missing. Historical net rewards, free and earned split, earned minus one cost. Excludes transfers, dispute proceeds and bond movements.",
+        &[("who", Name), ("ids", CompactIds(256)), ("cost", Cost), ("revision", Revision)],
         false,
     ),
     Tool(
         "phases",
         "Poll 1–32768 claim IDs within the 1 MiB request limit. For ID arrays returns day and phases in input order, null for missing IDs. Use claims for details.",
-        &[("ids", PhaseIds(32768)), ("revision", Revision)],
+        &[("ids", CompactIds(32768)), ("revision", Revision)],
         false,
     ),
     Tool(
         "watch_phases",
         "Replace this session's one watch. Returns phases (codes for string IDs) in input order and a watch token for phase_changes. Up to 32768 IDs within 1 MiB.",
-        &[("ids", PhaseIds(32768))],
+        &[("ids", CompactIds(32768))],
         false,
     ),
     Tool(
@@ -321,11 +321,11 @@ impl Tool {
                 MinEarned(max) => json!({"type":"integer","minimum":0,"maximum":max,"default":0}),
                 Limit(max) => json!({"type":"integer","minimum":1,"maximum":max,"default":10}),
                 Amount => json!({"type":"integer","minimum":2,"maximum":1000000000}),
-                Names(max) | PhaseIds(max) => {
+                Names(max) | CompactIds(max) => {
                     let array =
                         json!({"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":max});
-                    if matches!(kind, PhaseIds(_)) {
-                        json!({"oneOf":[array,{"type":"string","minLength":1,"description":"Join IDs with one ASCII space for compact results. Instead of phases read legend[codes[i]] per ID (null if missing). Each reply has its own legend."}]})
+                    if matches!(kind, CompactIds(_)) {
+                        json!({"oneOf":[array,{"type":"string","minLength":1,"description":"Join up to 32768 IDs with single ASCII spaces. Read legend[codes[i]] for each ID using this reply’s legend. Missing IDs map to null for phases and to missing for earnings."}]})
                     } else {
                         array
                     }
@@ -370,10 +370,10 @@ impl Tool {
                     MinEarned(max) => args.get(field).is_none() || v.as_u64().is_some_and(|n| n <= max),
                     Limit(max) => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=max).contains(&n)),
                     Amount => v.as_u64().is_some_and(|n| (2..=1_000_000_000).contains(&n)),
-                    PhaseIds(max) if v.is_string() => {
-                        v.as_str().unwrap().split(' ').enumerate().all(|(i, id)| i < max && name(id))
+                    CompactIds(_) if v.is_string() => {
+                        v.as_str().unwrap().split(' ').enumerate().all(|(i, id)| i < 32768 && name(id))
                     }
-                    Names(max) | PhaseIds(max) => v.as_array().is_some_and(|names| {
+                    Names(max) | CompactIds(max) => v.as_array().is_some_and(|names| {
                         (1..=max).contains(&names.len()) && names.iter().all(|n| n.as_str().is_some_and(name))
                     }),
                 }
@@ -406,7 +406,12 @@ impl Tool {
                 let ledger = m.deals.read()?;
                 many(&args["payers"], |payer| Ok(ledger.usage(payer)))
             }
-            "earnings" => earnings(m.deals.read()?, first, &args["ids"], args["cost"].as_i64().unwrap()),
+            "earnings" => earnings(
+                snapshot(m, arg("revision"), &mut revision)?,
+                first,
+                &args["ids"],
+                args["cost"].as_i64().unwrap(),
+            ),
             "offer_changes" => {
                 let maker = args["who"].as_str();
                 if let Some(who) = maker {
@@ -462,7 +467,7 @@ impl Tool {
                 drop(ids);
                 let mut result = json!({"day":ledger.day,"revision":current,"watch":watch});
                 if args["ids"].is_string() {
-                    encode_phases(&mut result, phases.into_iter());
+                    encode_labels(&mut result, phases.into_iter());
                 } else {
                     for (item, phase) in args["ids"].as_array_mut().unwrap().iter_mut().zip(phases) {
                         set_phase(item, phase);
@@ -488,7 +493,7 @@ impl Tool {
                 let phase = |id: &str| ledger.find(id).map(|c| c.phase_name());
                 let mut result = json!({"day":ledger.day});
                 if let Some(ids) = args["ids"].as_str() {
-                    encode_phases(&mut result, ids.split(' ').map(phase));
+                    encode_labels(&mut result, ids.split(' ').map(phase));
                 } else {
                     for item in args["ids"].as_array_mut().unwrap() {
                         set_phase(item, phase(item.as_str().unwrap()));
@@ -697,40 +702,54 @@ fn snapshot<'a>(m: &'a mut Market, expected: &str, revision: &mut Option<String>
 
 fn earnings(ledger: &deals::Ledger, who: &str, ids: &Value, cost: i64) -> Result<Value, String> {
     use deals::Phase;
-    use std::collections::{BTreeMap, BTreeSet};
-    let mut seen = BTreeSet::new();
-    let mut groups = BTreeMap::<&str, Vec<&str>>::new();
     let (mut gross, mut earned, mut free) = (0u64, 0u64, 0u64);
-    for id in ids.as_array().unwrap().iter().filter_map(Value::as_str) {
-        if !seen.insert(id) {
+    let mut status = |id: &str| match ledger.find(id) {
+        None => "missing",
+        Some(c) => match c.phase {
+            Phase::Given => "transfer",
+            _ if !c.by.is_empty() && c.by != who => "other_maker",
+            Phase::Paid => {
+                let net = c.payout().unwrap();
+                gross += c.amount;
+                earned += net.earned;
+                free += net.free;
+                if net.sum() == 0 { "zero_net" } else { "paid" }
+            }
+            Phase::Offered => "offered",
+            Phase::Open => "open",
+            Phase::Disputed => "disputed",
+            Phase::Refuted => "refuted",
+            Phase::Lapsed => "lapsed",
+            Phase::Cancelled => "cancelled",
+            Phase::Ignored => "ignored",
+        },
+    };
+    let mut result = json!({});
+    if let Some(text) = ids.as_str() {
+        // Check uniqueness before reading any claim. Keep the original order for the codes.
+        let mut sorted: Vec<_> = text.split(' ').collect();
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err("Duplicate job ID".into());
         }
-        let status = match ledger.find(id) {
-            None => "missing",
-            Some(c) => match c.phase {
-                Phase::Given => "transfer",
-                _ if !c.by.is_empty() && c.by != who => "other_maker",
-                Phase::Paid => {
-                    let net = c.payout().unwrap();
-                    gross += c.amount;
-                    earned += net.earned;
-                    free += net.free;
-                    if net.sum() == 0 { "zero_net" } else { "paid" }
-                }
-                Phase::Offered => "offered",
-                Phase::Open => "open",
-                Phase::Disputed => "disputed",
-                Phase::Refuted => "refuted",
-                Phase::Lapsed => "lapsed",
-                Phase::Cancelled => "cancelled",
-                Phase::Ignored => "ignored",
-            },
-        };
-        groups.entry(status).or_default().push(id);
+        drop(sorted);
+        encode_labels(&mut result, text.split(' ').map(|id| Some(status(id))));
+    } else {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut groups = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+        for id in ids.as_array().unwrap().iter().filter_map(Value::as_str) {
+            if !seen.insert(id) {
+                return Err("Duplicate job ID".into());
+            }
+            groups.entry(status(id)).or_default().push(id);
+        }
+        result["ids_by_status"] = json!(groups);
     }
     let net = earned + free;
-    Ok(json!({"who":who,"day":ledger.day,"ids_by_status":groups,"gross":gross,"fee":gross-net,
-        "net":net,"free":free,"earned":earned,"cost":cost,"margin":earned as i64-cost}))
+    let mut totals = json!({"who":who,"day":ledger.day,"gross":gross,"fee":gross-net,
+        "net":net,"free":free,"earned":earned,"cost":cost,"margin":earned as i64-cost});
+    totals.as_object_mut().unwrap().append(result.as_object_mut().unwrap());
+    Ok(totals)
 }
 
 fn plan_work(
@@ -1191,8 +1210,8 @@ fn change_ranges(positions: Vec<usize>) -> Value {
     result
 }
 
-fn encode_phases(result: &mut Value, phases: impl Iterator<Item = Option<&'static str>>) {
-    // At most ten public phases and one missing value, assigned in first-seen order.
+fn encode_labels(result: &mut Value, phases: impl Iterator<Item = Option<&'static str>>) {
+    // Phase and earnings labels fit in A–Z. Assign codes in first-seen order.
     let mut labels = Vec::new();
     let mut legend = json!({});
     let mut codes = String::with_capacity(phases.size_hint().0);

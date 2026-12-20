@@ -747,6 +747,18 @@ fn earnings_replay_only_the_selected_makers_settled_rewards() {
         json!({"who":"maker","day":0,"gross":32,"fee":3,"net":29,"earned":23,"free":6,"cost":24,"margin":-1,
         "ids_by_status":{"paid":["a","b"],"open":["pending"],"missing":["missing"],"transfer":["start","gift","out"],"other_maker":["theirs"],"zero_net":["gone"],"offered":["c"],"cancelled":["cancelled"],"disputed":["dispute"]}})
     );
+    let ids: Vec<_> = report.1["ids"].as_array().unwrap().iter().map(|id| id.as_str().unwrap()).collect();
+    let compact = session(&dir.0, &[], vec![("earnings", json!({"who":"maker","ids":ids.join(" "),"cost":24}))]);
+    let mut decoded = compact[0]["result"]["structuredContent"].clone();
+    let codes = decoded.as_object_mut().unwrap().remove("codes").unwrap();
+    let legend = decoded.as_object_mut().unwrap().remove("legend").unwrap();
+    assert_eq!(codes.as_str().unwrap().len(), ids.len());
+    let mut groups = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+    for (id, code) in ids.into_iter().zip(codes.as_str().unwrap().chars()) {
+        groups.entry(legend[code.to_string()].as_str().unwrap()).or_default().push(id);
+    }
+    decoded["ids_by_status"] = json!(groups);
+    assert_eq!(decoded, r[0]["result"]["structuredContent"]);
     let rows = &r[1]["result"]["structuredContent"]["items"];
     assert_eq!(rows[0]["paid"], json!({"gross":21,"fee":2,"net":19,"earned":13,"free":6,"day":0}));
     assert_eq!(rows[1]["paid"]["earned"], 10);
@@ -2076,4 +2088,53 @@ fn offer_changes_rank_only_arrivals_and_invalid_options_do_not_drain_the_watch()
         "items":[{"source":"src","ids":["z","a"],"earned":47,"margin":29,"assigned":1}]})
     );
     assert_eq!(result[5]["result"]["structuredContent"]["items"][0]["ids"], json!(["old"]));
+}
+
+#[test]
+fn compact_earnings_boundaries_and_ledger_versions() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-compact-earned-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let data = "deposit p 100\ndeposit m 100\noffer a p 20\nclaim a m\n";
+    fs::write(&path, data).unwrap();
+    let call = |ids: &str, rev: &str| ("earnings", json!({"who":"m","cost":3,"ids":ids,"revision":rev}));
+    let head = session(&dir.0, &[], vec![call("a", "latest")]);
+    let revision = head[0]["result"]["structuredContent"]["revision"].as_str().unwrap();
+    let ids = (0..32767).map(|i| format!("x{i}")).collect::<Vec<_>>().join(" ");
+    let replies = session_after(
+        &dir.0,
+        &[],
+        vec![
+            call("a", "snapshot"),
+            call("a", &format!("snapshot-{revision}")),
+            call("a", revision),
+            call(&format!("a {ids}"), "latest"),
+            call(&format!("a {ids} extra"), "latest"),
+            call("a missing a", "latest"),
+            call("a  b", "latest"),
+            call("a ", "latest"),
+            call(" a", "latest"),
+            call("a\tb", "latest"),
+            call("", "latest"),
+        ],
+        |i| {
+            if i == 0 {
+                writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "accept a p").unwrap();
+            }
+        },
+    );
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0), page(1));
+    assert_eq!(page(1)["legend"]["A"], "open");
+    assert_eq!(page(1)["margin"], -3);
+    assert!(replies[2]["result"]["content"][0]["text"].as_str().unwrap().contains("ledger_changed"));
+    assert_eq!(page(3)["codes"], format!("A{}", "B".repeat(32767)));
+    assert_eq!(page(3)["legend"], json!({"A":"paid","B":"missing"}));
+    assert_eq!(page(3)["margin"], 16);
+    assert_ne!(page(3)["revision"], revision);
+    assert_eq!(replies[4]["error"]["code"], -32602);
+    assert!(replies[5]["result"]["content"][0]["text"].as_str().unwrap().contains("Duplicate job ID"));
+    for r in &replies[6..] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
 }

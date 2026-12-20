@@ -164,7 +164,7 @@ Anyone controlling a sponsor session can approve multiple distinct texts. Never 
 
 ### Reconcile a draft after delivery
 
-Call `earnings` with `{"who":"mina","ids":["guide","order"],"cost":32}`. Supply 1–256 distinct IDs. A duplicate rejects the request. Subtract the actual production cost once per draft in earned ledger units. Use zero to query rewards alone. When splitting one draft across calls, subtract cost only once.
+Call `earnings` with `{"who":"mina","ids":["guide","order"],"cost":32}`. Supply an array of 1–256 distinct IDs for `ids_by_status`. For up to 32768 distinct IDs in a 1 MiB request, use a string such as `"ids":"guide order"` with single ASCII spaces. A duplicate rejects the request. The string form returns `codes` and `legend` in place of `ids_by_status`. Decode status i as `legend[codes[i]]` using the current reply. An unknown ID decodes to `missing`. For multiple batches, pass `revision:"latest"` then repeat the returned revision to detect changes, or use `"snapshot"` then its token in one session. Keep IDs distinct across batches. Subtract the actual production cost once per draft in earned ledger units. Use zero to query rewards alone. When splitting one draft across calls, subtract cost only once.
 
 `ids_by_status` groups IDs in request order within each status. Only the named maker's settled job rewards contribute to `gross`, `fee`, `net`, `free` and `earned`. A settlement with no net payment appears under `zero_net`. Pending, missing, cancelled and unsuccessful jobs, named transfers and other makers' jobs are separate. `margin` is earned rewards minus the supplied cost. This excludes lost or returned bonds, dispute awards and all other account movements. Check `balances` for spendable funds.
 
