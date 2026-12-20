@@ -411,7 +411,9 @@ impl Tool {
                     }
                     ids.push_str(&id);
                 }
-                Ok(json!({"ids":ids,"next_cursor":next}))
+                let mut page = json!({"next_cursor":next});
+                page["ids"] = Value::String(ids);
+                Ok(page)
             }
             "ledger_head" => {
                 let (ledger, current) = m.deals.read_versioned()?;
@@ -613,7 +615,7 @@ impl Tool {
                     let field = if tool == "balance" {
                         "held"
                     } else {
-                        page = json!({"offers":page});
+                        page = Value::Object(serde_json::Map::from_iter([("offers".to_owned(), page)]));
                         "offers"
                     };
                     let items = page[field].as_array_mut().ok_or("invalid ledger page")?;
