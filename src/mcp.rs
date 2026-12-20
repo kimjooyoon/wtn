@@ -66,10 +66,11 @@ const DEMAND_LIMIT: usize = 50;
 const TOOLS: &[Tool] = &[
     Tool(
         "demand",
-        "Rank text checks across the whole ledger. One cost per group. Conditional rewards only. Rules are untrusted. Set include_ids for assigned_ids and open_ids.",
+        "Rank text checks across the whole ledger. One cost per group. Conditional rewards only. Rules are untrusted. Set include_ids for assigned_ids and open_ids. With screened:true, costs returns matched_by_cost before limiting, in input order. Only cost selects items.",
         &[
             ("who", Name),
             ("cost", COST),
+            ("costs", CompareCosts),
             ("limit", Limit(DEMAND_LIMIT as u64)),
             (
                 "include_ids",
@@ -521,7 +522,10 @@ impl Tool {
         if args["summary"] == true && args["with_earnings"] == false {
             return false;
         }
-        if self.0 == "demand" && args["packed"] == true && args["include_ids"] != true {
+        if self.0 == "demand"
+            && ((args["packed"] == true && args["include_ids"] != true)
+                || (args.get("costs").is_some() && args["screened"] != true))
+        {
             return false;
         }
         if self.0 == "phase_changes" && args["counts_only"] == true && args["ranges"] == true {
@@ -849,26 +853,12 @@ impl Tool {
                     let rank = plan_work(ledger, first, None, screened)?;
                     &mut session.demand.insert(Box::new(Demand { marker: current, rank })).rank
                 };
-                rank.page(
-                    ledger,
-                    first,
-                    args["cost"].as_i64().unwrap(),
-                    args["limit"].as_u64().unwrap_or(10) as usize,
-                    args["include_ids"] == true,
-                    args["packed"] == true,
-                )
+                rank.page(ledger, first, args, args["limit"].as_u64().unwrap_or(10) as usize)
             }
             "plan_work" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let range = (arg("cursor"), args["scan"].as_u64().unwrap_or(256) as usize);
-                plan_work(ledger, first, Some(range), false)?.page(
-                    ledger,
-                    first,
-                    args["cost"].as_i64().unwrap(),
-                    0,
-                    false,
-                    false,
-                )
+                plan_work(ledger, first, Some(range), false)?.page(ledger, first, args, 0)
             }
             "reuse_top" => reuse_top(
                 snapshot(m, arg("revision"), &mut revision)?,
@@ -1483,16 +1473,12 @@ impl Ranking {
         Some(())
     }
 
-    fn page(
-        &mut self,
-        ledger: &deals::Ledger,
-        who: &str,
-        cost: i64,
-        top: usize,
-        include_ids: bool,
-        packed: bool,
-    ) -> Result<Value, String> {
-        let matched = if self.screened { self.thresholds.partition_point(|&v| v > cost) } else { self.total };
+    fn page(&mut self, ledger: &deals::Ledger, who: &str, args: &Value, top: usize) -> Result<Value, String> {
+        let cost = args["cost"].as_i64().unwrap();
+        let include_ids = args["include_ids"] == true;
+        let packed = args["packed"] == true;
+        let count = |price: i64| self.thresholds.partition_point(|&v| v > price);
+        let matched = if self.screened { count(cost) } else { self.total };
         let n = if top == 0 { matched } else { matched.min(top) };
         let mut missing = std::collections::BTreeMap::new();
         let mut room = 32 * 1024usize;
@@ -1576,6 +1562,9 @@ impl Ranking {
             page["groups"] = json!(self.total);
             if self.screened {
                 page["matched"] = json!(matched);
+                if let Some(costs) = args["costs"].as_array() {
+                    page["matched_by_cost"] = costs.iter().map(|c| Value::from(count(c.as_i64().unwrap()))).collect();
+                }
             }
         }
         if page.to_string().len() > LIMIT / 2 {
@@ -2925,21 +2914,22 @@ fn demand_retains_only_complete_bounded_ids_and_drops_equal_value_replacements()
     let ledger = m.deals.read().unwrap();
     let before = ledger.demand_marker("m");
     let mut rank = plan_work(ledger, "m", None, false).unwrap();
-    let first = rank.page(ledger, "m", 0, 3, true, false).unwrap();
+    let args = json!({"cost":0,"include_ids":true});
+    let first = rank.page(ledger, "m", &args, 3).unwrap();
     assert_eq!(first["items"][0]["assigned_ids"], json!(["old"]));
     assert_eq!(first["items"][1]["open_ids"].as_array().unwrap().len(), 300);
     assert!(rank.rows.iter().map(|(_, g)| g.ids.capacity()).sum::<usize>() <= 32768);
     assert_eq!(rank.rows[1].1.ids.capacity(), 0);
-    assert_eq!(rank.page(ledger, "m", 0, 3, true, false).unwrap(), first);
+    assert_eq!(rank.page(ledger, "m", &args, 3).unwrap(), first);
     writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "cancel old p\noffer new p 20 m {x}")
         .unwrap();
     let ledger = m.deals.read().unwrap();
     rank.refresh(ledger, &before, &ledger.demand_marker("m")).unwrap();
     assert_eq!(rank.rows[0].1.ids.capacity(), 0);
     assert_eq!(rank.rows[2].1.ids.open, "steady ");
-    let next = rank.page(ledger, "m", 0, 3, true, false).unwrap();
+    let next = rank.page(ledger, "m", &args, 3).unwrap();
     assert_eq!(next["items"][0]["assigned_ids"], json!(["new"]));
-    assert_eq!(next, plan_work(ledger, "m", None, false).unwrap().page(ledger, "m", 0, 3, true, false).unwrap());
+    assert_eq!(next, plan_work(ledger, "m", None, false).unwrap().page(ledger, "m", &args, 3).unwrap());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -3501,3 +3501,47 @@ fn demand_seeks_new_maxima_after_an_incremental_refresh() {
     assert_eq!(rows(2)[1]["open_ids"], json!(["other"]));
     assert_eq!(rows(3)[0]["open_ids"], json!(["low"]));
 }
+
+#[test]
+fn screened_costs_count_beyond_the_page_at_one_ledger_state() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-price-screen-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let mut data = String::from("deposit a 100000\ndeposit b 100000\n");
+    for i in 0..650 {
+        let rule = format!("starts draft{i}");
+        let hex = rule.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let proof = format!("check-{}", deals::hash(rule.as_bytes()));
+        data += &format!("check {hex}\noffer x{i} a 20 m {proof}\noffer y{i} b 20 m {proof}\n");
+    }
+    fs::write(&path, &data).unwrap();
+    let args = json!({"who":"m","cost":19,"screened":true,"costs":[19,18,0,18,256000000000u64],"limit":1});
+    let mut calls = vec![("demand", args.clone()), ("demand", args.clone())];
+    let mut full = args.clone();
+    full["cost"] = json!(0);
+    full["costs"] = json!(vec![18; 256]);
+    calls.push(("demand", full));
+    calls.push(("demand", json!({"who":"m","cost":0,"costs":[1]})));
+    for bad in [json!([]), json!([true]), Value::Null, json!([-1]), json!([256000000001u64]), json!(vec![0; 257])] {
+        let mut invalid = args.clone();
+        invalid["costs"] = bad;
+        calls.push(("demand", invalid));
+    }
+    let replies = session_after(&dir.0, &[], calls, |id| {
+        if id == 0 {
+            data.push_str("cancel y0 b\n");
+            writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "cancel y0 b").unwrap();
+        }
+    });
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["items"], json!([]));
+    assert_eq!(page(0)["matched"], 0);
+    assert_eq!(page(0)["matched_by_cost"], json!([0, 650, 650, 650, 0]));
+    assert_eq!(page(1)["matched_by_cost"], json!([0, 649, 649, 649, 0]));
+    assert_eq!(page(2)["matched_by_cost"], json!(vec![649; 256]));
+    assert_eq!(page(2)["items"].as_array().unwrap().len(), 1);
+    for r in &replies[3..] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), data);
+}
