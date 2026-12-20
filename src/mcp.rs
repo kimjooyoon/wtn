@@ -1289,7 +1289,7 @@ fn plan_work(
     range: Option<(&str, usize)>,
     screened: bool,
 ) -> Result<Ranking, String> {
-    if let Some(rank) = scan_work(ledger, who, range, screened, None)? {
+    if let Some((rank, _)) = scan_work(ledger, who, range, screened, None)? {
         return Ok(rank);
     }
     // A proof belongs to exactly one partition. Its payer totals never need
@@ -1298,9 +1298,11 @@ fn plan_work(
         scan_work(ledger, who, range, screened, Some(i))?
             .ok_or_else(|| "Too many distinct demand keys. Page with plan_work.".to_string())
     };
-    let mut rank = part(0)?;
+    let (mut rank, mut largest) = part(0)?;
     for i in 1..4 {
-        let other = part(i)?;
+        let (other, bytes) = part(i)?;
+        largest = largest.max(bytes);
+        rank.incremental &= other.incremental;
         rank.scanned += other.scanned;
         rank.skipped += other.skipped;
         rank.total += other.total;
@@ -1308,9 +1310,10 @@ fn plan_work(
         rank.thresholds.extend(other.thresholds);
     }
     rank.sort_rows();
-    rank.rows.truncate(DEMAND_LIMIT);
-    rank.rows.shrink_to_fit();
     rank.thresholds.sort_unstable_by(|a, b| b.cmp(a));
+    // The largest original partition bounds the discarded bytes in every
+    // partition. Charging all retained keys against it can only force a rescan.
+    rank.keep_top(largest, true);
     Ok(rank)
 }
 
@@ -1320,7 +1323,7 @@ fn scan_work(
     range: Option<(&str, usize)>,
     screened: bool,
     partition: Option<u8>,
-) -> Result<Option<Ranking>, String> {
+) -> Result<Option<(Ranking, usize)>, String> {
     let summary = range.is_none();
     let (from, scan) = range.unwrap_or(("", usize::MAX));
     let streaming;
@@ -1435,7 +1438,7 @@ fn scan_work(
     let next = jobs.next().map(|(place, ..)| place);
     // Keep payer counts only on dense, bounded markets. Streaming scans
     // deliberately discarded payer identities and cannot undo a withdrawal.
-    let mut incremental = summary && partition.is_none() && !streaming && scanned >= 256;
+    let mut incremental = summary && !streaming && (partition.is_some() || scanned >= 256);
     rows.retain(|(proof, g)| {
         if ledger.rules(proof).is_some() {
             return true;
@@ -1457,20 +1460,19 @@ fn scan_work(
     };
     rank.sort();
     let partial = summary
-        && !(incremental && fits_demand_cache(rank.total, rank.rows.iter().map(|(_, g)| g.accounts).sum(), bytes));
+        && (partition.is_some()
+            || !(incremental && fits_demand_cache(rank.total, rank.rows.iter().map(|(_, g)| g.accounts).sum(), bytes)));
+    // All 51 leading groups may come from one partition.
     if partial {
-        if incremental && let Some((proof, g)) = rank.rows.get(DEMAND_LIMIT) {
-            rank.tail = Some(DemandTail { score: g.score(screened), proof: proof.clone(), bytes });
-        } else {
-            rank.incremental = false;
+        rank.rows.truncate(DEMAND_LIMIT + 1);
+        if partition.is_some() {
+            rank.rows.shrink_to_fit();
         }
-        rank.rows.truncate(DEMAND_LIMIT);
-        rank.rows.shrink_to_fit();
     }
     // Copy only the retained payer names after sorting. The scan index still
     // maps each proof to its original pair of borrowed subtotals.
     if !summary || rank.incremental {
-        for (proof, group) in &mut rank.rows {
+        for (proof, group) in rank.rows.iter_mut().take(if partial { DEMAND_LIMIT } else { usize::MAX }) {
             for (payer, pair) in local[index[proof.as_str()]] {
                 if pair.1 != 0 {
                     group.payers.insert(payer.into(), pair);
@@ -1478,21 +1480,10 @@ fn scan_work(
             }
         }
     }
-    if partial {
-        let (pairs, kept) = rank.budget();
-        if !fits_demand_cache(rank.rows.len(), pairs, kept) {
-            rank.incremental = false;
-        }
-        if !rank.incremental {
-            rank.tail = None;
-            for (_, g) in &mut rank.rows {
-                g.payers.clear();
-            }
-        } else if let Some(tail) = &mut rank.tail {
-            tail.bytes -= kept;
-        }
+    if partial && partition.is_none() {
+        rank.keep_top(bytes, false);
     }
-    Ok(Some(rank))
+    Ok(Some((rank, bytes)))
 }
 
 fn fits_demand_cache(groups: usize, pairs: usize, key_budget: usize) -> bool {
@@ -1547,6 +1538,25 @@ impl Ranking {
         let pairs = self.rows.iter().map(|(_, g)| g.accounts).sum::<usize>();
         let names = self.rows.iter().flat_map(|(_, g)| g.payers.keys()).map(|p| p.len()).sum::<usize>();
         (pairs, self.rows.len() * 256 + pairs * 16 + names)
+    }
+
+    fn keep_top(&mut self, budget: usize, partitioned: bool) {
+        let boundary = self.rows.get(DEMAND_LIMIT).map(|(proof, g)| (proof.clone(), g.score(self.screened)));
+        self.rows.truncate(DEMAND_LIMIT);
+        self.rows.shrink_to_fit();
+        let (pairs, kept) = self.budget();
+        if self.incremental
+            && fits_demand_cache(self.rows.len(), pairs, kept)
+            && let Some((proof, score)) = boundary
+        {
+            let bytes = if partitioned { budget } else { budget - kept };
+            self.tail = Some(DemandTail { score, proof, bytes });
+        } else {
+            self.incremental = false;
+            for (_, g) in &mut self.rows {
+                g.payers.clear();
+            }
+        }
     }
 
     fn sort_rows(&mut self) {
@@ -3242,45 +3252,47 @@ fn packed_demand_keeps_nonempty_suffixes_at_unicode_boundaries() {
 
 #[test]
 fn large_demand_refresh_preserves_all_thresholds_and_detects_a_tied_boundary() {
-    let dir = std::env::temp_dir().join(format!("wtn-demand-tail-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
-    let path = dir.join("market.deals");
-    let mut data = String::from("deposit a 100000\ndeposit b 100000\n");
-    let mut proofs = Vec::new();
-    for i in 0..641 {
-        let rule = format!("has item{i}");
-        let proof = format!("check-{}", deals::hash(rule.as_bytes()));
-        data += &format!("check {}\noffer a{i} a 20 m {proof}\noffer b{i} b 20 m {proof}\n", market::hex(&rule));
-        proofs.push(proof);
-    }
-    proofs.sort();
-    data += &format!("offer bonus a 20 m {}\n", proofs[640]);
-    std::fs::write(&path, data).unwrap();
-    let mut m = Market::connect(dir.to_str().unwrap());
-    let ledger = m.deals.read().unwrap();
-    let mut before = ledger.demand_marker("m");
-    let mut rank = plan_work(ledger, "m", None, true).unwrap();
-    assert_eq!(rank.rows.len(), 50);
-    assert_eq!(rank.tail.as_ref().unwrap().proof, proofs[49]);
-    let args = json!({"cost":0,"costs":[0,18,19,38],"include_ids":true});
-    assert_eq!(rank.page(ledger, "m", &args, 50).unwrap()["matched_by_cost"], json!([641, 641, 0, 0]));
-    let append =
-        |event: &str| writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "{event}").unwrap();
-    for event in [format!("offer extra b 20 m {}", proofs[640]), "cancel extra b".into()] {
-        append(&event);
+    for size in [641, 4096] {
+        let dir = std::env::temp_dir().join(format!("wtn-demand-tail-{size}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("market.deals");
+        let mut data = String::from("deposit a 100000\ndeposit b 100000\n");
+        let mut proofs = Vec::new();
+        for i in 0..size {
+            let rule = format!("has item{i}");
+            let proof = format!("check-{}", deals::hash(rule.as_bytes()));
+            data += &format!("check {}\noffer a{i} a 20 m {proof}\noffer b{i} b 20 m {proof}\n", market::hex(&rule));
+            proofs.push(proof);
+        }
+        proofs.sort();
+        data += &format!("offer bonus a 20 m {}\n", proofs[size - 1]);
+        std::fs::write(&path, data).unwrap();
+        let mut m = Market::connect(dir.to_str().unwrap());
         let ledger = m.deals.read().unwrap();
-        let marker = ledger.demand_marker("m");
-        rank.refresh(ledger, &before, &marker).unwrap();
-        before = marker;
-        let mut fresh = plan_work(ledger, "m", None, true).unwrap();
-        assert_eq!(rank.thresholds.len(), 641);
-        assert_eq!(rank.thresholds, fresh.thresholds);
-        assert_eq!(rank.page(ledger, "m", &args, 50).unwrap(), fresh.page(ledger, "m", &args, 50).unwrap());
+        let mut before = ledger.demand_marker("m");
+        let mut rank = plan_work(ledger, "m", None, true).unwrap();
+        assert_eq!(rank.rows.len(), 50);
+        assert_eq!(rank.tail.as_ref().unwrap().proof, proofs[49]);
+        let args = json!({"cost":0,"costs":[0,18,19,38],"include_ids":true});
+        assert_eq!(rank.page(ledger, "m", &args, 50).unwrap()["matched_by_cost"], json!([size, size, 0, 0]));
+        let append =
+            |event: &str| writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "{event}").unwrap();
+        for event in [format!("offer extra b 20 m {}", proofs[size - 1]), "cancel extra b".into()] {
+            append(&event);
+            let ledger = m.deals.read().unwrap();
+            let marker = ledger.demand_marker("m");
+            rank.refresh(ledger, &before, &marker).unwrap();
+            before = marker;
+            let mut fresh = plan_work(ledger, "m", None, true).unwrap();
+            assert_eq!(rank.thresholds.len(), size);
+            assert_eq!(rank.thresholds, fresh.thresholds);
+            assert_eq!(rank.page(ledger, "m", &args, 50).unwrap(), fresh.page(ledger, "m", &args, 50).unwrap());
+        }
+        append("cancel bonus a");
+        let ledger = m.deals.read().unwrap();
+        assert!(rank.refresh(ledger, &before, &ledger.demand_marker("m")).is_none());
+        let fresh = plan_work(ledger, "m", None, true).unwrap();
+        assert_eq!(fresh.rows[49].0, proofs[49]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
-    append("cancel bonus a");
-    let ledger = m.deals.read().unwrap();
-    assert!(rank.refresh(ledger, &before, &ledger.demand_marker("m")).is_none());
-    let fresh = plan_work(ledger, "m", None, true).unwrap();
-    assert_eq!(fresh.rows[49].0, proofs[49]);
-    std::fs::remove_dir_all(dir).unwrap();
 }
