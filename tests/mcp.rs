@@ -3337,3 +3337,41 @@ fn demand_refreshes_counts_after_external_appends_and_replacement() {
         assert_eq!(v["items"][0]["gross"], gross);
     }
 }
+
+#[test]
+fn demand_matches_fresh_scans_after_payer_turnover_and_history_gaps() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-deltas-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let x = format!("check-{}", deals::hash(b"has x"));
+    let y = format!("check-{}", deals::hash(b"has y"));
+    let mut data =
+        String::from("deposit a 50000\ndeposit b 50000\ngrant pool 1000\ncheck 6861732078\ncheck 6861732079\n");
+    for i in 0..512 {
+        data += &format!("offer j{i} a 10 m {x}\n");
+    }
+    let steps = [
+        format!("offer b1 b 100 m {x}\noffer b2 b 10 {x}\noffer gift pool 100 m {x}\n"),
+        format!("cancel b1 b\noffer y1 a 60 m {y}\noffer y2 b 60 m {y}\n"),
+        "cancel b2 b\ncancel y1 a\ncancel y2 b\n".into(),
+        (0..64).map(|i| format!("cancel j{i} a\n")).collect(),
+        (64..129).map(|i| format!("cancel j{i} a\n")).collect(),
+        format!("offer back b 100 m {x}\n"),
+        "season\n".into(),
+    ];
+    for screened in [true, false] {
+        fs::write(&path, &data).unwrap();
+        let query = ("demand", json!({"who":"m","cost":2,"screened":screened}));
+        let mut expected = Vec::new();
+        let actual = session_after(&dir.0, &[], vec![query.clone(); steps.len() + 1], |i| {
+            expected.push(session(&dir.0, &[], vec![query.clone()])[0]["result"]["structuredContent"].clone());
+            if let Some(delta) = steps.get(i) {
+                write!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "{delta}").unwrap();
+            }
+        });
+        for (reply, fresh) in actual.iter().zip(expected) {
+            assert!(fresh["groups"].is_number());
+            assert_eq!(reply["result"]["structuredContent"], fresh);
+        }
+    }
+}

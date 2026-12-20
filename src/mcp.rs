@@ -825,12 +825,8 @@ impl Tool {
                 let current = ledger.demand_marker(first);
                 let rank = if let Some(d) = &mut session.demand
                     && d.rank.screened == screened
-                    && let Some(delta) = current.skipped_since(&d.marker)
-                    && let Some(scanned) = d.rank.scanned.checked_add_signed(delta)
-                    && let Some(skipped) = d.rank.skipped.checked_add_signed(delta)
+                    && d.rank.refresh(ledger, &d.marker, &current).is_some()
                 {
-                    d.rank.scanned = scanned;
-                    d.rank.skipped = skipped;
                     d.marker = current;
                     &d.rank
                 } else {
@@ -1124,7 +1120,7 @@ struct Group {
     assigned_count: usize,
     assigned: Vec<lines::Name>,
     open: Vec<lines::Name>,
-    payers: std::collections::BTreeMap<lines::Name, i64>,
+    payers: std::collections::BTreeMap<lines::Name, (i64, usize)>,
     last: lines::Name,
     subtotal: i64,
     accounts: usize,
@@ -1149,6 +1145,7 @@ struct Ranking {
     next: Option<lines::Name>,
     rows: Vec<(lines::Name, Group)>,
     thresholds: Vec<i64>,
+    incremental: bool,
 }
 
 fn plan_work(
@@ -1203,7 +1200,9 @@ fn plan_work(
         } else {
             let entry = g.payers.entry(c.payer);
             let first = matches!(entry, std::collections::btree_map::Entry::Vacant(_));
-            (entry.or_default(), first)
+            let (value, count) = entry.or_default();
+            *count += 1;
+            (value, first)
         };
         if first {
             g.accounts += 1;
@@ -1230,39 +1229,130 @@ fn plan_work(
         }
     }
     let next = jobs.next().map(|(place, ..)| place);
-    let mut total = 0usize;
-    let mut ranked = Vec::new();
-    for (proof, g) in &mut groups {
-        if ledger.rules(proof).is_none() {
+    // Keep payer counts only on dense, bounded markets. Streaming scans
+    // deliberately discarded payer identities and cannot undo a withdrawal.
+    let mut incremental = summary
+        && !streaming
+        && scanned >= 256
+        && fits_demand_cache(groups.len(), groups.values().map(|g| g.accounts).sum(), bytes);
+    let mut rows = Vec::new();
+    for (proof, g) in groups {
+        if ledger.rules(&proof).is_none() {
+            incremental = false;
             skipped += g.orders;
             continue;
         }
-        total += 1;
-        let primary = if screened { g.assigned_earned.min(g.earned - g.largest) } else { g.assigned_earned };
-        if !screened || (g.paying >= 2 && primary > 0) {
-            ranked.push((std::cmp::Reverse((primary, g.earned)), proof, g));
+        rows.push((proof, g));
+    }
+    let mut rank =
+        Ranking { screened, scanned, skipped, total: rows.len(), next, rows, thresholds: Vec::new(), incremental };
+    rank.sort();
+    if summary && !incremental {
+        rank.rows.truncate(DEMAND_LIMIT);
+        for (_, g) in &mut rank.rows {
+            g.payers.clear();
+            g.last = lines::Name::default();
+        }
+        rank.rows.shrink_to_fit();
+    }
+    Ok(rank)
+}
+
+fn fits_demand_cache(groups: usize, pairs: usize, key_budget: usize) -> bool {
+    groups <= 640 && pairs <= 2048 && key_budget <= 192 * 1024
+}
+
+impl Group {
+    fn primary(&self, screened: bool) -> i64 {
+        if !screened {
+            self.assigned_earned
+        } else if self.paying < 2 {
+            0
+        } else {
+            self.assigned_earned.min(self.earned - self.largest)
         }
     }
-    ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    // One common cost shifts both margins equally. All qualifying rows form a prefix.
-    let thresholds =
-        if screened { ranked.iter().map(|(std::cmp::Reverse((v, _)), ..)| *v).collect() } else { Vec::new() };
-    let rows = ranked
-        .into_iter()
-        .take(if summary { DEMAND_LIMIT } else { scan })
-        .map(|(_, proof, g)| {
-            if summary {
-                // Do not retain payer identities in the session.
-                g.payers.clear();
-                g.last = lines::Name::default();
-            }
-            (proof.clone(), std::mem::take(g))
-        })
-        .collect();
-    Ok(Ranking { screened, scanned, skipped, total, next, rows, thresholds })
+
+    fn update(&mut self, c: &deals::DemandChange) -> Option<()> {
+        let (fee, payout) = c.reward.split_fee();
+        let sign = if c.added { 1 } else { -1 };
+        let earned = payout.earned as i64 * sign;
+        let (value, count) = self.payers.entry(c.payer.clone()).or_default();
+        *count = count.checked_add_signed(sign as isize)?;
+        *value += earned;
+        if *count == 0 {
+            self.payers.remove(&c.payer);
+        }
+        self.orders = self.orders.checked_add_signed(sign as isize)?;
+        self.gross = self.gross.checked_add_signed(sign * c.reward.sum() as i64)?;
+        self.fee = self.fee.checked_add_signed(sign * fee.sum() as i64)?;
+        self.earned += earned;
+        if c.assigned {
+            self.assigned_count = self.assigned_count.checked_add_signed(sign as isize)?;
+            self.assigned_earned += earned;
+        }
+        self.accounts = self.payers.len();
+        self.paying = self.payers.values().filter(|(v, _)| *v > 0).count();
+        self.largest = self.payers.values().map(|(v, _)| *v).max().unwrap_or(0);
+        Some(())
+    }
 }
 
 impl Ranking {
+    fn sort(&mut self) {
+        let key = |g: &Group| std::cmp::Reverse((g.primary(self.screened), g.earned));
+        self.rows.sort_unstable_by(|(a, x), (b, y)| key(x).cmp(&key(y)).then_with(|| a.cmp(b)));
+        if self.screened {
+            self.thresholds.clear();
+            self.thresholds.extend(self.rows.iter().map(|(_, g)| g.primary(true)));
+        }
+    }
+
+    // Any failure discards this cache and restarts from the settled ledger.
+    fn refresh(
+        &mut self,
+        ledger: &deals::Ledger,
+        previous: &deals::DemandMarker,
+        current: &deals::DemandMarker,
+    ) -> Option<()> {
+        let (delta, changes) = ledger.demand_changes_since(previous, current)?;
+        self.scanned = self.scanned.checked_add_signed(delta)?;
+        self.skipped = self.skipped.checked_add_signed(delta)?;
+        let mut changed = false;
+        for c in changes {
+            if !self.incremental {
+                return None;
+            }
+            let i = match self.rows.iter().position(|(proof, _)| proof == c.proof) {
+                Some(i) => i,
+                None => {
+                    if !c.added {
+                        return None;
+                    }
+                    ledger.rules(&c.proof)?;
+                    self.rows.push((c.proof.clone(), Group::default()));
+                    self.rows.len() - 1
+                }
+            };
+            self.scanned = self.scanned.checked_add_signed(if c.added { 1 } else { -1 })?;
+            self.rows[i].1.update(c)?;
+            if self.rows[i].1.orders == 0 {
+                self.rows.swap_remove(i);
+            }
+            changed = true;
+        }
+        if changed {
+            self.total = self.rows.len();
+            let pairs = self.rows.iter().map(|(_, g)| g.accounts).sum::<usize>();
+            let names = self.rows.iter().flat_map(|(_, g)| g.payers.keys()).map(|p| p.len()).sum::<usize>();
+            if !fits_demand_cache(self.total, pairs, self.total * 256 + pairs * 16 + names) {
+                return None;
+            }
+            self.sort();
+        }
+        Some(())
+    }
+
     fn page(&self, ledger: &deals::Ledger, who: &str, cost: i64, top: usize) -> Result<Value, String> {
         let matched = if self.screened { self.thresholds.partition_point(|&v| v > cost) } else { self.total };
         let n = if top == 0 { matched } else { matched.min(top) };
@@ -1276,7 +1366,8 @@ impl Ranking {
             if top == 0 {
                 item["assigned_ids"] = json!(g.assigned);
                 item["open_ids"] = json!(g.open);
-                item["earned_by_payer"] = json!(g.payers);
+                item["earned_by_payer"] =
+                    Value::Object(g.payers.iter().map(|(name, (value, _))| (name.to_string(), json!(value))).collect());
             } else {
                 item["assigned"] = json!(g.assigned_count);
                 item["open"] = json!(g.orders - g.assigned_count);
