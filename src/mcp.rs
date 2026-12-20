@@ -8,6 +8,23 @@ use std::io::{self, BufRead, Write};
 const VERSION: &str = "2025-11-25";
 const LIMIT: usize = 1024 * 1024;
 
+fn json_bytes(value: &Value) -> usize {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).expect("counting a JSON value cannot fail");
+    count.0
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     Name,
@@ -1010,7 +1027,7 @@ impl Tool {
                             .map_err(|e| format!("plans[{i}]: {e}"))?
                             .unwrap();
                         remaining = remaining
-                            .checked_sub(item.to_string().len() + 1)
+                            .checked_sub(json_bytes(&item) + 1)
                             .ok_or("Draft response too large. Reduce limits or split plans.")?;
                         items.push(item);
                     }
@@ -1911,7 +1928,7 @@ impl Ranking {
                 }
             }
         }
-        if page.to_string().len() > LIMIT / 2 {
+        if json_bytes(&page) > LIMIT / 2 {
             return Err(if top == 0 {
                 "Plan response too large. Reduce scan."
             } else if include_ids {
@@ -2075,18 +2092,21 @@ type DraftOrder = std::cmp::Reverse<(u64, std::cmp::Reverse<lines::Name>, u64, u
 // Order, payer and whether the maker has an exclusive assignment.
 type DraftEntry = (DraftOrder, lines::Name, bool);
 
-struct DraftRank<'a> {
-    best: std::collections::BinaryHeap<(DraftOrder, &'a str, bool)>,
+struct DraftRank<P> {
+    best: std::collections::BinaryHeap<(DraftOrder, P, bool)>,
     capacity: usize,
     max_per_payer: usize,
 }
 
-impl<'a> DraftRank<'a> {
+impl<P: Ord + Clone + AsRef<str>> DraftRank<P> {
     fn new(capacity: usize, max_per_payer: usize) -> Self {
         Self { best: Default::default(), capacity, max_per_payer }
     }
 
-    fn add(&mut self, id: &str, fee: u64, payout: deals::Purse, payer: &'a str, assigned: bool) {
+    fn add<'a>(&mut self, id: &str, fee: u64, payout: deals::Purse, payer: &'a str, assigned: bool)
+    where
+        P: From<&'a str>,
+    {
         use std::cmp::Reverse;
         let Self { ref mut best, capacity, max_per_payer } = *self;
         let beats = |Reverse((e, Reverse(last), _, _)): &DraftOrder| {
@@ -2101,7 +2121,7 @@ impl<'a> DraftRank<'a> {
             let mut seen = 0;
             let worst = best
                 .iter()
-                .filter(|(_, account, _)| *account == payer)
+                .filter(|(_, account, _)| account.as_ref() == payer)
                 .take(max_per_payer)
                 .inspect(|_| seen += 1)
                 .max();
@@ -2114,10 +2134,15 @@ impl<'a> DraftRank<'a> {
                 best.retain(|(job, ..)| *job != remove);
             }
         }
-        let job = (Reverse((payout.earned, Reverse(lines::Name::from(id)), fee, payout.free)), payer, assigned);
+        let job =
+            (Reverse((payout.earned, Reverse(lines::Name::from(id)), fee, payout.free)), P::from(payer), assigned);
         if best.len() == capacity {
             *best.peek_mut().unwrap() = job;
         } else {
+            // Keep the final growth within the page, including one-job pages.
+            if best.len() == best.capacity() && (best.len() * 2).max(4) > capacity {
+                best.reserve_exact(capacity - best.len());
+            }
             best.push(job);
         }
     }
@@ -2142,7 +2167,9 @@ impl<'a> DraftRank<'a> {
         let upper = net(amount);
         upper < *cutoff || (upper == *cutoff && id >= last.as_str() && net(amount.saturating_sub(1)) < *cutoff)
     }
+}
 
+impl DraftRank<&str> {
     fn sorted(self) -> Vec<DraftEntry> {
         self.best.into_sorted_vec().into_iter().map(|(job, payer, assigned)| (job, payer.into(), assigned)).collect()
     }
@@ -2157,7 +2184,9 @@ struct DraftSweep<'a>(std::collections::HashMap<&'a str, Option<SweepGroup<'a>>>
 struct SweepGroup<'a> {
     scanned: usize,
     positive: usize,
-    rank: DraftRank<'a>,
+    // SweepGroup rejects heap-backed names. Inline payers let the cache
+    // take the heap's allocation directly without copying every winner.
+    rank: DraftRank<lines::Name>,
     payers: std::collections::HashSet<&'a str>,
 }
 
@@ -2214,6 +2243,8 @@ impl<'a> DraftSweep<'a> {
             if positive == 0 && first.is_none() {
                 continue;
             }
+            let mut prefix = rank.best.into_sorted_vec();
+            prefix.shrink_to_fit();
             let mut g = Box::new(DraftGroup {
                 maker_bytes: who.len(),
                 marker: marker.clone(),
@@ -2223,7 +2254,7 @@ impl<'a> DraftSweep<'a> {
                 positive,
                 max_per_payer: 64,
                 orders: Vec::new(),
-                prefix: rank.sorted(),
+                prefix,
                 payer_bound: if payers.len() < 64 { payers.len() } else { usize::MAX },
                 alternatives: Default::default(),
             });
@@ -3016,7 +3047,7 @@ fn match_work(
     if let Some(source) = args.get("source") {
         result["source"] = source.clone();
     }
-    if result.to_string().len() > LIMIT / 2 {
+    if json_bytes(&result) > LIMIT / 2 {
         return Err("Match response too large. Reduce limit.".into());
     }
     Ok(result)
@@ -3044,7 +3075,7 @@ fn work(ledger: &deals::Ledger, who: &str, limit: usize) -> Result<Value, String
     let mut result = json!({"who":who,"day":ledger.day,"available":funds.sum(),"more":more});
     result["items"] = Value::Array(items);
     result["rules"] = rules;
-    if result.to_string().len() > LIMIT / 2 {
+    if json_bytes(&result) > LIMIT / 2 {
         return Err("Work response too large. Reduce limit or use offers.".into());
     }
     Ok(result)
@@ -4568,4 +4599,42 @@ fn warm_batches_reuse_disjoint_pages_and_rebuild_after_cancellations() {
     assert_eq!(read(64, true, false), 128);
     assert_eq!(read(0, true, false), 128);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn response_budget_counts_escaped_utf8_and_exact_boundaries() {
+    for value in
+        [json!({"nested":[null,true,false,123,-7,"\n\t\r\"\\\u{0001}","한글 🚀"]}), json!({"items":vec!["한\n\"";128]})]
+    {
+        assert_eq!(json_bytes(&value), value.to_string().len());
+    }
+    for len in [LIMIT / 2 - 1, LIMIT / 2, LIMIT / 2 + 1] {
+        let value = Value::String("x".repeat(len - 2));
+        assert_eq!(json_bytes(&value), len);
+    }
+}
+
+#[test]
+fn full_inline_sweep_moves_its_heap_to_the_cache() {
+    let proof = "check-a";
+    let mut group = SweepGroup::new(64);
+    for i in (0..128).rev() {
+        group.rank.add(&format!("j{i:03}"), 1, deals::Purse { free: 0, earned: 19 }, "payer", true);
+    }
+    group.scanned = 128;
+    group.positive = 128;
+    group.payers.insert("payer");
+    let ptr = group.rank.best.as_slice().as_ptr();
+    let mut sweep = DraftSweep::default();
+    sweep.0.insert(proof, Some(group));
+    let mut cache = DraftCache::default();
+    sweep.save(&mut cache, &deals::Ledger::default().demand_marker("m"), "m", "assigned", Some(proof));
+    let prefix = &cache.active.unwrap().prefix;
+    assert_eq!(prefix.as_ptr(), ptr);
+    assert_eq!(prefix.len(), 64);
+    for (i, (std::cmp::Reverse((_, std::cmp::Reverse(id), ..)), payer, assigned)) in prefix.iter().enumerate() {
+        assert_eq!(id.as_str(), format!("j{i:03}"));
+        assert_eq!(payer.as_str(), "payer");
+        assert!(*assigned);
+    }
 }
