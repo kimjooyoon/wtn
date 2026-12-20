@@ -2092,8 +2092,9 @@ impl<'a> DraftSweep<'a> {
         if !c.proof.starts_with("check-") {
             return;
         }
-        let groups = if n <= 32 { DRAFT_GROUPS } else { 64 };
-        let group = if self.0.len() < groups {
+        // Reserve a complete page per proof. A payer comparison needs
+        // two full pages, so the same slot budget covers half as many.
+        let group = if self.0.len() < DRAFT_GROUPS && (self.0.len() + 1) * n <= SWEEP_SLOTS {
             self.0.entry(c.proof).or_insert_with(|| {
                 if cache.recent.iter().any(|(_, g)| g.proof == c.proof) {
                     return None;
@@ -2154,6 +2155,7 @@ impl<'a> DraftSweep<'a> {
 
 // Small pages can share the same byte budget across more proofs.
 const DRAFT_GROUPS: usize = 128;
+const SWEEP_SLOTS: usize = DRAFT_GROUPS * 64;
 
 #[derive(Default)]
 struct DraftCache {
@@ -4257,5 +4259,42 @@ fn short_draft_pages_survive_edits_and_expand_without_missing_winners() {
     assert_eq!(check(&mut session, 4, 64, 64)["ids"].as_array().unwrap().len(), 64);
     check(&mut session, 5, 3, 1);
     check(&mut session, 6, 8, 64);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn full_sweep_covers_page_boundaries_and_respects_the_cache_budget() {
+    let dir = std::env::temp_dir().join(format!("wtn-full-sweep-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut data = String::from("deposit p 1000000\n");
+    let proofs: Vec<_> = (0..DRAFT_GROUPS)
+        .map(|i| {
+            let rule = format!("has text{i}");
+            data += &format!("check {}\n", lines::to_hex(rule.as_bytes()));
+            let proof = format!("check-{}", deals::hash(rule.as_bytes()));
+            for j in 0..66 {
+                data += &format!("offer j{i}-{j:02} p 20 m {proof}\n");
+            }
+            proof
+        })
+        .collect();
+    std::fs::write(dir.join("market.deals"), data).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let ledger = market.deals.read().unwrap();
+    for limit in [1, 32, 33, 64] {
+        let mut session = Session::default();
+        for (i, proof) in proofs.iter().enumerate() {
+            let args =
+                json!({"ids":{"scope":"assigned","proof":proof},"text":format!("text{i}"),"cost":1,"limit":limit});
+            let got = draft_plan(ledger, "m", &args, &mut session).unwrap();
+            let expected: Vec<_> = (0..limit).map(|j| format!("j{i}-{j:02}")).collect();
+            assert_eq!(got["ids"], json!(expected));
+            if i == 2 {
+                let cached = &session.draft.recent;
+                assert_eq!(cached.len(), DRAFT_GROUPS - 1);
+                assert!(cached.iter().map(|x| x.0).sum::<usize>() <= LIMIT);
+            }
+        }
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
