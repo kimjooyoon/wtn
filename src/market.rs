@@ -754,7 +754,7 @@ impl Order {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Quote {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stable_from: Option<u64>,
@@ -842,10 +842,38 @@ impl Quote {
         self.render(need, false)
     }
     pub(crate) fn render(self, need: &str, batch: bool) -> lines::Value {
+        let packed = batch && self.offers.len() > 1 && self.offers.iter().all(|s| !s.contains('\n'));
+        let joined = if packed || self.refused.is_none() { self.offers.join("\n") } else { String::new() };
+        self.render_lines(need, packed, joined)
+    }
+
+    pub(crate) fn template(
+        old: &str,
+        packed: &str,
+    ) -> Option<impl Fn(&str) -> (lines::Value, std::rc::Rc<Vec<String>>) + use<>> {
+        let mut quote = Self::renamed(old, "", packed)?;
+        let offers = std::rc::Rc::new(std::mem::take(&mut quote.offers));
+        if offers.is_empty() || offers.iter().any(|s| s.contains('\n')) {
+            return None;
+        }
+        let bytes = offers.iter().map(|s| s.len() + 1).sum::<usize>();
+        Some(move |need: &str| {
+            let mut joined = String::with_capacity(bytes + need.len() * offers.len());
+            for line in offers.iter() {
+                if !joined.is_empty() {
+                    joined.push('\n');
+                }
+                joined.push_str("offer ");
+                joined.push_str(need);
+                joined.push_str(&line["offer ".len()..]);
+            }
+            (quote.clone().render_lines(need, false, joined), offers.clone())
+        })
+    }
+
+    fn render_lines(self, need: &str, packed: bool, joined: String) -> lines::Value {
         let Self { payer, offers, cost, stake, balance, free, warnings, refused, .. } = self;
         let price = Price { cost, stake };
-        let packed = batch && offers.len() > 1 && offers.iter().all(|s| !s.contains('\n'));
-        let joined = if packed || refused.is_none() { offers.join("\n") } else { String::new() };
         let quote_id = refused.is_none().then(|| price.id(&joined, free));
         let spend = (cost <= balance).then(|| {
             let free = free.min(cost);
