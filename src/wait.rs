@@ -99,9 +99,10 @@ impl Market {
         let mut notes_by_text = BTreeMap::<_, Vec<&str>>::new();
         let mut updates = Vec::new();
         // Bound the number of delivery histories held while borrowing both documents.
+        let read_note = self.deals.note_reader();
         let mut names = names.into_iter();
         while names.len() != 0 {
-            let notes: Vec<_> = names.by_ref().take(64).map(|who| (who, self.deals.remembered(who))).collect();
+            let notes: Vec<_> = names.by_ref().take(64).map(|who| (who, read_note(who))).collect();
             let deals = self.deals.read()?;
             let needs = self.needs.ready(["gaps"])?;
             for (who, remembered) in notes {
