@@ -386,7 +386,25 @@ const TOOLS: &[Tool] = &[
     Tool(
         "earnings",
         "Reconcile distinct job IDs for a maker. Array up to 256 returns ids_by_status. String or prefix/suffixes up to 32768 returns status codes including missing. Historical net rewards, free and earned split, earned minus cost. For batches, pass cost as ordered {count,cost} objects. Map columns to rows in order with per-batch codes and legend, or summary=true for counts. Excludes transfers, dispute proceeds and bond movements.",
-        &[("who", Name), ("ids", CompactIds(256)), ("cost", BATCH_TOTAL), ("revision", Revision), SUMMARY],
+        &[
+            ("who", Name),
+            ("ids", CompactIds(256)),
+            ("cost", BATCH_TOTAL),
+            ("revision", Revision),
+            SUMMARY,
+            (
+                "watch",
+                Flag(
+                    "With summary=true, revision=latest and batch costs, request one router-wide watch for a dense or regularly interleaved range. Save rows and watch for earnings_changes. If watch is absent repeat the full query.",
+                ),
+            ),
+        ],
+        false,
+    ),
+    Tool(
+        "earnings_changes",
+        "Poll from the same slot using the last earnings watch. Replace rows[i] for each [i,row] in changes (zero-based), update day and revision and save watch. On earnings_watch_expired or a lost response repeat the original earnings request.",
+        &[("watch", Name)],
         false,
     ),
     Tool(
@@ -1250,19 +1268,68 @@ impl Tool {
                     many(&args["payers"], |payer| Ok(ledger.usage(payer)))
                 }
             }
+            "earnings_changes" => {
+                let expired = "earnings_watch_expired: repeat earnings with the original IDs and costs";
+                let watch = cache
+                    .earnings_watch
+                    .as_mut()
+                    .filter(|w| w.slot == session.slot && w.token == first)
+                    .ok_or(expired)?;
+                let (ledger, current) = m.deals.read_versioned()?;
+                let mut receipt = cache.receipt.take().ok_or(expired)?;
+                let mut dirty = [false; 256];
+                receipt.refresh(ledger, |i| dirty[i] = true).ok_or(expired)?;
+                let mut changes = Vec::new();
+                for (i, &(part, cost)) in watch.rows.iter().enumerate() {
+                    if dirty[part] {
+                        changes.push(Value::Array(vec![i.into(), receipt.parts[part].row(cost)]));
+                    }
+                }
+                cache.receipt = Some(receipt);
+                watch.token = deals::hash(format!("{}:{current}", watch.token).as_bytes());
+                let mut result = json!({"revision":current,"day":ledger.day,"watch":watch.token});
+                result["changes"] = Value::Array(changes);
+                Ok(result)
+            }
             "earnings" => {
                 let summary = args["summary"] == true;
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
+                let watch_revision =
+                    (args["watch"] == true && args["revision"] == "latest").then_some(revision.as_deref()).flatten();
                 let cost = args["cost"].take();
                 let who = args["who"].as_str().unwrap();
                 let ids = &args["ids"];
+                let mut start_watch = |batches: &[Value]| {
+                    let version = watch_revision?;
+                    cache.watch_generation = cache.watch_generation.checked_add(1)?;
+                    Some(EarningsWatch {
+                        slot: session.slot,
+                        token: deals::hash(
+                            &serde_json::to_vec(&(
+                                "earnings",
+                                session.slot,
+                                cache.watch_generation,
+                                version,
+                                who,
+                                ids,
+                                batches,
+                            ))
+                            .unwrap(),
+                        ),
+                        rows: batches.iter().enumerate().map(|(i, b)| (i, b["cost"].as_i64().unwrap())).collect(),
+                    })
+                };
                 // Bound retained summaries to one per 64 jobs on average.
                 let min = cost.as_array().map_or(256, |list| 256.max(64 * list.len()));
                 if summary
                     && who.len() <= lines::events::LONG_NAME
                     && ids.get("count").and_then(Value::as_u64).is_some_and(|n| n >= min as u64)
                 {
-                    RangeReceipt::read(&mut cache.receipt, ledger, who, ids, cost, None)
+                    cache.earnings_watch = None;
+                    let watch = cost.as_array().and_then(|b| start_watch(b));
+                    let mut result = RangeReceipt::read(&mut cache.receipt, ledger, who, ids, cost, None)?;
+                    cache.start_earnings(watch, &mut result);
+                    Ok(result)
                 } else if let Value::Array(mut batches) = cost {
                     if summary
                         && who.len() <= lines::events::LONG_NAME
@@ -1270,8 +1337,16 @@ impl Tool {
                     {
                         // Move the costs into ledger order, then reuse their storage
                         // for rows in the original ticket order.
+                        let mut watch = start_watch(&batches);
                         let sorted = Value::Array(order.iter().map(|&i| batches[i].take()).collect());
+                        cache.earnings_watch = None;
                         let mut result = RangeReceipt::read(&mut cache.receipt, ledger, who, &range, sorted, lanes)?;
+                        if let Some(w) = &mut watch {
+                            for (part, &i) in order.iter().enumerate() {
+                                w.rows[i].0 = part;
+                            }
+                        }
+                        cache.start_earnings(watch, &mut result);
                         for (i, row) in order.into_iter().zip(result["rows"].as_array_mut().unwrap()) {
                             batches[i] = row.take();
                         }
@@ -2519,6 +2594,12 @@ struct ReceiptPart {
     counts: ClaimCounts,
 }
 
+impl ReceiptPart {
+    fn row(&self, cost: i64) -> Value {
+        self.amounts.row(cost, [self.count.into(), self.counts.value()])
+    }
+}
+
 impl RangeReceipt {
     fn read(
         slot: &mut Option<Self>,
@@ -2540,7 +2621,7 @@ impl RangeReceipt {
                     && r.lane_start == lane_start
                     && (lane_start.is_none() || r.parts.len() == len)
             })
-            .and_then(|r| r.refresh(ledger).map(|()| r));
+            .and_then(|r| r.refresh(ledger, |_| {}).map(|()| r));
         if let Some(last) = &current
             && last.parts.len() == len
             && last.parts.iter().enumerate().all(|(i, p)| usize::from(p.count) == size(i))
@@ -2634,7 +2715,7 @@ impl RangeReceipt {
         self.parts = next;
     }
 
-    fn refresh(&mut self, ledger: &deals::Ledger) -> Option<()> {
+    fn refresh(&mut self, ledger: &deals::Ledger, mut changed: impl FnMut(usize)) -> Option<()> {
         let mut read = ledger.claim_views();
         // The marker only emits members of this increasing range. A newly
         // settled claim changes amounts once; closed claims cannot be edited.
@@ -2650,6 +2731,7 @@ impl RangeReceipt {
                 let count = &mut part.counts.0[old as usize];
                 *count = count.checked_sub(1)?;
                 part.counts.add(new);
+                changed(index);
             }
             Some(())
         })
@@ -2660,7 +2742,7 @@ impl RangeReceipt {
             for (batch, part) in batches.iter_mut().zip(&self.parts) {
                 let cost = batch["cost"].as_i64().unwrap();
                 *batch = Value::Null;
-                *batch = part.amounts.row(cost, [part.count.into(), part.counts.value()]);
+                *batch = part.row(cost);
             }
             return earnings_rows(&self.who, day, batches, true);
         }
@@ -7317,7 +7399,25 @@ type PackedQuote = Result<Box<str>, Box<str>>;
 struct RouterCache {
     quotes: Quotes,
     receipt: Option<RangeReceipt>,
+    earnings_watch: Option<EarningsWatch>,
+    watch_generation: u64,
     market_curve: Option<RewardCurve>,
+}
+
+struct EarningsWatch {
+    slot: Option<u8>,
+    token: String,
+    // Original ticket order, with each ticket's tracked part and fixed cost.
+    rows: Vec<(usize, i64)>,
+}
+
+impl RouterCache {
+    fn start_earnings(&mut self, watch: Option<EarningsWatch>, result: &mut Value) {
+        if let Some(w) = watch {
+            result["watch"] = Value::String(w.token.clone());
+            self.earnings_watch = Some(w);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -7526,6 +7626,9 @@ fn reply(
                 }
             } else {
                 let session = &mut sessions[slot];
+                if cache.earnings_watch.as_ref().is_some_and(|w| w.slot == session.slot) {
+                    cache.earnings_watch = None;
+                }
                 *session = Session { ready: true, slot: session.slot, reset_watches: true, ..Session::default() };
             }
             let mut result = json!({"protocolVersion":VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"wtn","version":env!("CARGO_PKG_VERSION")}});
@@ -10257,5 +10360,40 @@ fn interleaved_receipts_track_incomplete_rounds_and_isolate_layouts() {
     assert_eq!(ask(1, 8, "m")[0][8], json!({"missing":254,"offered":1,"paid":1}));
     assert_eq!(ask(3, 8, "other")[1][8]["other_maker"], 1);
     assert_eq!(ask(3, 8, "m"), rows);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn earnings_watch_returns_ticket_deltas_once_and_expires_on_replacement() {
+    let dir = std::env::temp_dir().join(format!("wtn-earnings-watch-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let text = "deposit p 200\ndeposit m 100\noffer j099 p 20\nclaim j099 m\n";
+    std::fs::write(&path, text).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions = [Session { ready: true, ..Session::default() }];
+    let mut cache = RouterCache::default();
+    let mut ask = |name: &str, args: Value| {
+        let req = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":name,"arguments":args}});
+        reply(&mut market, None, false, &mut sessions, &mut cache, req).unwrap()["result"].take()
+    };
+    let args = json!({"who":"m","summary":true,"revision":"latest","watch":true,
+        "ids":{"ranges":[{"prefix":"j","first":"001","count":128,"step":2},{"prefix":"j","first":"000","count":128,"step":2}]},
+        "cost":[{"count":128,"cost":7},{"count":128,"cost":3}]});
+    let mut baseline = ask("earnings", args.clone())["structuredContent"].take();
+    let stale = json!({"watch":baseline["watch"]});
+    baseline = ask("earnings", args.clone())["structuredContent"].take();
+    assert_eq!(ask("earnings_changes", stale)["isError"], true);
+    let start = json!({"watch":baseline["watch"]});
+    std::fs::write(&path, format!("{text}accept j099 p\noffer j001 p 10\n")).unwrap();
+    let delta = ask("earnings_changes", start.clone())["structuredContent"].take();
+    assert_eq!(delta["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(delta["changes"][0][0], 0);
+    baseline["rows"][0] = delta["changes"][0][1].clone();
+    assert_eq!(ask("earnings_changes", start)["isError"], true);
+    let idle = ask("earnings_changes", json!({"watch":delta["watch"]}))["structuredContent"].take();
+    assert_eq!(idle["changes"], json!([]));
+    assert_eq!(baseline["rows"], ask("earnings", args)["structuredContent"]["rows"]);
+    assert_eq!(ask("earnings_changes", json!({"watch":idle["watch"]}))["isError"], true);
     std::fs::remove_dir_all(dir).unwrap();
 }
