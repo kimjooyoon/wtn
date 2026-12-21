@@ -8683,10 +8683,11 @@ fn dispatch(
                             actor,
                             sponsor,
                         );
-                        if let Some(next) =
-                            navigation::next(multiplex.then_some(slot), tool.0, args, fields, structured_only)
-                        {
+                        let route = multiplex.then_some(slot);
+                        if let Some(next) = navigation::next(route, tool.0, args, fields, structured_only) {
                             meta[navigation::KEY]["_links"]["next"] = next;
+                        } else if let Some(poll) = navigation::poll(route, tool.0, args, fields, structured_only) {
+                            meta[navigation::KEY]["_links"]["poll"] = poll;
                         }
                         meta
                     });

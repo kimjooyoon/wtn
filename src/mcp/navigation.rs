@@ -31,8 +31,7 @@ pub(super) fn entry(slot: Option<usize>, choices: Value, linked: bool) -> Value 
                 continue;
             }
             let args = if name == "offers" { json!({"revision":"snapshot"}) } else { json!({}) };
-            links[name] = call(slot, name, args);
-            links[name]["params"]["_meta"][STRUCTURED] = true.into();
+            links[name] = read_link(slot, name, args, true);
         }
     }
     json!({"_links":links})
@@ -48,11 +47,41 @@ pub(super) fn next(slot: Option<usize>, name: &str, args: &Value, page: &Value, 
     if let Some(version) = page["revision"].as_str() {
         args["revision"] = version.into();
     }
+    Some(read_link(slot, name, args, structured))
+}
+
+pub(super) fn poll(slot: Option<usize>, name: &str, args: &Value, page: &Value, structured: bool) -> Option<Value> {
+    let (tool, mut options) = match name {
+        "watch_phases" => {
+            let mut flags = json!({});
+            for key in ["counts_only", "with_counts"] {
+                if args[key] == true {
+                    flags[key] = true.into();
+                }
+            }
+            ("phase_changes", flags)
+        }
+        "phase_changes" => (name, args.clone()),
+        "watch_activity" | "activity_changes" => ("activity_changes", json!({})),
+        "earnings" | "earnings_changes" => ("earnings_changes", json!({})),
+        "offer_changes" => {
+            let mut options = args.clone();
+            options["since"] = page["revision"].as_str()?.into();
+            return Some(read_link(slot, name, options, structured));
+        }
+        "phase_alerts" => return Some(read_link(slot, name, args.clone(), structured)),
+        _ => return None,
+    };
+    options["watch"] = page["watch"].as_str()?.into();
+    Some(read_link(slot, tool, options, structured))
+}
+
+fn read_link(slot: Option<usize>, name: &str, args: Value, structured: bool) -> Value {
     let mut link = call(slot, name, args);
     if structured {
         link["params"]["_meta"][STRUCTURED] = true.into();
     }
-    Some(link)
+    link
 }
 
 fn call(slot: Option<usize>, name: &str, args: Value) -> Value {
@@ -132,17 +161,6 @@ pub(super) fn transitions(
         }
         if let Some(review) = links.get_mut("review") {
             review["requires_review"] = true.into();
-        }
-        let poll = match name {
-            "watch_activity" | "activity_changes" => Some("activity_changes"),
-            "watch_phases" | "phase_changes" => Some("phase_changes"),
-            "earnings" | "earnings_changes" => Some("earnings_changes"),
-            _ => None,
-        };
-        if let Some(tool) = poll
-            && value["watch"].is_string()
-        {
-            links["poll"] = call(slot, tool, json!({"watch":value["watch"]}));
         }
     }
     json!({(KEY):{"_links":links}})
@@ -247,6 +265,76 @@ mod tests {
             assert_eq!(link["params"]["_meta"], metadata(Some(255)));
             assert!(next(None, name, &args, &json!({"next_cursor":null}), true).is_none());
         }
+    }
+
+    #[test]
+    fn poll_links_follow_live_tokens_preserve_counts_and_stop_on_expiry() {
+        let dir = std::env::temp_dir().join(format!("wtn-poll-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("market.deals");
+        let initial = "deposit ann 100\noffer a ann 10\n";
+        std::fs::write(&path, initial).unwrap();
+        let mut market = Market::connect(dir.to_str().unwrap());
+        let mut slots =
+            [0, 1].map(|i| Session { slot: Some(i), ready: true, reset_watches: true, ..Session::default() });
+        let mut cache = Default::default();
+        let mut follow = |link: &Value| {
+            let request = json!({"jsonrpc":"2.0","id":1,"method":link["method"],"params":link["params"]});
+            let reply = super::super::reply(&mut market, None, false, &mut slots, &mut cache, request).unwrap();
+            assert!(reply.get("error").is_none(), "{reply}");
+            reply["result"].clone()
+        };
+        let start =
+            read_link(Some(1), "watch_phases", json!({"ids":["a","b"],"repeat":16384,"counts_only":true}), true);
+        let page = follow(&start);
+        let link = &page["_meta"][KEY]["_links"]["poll"];
+        assert_eq!(link["params"]["_meta"], start["params"]["_meta"]);
+        assert_eq!(link["params"]["arguments"], json!({"counts_only":true,"watch":page["structuredContent"]["watch"]}));
+        std::fs::write(&path, format!("{initial}cancel a ann\noffer b ann 10\n")).unwrap();
+        let changed = follow(link);
+        assert_eq!(changed["content"], json!([]));
+        assert!(changed["structuredContent"].get("changes").is_none());
+        assert_eq!(changed["structuredContent"]["counts"], json!({"cancelled":16384,"offered":16384}));
+        let next = &changed["_meta"][KEY]["_links"]["poll"];
+        assert_ne!(link, next);
+        assert_eq!(next["params"]["arguments"]["watch"], changed["structuredContent"]["watch"]);
+        let stale = follow(link);
+        assert_eq!(stale["isError"], true);
+        assert!(stale["_meta"][KEY]["_links"].get("poll").is_none());
+        assert_eq!(follow(next)["structuredContent"], changed["structuredContent"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn poll_links_keep_format_and_drop_inputs_on_watch_creation() {
+        let page = json!({"watch":"fresh","revision":"v2"});
+        for flags in [
+            json!({"compact":true,"distinct":true}),
+            json!({"by_id":true,"packed":true,"with_counts":true}),
+            json!({"bitmap":true}),
+            json!({"ranges":true}),
+        ] {
+            let mut args = flags;
+            args["watch"] = "old".into();
+            let link = poll(None, "phase_changes", &args, &page, false).unwrap();
+            args["watch"] = "fresh".into();
+            assert_eq!(link, call(None, "phase_changes", args));
+        }
+        let args = json!({"who":"m","costs":[1,2],"min_margins":[2,3],"since":"v1"});
+        let link = poll(Some(255), "offer_changes", &args, &page, true).unwrap();
+        assert_eq!(link["params"]["arguments"], json!({"who":"m","costs":[1,2],"min_margins":[2,3],"since":"v2"}));
+        assert_eq!(
+            poll(None, "offer_changes", &json!({}), &page, false).unwrap()["params"]["arguments"],
+            json!({"since":"v2"})
+        );
+        for (source, target) in [("watch_activity", "activity_changes"), ("earnings", "earnings_changes")] {
+            assert_eq!(
+                poll(None, source, &args, &page, true),
+                Some(read_link(None, target, json!({"watch":"fresh"}), true))
+            );
+        }
+        assert!(poll(None, "earnings_changes", &json!({"release":true}), &json!({"watch":null}), true).is_none());
+        assert!(poll(None, "commit_exact", &args, &page, true).is_none());
     }
 
     #[test]
