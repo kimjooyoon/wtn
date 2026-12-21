@@ -8003,6 +8003,8 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
         item["watch"] = token.into();
         watches.push(item);
     };
+    // Reuse the serialized token input across targets, including large cost tables.
+    let mut input = Vec::new();
     for (position, target) in targets.iter().enumerate() {
         offsets[position] = pending.len() as u8;
         if let Some(slots) = target["slots"].as_str() {
@@ -8015,7 +8017,9 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
                 if rotate >= n {
                     return Err(format!("slot {index}: rotate must be below {n}"));
                 }
-                let token = deals::hash(format!("group:{key}:{index}:{rotate}").as_bytes());
+                input.clear();
+                write!(input, "group:{key}:{index}:{rotate}").unwrap();
+                let token = deals::hash(&input);
                 add(&mut pending, index, table.shift_parts(rotate, n), token);
             }
             continue;
@@ -8073,9 +8077,16 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
                 *candidate = Some(values.clone());
             }
         }
-        let token = deals::hash(format!("fork:{}:{generation}:{index}:{target}", source.token()).as_bytes());
+        input.clear();
+        if let Some(Value::String(text)) = costs {
+            input.reserve(text.len() + 144);
+        }
+        write!(input, "fork:{}:{generation}:{index}:", source.token()).unwrap();
+        serde_json::to_writer(&mut input, target).unwrap();
+        let token = deals::hash(&input);
         add(&mut pending, index, rows, token);
     }
+    drop(input);
     cache.watch_generation = generation;
     receipt.watches.extend(pending);
     let mut result = json!({});
