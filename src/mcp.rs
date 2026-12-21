@@ -413,7 +413,7 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "earnings_fork",
-        "Router only. Copy this slot's saved earnings snapshot and pending changes to initialized slots without watches. No fresh read. Target row i copies source row (i+rotate) mod row count. Keep its cost or replace with costs[i] or first+i*step, recompute margin=earned-cost. Returns watches for earnings_group in target order. Source watch stays valid. On lost reply repeat full earnings for targets.",
+        "Router only. Copy this slot's saved earnings snapshot and pending changes to initialized slots without watches. No fresh read. Target row i copies source row (i+rotate) mod row count. Keep its cost or replace with costs[i] or first+i*step. Then apply optional costs.patch pairs [targetRow,cost] in strictly increasing zero-based row order. Recompute margin=earned-cost. Returns watches for earnings_group in target order. Source watch stays valid. On lost reply repeat full earnings for targets.",
         &[("watch", Name), ("targets", EarningsTargets)],
         false,
     ),
@@ -944,6 +944,10 @@ impl Tool {
                 }
                 EarningsTargets => {
                     let cost = json!({"type":"integer","minimum":0,"maximum":MAX_BATCH_COST});
+                    let patch = json!({"type":"array","minItems":1,"maxItems":256,
+                        "description":"Sorted [targetRow,cost] replacements after rotation or first+step. No duplicate rows.",
+                        "items":{"type":"array","minItems":2,"maxItems":2,
+                        "prefixItems":[{"type":"integer","minimum":0,"maximum":255},cost]}});
                     json!({"type":"array","minItems":1,"maxItems":255,"items":{
                         "type":"object","additionalProperties":false,"required":["slot"],
                         "properties":{"slot":{"type":"integer","minimum":0,"maximum":255},
@@ -952,7 +956,9 @@ impl Tool {
                               {"type":"string","pattern":"^(0|[1-9][0-9]{0,13})( (0|[1-9][0-9]{0,13})){0,255}$",
                                "description":"One decimal cost per target row, single ASCII spaces, no leading zeros. Same maximum as array costs."},
                               {"type":"object","additionalProperties":false,"required":["first","step"],
-                               "properties":{"first":cost,"step":cost}}]}}}})
+                               "properties":{"first":cost,"step":cost,"patch":patch}},
+                              {"type":"object","additionalProperties":false,"required":["patch"],
+                               "properties":{"patch":patch}}]}}}})
                 }
                 EarningsWatches => json!({"type":"array","minItems":1,"maxItems":256,"items":{
                     "type":"object","additionalProperties":false,"required":["slot","watch"],
@@ -7648,7 +7654,22 @@ fn valid_earnings_target(item: &Value) -> bool {
                             && matches!(field.as_bytes().first(), Some(b'1'..=b'9'))
                             && field.parse::<u64>().is_ok_and(|c| c <= MAX_BATCH_COST)))
             }),
-            Value::Object(o) => o.len() == 2 && cost(&v["first"]) && cost(&v["step"]),
+            Value::Object(o) => {
+                let patch = o.get("patch");
+                let schedule = o.len() == 2 + usize::from(patch.is_some()) && cost(&v["first"]) && cost(&v["step"]);
+                (schedule || (o.len() == 1 && patch.is_some()))
+                    && patch.is_none_or(|p| {
+                        p.as_array().is_some_and(|pairs| {
+                            (1..=256).contains(&pairs.len())
+                                && pairs.iter().all(|pair| {
+                                    pair.as_array().is_some_and(|a| {
+                                        a.len() == 2 && a[0].as_u64().is_some_and(|i| i < 256) && cost(&a[1])
+                                    })
+                                })
+                                && pairs.windows(2).all(|w| w[0][0].as_u64() < w[1][0].as_u64())
+                        })
+                    })
+            }
             _ => false,
         })
 }
@@ -7708,12 +7729,23 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
                 rotated.with_costs(n, |i| values[i])
             }
             Some(c) => {
-                let cost = c["first"].as_i64().unwrap();
-                let delta = c["step"].as_i64().unwrap();
-                if cost + (n - 1) as i64 * delta > MAX_BATCH_COST as i64 {
-                    return Err(format!("slot {index}: cost exceeds {MAX_BATCH_COST}"));
+                let base = if let Some(cost) = c["first"].as_i64() {
+                    let delta = c["step"].as_i64().unwrap();
+                    if cost + (n - 1) as i64 * delta > MAX_BATCH_COST as i64 {
+                        return Err(format!("slot {index}: cost exceeds {MAX_BATCH_COST}"));
+                    }
+                    rotated.priced(n, cost, delta)
+                } else {
+                    rotated
+                };
+                if let Some(pairs) = c["patch"].as_array() {
+                    if pairs.last().unwrap()[0].as_u64().unwrap() as usize >= n {
+                        return Err(format!("slot {index}: patch rows must be below {n}"));
+                    }
+                    base.patched(n, pairs)
+                } else {
+                    base
                 }
-                rotated.priced(n, cost, delta)
             }
         };
         if costs.is_some()
@@ -7754,7 +7786,7 @@ enum WatchRows {
     Sparse(Rc<SparseCosts>, u8),
 }
 
-// The base is always a Run or Priced schedule, never another Sparse view.
+// Keep one layer of overrides, even when forking a previously patched watch.
 struct SparseCosts {
     base: WatchRows,
     mask: [u64; 4],
@@ -7812,6 +7844,32 @@ impl WatchRows {
                 delta,
             },
         }
+    }
+
+    fn patched(self, n: usize, pairs: &[Value]) -> Self {
+        let entries = || pairs.iter().map(|p| (p[0].as_u64().unwrap() as usize, p[1].as_i64().unwrap()));
+        if matches!(self, Self::Sparse(..)) || n < 16 {
+            let mut costs = [0; 256];
+            for (i, v) in costs[..n].iter_mut().enumerate() {
+                *v = self.at(i, n).1;
+            }
+            for (i, v) in entries() {
+                costs[i] = v;
+            }
+            return self.with_costs(n, |i| costs[i]);
+        }
+        let mut mask = [0u64; 4];
+        let mut bits = 0i64;
+        for (i, v) in entries() {
+            mask[i / 64] |= 1 << (i % 64);
+            bits |= v;
+        }
+        let width = 8 - bits.leading_zeros() as usize / 8;
+        let mut values = Vec::with_capacity(width * pairs.len());
+        for (_, v) in entries() {
+            values.extend_from_slice(&v.to_le_bytes()[..width]);
+        }
+        Self::Sparse(Rc::new(SparseCosts { base: self, mask, width, values: values.into_boxed_slice() }), 0)
     }
 
     fn with_costs(self, n: usize, value: impl Fn(usize) -> i64) -> Self {
@@ -11164,6 +11222,7 @@ fn earnings_fork_preserves_pending_changes_and_rejects_partial_registration() {
         json!({"slot":2,"rotate":2}),
         json!({"slot":2,"costs":[1]}),
         json!({"slot":2,"costs":"0 1 2"}),
+        json!({"slot":2,"costs":{"patch":[[2,9]]}}),
         json!({"slot":2,"costs":{"first":MAX_BATCH_COST,"step":1}}),
     ] {
         assert_eq!(ask(0, "earnings_fork", fork(json!([{"slot":1},bad])))["result"]["isError"], true);
@@ -11471,4 +11530,34 @@ fn earnings_indexed_costs_roundtrip_widths_and_mask_boundaries() {
             }
         }
     }
+}
+
+#[test]
+fn earnings_cost_patches_validate_pairs_and_follow_nested_rotations() {
+    let valid = |patch: Value| valid_earnings_target(&json!({"slot":1,"costs":{"patch":patch}}));
+    for bad in [
+        json!([]),
+        json!(null),
+        json!([[1]]),
+        json!([[1, 2, 3]]),
+        json!([[1, 0], [1, 2]]),
+        json!([[2, 0], [1, 2]]),
+        json!([[0, -1]]),
+        json!([[-1, 0]]),
+        json!([[256, 0]]),
+        json!([[0, MAX_BATCH_COST + 1]]),
+    ] {
+        assert!(!valid(bad));
+    }
+    let pairs = json!([[0, 0], [64, MAX_BATCH_COST], [255, 9]]);
+    assert!(valid(pairs.clone()));
+    let base = WatchRows::pack(256, |i| (if i < 2 { 1 - i } else { i }, i as i64 + 10));
+    let first = base.rotated(3, 256).patched(256, pairs.as_array().unwrap());
+    let second = first.rotated(1, 256).patched(256, &[json!([63, 7])]);
+    assert_eq!(first.at(64, 256), (67, MAX_BATCH_COST as i64));
+    assert_eq!(second.at(63, 256), (67, 7));
+    assert_eq!(second.at(255, 256), (3, 0));
+    assert_eq!(second.at(254, 256), (2, 9));
+    assert_eq!(second.at(0, 256), (4, 14));
+    assert_eq!(base.at(67, 256), (67, 77));
 }
