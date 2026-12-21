@@ -2709,3 +2709,30 @@ fn stream_batches_preserve_rows_across_read_boundaries() {
         }
     }
 }
+
+#[test]
+fn snapshot_phase_runs_bound_size_and_recover_without_losing_positions() {
+    let folder = Folder::new("phase-runs");
+    let mut market = folder.market("", "deposit p 100\noffer 갑 p 5");
+    for separator in [" ", "\t", "\u{b}", "\u{c}", "\r", "\u{a0}", "\u{3000}"] {
+        let ids = format!("x{separator}y{separator}x");
+        let row = crate::mcp::snapshot_phases(0, &ids, "phase_runs", |id| (id == "x").then_some("open")).unwrap();
+        assert_eq!(row, lines::json!({"day":0,"codes":"ABA","legend":{"A":"open","B":null}}));
+    }
+    let compact = vec!["갑"; 32768].join(" ");
+    let alternating = vec!["갑 없음"; 256].join(" ");
+    let input = format!(
+        "phase_runs {compact} 갑\nphase_runs {compact}\r\nphase_runs {alternating}\nphases {alternating}\nphase_runs #bad\nphase_runs {} {}",
+        vec!["없음"; 100].join(" "),
+        vec!["갑"; 28].join(" ")
+    );
+    let mut out = Vec::new();
+    crate::stream(market.ledger(), None, input.as_bytes(), &mut out).unwrap();
+    let rows: Vec<lines::Value> =
+        std::str::from_utf8(&out).unwrap().lines().map(|line| line.parse().unwrap()).collect();
+    assert_eq!(rows.len(), 6);
+    assert!(rows[0]["error"].is_string() && rows[4]["error"].is_string());
+    assert_eq!(rows[1], lines::json!({"day":0,"codes":"A","ends":[32768],"legend":{"A":"offered"}}));
+    assert_eq!(rows[2], rows[3]);
+    assert_eq!(rows[5], lines::json!({"day":0,"codes":"AB","ends":[100,128],"legend":{"A":null,"B":"offered"}}));
+}

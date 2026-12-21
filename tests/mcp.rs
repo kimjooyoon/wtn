@@ -6739,3 +6739,44 @@ fn oversized_frames_keep_single_and_multiplex_sessions_alive() {
         assert!(child.wait().unwrap().success());
     }
 }
+
+#[test]
+fn phase_runs_round_trip_arrays_ranges_repeats_and_missing_jobs() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-phase-runs-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let mut text = String::from("deposit p 10000\n");
+    for i in 64..192 {
+        text += &format!("offer j{i:05} p 5\n");
+    }
+    fs::write(dir.0.join("market.deals"), text).unwrap();
+    let range = json!({"prefix":"j","first":"00000","count":32768});
+    let array: Vec<_> = (0..256).map(|i| format!("j{i:05}")).collect();
+    let replies = session(
+        &dir.0,
+        &[],
+        vec![
+            ("phases", json!({"ids":range,"runs":true,"revision":"latest"})),
+            ("phases", json!({"ids":{"prefix":"j","first":"00000","count":256},"runs":true,"revision":"latest"})),
+            ("phases", json!({"ids":array,"runs":true,"repeat":2})),
+            ("phases", json!({"ids":array.join(" "),"runs":true,"repeat":2})),
+            ("phases", json!({"ids":["j00064","none"],"repeat":64,"runs":true})),
+            ("phases", json!({"ids":"j00064 none","repeat":64})),
+            ("phases", json!({"ids":range,"runs":true,"counts_only":true})),
+            ("phases", json!({"ids":range,"runs":true,"windows":[[1,10]]})),
+            ("phases", json!({"ids":{"poll":"0".repeat(64)},"runs":true})),
+        ],
+    );
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["ends"], json!([64, 192, 32768]));
+    assert_eq!(page(0)["legend"], json!({"A":null,"B":"offered"}));
+    assert_eq!(page(0)["codes"], "ABA");
+    assert_eq!(page(1)["ends"], json!([64, 192, 256]));
+    assert_eq!(page(0)["revision"], page(1)["revision"]);
+    assert_eq!(page(2), page(3));
+    assert_eq!(page(2)["ends"], json!([64, 192, 320, 448, 512]));
+    assert_eq!(page(2)["codes"], "ABABA");
+    assert_eq!(page(4), page(5));
+    for r in &replies[6..] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+}

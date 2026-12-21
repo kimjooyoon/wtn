@@ -455,6 +455,12 @@ const TOOLS: &[Tool] = &[
         &[
             ("ids", CompactIds(32768)),
             ("revision", Revision),
+            (
+                "runs",
+                Flag(
+                    "Return codes and legend for any ID form. If ends is present, code i covers positions from the previous end (initially 0) to ends[i] exclusive after repeat. Otherwise one code per position. Excludes counts_only, windows and polls.",
+                ),
+            ),
             COUNTS_ONLY,
             ("repeat", Repeat),
             ("windows", Windows),
@@ -1134,6 +1140,7 @@ impl Tool {
                 "type":"object","required":["poll"],"properties":{"poll":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"additionalProperties":false
             }));
             input["allOf"] = json!([
+                {"if":{"required":["runs"],"properties":{"runs":{"const":true}}},"then":{"properties":{"counts_only":{"const":false},"windows":false}}},
                 {"if":{"required":["retain"],"properties":{"retain":{"const":true}}},"then":{"required":["windows"],"properties":{"revision":{"const":"latest"}}}},
                 {"if":{"properties":{"ids":{"type":"object","required":["poll"]}}},"then":{"properties":{"ids":true,"delta":true},"additionalProperties":false},"else":{"if":{"required":["delta"]},"then":{"required":["retain"],"properties":{"retain":{"const":true}}}}}
             ]);
@@ -1161,6 +1168,9 @@ impl Tool {
                     && args.get("delta").is_none_or(|v| v.is_boolean() || v == "runs")
                     && args["ids"].as_object().is_some_and(|a| a.len() == 1)
                     && token.as_str().is_some_and(watch_token);
+            }
+            if args["runs"] == true && (args["counts_only"] == true || args.get("windows").is_some()) {
+                return false;
             }
             if args.get("delta").is_some() && args["retain"] != true {
                 return false;
@@ -1747,6 +1757,7 @@ impl Tool {
                 finish(result)
             }
             "phases" => {
+                let runs = args["runs"] == true;
                 let expected = arg("revision");
                 let repeat = args["repeat"].as_u64().unwrap_or(1) as usize;
                 let poll = args["ids"]["poll"].as_str();
@@ -1798,6 +1809,8 @@ impl Tool {
                         saved.poll_rows(ledger.day, poll, changes.as_deref(), args["delta"] == "runs")
                     } else if let Some(plan) = order.as_deref() {
                         saved.rows(ledger.day, repeat, plan)
+                    } else if runs {
+                        saved.render_runs(ledger.day, repeat, window.flatten())
                     } else {
                         saved.render(ledger.day, repeat, totals, window.flatten())
                     };
@@ -1840,10 +1853,10 @@ impl Tool {
                 if let Some((prefix, mut ids)) = compact_jobs(&args["ids"]) {
                     let mut buffer = prefix.to_owned();
                     let labels = std::iter::from_fn(|| ids.next().map(|id| phase(lookup_id(&mut buffer, prefix, id))));
-                    Ok(phase_result(ledger.day, labels, counts, repeat))
-                } else if counts {
+                    Ok(phase_result(ledger.day, labels, counts, repeat, runs))
+                } else if counts || runs {
                     let labels = args["ids"].as_array().unwrap().iter().map(|id| phase(id.as_str().unwrap()));
-                    Ok(phase_result(ledger.day, labels, true, repeat))
+                    Ok(phase_result(ledger.day, labels, counts, repeat, runs))
                 } else {
                     let items = args["ids"].as_array_mut().unwrap();
                     for item in &mut *items {
@@ -7541,20 +7554,38 @@ pub(super) const PHASE_ERROR: &str = "expected 1..32768 phase IDs within 1048576
 pub(super) fn snapshot_phases(
     day: u64,
     ids: &str,
-    counts: bool,
+    mode: &str,
     phase: impl FnMut(&str) -> Option<&'static str>,
 ) -> Result<Value, String> {
-    let words = ids.split_whitespace();
-    if ids.len() > LIMIT
-        || words.clone().next().is_none()
-        || !words.clone().enumerate().all(|(i, id)| i < 32768 && name(id))
-    {
+    if ids.len() > LIMIT {
         return Err(PHASE_ERROR.into());
     }
-    Ok(phase_result(day, words.map(phase), counts, 1))
+    if ids.is_ascii() && !ids.as_bytes().contains(&0x0b) {
+        snapshot_words(day, ids.split_ascii_whitespace(), mode, phase)
+    } else {
+        snapshot_words(day, ids.split_whitespace(), mode, phase)
+    }
 }
 
-fn phase_result(day: u64, labels: impl Iterator<Item = Option<&'static str>>, counts: bool, repeat: usize) -> Value {
+fn snapshot_words<'a>(
+    day: u64,
+    words: impl Iterator<Item = &'a str> + Clone,
+    mode: &str,
+    phase: impl FnMut(&str) -> Option<&'static str>,
+) -> Result<Value, String> {
+    if words.clone().next().is_none() || !words.clone().enumerate().all(|(i, id)| i < 32768 && name(id)) {
+        return Err(PHASE_ERROR.into());
+    }
+    Ok(phase_result(day, words.map(phase), mode == "phase_counts", 1, mode == "phase_runs"))
+}
+
+fn phase_result(
+    day: u64,
+    labels: impl Iterator<Item = Option<&'static str>>,
+    counts: bool,
+    repeat: usize,
+    runs: bool,
+) -> Value {
     if counts {
         let mut totals = std::collections::BTreeMap::<_, usize>::new();
         for label in labels {
@@ -7568,7 +7599,32 @@ fn phase_result(day: u64, labels: impl Iterator<Item = Option<&'static str>>, co
     }
     let mut result = json!({"day":day});
     encoded.finish(&mut result);
+    if runs {
+        pack_phase_runs(&mut result);
+    }
     result
+}
+
+fn smaller_runs(groups: usize, positions: usize) -> bool {
+    const MAX_END_BYTES: usize = "32768,".len();
+    r#","ends":[]"#.len() + (MAX_END_BYTES + 1) * groups < positions
+}
+
+fn pack_phase_runs(result: &mut Value) {
+    let codes = result["codes"].as_str().unwrap().as_bytes();
+    let mut ends = Vec::new();
+    let mut compact = String::new();
+    let mut end = 0;
+    for group in codes.chunk_by(|a, b| a == b) {
+        if !smaller_runs(ends.len() + 1, codes.len()) {
+            return;
+        }
+        end += group.len();
+        ends.push(end);
+        compact.push(char::from(group[0]));
+    }
+    result["codes"] = Value::String(compact);
+    result["ends"] = json!(ends);
 }
 
 fn phase_codes(phases: impl Iterator<Item = Option<&'static str>>) -> PhaseCodes {
@@ -8108,6 +8164,27 @@ impl PhasePage {
         });
         result["rows"] = Value::Array(rows);
         result
+    }
+
+    fn render_runs(&self, day: u64, repeat: usize, window: Option<PhaseWindow>) -> Value {
+        if window.is_none()
+            && repeat == 1
+            && let PhaseData::Runs(rows) = &self.data
+            && smaller_runs(rows.len(), self.ids["count"].as_u64().unwrap() as usize)
+        {
+            let mut encoded = PhaseCodes::new(rows.len());
+            let mut ends = Vec::with_capacity(rows.len());
+            for &(end, code) in rows {
+                encoded.push(self.counts[usize::from(code)].0);
+                ends.push(end);
+            }
+            let mut out = json!({"day":day,"ends":ends});
+            encoded.finish(&mut out);
+            return out;
+        }
+        let mut out = self.render(day, repeat, false, window);
+        pack_phase_runs(&mut out);
+        out
     }
 
     fn render(&self, day: u64, repeat: usize, totals: bool, window: Option<PhaseWindow>) -> Value {

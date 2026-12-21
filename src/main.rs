@@ -119,7 +119,10 @@ fn stream(
         } else {
             let n = read_frame(&mut input, &mut line, STREAM_LIMIT)?;
             if n > STREAM_LIMIT {
-                let error = if quotes.is_none() && (line.starts_with(b"phases ") || line.starts_with(b"phase_counts "))
+                let error = if quotes.is_none()
+                    && (line.starts_with(b"phases ")
+                        || line.starts_with(b"phase_counts ")
+                        || line.starts_with(b"phase_runs "))
                 {
                     mcp::PHASE_ERROR.to_string()
                 } else {
@@ -147,8 +150,8 @@ fn stream(
                 } else {
                     Err("phase_totals takes no IDs".to_string())
                 }
-            } else if matches!(name, "phases" | "phase_counts") {
-                mcp::snapshot_phases(ledger.day, argument, name == "phase_counts", &mut phases)
+            } else if matches!(name, "phases" | "phase_counts" | "phase_runs") {
+                mcp::snapshot_phases(ledger.day, argument, name, &mut phases)
             } else if name == "claim" && !argument.is_empty() {
                 let id = argument.trim();
                 if let Some(claim) = claims(id) {
