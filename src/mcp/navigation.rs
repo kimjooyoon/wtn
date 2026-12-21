@@ -46,12 +46,12 @@ pub(super) fn next(slot: Option<usize>, name: &str, args: &Value, page: &Value, 
     if name == "receipts"
         && let Some(token) = page["resume"].as_str()
     {
-        return Some(read_link(
-            slot,
-            name,
-            json!({"ids":{"resume":token},"max_bytes":args["max_bytes"],"revision":page["revision"],"cursor":cursor}),
-            structured,
-        ));
+        let mut next =
+            json!({"ids":{"resume":token},"max_bytes":args["max_bytes"],"revision":page["revision"],"cursor":cursor});
+        if args["runs"] == true {
+            next["runs"] = true.into();
+        }
+        return Some(read_link(slot, name, next, structured));
     }
     if !(matches!(name, "balance" | "offers" | "plan_work" | "reuse_plan" | "match_paid")
         || name == "receipts" && super::json_bytes(&args["ids"]) <= 1024)
@@ -319,6 +319,44 @@ mod tests {
         let source = follow(&call(json!({"ids":names,"revision":"snapshot"})));
         let whole = &source["result"]["structuredContent"];
         let expected = expand(whole);
+        let repeated = [0, 15, 60, 61, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            .into_iter()
+            .flat_map(|i| std::iter::repeat_n(i, 101))
+            .collect::<Vec<_>>();
+        let input = repeated.iter().map(|&i| &names[i]).collect::<Vec<_>>();
+        for limit in [None, Some(350), Some(512)] {
+            let mut args = json!({"ids":input,"runs":true});
+            if let Some(n) = limit {
+                args["max_bytes"] = n.into();
+                args["retain"] = true.into();
+            }
+            let mut link = call(args);
+            let mut seen = 0;
+            loop {
+                let result = follow(&link);
+                let page = &result["result"]["structuredContent"];
+                assert!(limit.is_none_or(|n| serde_json::to_vec(page).unwrap().len() <= n));
+                for item in page["positions"].as_array().unwrap() {
+                    let (value, n) = if let Some(run) = item.as_array() {
+                        (&run[0], run[1].as_u64().unwrap() as usize)
+                    } else {
+                        (item, 1)
+                    };
+                    let actual = value.as_u64().map_or(value, |i| &page["rows"][i as usize]);
+                    for _ in 0..n {
+                        assert_eq!(actual, &expected[repeated[seen]]);
+                        seen += 1;
+                    }
+                }
+                if page["next_cursor"].is_null() {
+                    break;
+                }
+                assert_eq!(page["next_cursor"], seen.to_string());
+                link = result["result"]["_meta"][KEY]["_links"]["next"].clone();
+                assert_eq!(link["params"]["arguments"]["runs"], true);
+            }
+            assert_eq!(seen, input.len());
+        }
         let version = &whole["revision"];
         let mut full = whole.clone();
         full["next_cursor"] = Value::Null;

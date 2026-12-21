@@ -580,6 +580,12 @@ const TOOLS: &[Tool] = &[
             ("ids", CompactIds(32768)),
             ("revision", Revision),
             ("max_bytes", ItemBytes),
+            (
+                "runs",
+                Flag(
+                    "Allow [value,count] in positions. Repeat value count times before indexing rows. Scalars count once. Cursors count expanded positions.",
+                ),
+            ),
             ("cursor", Cursor),
             (
                 "retain",
@@ -2392,6 +2398,40 @@ fn receipt_lookahead_preserves_exact_cursor_budgets() {
     }
 }
 
+#[test]
+fn receipt_runs_charge_exact_bytes_at_decimal_boundaries() {
+    let ledger = deals::Ledger::default();
+    for count in [2, 3, 9, 10, 99, 100, 999, 1000, 9999, 10000, 32768] {
+        let mut args = json!({"ids":{"prefix":"j","first":"00000","count":count},"runs":true});
+        let mut read = |limit| receipts(&ledger, &mut args, Some((limit, 0, "r".repeat(64))), None).unwrap();
+        let full = read(1024);
+        assert_eq!(full["positions"], json!([[null, count]]));
+        let size = json_bytes(&full);
+        assert_eq!(read(size), full);
+        let part = read(size - 1);
+        assert!(json_bytes(&part) < size);
+        let n = part["next_cursor"].as_str().unwrap().parse::<usize>().unwrap();
+        assert!(n < count);
+        assert_eq!(part["positions"], if n == 1 { json!([null]) } else { json!([[null, n]]) });
+    }
+}
+
+fn receipt_repeat(positions: &[Value], value: &Value) -> usize {
+    match positions.last() {
+        Some(Value::Array(pair)) if pair[0] == *value => pair[1].as_u64().unwrap() as usize + 1,
+        Some(last) if last == value => 2,
+        _ => 1,
+    }
+}
+
+fn push_receipt(positions: &mut Vec<Value>, value: Value, count: usize) {
+    match count {
+        1 => positions.push(value),
+        2 => *positions.last_mut().unwrap() = Value::Array(vec![value, 2.into()]),
+        _ => positions.last_mut().unwrap()[1] = count.into(),
+    }
+}
+
 fn receipts(
     ledger: &deals::Ledger,
     args: &mut Value,
@@ -2412,7 +2452,8 @@ fn receipts(
     };
     let mut page =
         json!({"day":ledger.day,"columns":["gross","fee","net","free","earned","day"],"rows":[],"positions":[]});
-    if options.is_none() && args["ids"].is_array() {
+    let runs = args["runs"] == true;
+    if !runs && options.is_none() && args["ids"].is_array() {
         let mut ids = args["ids"].take();
         for item in ids.as_array_mut().unwrap() {
             *item = position(item.as_str().unwrap(), &mut rows);
@@ -2447,31 +2488,54 @@ fn receipts(
                 page["resume"] = saved.token.as_str().into();
             }
             let mut bytes = json_bytes(&page) - 4;
+            let mut next = start;
+            let mut fallback = None;
             loop {
                 let old = rows.len();
                 let value = position(lookup_id(&mut buffer, prefix, id), &mut rows);
-                let next = start + positions.len() + 1;
-                bytes += json_bytes(&value) + usize::from(!positions.is_empty());
+                next += 1;
+                let count = if runs { receipt_repeat(&positions, &value) } else { 1 };
+                bytes += match count {
+                    1 => json_bytes(&value) + usize::from(!positions.is_empty()),
+                    2 => 4,
+                    _ => usize::from(count.ilog10() != (count - 1).ilog10()),
+                };
                 if old < rows.len() {
                     bytes += json_bytes(&rows[old]) + usize::from(old > 0);
                 }
                 let following = jobs.next();
                 let needed = bytes + if following.is_none() { 4 } else { 3 + next.ilog10() as usize };
                 if needed > limit {
-                    if positions.is_empty() {
-                        return Err(format!("First receipt needs {needed} bytes. Increase max_bytes."));
+                    if runs && bytes + 4 <= limit {
+                        fallback
+                            .get_or_insert_with(|| (positions.len(), positions.last().cloned(), old, next - 1, needed));
+                    } else {
+                        let (cursor, keep, required) = if let Some((len, last, keep, cursor, required)) = fallback {
+                            positions.truncate(len);
+                            if let Some(last) = last {
+                                positions[len - 1] = last;
+                            }
+                            (cursor, keep, required)
+                        } else {
+                            (next - 1, old, needed)
+                        };
+                        if positions.is_empty() {
+                            return Err(format!("First receipt needs {required} bytes. Increase max_bytes."));
+                        }
+                        rows.truncate(keep);
+                        page["next_cursor"] = cursor.to_string().into();
+                        break;
                     }
-                    rows.truncate(old);
-                    page["next_cursor"] = (next - 1).to_string().into();
-                    break;
                 }
-                positions.push(value);
+                push_receipt(&mut positions, value, count);
                 let Some(following) = following else { break };
                 id = following;
             }
         } else {
             while let Some(id) = jobs.next() {
-                positions.push(position(lookup_id(&mut buffer, prefix, id), &mut rows));
+                let value = position(lookup_id(&mut buffer, prefix, id), &mut rows);
+                let count = if runs { receipt_repeat(&positions, &value) } else { 1 };
+                push_receipt(&mut positions, value, count);
             }
         }
         page["positions"] = Value::Array(positions);
