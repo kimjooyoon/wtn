@@ -1763,6 +1763,24 @@ fn snapshot<'a>(m: &'a mut Market, expected: &str, revision: &mut Option<String>
     Ok(ledger)
 }
 
+// With one literal prefix, equal IDs must have equal numeric suffixes,
+// even across a change in padding. Disjoint candidate bounds therefore
+// prove disjoint selections before ranking or materializing a single job.
+fn disjoint_candidates(plans: &[Value]) -> bool {
+    let mut prefix = None;
+    let mut bounds = Vec::with_capacity(plans.len());
+    for plan in plans {
+        let Some((name, _, mut numbers)) = job_range(&plan["candidates"]) else { return false };
+        if *prefix.get_or_insert(name) != name {
+            return false;
+        }
+        let last = numbers.maximum().unwrap();
+        bounds.push((numbers.next().unwrap(), last));
+    }
+    bounds.sort_unstable();
+    bounds.windows(2).all(|pair| pair[0].1 < pair[1].0)
+}
+
 // Each plan selects a subset of its individually validated, distinct candidates.
 // Prices determine event order, so inspect every selected ID for the bounds.
 fn group_overlaps<'a>(events: impl ExactSizeIterator<Item = &'a str> + Clone, jobs: usize) -> bool {
@@ -1935,6 +1953,7 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
     let mut jobs = 0;
     let mut ranking = Vec::new();
     let previous = range_ids.then(|| reviewed_ranges(sessions, &plans, who, &revision)).flatten();
+    let check_overlaps = previous.is_none() && !(range_ids && disjoint_candidates(&plans));
     let origin = (range_ids && previous.is_none()).then(|| Rc::<str>::from(who));
     let active = if previous.is_none() { sparse_group(ledger, who, &plans) } else { None };
     for (position, mut item) in plans.into_iter().enumerate() {
@@ -1948,7 +1967,7 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
         if session.pending.as_ref().is_some_and(|p| !p.groupable) {
             return Err(format!("slot {slot}: private ticket pending"));
         }
-        let (mut plan, batch) = if let Some(prior) = &previous {
+        let (mut plan, mut batch) = if let Some(prior) = &previous {
             let old = prior[position];
             let range = old.events.range.as_ref().unwrap();
             let facts = &range.review.as_ref().unwrap().facts;
@@ -2009,6 +2028,9 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
         if bytes > LIMIT || jobs > 32768 {
             return Err("Group exceeds 32768 jobs or 1048576 event bytes".into());
         }
+        if !check_overlaps {
+            batch.release_range_text();
+        }
         staged.push((slot, batch));
         if !compact {
             plan["slot"] = slot.into();
@@ -2017,7 +2039,7 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
     }
     drop(ranking);
     drop(active);
-    if previous.is_none() && group_overlaps(staged.iter().map(|(_, batch)| batch.events.text.as_str()), jobs) {
+    if check_overlaps && group_overlaps(staged.iter().map(|(_, batch)| batch.events.text.as_str()), jobs) {
         return Err("Overlapping jobs in group".into());
     }
     let mut reply = json!({"revision":revision});
@@ -2029,11 +2051,8 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
         }
     }
     for (slot, mut batch) in staged {
-        // Keep the full text through overlap validation, then retain only the reviewed range.
-        if let Some(events) = Rc::get_mut(&mut batch.events)
-            && events.range.is_some()
-        {
-            events.text = String::new();
+        if check_overlaps {
+            batch.release_range_text();
         }
         sessions[slot].pending = Some(batch);
         sessions[slot].declined = None;
@@ -5343,6 +5362,16 @@ struct Prepared {
     events: Rc<BatchEvents>,
     end: usize,
     summary: Option<Rc<BatchSummary>>,
+}
+
+impl Prepared {
+    fn release_range_text(&mut self) {
+        if let Some(events) = Rc::get_mut(&mut self.events)
+            && events.range.is_some()
+        {
+            events.text = String::new();
+        }
+    }
 }
 
 #[derive(PartialEq)]
@@ -9882,4 +9911,17 @@ fn settlement_checks_each_ticket_even_when_group_totals_match() {
         assert!(review.delta(a, wrong).is_none());
         assert!(review.delta(wrong, c).is_none());
     }
+}
+
+#[test]
+fn disjoint_candidates_require_a_common_prefix_and_nonintersecting_bounds() {
+    let plan = |prefix: &str, first: &str, count: u32| json!({"candidates":{"prefix":prefix,"first":first,"count":count,"grow":true}});
+    let gaps = json!({"candidates":{"prefix":"j","first":"09","gaps":"1 5"}});
+    assert!(disjoint_candidates(&[plan("j", "16", 2), gaps.clone(), plan("j", "1", 8)]));
+    assert!(!disjoint_candidates(&[plan("j", "015", 2), gaps.clone()]));
+    assert!(!disjoint_candidates(&[plan("j", "11", 1), gaps]));
+    assert!(!disjoint_candidates(&[plan("j", "9", 2), plan("j1", "0", 1)]));
+    assert!(!disjoint_candidates(&[plan("j", "9", 2), plan("j", "10", 1)]));
+    assert!(!disjoint_candidates(&[plan("j", "1", 0)]));
+    assert!(!disjoint_candidates(&[json!({"candidates":["j1"]})]));
 }
