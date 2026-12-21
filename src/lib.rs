@@ -4,3 +4,76 @@
 pub fn usage(ledger: &deals::Ledger, payer: &str) -> serde_json::Value {
     ledger.usage(payer)
 }
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+/// Whether a string is one nonempty MCP identifier word, before length and ledger checks.
+pub fn id_word(s: &str) -> bool {
+    !s.is_empty() && !s.contains(['#', '"']) && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Encode a sufficiently long ascending arithmetic sequence of job IDs without
+/// changing order or padding. Returns None for irregular or oversized sequences.
+pub fn ordered_range<'a>(mut ids: impl Iterator<Item = &'a str>) -> Option<Value> {
+    let head = ids.next()?;
+    let width = head.bytes().rev().take(9).take_while(u8::is_ascii_digit).count();
+    let (prefix, first) = head.split_at(head.len() - width);
+    if head.len() > lines::events::LONG_NAME || (!prefix.is_empty() && !id_word(prefix)) {
+        return None;
+    }
+    let mut previous = first.parse::<u32>().ok()?;
+    let mut count = 1;
+    let mut step = 0;
+    let mut grow = false;
+    for id in ids {
+        if count == 32768 || id.len() > lines::events::LONG_NAME {
+            return None;
+        }
+        let digits = id.strip_prefix(prefix)?;
+        if !(width..=9).contains(&digits.len()) || !digits.as_bytes()[0].is_ascii_digit() {
+            return None;
+        }
+        if digits.len() > width {
+            if digits.starts_with('0') {
+                return None;
+            }
+            grow = true;
+        }
+        let n = digits.parse::<u32>().ok()?;
+        let delta = n.checked_sub(previous)?;
+        if delta == 0 || (count > 1 && delta != step) {
+            return None;
+        }
+        step = delta;
+        previous = n;
+        count += 1;
+    }
+    if (count - 1) * (head.len() + 1) < 80 {
+        return None;
+    }
+    let mut range = json!({"prefix":prefix,"first":first,"count":count});
+    if step != 1 {
+        range["step"] = json!(step);
+    }
+    if grow {
+        range["grow"] = json!(true);
+    }
+    Some(range)
+}
+
+/// Serialize MCP candidates as an exact numeric range when possible, otherwise
+/// serialize the original strings in order. The server still validates the plan.
+pub struct Candidates<'a, T>(pub &'a [T]);
+
+impl<T: AsRef<str>> Serialize for Candidates<'_, T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let ids = self.0.iter().map(AsRef::as_ref);
+        if self.0.len() <= 1024
+            && let Some(range) = ordered_range(ids.clone())
+        {
+            return range.serialize(serializer);
+        }
+        serializer.collect_seq(ids)
+    }
+}

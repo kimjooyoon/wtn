@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
 use std::rc::Rc;
+use wtn::{id_word as name, ordered_range};
 
 const VERSION: &str = "2025-11-25";
 const LIMIT: usize = 1024 * 1024;
@@ -726,10 +727,6 @@ const TOOLS: &[Tool] = &[
         true,
     ),
 ];
-
-fn name(s: &str) -> bool {
-    !s.is_empty() && !s.contains(['#', '"']) && !s.chars().any(|c| c.is_whitespace() || c.is_control())
-}
 
 // Keep order and repetitions intact for positional replies.
 fn compact_ids(value: &Value) -> Option<(&str, &str)> {
@@ -2106,48 +2103,6 @@ fn uncertain_receipt(
 
 // Prove the original order and padding, including a possible increase in digit width.
 // Sorting the IDs here would break their correspondence with the payment sources.
-fn ordered_range<'a>(mut ids: impl Iterator<Item = &'a str>) -> Option<Value> {
-    let head = ids.next()?;
-    let width = head.bytes().rev().take(9).take_while(u8::is_ascii_digit).count();
-    let (prefix, first) = head.split_at(head.len() - width);
-    let mut previous = first.parse::<u32>().ok()?;
-    let mut count = 1;
-    let mut step = 0;
-    let mut grow = false;
-    for id in ids {
-        let digits = id.strip_prefix(prefix)?;
-        if !(width..=9).contains(&digits.len()) || !digits.as_bytes()[0].is_ascii_digit() {
-            return None;
-        }
-        if digits.len() > width {
-            if digits.starts_with('0') {
-                return None;
-            }
-            grow = true;
-        }
-        let n = digits.parse::<u32>().ok()?;
-        let delta = n.checked_sub(previous)?;
-        if delta == 0 || (count > 1 && delta != step) {
-            return None;
-        }
-        step = delta;
-        previous = n;
-        count += 1;
-    }
-    if (count - 1) * (head.len() + 1) < 80 {
-        return None;
-    }
-    let mut range = json!({"prefix":prefix,"first":first,"count":count});
-    if step != 1 {
-        range["step"] = json!(step);
-    }
-    if grow {
-        range["grow"] = json!(true);
-    }
-    job_range(&range)?;
-    Some(range)
-}
-
 fn published_names(events: &str, range: bool) -> Value {
     if range && let Some(ids) = ordered_range(published_ids(events)) {
         return ids;
@@ -9270,4 +9225,37 @@ fn earnings_rows_reuse_the_batch_allocation_and_reject_a_short_last_batch() {
     }
     ids["count"] = json!(32767);
     assert!(batch_earnings(&ledger, "m", &ids, costs(), true).is_err());
+}
+
+#[test]
+fn router_candidates_round_trip_exactly_or_keep_the_original_array() {
+    let encode = |ids: &[String]| serde_json::to_value(wtn::Candidates(ids)).unwrap();
+    for (prefix, first, width, step, count) in [
+        ("한-7-", 98, 2, 7, 40),
+        ("", 0, 5, 1, 1024),
+        ("x", 999999968, 9, 1, 32),
+        ("job", 9, 1, 11, 30),
+        ("x", 7, 4, 5, 63),
+    ] {
+        let mut ids = (0..count).map(|i| format!("{prefix}{:0width$}", first + i * step)).collect::<Vec<_>>();
+        let value = encode(&ids);
+        assert!(value.is_object());
+        assert!(json_bytes(&value) < json_bytes(&json!(&ids)));
+        let (_, mut decoded) = compact_jobs(&value).unwrap();
+        for id in &ids {
+            assert_eq!(decoded.next(), Some(id.as_str()));
+        }
+        assert!(decoded.next().is_none());
+        ids.swap(1, 2);
+        assert_eq!(encode(&ids), json!(ids));
+        ids.swap(1, 2);
+        ids.remove(2);
+        assert_eq!(encode(&ids), json!(ids));
+        ids[2] = ids[1].clone();
+        assert_eq!(encode(&ids), json!(ids));
+    }
+    for (prefix, count) in [("a".repeat(498), 32), ("bad#".into(), 30), ("x".into(), 1025), ("짧".into(), 2)] {
+        let ids = (0..count).map(|i| format!("{prefix}{i:04}")).collect::<Vec<_>>();
+        assert_eq!(encode(&ids), json!(ids));
+    }
 }
