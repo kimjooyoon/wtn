@@ -1400,7 +1400,9 @@ impl Tool {
                 let release = args["release"] == true;
                 let next = watch.next_token(&current, release);
                 if release {
-                    cache.release_earnings(ledger, |w| w.slot == session.slot);
+                    // Internal watch order is private. The validated index is still current.
+                    receipt.watches.swap_remove(index);
+                    cache.finish_earnings_release(ledger);
                 }
                 let mut result = json!({"revision":current,"day":ledger.day});
                 result["watch"] = next;
@@ -7649,7 +7651,8 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Resu
     }
     if release {
         // Validation replaced each selected slot's index with the sentinel.
-        cache.release_earnings(ledger, |w| by_slot[usize::from(w.slot.unwrap())] == usize::MAX);
+        receipt.watches.retain(|w| by_slot[usize::from(w.slot.unwrap())] != usize::MAX);
+        cache.finish_earnings_release(ledger);
     }
     let mut result =
         json!({"revision":revision,"day":ledger.day,"columns":["gross","fee","net","free","earned","count","counts"]});
@@ -8187,12 +8190,21 @@ impl WatchRows {
     }
 }
 
+// A single surviving slot should not keep an entire burst allocated.
+// Shrink geometrically so draining one slot at a time stays amortized linear.
+fn trim_watches(watches: &mut Vec<EarningsWatch>) {
+    if watches.len() * 4 <= watches.capacity() {
+        watches.shrink_to_fit();
+    }
+}
+
 impl RouterCache {
-    fn release_earnings(&mut self, ledger: &deals::Ledger, selected: impl Fn(&EarningsWatch) -> bool) {
+    fn finish_earnings_release(&mut self, ledger: &deals::Ledger) {
         let receipt = self.receipt.as_mut().unwrap();
-        receipt.watches.retain(|w| !selected(w));
         if receipt.watches.is_empty() {
             ledger.release_claims(self.receipt.take().unwrap().marker);
+        } else {
+            trim_watches(&mut receipt.watches);
         }
     }
 
@@ -8439,6 +8451,7 @@ fn reply(
                 let session = &mut sessions[slot];
                 if let Some(receipt) = &mut cache.receipt {
                     receipt.watches.retain(|w| w.slot != session.slot);
+                    trim_watches(&mut receipt.watches);
                 }
                 *session = Session { ready: true, slot: session.slot, reset_watches: true, ..Session::default() };
             }
@@ -8575,6 +8588,20 @@ fn write_reply(output: &mut impl Write, response: &Value) -> io::Result<()> {
     output.flush()
 }
 
+// Keep scratch space for similar requests. Return oversized capacity before
+// building a small reply, even when the previous request was below 64 KiB.
+fn recycle_input(line: &mut Vec<u8>, previous_large: &mut bool) {
+    let large = line.len() > 64 * 1024;
+    let capacity = line.capacity();
+    if capacity > LIMIT
+        || (capacity > 64 * 1024 && !(large && *previous_large))
+        || (capacity > 8192 && capacity > 4 * line.len())
+    {
+        *line = Vec::new();
+    }
+    *previous_large = large;
+}
+
 pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
     const USAGE: &str = "wtn FOLDER mcp [--sessions 2..256] [--as WHO | --sponsor WHO]";
     let (count, options) = match options {
@@ -8623,13 +8650,7 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
             continue;
         }
         let request = serde_json::from_slice::<Value>(&line);
-        // Reuse a large input buffer only during a run of large requests.
-        // Isolated requests and the first small follow-up release it.
-        let large = n > 64 * 1024;
-        if line.capacity() > LIMIT || (line.capacity() > 64 * 1024 && !(large && previous_large)) {
-            line = Vec::new();
-        }
-        previous_large = large;
+        recycle_input(&mut line, &mut previous_large);
         let response = match request {
             Ok(request) => reply(&mut m, actor, sponsor, &mut sessions, &mut cache, request),
             Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
@@ -8638,6 +8659,55 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
             write_reply(&mut output, &response).map_err(|e| e.to_string())?;
         }
     }
+}
+
+#[test]
+fn router_input_recycles_bursts_and_drops_excess_capacity() {
+    let mut large = false;
+    for (capacity, n, keep) in [
+        (8192, 1, true),
+        (32768, 8192, true),
+        (32768, 8191, false),
+        (65536, 16384, true),
+        (131072, 70000, false),
+        (131072, 70000, true),
+        (LIMIT, 70000, false),
+        (LIMIT, LIMIT, true),
+        (LIMIT, 128, false),
+        (LIMIT + 1, LIMIT, false),
+    ] {
+        let mut line = Vec::with_capacity(capacity);
+        line.resize(n, 0);
+        recycle_input(&mut line, &mut large);
+        assert_eq!(line.capacity(), if keep { capacity } else { 0 });
+        assert_eq!(large, n > 65536);
+    }
+}
+
+#[test]
+fn earnings_watch_storage_contracts_without_reordering_survivors() {
+    let mut watches = (0..=255u8)
+        .map(|slot| EarningsWatch {
+            slot: Some(slot),
+            dirty: [u64::from(slot); 4],
+            token: [b'a'; 64],
+            rows: WatchRows::pack(1, |_| (0, i64::from(slot))),
+        })
+        .collect::<Vec<_>>();
+    let mut shrinks = 0;
+    while !watches.is_empty() {
+        watches.pop();
+        let old = watches.capacity();
+        trim_watches(&mut watches);
+        shrinks += usize::from(watches.capacity() < old);
+        assert!(watches.capacity() <= 4 * watches.len());
+        for (i, w) in watches.iter().enumerate() {
+            assert_eq!(w.slot, Some(i as u8));
+            assert_eq!(w.rows.at(0, 1), (0, i as i64));
+            assert_eq!(w.dirty, [i as u64; 4]);
+        }
+    }
+    assert!(shrinks <= 5);
 }
 
 #[test]
