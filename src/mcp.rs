@@ -1188,15 +1188,17 @@ impl Tool {
                 let cost = args["cost"].take();
                 let who = args["who"].as_str().unwrap();
                 let ids = &args["ids"];
-                if let Value::Array(batches) = cost {
+                // Bound retained summaries to one per 64 jobs on average.
+                let min = cost.as_array().map_or(256, |list| 256.max(64 * list.len()));
+                if summary
+                    && who.len() <= lines::events::LONG_NAME
+                    && ids.get("count").and_then(Value::as_u64).is_some_and(|n| n >= min as u64)
+                {
+                    RangeReceipt::read(&mut session.receipt, ledger, who, ids, cost)
+                } else if let Value::Array(batches) = cost {
                     batch_earnings(ledger, who, ids, batches, summary)
                 } else {
-                    let cost = cost.as_i64().unwrap();
-                    if summary && ids.get("count").and_then(Value::as_u64).is_some_and(|n| n >= 256) {
-                        RangeReceipt::read(&mut session.receipt, ledger, who, ids, cost)
-                    } else {
-                        earnings(ledger, who, Jobs::Input(ids), cost, summary)
-                    }
+                    earnings(ledger, who, Jobs::Input(ids), cost.as_i64().unwrap(), summary)
                 }
             }
             "offer_changes" => {
@@ -1994,11 +1996,17 @@ fn attach_earnings(result: &mut Value, next: &str, events: &str, summary: bool, 
     }
 }
 
-// One aggregate per session. The ledger tracks edits, never a second copy of the range.
+// Track one numeric range per session. Costs are request-local and never cached.
 struct RangeReceipt {
     marker: deals::ClaimMarker,
     ids: Value,
     who: String,
+    parts: Vec<ReceiptPart>,
+}
+
+struct ReceiptPart {
+    last: u32,
+    count: usize,
     amounts: Earnings,
     counts: std::collections::BTreeMap<&'static str, usize>,
 }
@@ -2009,64 +2017,85 @@ impl RangeReceipt {
         ledger: &deals::Ledger,
         who: &str,
         ids: &Value,
-        cost: i64,
+        cost: Value,
     ) -> Result<Value, String> {
-        let mut read = ledger.claim_views();
+        let total = ids["count"].as_u64().unwrap() as usize;
+        let batches = cost.as_array();
+        let len = batches.map_or(1, Vec::len);
+        let size = |i: usize| batches.map_or(total, |list| list[i]["count"].as_u64().unwrap() as usize);
         if let Some(last) = slot
             && last.ids == *ids
             && last.who == who
-            && let Some(changes) = ledger.claim_changes(&mut last.marker)
+            && last.parts.len() == len
+            && last.parts.iter().enumerate().all(|(i, part)| part.count == size(i))
+            && last.refresh(ledger).is_some()
         {
-            // A closed claim is immutable. Only a newly paid ID can change amounts.
-            for (id, before) in changes {
-                let old = before.map_or("missing", |(phase, by)| claim_label(phase, &by, who));
-                let new = last.amounts.record(read(&id), who);
-                if old != new {
-                    let Some(count) = last.counts.get_mut(old) else { return Self::scan(slot, ledger, who, ids, cost) };
-                    *count -= 1;
-                    if *count == 0 {
-                        last.counts.remove(old);
-                    }
-                    *last.counts.entry(new).or_default() += 1;
-                }
-            }
             return Ok(last.result(ledger.day, cost));
         }
-        Self::scan(slot, ledger, who, ids, cost)
-    }
-
-    fn scan(
-        slot: &mut Option<Box<Self>>,
-        ledger: &deals::Ledger,
-        who: &str,
-        ids: &Value,
-        cost: i64,
-    ) -> Result<Value, String> {
-        let Some((prefix, width, JobNumbers::Range(numbers))) = job_range(ids) else {
+        match (0..len).map(size).sum::<usize>().cmp(&total) {
+            std::cmp::Ordering::Greater => return Err("Batch counts exceed the number of IDs".into()),
+            std::cmp::Ordering::Less => return Err("Batch counts do not cover all IDs".into()),
+            std::cmp::Ordering::Equal => {}
+        }
+        let Some((prefix, width, JobNumbers::Range(mut numbers))) = job_range(ids) else {
             return Err("Invalid job range".into());
         };
-        let marker = ledger.track_claims(prefix, width, numbers).ok_or("Empty job range")?;
-        let mut receipt = Self {
-            marker,
-            ids: ids.clone(),
-            who: who.into(),
-            amounts: Earnings::default(),
-            counts: Default::default(),
-        };
+        let marker = ledger.track_claims(prefix, width, numbers.clone()).ok_or("Empty job range")?;
         let (_, mut jobs) = distinct_job_ids(ids)?;
         let mut read = ledger.claim_views();
-        while let Some(id) = jobs.next() {
-            *receipt.counts.entry(receipt.amounts.record(read(id), who)).or_default() += 1;
+        let mut parts = Vec::with_capacity(len);
+        for count in (0..len).map(size) {
+            let last = numbers.nth(count - 1).unwrap();
+            let mut amounts = Earnings::default();
+            let mut counts = std::collections::BTreeMap::new();
+            for _ in 0..count {
+                *counts.entry(amounts.record(read(jobs.next().unwrap()), who)).or_default() += 1;
+            }
+            parts.push(ReceiptPart { last, count, amounts, counts });
         }
+        let receipt = Self { marker, ids: ids.clone(), who: who.into(), parts };
         let result = receipt.result(ledger.day, cost);
         *slot = Some(Box::new(receipt));
         Ok(result)
     }
 
-    fn result(&self, day: u64, cost: i64) -> Value {
-        let mut totals = self.amounts.totals(&self.who, day, cost);
-        totals["count"] = self.ids["count"].clone();
-        totals["counts"] = json!(self.counts);
+    fn refresh(&mut self, ledger: &deals::Ledger) -> Option<()> {
+        let changes = ledger.claim_changes(&mut self.marker)?;
+        let mut read = ledger.claim_views();
+        let prefix = self.ids["prefix"].as_str()?;
+        // The marker only emits members of this increasing range. A newly
+        // settled claim changes amounts once; closed claims cannot be edited.
+        for (id, before) in changes {
+            let number = id.strip_prefix(prefix)?.parse::<u32>().ok()?;
+            let index = self.parts.partition_point(|part| part.last < number);
+            let part = self.parts.get_mut(index)?;
+            let old = before.map_or("missing", |(phase, by)| claim_label(phase, &by, &self.who));
+            let new = part.amounts.record(read(&id), &self.who);
+            if old != new {
+                let count = part.counts.get_mut(old)?;
+                *count -= 1;
+                if *count == 0 {
+                    part.counts.remove(old);
+                }
+                *part.counts.entry(new).or_default() += 1;
+            }
+        }
+        Some(())
+    }
+
+    fn result(&self, day: u64, cost: Value) -> Value {
+        if let Value::Array(mut batches) = cost {
+            for (batch, part) in batches.iter_mut().zip(&self.parts) {
+                let cost = batch["cost"].as_i64().unwrap();
+                *batch = Value::Null;
+                *batch = part.amounts.row(cost, [part.count.into(), json!(part.counts)]);
+            }
+            return earnings_rows(&self.who, day, batches, true);
+        }
+        let part = &self.parts[0];
+        let mut totals = part.amounts.totals(&self.who, day, cost.as_i64().unwrap());
+        totals["count"] = part.count.into();
+        totals["counts"] = json!(part.counts);
         totals
     }
 }
@@ -2159,6 +2188,13 @@ impl Earnings {
         ]
     }
 
+    fn row(&self, cost: i64, fields: [Value; 2]) -> Value {
+        let mut row = Vec::with_capacity(Self::COLUMNS.len() + fields.len());
+        row.extend(self.amounts(cost));
+        row.extend(fields);
+        Value::Array(row)
+    }
+
     fn totals(&self, who: &str, day: u64, cost: i64) -> Value {
         let mut result = json!({"who":who,"day":day});
         for (key, value) in Self::COLUMNS.into_iter().zip(self.amounts(cost)) {
@@ -2183,7 +2219,6 @@ fn batch_earnings(
     });
     let mut buffer = prefix.to_owned();
     let mut read = ledger.claim_views();
-    let labels_for = receipt_columns(summary);
     // Replace each consumed input with its row. No partial result escapes on failure.
     for batch in &mut batches {
         let count = batch["count"].as_u64().unwrap() as usize;
@@ -2200,18 +2235,19 @@ fn batch_earnings(
         if received != count {
             return Err("Batch counts exceed the number of IDs".into());
         }
-        let mut row = Vec::with_capacity(Earnings::COLUMNS.len() + labels_for.len());
-        row.extend(amounts.amounts(cost));
-        row.extend(fields);
-        *batch = Value::Array(row);
+        *batch = amounts.row(cost, fields);
     }
     if jobs.next().is_some() {
         return Err("Batch counts do not cover all IDs".into());
     }
-    let columns: Vec<_> = Earnings::COLUMNS.into_iter().chain(labels_for).collect();
-    let mut reply = json!({"who":who,"day":ledger.day,"columns":columns});
+    Ok(earnings_rows(who, ledger.day, batches, summary))
+}
+
+fn earnings_rows(who: &str, day: u64, batches: Vec<Value>, summary: bool) -> Value {
+    let columns: Vec<_> = Earnings::COLUMNS.into_iter().chain(receipt_columns(summary)).collect();
+    let mut reply = json!({"who":who,"day":day,"columns":columns});
     reply["rows"] = Value::Array(batches);
-    Ok(reply)
+    reply
 }
 
 fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64, summary: bool) -> Result<Value, String> {

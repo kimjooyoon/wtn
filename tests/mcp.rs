@@ -6300,3 +6300,55 @@ fn earnings_batches_preserve_input_order_costs_and_one_revision() {
     }
     assert_eq!(fs::read_to_string(path).unwrap(), data);
 }
+
+#[test]
+fn earnings_partitions_follow_edits_boundaries_new_costs_and_replacements() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-range-parts-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let base = "deposit p 100000\ndeposit m 1000\n";
+    fs::write(&path, base).unwrap();
+    let range = json!({"prefix":"거래","first":"099","count":512,"step":2,"grow":true});
+    let ids = (99..1123).step_by(2).map(|n| format!("거래{n:03}")).collect::<Vec<_>>().join(" ");
+    let mut calls = Vec::new();
+    for i in 0..10 {
+        let split = if i < 5 { 128 } else { 129 };
+        let who = if i == 7 { "other" } else { "m" };
+        let costs = json!([{"count":split,"cost":i},{"count":512-split,"cost":10-i}]);
+        for input in [range.clone(), json!(ids)] {
+            calls.push(("earnings", json!({"who":who,"ids":input,"cost":costs,"summary":true,"revision":"latest"})));
+        }
+    }
+    let replies = session_after(&dir.0, &[], calls, |i| {
+        if i == 17 {
+            fs::write(&path, format!("{base}offer 거래099 p 20\n")).unwrap();
+            return;
+        }
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        match i {
+            1 => writeln!(
+                f,
+                "offer 거래353 p 20\nclaim 거래353 m\noffer 거래355 p 10\nclaim 거래355 m\noffer 거래354 p 25"
+            )
+            .unwrap(),
+            3 => writeln!(f, "accept 거래353 p\naccept 거래355 p\noffer 거래1121 p 11 other").unwrap(),
+            5 => writeln!(f, "day").unwrap(),
+            11 => {
+                for j in (401..531).step_by(2) {
+                    writeln!(f, "offer 거래{j} p 8").unwrap();
+                }
+            }
+            _ => {}
+        }
+    });
+    let page = |i: usize| &replies[2 * i]["result"]["structuredContent"];
+    for i in 0..10 {
+        assert!(page(i).is_object(), "{:?}", replies[2 * i]);
+        assert_eq!(page(i), &replies[2 * i + 1]["result"]["structuredContent"]);
+    }
+    assert_eq!(page(2)["rows"][0][8]["paid"], 1);
+    assert_eq!(page(2)["rows"][1][8]["paid"], 1);
+    assert_eq!(page(3)["day"], 1);
+    assert_eq!(page(5)["rows"][0][8]["paid"], 2);
+    assert_eq!(page(9)["rows"][0][8]["offered"], 1);
+}
