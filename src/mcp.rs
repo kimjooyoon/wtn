@@ -1747,6 +1747,39 @@ fn snapshot<'a>(m: &'a mut Market, expected: &str, revision: &mut Option<String>
     Ok(ledger)
 }
 
+// Each plan selects a subset of its individually validated, distinct candidates.
+// Prices determine event order, so inspect every selected ID for the bounds.
+fn group_overlaps<'a>(events: impl ExactSizeIterator<Item = &'a str> + Clone, jobs: usize) -> bool {
+    if jobs > 2 * events.len() {
+        let mut bounds = Vec::with_capacity(events.len());
+        for text in events.clone() {
+            let mut names = published_ids(text);
+            let Some(first) = names.next() else { continue };
+            let mut low = first;
+            let mut high = first;
+            for id in names {
+                if id < low {
+                    low = id;
+                } else if id > high {
+                    high = id;
+                }
+            }
+            bounds.push((low, high));
+        }
+        bounds.sort_unstable();
+        if bounds.windows(2).all(|w| w[0].1 < w[1].0) {
+            return false;
+        }
+    }
+    // Intersecting bounds alone do not prove a duplicate.
+    let mut ids = Vec::with_capacity(jobs);
+    for text in events {
+        ids.extend(published_ids(text));
+    }
+    ids.sort_unstable();
+    ids.windows(2).any(|w| w[0] == w[1])
+}
+
 // Candidate-only plans need neither a watch switch nor a separate file refresh.
 // Stage the tickets until the whole group can be reviewed and committed together.
 fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut Value) -> Result<Value, String> {
@@ -1793,13 +1826,7 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
         results.push(plan);
     }
     drop(ranking);
-    // Sort borrowed names, never the reviewed event sequence.
-    let mut ids = Vec::with_capacity(jobs);
-    for (_, batch) in &staged {
-        ids.extend(published_ids(&batch.events.text));
-    }
-    ids.sort_unstable();
-    if ids.windows(2).any(|w| w[0] == w[1]) {
+    if group_overlaps(staged.iter().map(|(_, batch)| batch.events.text.as_str()), jobs) {
         return Err("Overlapping jobs in group".into());
     }
     let mut reply = json!({"revision":revision});
@@ -8930,6 +8957,20 @@ fn interleaved_quotes_drop_aliases_on_eviction_or_revision() {
     let fresh = cache.answer(&mut m, &args, 1).unwrap();
     assert_eq!(fresh["items"][2]["offers"][0], "offer longer.cheaper ann 2 bob");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn group_bounds_use_interior_extremes_and_resolve_interleaved_jobs() {
+    let a = "reuse 한3 m src\nreuse 한1 m src\nreuse 한9 m src\nreuse 한5 m src\n";
+    let b = "reuse 한8 m src\nreuse 한2 m src\nreuse 한4 m src\n";
+    let c = "reuse 가 m src\nreuse 나 m src\nreuse 다 m src\n";
+    let d = "reuse 한99 m src\nreuse 한9 m src\nreuse 한91 m src\n";
+    let e = "reuse 한0 m src\nreuse 한1 m src\nreuse 한01 m src\n";
+    assert!(!group_overlaps([a, c].into_iter(), 7));
+    assert!(!group_overlaps([c, b, a].into_iter(), 10));
+    assert!(group_overlaps([d, c, a].into_iter(), 10));
+    assert!(group_overlaps([c, a, e].into_iter(), 10));
+    assert!(group_overlaps([a, a].into_iter(), 8));
 }
 
 #[test]
