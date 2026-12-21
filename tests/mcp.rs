@@ -6600,6 +6600,7 @@ fn repeated_phase_arrays_preserve_order_counts_and_text() {
             ("phases", json!({"ids":ids,"repeat":8192,"revision":"latest"})),
             ("watch_phases", json!({"ids":ids,"repeat":8192,"with_counts":true})),
             ("phases", json!({"ids":ids,"repeat":8193})),
+            ("watch_phases", json!({"ids":"a 미등록 a b","repeat":8192,"with_counts":true})),
         ],
     );
     for reply in &replies[..2] {
@@ -6611,4 +6612,9 @@ fn repeated_phase_arrays_preserve_order_counts_and_text() {
     }
     assert_eq!(replies[1]["result"]["structuredContent"]["counts"], json!({"offered":16384,"missing":16384}));
     assert_eq!(replies[2]["error"]["code"], -32602);
+    let compact = &replies[3]["result"]["structuredContent"];
+    let array = &replies[1]["result"]["structuredContent"];
+    assert_eq!(compact["watch"], array["watch"]);
+    assert_eq!(compact["counts"], array["counts"]);
+    assert_eq!(compact["codes"], "AB".repeat(16384));
 }

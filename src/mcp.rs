@@ -1587,7 +1587,7 @@ impl Tool {
                     }
                 } else {
                     let (prefix, ids) = id_parts(&args["ids"]);
-                    ledger.watch_repeated_phases(prefix, &ids, &current, repeat, (!totals).then_some(&mut phases))
+                    ledger.watch_phase_block(prefix, &ids, &current, repeat, (!totals).then_some(&mut phases))
                 }
                 .ok_or("invalid watch block")?;
                 if totals {
@@ -1597,13 +1597,12 @@ impl Tool {
                 if args["with_counts"] == true {
                     result["counts"] = json!(counts);
                 }
-                if let Some(mut codes) = encoded {
+                if !args["ids"].is_array() {
+                    let mut codes = encoded.unwrap_or_else(|| phase_codes(phases.into_iter()));
                     if repeat > 1 {
                         codes.codes = codes.codes.repeat(repeat);
                     }
                     codes.finish(&mut result);
-                } else if !args["ids"].is_array() {
-                    encode_labels(&mut result, phases.into_iter());
                 } else {
                     let items = args["ids"].as_array_mut().unwrap();
                     for (item, phase) in items.iter_mut().zip(phases) {
