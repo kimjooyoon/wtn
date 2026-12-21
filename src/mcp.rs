@@ -8560,7 +8560,7 @@ fn dispatch(
                 json!({"enum":names})
             };
             result["capabilities"]["experimental"][navigation::KEY] =
-                navigation::entry(multiplex.then_some(slot), choices);
+                navigation::entry(multiplex.then_some(slot), choices, linked);
             result
         }
         "ping" => json!({}),
@@ -8591,7 +8591,7 @@ fn dispatch(
             let Some(tool) = tools.into_iter().find(|t| params["name"] == t.0) else {
                 return Some(error(id, -32602, "Tool unavailable in this session. Use tools/list"));
             };
-            let structured_only = params["_meta"]["io.github.kimjooyoon/structuredOnly"] == true;
+            let structured_only = params["_meta"][navigation::STRUCTURED] == true;
             let mut empty = json!({});
             let args = params.get_mut("arguments").unwrap_or(&mut empty);
             if !tool.accepts(args) {
@@ -8674,7 +8674,7 @@ fn dispatch(
                         }
                     }
                     let meta = linked.then(|| {
-                        navigation::transitions(
+                        let mut meta = navigation::transitions(
                             fields,
                             false,
                             tool.0,
@@ -8682,7 +8682,13 @@ fn dispatch(
                             multiplex.then_some(slot),
                             actor,
                             sponsor,
-                        )
+                        );
+                        if let Some(next) =
+                            navigation::next(multiplex.then_some(slot), tool.0, args, fields, structured_only)
+                        {
+                            meta[navigation::KEY]["_links"]["next"] = next;
+                        }
+                        meta
                     });
                     return Some(Response::Call { id: id.clone(), value, meta, structured_only });
                 }

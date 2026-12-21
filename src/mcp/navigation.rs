@@ -1,6 +1,7 @@
 use super::{Session, Value, json};
 
 pub(super) const KEY: &str = "io.github.kimjooyoon/links";
+pub(super) const STRUCTURED: &str = "io.github.kimjooyoon/structuredOnly";
 const SLOT: &str = "io.github.kimjooyoon/session";
 const NAMES: &str = "io.github.kimjooyoon/toolNames";
 
@@ -20,10 +21,38 @@ fn catalog(slot: Option<usize>, names: &[&str]) -> Value {
     json!({"href":"wtn:tools","method":"tools/list","params":{"_meta":meta}})
 }
 
-pub(super) fn entry(slot: Option<usize>, choices: Value) -> Value {
+pub(super) fn entry(slot: Option<usize>, choices: Value, linked: bool) -> Value {
     let mut all = catalog(slot, &[]);
     all["fields"] = json!([{"path":"/params/_meta/io.github.kimjooyoon~1toolNames","type":"array","minItems":1,"uniqueItems":true,"items":choices}]);
-    json!({"_links":{"start":catalog(slot,&["work","demand","quote","reuse_costs","ledger_head"]),"catalog":all} })
+    let mut links = json!({"start":catalog(slot,&["work","demand","quote","reuse_costs","ledger_head"]),"catalog":all});
+    if linked {
+        for name in ["ledger_head", "audit", "offers", "phase_alerts"] {
+            if name == "phase_alerts" && slot.is_none() {
+                continue;
+            }
+            let args = if name == "offers" { json!({"revision":"snapshot"}) } else { json!({}) };
+            links[name] = call(slot, name, args);
+            links[name]["params"]["_meta"][STRUCTURED] = true.into();
+        }
+    }
+    json!({"_links":links})
+}
+
+pub(super) fn next(slot: Option<usize>, name: &str, args: &Value, page: &Value, structured: bool) -> Option<Value> {
+    let cursor = page["next_cursor"].as_str().filter(|s| !s.is_empty())?;
+    if !matches!(name, "balance" | "offers" | "plan_work" | "reuse_plan" | "match_paid") {
+        return None;
+    }
+    let mut args = args.clone();
+    args["cursor"] = cursor.into();
+    if let Some(version) = page["revision"].as_str() {
+        args["revision"] = version.into();
+    }
+    let mut link = call(slot, name, args);
+    if structured {
+        link["params"]["_meta"][STRUCTURED] = true.into();
+    }
+    Some(link)
 }
 
 fn call(slot: Option<usize>, name: &str, args: Value) -> Value {
@@ -153,6 +182,73 @@ mod tests {
         assert!(all["tools"].as_array().unwrap().iter().all(|t| t["name"] != "buy"));
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn linked_entry_reads_and_pages_without_a_catalog_round_trip() {
+        let dir = std::env::temp_dir().join(format!("wtn-direct-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("market.deals");
+        let mut text = String::from("deposit ann 1000\n");
+        for i in 0..51 {
+            text.push_str(&format!("offer j{i} ann 5\n"));
+        }
+        std::fs::write(&path, &text).unwrap();
+        for count in [1, 2] {
+            let mut market = Market::connect(dir.to_str().unwrap());
+            let mut slots: Vec<_> = (0..count).map(|_| Session::default()).collect();
+            let mut cache = Default::default();
+            let mut follow = |link: &Value| {
+                let request = json!({"jsonrpc":"2.0","id":1,"method":link["method"],"params":link["params"]});
+                let reply = super::super::reply(&mut market, None, false, &mut slots, &mut cache, request).unwrap();
+                assert!(reply.get("error").is_none(), "{reply}");
+                reply["result"].clone()
+            };
+            let init = |enabled| json!({"method":"initialize","params":{"_meta":{(SLOT):count-1,(KEY):enabled}}});
+            assert!(follow(&init(false))["capabilities"]["experimental"][KEY]["_links"].get("offers").is_none());
+            let start = follow(&init(true));
+            let links = &start["capabilities"]["experimental"][KEY]["_links"];
+            assert_eq!(links.get("phase_alerts").is_some(), count == 2);
+            for (name, link) in links.as_object().unwrap() {
+                if link["method"] != "tools/call" {
+                    continue;
+                }
+                assert!(matches!(name.as_str(), "ledger_head" | "audit" | "offers" | "phase_alerts"));
+                assert_eq!(link["params"]["_meta"][SLOT].as_u64(), (count == 2).then_some(1));
+                let result = follow(link);
+                assert!(result["structuredContent"].is_object(), "{result}");
+                assert_eq!(result["content"], json!([]));
+                if name != "offers" {
+                    continue;
+                }
+                let page = &result["structuredContent"];
+                let next = &result["_meta"][KEY]["_links"]["next"];
+                assert_eq!(next["params"]["_meta"], link["params"]["_meta"]);
+                assert_eq!(next["params"]["arguments"]["cursor"], page["next_cursor"]);
+                assert_eq!(next["params"]["arguments"]["revision"], page["revision"]);
+                assert!(page["revision"].as_str().unwrap().starts_with("snapshot-"));
+                let last = follow(next);
+                assert_eq!(last["structuredContent"]["offers"].as_array().unwrap().len(), 1);
+                assert!(last["_meta"][KEY]["_links"].get("next").is_none());
+            }
+        }
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn next_links_keep_filters_without_exposing_drafts_or_replaying_writes() {
+        let page = json!({"next_cursor":"page2","revision":"r","items":[]});
+        for name in ["match_work", "give", "commit_exact", "offer_changes"] {
+            assert!(next(None, name, &json!({"text":"private"}), &page, false).is_none());
+        }
+        for name in ["balance", "plan_work", "match_paid", "reuse_plan", "offers"] {
+            let args = json!({"revision":"latest","cursor":"old","min_earned":3});
+            let link = next(Some(255), name, &args, &page, false).unwrap();
+            assert_eq!(link["params"]["arguments"], json!({"cursor":"page2","revision":"r","min_earned":3}));
+            assert_eq!(link["params"]["_meta"], metadata(Some(255)));
+            assert!(next(None, name, &args, &json!({"next_cursor":null}), true).is_none());
+        }
+    }
+
     #[test]
     fn navigation_limits_review_to_matching_funded_actor() {
         let review = |actor, sponsor, shortfall, err| {
