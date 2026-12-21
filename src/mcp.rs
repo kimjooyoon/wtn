@@ -5,13 +5,13 @@ use catalog::{Catalog, Response};
 use lines::Document as _;
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::rc::Rc;
 use wtn::job_ids::{JobNumbers, compact_ids, job_range, push_job_number};
 use wtn::{MAX_BATCH_COST, id_word as name, ordered_range, profitable_prefix};
 
 const VERSION: &str = "2025-11-25";
-const LIMIT: usize = 1024 * 1024;
+pub(super) const LIMIT: usize = 1024 * 1024;
 
 fn json_bytes(value: &Value) -> usize {
     struct Count(usize);
@@ -7536,6 +7536,8 @@ pub(super) fn phase_totals(ledger: &deals::Ledger) -> Value {
     json!({"day":ledger.day,"counts":ledger.phase_totals()})
 }
 
+pub(super) const PHASE_ERROR: &str = "expected 1..32768 phase IDs within 1048576 bytes";
+
 pub(super) fn snapshot_phases(
     day: u64,
     ids: &str,
@@ -7547,7 +7549,7 @@ pub(super) fn snapshot_phases(
         || words.clone().next().is_none()
         || !words.clone().enumerate().all(|(i, id)| i < 32768 && name(id))
     {
-        return Err("expected 1..32768 phase IDs within 1048576 bytes".into());
+        return Err(PHASE_ERROR.into());
     }
     Ok(phase_result(day, words.map(phase), counts, 1))
 }
@@ -9670,7 +9672,7 @@ fn write_reply(output: &mut impl Write, response: &Value) -> io::Result<()> {
     output.flush()
 }
 
-fn recycle_input(line: &mut Vec<u8>, previous_large: &mut bool) {
+pub(super) fn recycle_input(line: &mut Vec<u8>, previous_large: &mut bool) {
     let large = line.len() > 64 * 1024;
     let capacity = line.capacity();
     if capacity > LIMIT
@@ -9709,20 +9711,12 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
     let mut catalog = Catalog::new(actor);
     let mut previous_large = false;
     loop {
-        use io::Read;
-        line.clear();
-        let n = input.by_ref().take(LIMIT as u64 + 1).read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
+        let n = crate::read_frame(&mut input, &mut line, LIMIT).map_err(|e| e.to_string())?;
         if n == 0 {
             m.deals.finish_snapshot();
             return Ok(());
         }
         if n > LIMIT {
-            if count == 1 {
-                return Err("MCP request exceeds 1 MiB".into());
-            }
-            if !line.ends_with(b"\n") {
-                input.skip_until(b'\n').map_err(|e| e.to_string())?;
-            }
             write_reply(&mut output, &error(&Value::Null, -32600, "MCP request exceeds 1 MiB"))
                 .map_err(|e| e.to_string())?;
             line = Vec::new();

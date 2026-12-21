@@ -68,6 +68,24 @@ fn paid_line(out: &mut impl Write, by: &str, id: &str, payer: &str, tail: &[u8])
     out.write_all(tail)
 }
 
+const STREAM_LIMIT: usize = mcp::LIMIT + b"phase_counts ".len() + 2;
+
+fn read_frame(input: &mut impl BufRead, line: &mut Vec<u8>, limit: usize) -> io::Result<usize> {
+    use io::Read;
+    line.clear();
+    let first = limit.min(mcp::LIMIT);
+    let mut n = input.take(first as u64).read_until(b'\n', line)?;
+    if n == first && !line.ends_with(b"\n") {
+        let tail = limit - first + 1;
+        line.reserve_exact(tail);
+        n += input.take(tail as u64).read_until(b'\n', line)?;
+    }
+    if n > limit && !line.ends_with(b"\n") {
+        input.skip_until(b'\n')?;
+    }
+    Ok(n)
+}
+
 fn stream(
     ledger: &deals::Ledger,
     quotes: Option<&needs::Document>,
@@ -79,9 +97,28 @@ fn stream(
     let tail = format!(",\"phase\":\"paid\",\"reward\":null,\"stake\":null,\"today\":{}}}\n", ledger.day);
     let mut claims = ledger.claim_views();
     let mut phases = ledger.phase_labels();
-    let mut line = String::new();
-    while input.read_line(&mut line)? != 0 {
-        for (name, argument) in lines::calls(&line).filter(|(name, _)| !name.starts_with('#')) {
+    let mut line = Vec::new();
+    let mut previous_large = false;
+    loop {
+        let n = read_frame(&mut input, &mut line, STREAM_LIMIT)?;
+        if n == 0 {
+            break;
+        }
+        let text = if n > STREAM_LIMIT {
+            let error = if quotes.is_none() && (line.starts_with(b"phases ") || line.starts_with(b"phase_counts ")) {
+                mcp::PHASE_ERROR.to_string()
+            } else {
+                format!("request exceeds {STREAM_LIMIT} bytes")
+            };
+            write_answer(&mut output, &lines::json!({"error":error}))?;
+            ""
+        } else if let Ok(text) = std::str::from_utf8(&line) {
+            text
+        } else {
+            write_answer(&mut output, &lines::json!({"error":"invalid UTF-8"}))?;
+            ""
+        };
+        for (name, argument) in lines::calls(text).filter(|(name, _)| !name.starts_with('#')) {
             let answer = if let Some(document) = quotes {
                 if !argument.is_empty() && !argument.trim_start().starts_with('#') {
                     Err("quote - needs one name per line".to_string())
@@ -121,7 +158,7 @@ fn stream(
             let value = answer.unwrap_or_else(|error| lines::json!({"error": error}));
             write_answer(&mut output, &value)?;
         }
-        line.clear();
+        mcp::recycle_input(&mut line, &mut previous_large);
         if !input.buffer().contains(&b'\n') {
             output.flush()?;
         }

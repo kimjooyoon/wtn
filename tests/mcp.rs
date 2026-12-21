@@ -6703,3 +6703,39 @@ fn phase_totals_observe_revisions_and_retained_ledgers() {
     assert_eq!(page(3), &json!({"day":0,"counts":{"cancelled":1}}));
     assert_eq!(replies[4]["error"]["code"], -32602);
 }
+
+#[test]
+fn oversized_frames_keep_single_and_multiplex_sessions_alive() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-mcp-size-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let ping = r#"{"jsonrpc":"2.0","method":"ping","id":7,"params":{"_meta":{"io.github.kimjooyoon/session":0}}}"#;
+    let limit = 1 << 20;
+    for extra in [&[][..], &["--sessions", "2"][..]] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_wtn"))
+            .arg(&dir.0)
+            .arg("mcp")
+            .args(extra)
+            .env("LINES_CACHE", dir.0.join("cache"))
+            .env("LINES_KEYS", dir.0.join("keys"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut read = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
+        writeln!(input, "{ping}{}", " ".repeat(limit - ping.len() - 1)).unwrap();
+        assert_eq!(read()["result"], json!({}));
+        for row in [format!("{ping}{}", " ".repeat(limit - ping.len())), format!("{}{ping}", " ".repeat(2 * limit))] {
+            writeln!(input, "{row}").unwrap();
+            let denied = read();
+            assert_eq!(denied["error"]["code"], -32600);
+            assert!(denied["id"].is_null());
+            writeln!(input, "{ping}").unwrap();
+            assert_eq!(read(), json!({"jsonrpc":"2.0","id":7,"result":{}}));
+        }
+        drop(input);
+        assert!(lines.next().is_none());
+        assert!(child.wait().unwrap().success());
+    }
+}

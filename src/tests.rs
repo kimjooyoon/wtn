@@ -2643,3 +2643,39 @@ fn snapshot_totals_count_each_claim_once_and_reject_selectors() {
     assert_eq!(rows[1], rows[2]);
     assert_eq!(rows[1], rows[3]);
 }
+
+#[test]
+fn bounded_frames_preserve_boundaries_and_discard_only_the_bad_line() {
+    use std::io::{BufReader, Read};
+    let mut bytes = Vec::new();
+    let stream = std::io::repeat(b'a').take(16 << 20).chain(&b"phase_totals\n1234567\n12345678\nlast"[..]);
+    let mut input = BufReader::with_capacity(113, stream);
+    for (n, text) in [(9, "aaaaaaaaa"), (8, "1234567\n"), (9, "12345678\n"), (4, "last"), (0, "")] {
+        assert_eq!(crate::read_frame(&mut input, &mut bytes, 8).unwrap(), n);
+        assert_eq!(bytes, text.as_bytes());
+        assert!(bytes.capacity() <= 16);
+    }
+}
+
+#[test]
+fn snapshot_and_quote_recover_after_bad_utf8_and_oversized_frames() {
+    let folder = Folder::new("recover-frames");
+    let mut market = folder.market(NEEDS, DEALS);
+    let ledger = market.deals.read().unwrap();
+    let limit = crate::STREAM_LIMIT;
+    for document in [None, Some(market.needs.read().unwrap())] {
+        let name = if document.is_some() { "n" } else { "phase_totals" };
+        let mut input = format!("{name}\n").into_bytes();
+        input.extend_from_slice(b"\xff\n");
+        input.extend(std::iter::repeat_n(b'x', limit + 4));
+        input.extend_from_slice(format!("{name}\n{name}").as_bytes());
+        let mut out = Vec::new();
+        crate::stream(ledger, document, input.as_slice(), &mut out).unwrap();
+        let rows: Vec<lines::Value> = std::str::from_utf8(&out).unwrap().lines().map(|s| s.parse().unwrap()).collect();
+        assert_eq!(rows.len(), 4);
+        assert!(rows[0].get("error").is_none());
+        assert_eq!(rows[1]["error"], "invalid UTF-8");
+        assert!(rows[2]["error"].as_str().unwrap().contains("exceeds"));
+        assert_eq!(rows[0], rows[3]);
+    }
+}
