@@ -2557,8 +2557,11 @@ impl RangeReceipt {
         };
         let range = numbers.clone();
         let mut parts = Vec::with_capacity(len);
-        for count in (0..len).map(size) {
-            let last = numbers.nth(count - 1).unwrap();
+        for (i, count) in (0..len).map(size).enumerate() {
+            let last = match lane_start {
+                Some(first) => first + (i + (count - 1) * len) as u32,
+                None => numbers.nth(count - 1).unwrap(),
+            };
             parts.push(ReceiptPart { last, count: count.try_into().unwrap(), ..ReceiptPart::default() });
         }
         if let Some(last) = current.filter(|_| lane_start.is_none()) {
@@ -2566,18 +2569,18 @@ impl RangeReceipt {
             return Ok(last.result(ledger.day, cost));
         }
         let marker = ledger.track_claims(prefix, width, range).ok_or("Empty job range")?;
-        let (_, mut jobs) = distinct_job_ids(ids)?;
+        // Claims are often stored in ticket order. Finish each ticket before
+        // moving to the next, even when the tracked range is interleaved.
+        let step = if lane_start.is_some() { len as u32 } else { ids["step"].as_u64().unwrap_or(1) as u32 };
         let mut read = ledger.claim_views();
-        if lane_start.is_some() {
-            for i in 0..total {
-                let part = &mut parts[i % len];
-                part.counts.add(part.amounts.record(read(jobs.next().unwrap()), who));
-            }
-        } else {
-            for part in &mut parts {
-                for _ in 0..part.count {
-                    part.counts.add(part.amounts.record(read(jobs.next().unwrap()), who));
-                }
+        let mut id = String::with_capacity(prefix.len() + 9);
+        id.push_str(prefix);
+        for part in &mut parts {
+            let first = part.last - (u32::from(part.count) - 1) * step;
+            for number in (first..=part.last).step_by(step as usize) {
+                id.truncate(prefix.len());
+                push_job_number(&mut id, number, width);
+                part.counts.add(part.amounts.record(read(&id), who));
             }
         }
         let receipt = Self { marker, lane_start, ids: ids.clone(), who: who.into(), parts };
