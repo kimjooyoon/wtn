@@ -1515,7 +1515,9 @@ impl Tool {
                 let batch = session.pending.take().unwrap();
                 let mut result = json!({"ticket":batch.ticket});
                 let events = batch.events.materialize(batch.end, who)?;
-                let Some(next) = publish_exact(m, &mut result, &batch.revision, who, &events, batch.cost, args)? else {
+                let Some(next) =
+                    publish_exact(m, &mut result, &batch.revision, who, &events, (batch.cost, batch.settlement), args)?
+                else {
                     return Ok(result);
                 };
                 // Only this revision-checked payment advances the retained prefix.
@@ -1629,13 +1631,18 @@ fn publish_exact(
     revision: &str,
     who: &str,
     events: &str,
-    cost: i64,
+    (cost, settlement): (i64, Option<Box<Settlement>>),
     args: &Value,
 ) -> Result<Option<String>, String> {
     let summary = args["summary"] == true;
     let write = if summary || args["with_earnings"] == true {
         m.deals
-            .add_at_with(events, revision, |ledger| earnings(ledger, who, Jobs::Published(events), cost, summary))
+            .add_at_with(events, revision, |ledger| {
+                if summary && let Some(receipt) = settlement.and_then(|s| s.receipt(ledger, who, cost)) {
+                    return Ok(receipt);
+                }
+                earnings(ledger, who, Jobs::Published(events), cost, summary)
+            })
             .map(|(next, receipt)| {
                 attach_earnings(result, &next, events, summary, receipt);
                 next
@@ -4510,7 +4517,51 @@ struct RetainedBatch {
     budget: Option<usize>,
 }
 
+// A reuse batch only credits its maker and the fee pool. Keep their starting
+// balances at the reviewed revision, never a second list of claim IDs.
+struct Settlement {
+    before: deals::Purse,
+    fees: u64,
+    count: usize,
+    gross: u64,
+    fee: u64,
+    earned: u64,
+}
+
+impl Settlement {
+    fn review(ledger: &deals::Ledger, who: &str, totals: &BatchTotals) -> Option<Box<Self>> {
+        (totals.count >= 256).then(|| {
+            Box::new(Self {
+                before: ledger.purse(&deals::Place::Person(who.into())),
+                fees: ledger.fees.sum(),
+                count: totals.count,
+                gross: totals.gross,
+                fee: totals.fee,
+                earned: totals.earned,
+            })
+        })
+    }
+
+    // Called only after Deals accepted every positive-margin reuse in order
+    // under the revision lock. On disagreement read every claim as usual.
+    fn receipt(&self, ledger: &deals::Ledger, who: &str, cost: i64) -> Option<Value> {
+        let after = ledger.purse(&deals::Place::Person(who.into()));
+        let earned = after.earned.checked_sub(self.before.earned)?;
+        let free = after.free.checked_sub(self.before.free)?;
+        let fee = ledger.fees.sum().checked_sub(self.fees)?;
+        let gross = earned + free + fee;
+        if (gross, fee, earned) != (self.gross, self.fee, self.earned) {
+            return None;
+        }
+        let mut result = Earnings { gross, earned, free }.totals(who, ledger.day, cost);
+        result["count"] = json!(self.count);
+        result["counts"] = json!({"paid":self.count});
+        Some(result)
+    }
+}
+
 struct Prepared {
+    settlement: Option<Box<Settlement>>,
     retained: Option<RetainedBatch>,
     cost: i64,
     ticket: String,
@@ -5207,6 +5258,7 @@ fn reuse_exact(
                 let ticket = exact_ticket(&revision, unit, minimum, &batch.events.hash, session.slot);
                 result["ticket"] = json!(ticket);
                 session.pending = Some(Prepared {
+                    settlement: Settlement::review(ledger, who, &summary.totals),
                     retained: None,
                     ticket,
                     revision,
@@ -5230,6 +5282,7 @@ fn reuse_exact(
             let ticket = exact_ticket(&revision, price, required, &events.digest(end), session.slot);
             result["ticket"] = json!(ticket);
             session.pending = Some(Prepared {
+                settlement: Settlement::review(ledger, who, &summary.totals),
                 retained: None,
                 ticket,
                 revision: revision.clone(),
@@ -5631,6 +5684,11 @@ fn reuse_exact(
         result["policy"] = json!(policy.token);
         session.policy = Some(Rc::new(policy));
     }
+    let settlement = if eligible && (prepare || (commit.is_some() && summary)) {
+        Settlement::review(ledger, who, &facts)
+    } else {
+        None
+    };
     if prepare {
         let compress =
             range && eligible && event_bytes >= 4096 && result["ids"].is_object() && result["source"].is_string();
@@ -5665,6 +5723,7 @@ fn reuse_exact(
             .unwrap_or_else(|| Rc::new(BatchEvents { text: events, range, hash, prefixes }));
         result["ticket"] = json!(ticket);
         session.pending = Some(Prepared {
+            settlement,
             retained: from_retained.then_some(RetainedBatch { count, unit, minimum, limit, budget }),
             ticket,
             revision,
@@ -5684,7 +5743,7 @@ fn reuse_exact(
         // The selection and amounts belong to exactly this revision. Every reuse
         // event is still validated by Deals under the writer lock.
         debug_assert_eq!(events.len(), event_bytes);
-        publish_exact(m, &mut result, &revision, who, &events, cost as i64, args)?;
+        publish_exact(m, &mut result, &revision, who, &events, (cost as i64, settlement), args)?;
     }
     Ok(result)
 }
@@ -6798,6 +6857,53 @@ fn uncertain_writes_identify_only_attempted_ids_and_never_signal_payment() {
     for error in ["ledger_changed", "statement 2: written but durability uncertain: test"] {
         assert_eq!(uncertain_exact(error.into(), "old", "m", events, 5, true).unwrap_err(), error);
     }
+}
+
+#[test]
+fn reviewed_payments_match_individual_receipts_and_reject_balance_drift() {
+    let dir = std::env::temp_dir().join(format!("wtn-balance-receipt-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let h = format!("sha256-{}", deals::hash(b"x"));
+    let mut text = format!("deposit p 50000\noffer src p 10 {h}\nprove src m 78\ngrant m 17\ngrant p 6\n");
+    let mut events = String::new();
+    for i in 0..256 {
+        text.push_str(&format!("offer j{i} p 20 {h}\n"));
+        events.push_str(&format!("reuse j{i} m src\n"));
+    }
+    std::fs::write(dir.join("market.deals"), text).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let (before, revision) = market.deals.read_versioned().unwrap();
+    let mut totals = BatchTotals {
+        count: 255,
+        scanned: 256,
+        gross: 5120,
+        fee: 256,
+        earned: 256 * 19 - 5,
+        event_bytes: None,
+        next_event_bytes: None,
+    };
+    assert!(Settlement::review(before, "m", &totals).is_none());
+    totals.count = 256;
+    let mut review = Settlement::review(before, "m", &totals).unwrap();
+    assert!(review.receipt(before, "m", 512).is_none());
+    let (next, expected) = market
+        .deals
+        .add_at_with(&events, &revision, |ledger| earnings(ledger, "m", Jobs::Published(&events), 512, true).unwrap())
+        .unwrap();
+    let (after, actual) = market.deals.read_versioned().unwrap();
+    assert_eq!(actual, next);
+    assert_eq!(expected["free"], 5);
+    assert_eq!(review.receipt(after, "m", 512).unwrap(), expected);
+    assert!(review.receipt(after, "other", 512).is_none());
+    review.earned -= 1;
+    assert!(review.receipt(after, "m", 512).is_none());
+    review.earned += 1;
+    review.before.free += 1;
+    assert!(review.receipt(after, "m", 512).is_none());
+    review.before.free -= 1;
+    review.fees += 1;
+    assert!(review.receipt(after, "m", 512).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
