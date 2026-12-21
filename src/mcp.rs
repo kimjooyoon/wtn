@@ -1284,13 +1284,17 @@ impl Tool {
                     EarningsWatches | EarningsTargets => v.as_array().is_some_and(|items| {
                         let fork = matches!(kind, EarningsTargets);
                         let mut seen = [false; 256];
+                        let mut tables = [None; 16];
                         (1..=if fork { 255 } else { 256 }).contains(&items.len())
-                            && items.iter().all(|item| {
+                            && items.iter().enumerate().all(|(position, item)| {
                                 item["slot"]
                                     .as_u64()
                                     .is_some_and(|i| i < 256 && !std::mem::replace(&mut seen[i as usize], true))
                                     && if fork {
-                                        valid_earnings_target(item)
+                                        valid_earnings_target(
+                                            item,
+                                            prior_table(&mut tables, position, item.get("costs")).is_some(),
+                                        )
                                     } else {
                                         item.as_object().is_some_and(|o| o.len() == 2)
                                             && item["watch"].as_str().is_some_and(|key| {
@@ -7711,13 +7715,26 @@ fn visit_cost_patch(patch: &Value, mut emit: impl FnMut(usize, i64)) -> Option<(
     Some(())
 }
 
-fn valid_earnings_target(item: &Value) -> bool {
+// A bounded window covers interleaved tables without hashing or retaining
+// request data. Only entire, byte-identical strings are independent of rotation.
+fn prior_table<'a>(
+    tables: &mut [Option<(&'a str, usize)>; 16],
+    position: usize,
+    costs: Option<&'a Value>,
+) -> Option<usize> {
+    let text = costs?.as_str()?;
+    let prior = tables.iter().flatten().find(|(old, _)| *old == text).map(|&(_, i)| i);
+    tables[position % tables.len()] = Some((text, position));
+    prior
+}
+
+fn valid_earnings_target(item: &Value, known_table: bool) -> bool {
     let cost = |v: &Value| v.as_u64().is_some_and(|c| c <= MAX_BATCH_COST);
     item.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "slot" | "rotate" | "costs")))
         && item.get("rotate").is_none_or(|v| v.as_u64().is_some_and(|n| n < 256))
         && item.get("costs").is_none_or(|v| match v {
             Value::Array(a) => (1..=256).contains(&a.len()) && a.iter().all(cost),
-            Value::String(text) => visit_cost_text(text, false, |_, _| {}).is_some(),
+            Value::String(text) => known_table || visit_cost_text(text, false, |_, _| {}).is_some(),
             Value::Object(o) => {
                 let patch = o.get("patch");
                 let schedule = o.len() == 2 + usize::from(patch.is_some()) && cost(&v["first"]) && cost(&v["step"]);
@@ -7751,6 +7768,7 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
     // Each rotation fixes the entire part order for this source. Only reuse
     // a validated target when its complete cost input also matches.
     let mut previous = [usize::MAX; 256];
+    let mut tables = [None; 16];
     let mut pending: Vec<EarningsWatch> = Vec::with_capacity(targets.len());
     let mut watches = Vec::with_capacity(targets.len());
     for target in targets {
@@ -7764,19 +7782,24 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
             return Err(format!("slot {index}: rotate must be below {n} and costs must cover {n} rows"));
         }
         let prior = std::mem::replace(&mut previous[rotate], pending.len());
+        let repeated = prior_table(&mut tables, pending.len(), costs);
         let rotated = source.rows.rotated(rotate, n);
         let mut rows = match costs {
             None => rotated,
             Some(_) if prior != usize::MAX && targets[prior].get("costs") == costs => pending[prior].rows.clone(),
             Some(Value::Array(list)) => rotated.with_costs(n, |i| list[i].as_i64().unwrap()),
             Some(Value::String(text)) => {
-                // Keep only one target's validated costs in scratch space.
-                let mut values = [0i64; 256];
-                let len = visit_cost_text(text, false, |i, v| values[i] = v).unwrap();
-                if len != n {
-                    return Err(format!("slot {index}: costs must cover {n} rows"));
+                if let Some(i) = repeated {
+                    let origin = targets[i]["rotate"].as_u64().unwrap_or(0) as usize;
+                    pending[i].rows.shift_parts((rotate + n - origin) % n, n)
+                } else {
+                    let mut values = [0i64; 256];
+                    let len = visit_cost_text(text, false, |i, v| values[i] = v).unwrap();
+                    if len != n {
+                        return Err(format!("slot {index}: costs must cover {n} rows"));
+                    }
+                    rotated.with_costs(n, |i| values[i])
                 }
-                rotated.with_costs(n, |i| values[i])
             }
             Some(c) => {
                 let base = if let Some(cost) = c["first"].as_i64() {
@@ -7830,7 +7853,8 @@ enum WatchRows {
     Run { first: u8, step: u8, cost: i64, delta: i64, start: u8 },
     Exact(Rc<[u64]>, u8),
     Priced { rows: Rc<[u64]>, origin: u8, start: u8, cost: i64, delta: i64 },
-    Sparse(Rc<SparseCosts>, u8),
+    // Local cost start and additional part rotation, respectively.
+    Sparse(Rc<SparseCosts>, u8, u8),
 }
 
 // Keep one layer of overrides, even when forking a previously patched watch.
@@ -7862,16 +7886,30 @@ impl WatchRows {
     // Keep the cost paired with its part even across nested forks and wraparound.
     fn rotated(&self, rotate: usize, n: usize) -> Self {
         let mut rows = self.clone();
-        let (Self::Run { start, .. } | Self::Exact(_, start) | Self::Sparse(_, start) | Self::Priced { start, .. }) =
+        let (Self::Run { start, .. } | Self::Exact(_, start) | Self::Sparse(_, start, _) | Self::Priced { start, .. }) =
             &mut rows;
         *start = ((usize::from(*start) + rotate) % n) as u8;
         rows
     }
 
+    // Full replacement tables keep their local prices when only the part
+    // order changes. Inherited patches must never take this path.
+    fn shift_parts(&self, shift: usize, n: usize) -> Self {
+        match self {
+            Self::Sparse(data, start, old) => {
+                Self::Sparse(data.clone(), *start, ((usize::from(*old) + shift) % n) as u8)
+            }
+            Self::Run { cost, delta, .. } | Self::Priced { cost, delta, .. } => {
+                self.rotated(shift, n).priced(n, *cost, *delta)
+            }
+            Self::Exact(..) => Self::pack(n, |i| (self.part((i + shift) % n, n), self.at(i, n).1)),
+        }
+    }
+
     fn order(&self) -> Option<&Rc<[u64]>> {
         match self {
             Self::Run { .. } => None,
-            Self::Sparse(data, _) => data.base.order(),
+            Self::Sparse(data, ..) => data.base.order(),
             Self::Exact(rows, _) | Self::Priced { rows, .. } => Some(rows),
         }
     }
@@ -7881,7 +7919,9 @@ impl WatchRows {
     fn priced(self, n: usize, cost: i64, delta: i64) -> Self {
         match self {
             Self::Run { step, .. } => Self::Run { first: self.at(0, n).0 as u8, step, cost, delta, start: 0 },
-            Self::Sparse(data, start) => data.base.rotated(usize::from(start), n).priced(n, cost, delta),
+            Self::Sparse(data, start, shift) => {
+                data.base.rotated(usize::from(start) + usize::from(shift), n).priced(n, cost, delta)
+            }
             Self::Exact(rows, origin) => Self::Priced { rows, origin, start: 0, cost, delta },
             Self::Priced { rows, origin, start, .. } => Self::Priced {
                 rows,
@@ -7927,7 +7967,7 @@ impl WatchRows {
                 pending &= pending - 1;
             }
         }
-        Some(Self::Sparse(Rc::new(SparseCosts { base: self, mask, width, values: values.into_boxed_slice() }), 0))
+        Some(Self::Sparse(Rc::new(SparseCosts { base: self, mask, width, values: values.into_boxed_slice() }), 0, 0))
     }
 
     fn with_costs(self, n: usize, value: impl Fn(usize) -> i64) -> Self {
@@ -7992,12 +8032,12 @@ impl WatchRows {
             }
         }
         let data = SparseCosts { base: self.priced(n, cost, delta), mask, width, values: values.into_boxed_slice() };
-        Self::Sparse(Rc::new(data), 0)
+        Self::Sparse(Rc::new(data), 0, 0)
     }
 
     fn part(&self, i: usize, n: usize) -> usize {
-        if let Self::Sparse(data, start) = self {
-            data.base.at((i + usize::from(*start)) % n, n).0
+        if let Self::Sparse(data, start, shift) = self {
+            data.base.at((i + usize::from(*start) + usize::from(*shift)) % n, n).0
         } else {
             self.at(i, n).0
         }
@@ -8061,7 +8101,7 @@ impl WatchRows {
     }
 
     fn at(&self, i: usize, n: usize) -> (usize, i64) {
-        let (Self::Run { start, .. } | Self::Exact(_, start) | Self::Sparse(_, start) | Self::Priced { start, .. }) =
+        let (Self::Run { start, .. } | Self::Exact(_, start) | Self::Sparse(_, start, _) | Self::Priced { start, .. }) =
             self;
         let i = i + usize::from(*start);
         let i = if i >= n { i - n } else { i };
@@ -8074,8 +8114,9 @@ impl WatchRows {
                 let part = rows[if j >= n { j - n } else { j }] & 255;
                 (part as usize, cost + i as i64 * delta)
             }
-            Self::Sparse(data, _) => {
+            Self::Sparse(data, _, shift) => {
                 let (part, cost) = data.base.at(i, n);
+                let part = if *shift == 0 { part } else { data.base.part((i + usize::from(*shift)) % n, n) };
                 (part, data.price(i, cost))
             }
             Self::Exact(rows, _) => ((rows[i] & 255) as usize, (rows[i] >> 8) as i64),
@@ -11185,6 +11226,36 @@ fn earnings_watch_rows_preserve_full_costs_permutations_and_late_exceptions() {
 }
 
 #[test]
+fn earnings_fork_shares_full_tables_without_shifting_local_costs() {
+    for n in [1, 7, 31, 32, 63, 128, 255, 256] {
+        for irregular in [false, true] {
+            let part = |i: usize| if irregular && n > 1 && i < 2 { 1 - i } else { i };
+            let base = WatchRows::pack(n, |i| (part(i), i as i64));
+            for exceptions in [false, true] {
+                let value = |i: usize| if exceptions && i == n / 2 { MAX_BATCH_COST as i64 } else { 500 - i as i64 };
+                let original = base.clone().with_costs(n, value);
+                let shared = original.shift_parts(n - 1, n).shift_parts(n / 2, n);
+                if exceptions && n >= 32 {
+                    let (WatchRows::Sparse(a, ..), WatchRows::Sparse(b, ..)) = (&original, &shared) else { panic!() };
+                    assert!(Rc::ptr_eq(a, b));
+                }
+                let rotated = shared.rotated(n / 3, n);
+                let priced = rotated.clone().priced(n, 2, 3);
+                let patched = rotated.clone().patched(n, &json!("0:7")).unwrap();
+                for i in 0..n {
+                    let j = (i + n / 3) % n;
+                    let id = part((j + n - 1 + n / 2) % n);
+                    assert_eq!(rotated.part(i, n), id);
+                    assert_eq!(rotated.at(i, n), (id, value(j)));
+                    assert_eq!(priced.at(i, n), (id, 2 + 3 * i as i64));
+                    assert_eq!(patched.at(i, n), (id, if i == 0 { 7 } else { value(j) }));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn earnings_fork_shares_only_equal_costs_and_part_orders() {
     let dir = std::env::temp_dir().join(format!("wtn-fork-costs-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
@@ -11215,7 +11286,7 @@ fn earnings_fork_shares_only_equal_costs_and_part_orders() {
 
 #[test]
 fn earnings_fork_cost_strings_are_bounded_canonical_decimal_lists() {
-    let accepts = |costs: &str| valid_earnings_target(&json!({"slot":1,"costs":costs}));
+    let accepts = |costs: &str| valid_earnings_target(&json!({"slot":1,"costs":costs}), false);
     for bad in [
         "",
         " 1",
@@ -11592,7 +11663,7 @@ fn earnings_indexed_costs_roundtrip_widths_and_mask_boundaries() {
 
 #[test]
 fn earnings_cost_patches_validate_pairs_and_follow_nested_rotations() {
-    let valid = |patch: Value| valid_earnings_target(&json!({"slot":1,"costs":{"patch":patch}}));
+    let valid = |patch: Value| valid_earnings_target(&json!({"slot":1,"costs":{"patch":patch}}), false);
     for bad in [
         json!([]),
         json!(null),
