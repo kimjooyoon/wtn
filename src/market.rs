@@ -815,11 +815,48 @@ type Input = (String, Option<(lines::Name, Source)>);
 const INDEXED_INPUTS: usize = 1024;
 
 #[derive(Default)]
+struct Suppliers {
+    keys: lines::Table,
+    offsets: Vec<[u32; 2]>,
+    text: String,
+}
+
+impl Suppliers {
+    fn len(&self) -> usize {
+        self.offsets.len()
+    }
+
+    fn suffix(&self, thing: &str) -> Option<&str> {
+        let i = self.keys.find(thing, |i| {
+            let [start, split] = self.offsets[i as usize];
+            &self.text[start as usize..split as usize] == thing
+        })? as usize;
+        let end = self.offsets.get(i + 1).map_or(self.text.len(), |next| next[0] as usize);
+        Some(&self.text[self.offsets[i][1] as usize..end])
+    }
+
+    fn record(&mut self, thing: &str, suffix: &str) {
+        if self.len() == INDEXED_INPUTS || self.suffix(thing).is_some() {
+            return;
+        }
+        self.keys.push(thing);
+        let capacity = self.text.capacity();
+        if capacity >= 4096 && capacity - self.text.len() < thing.len() + suffix.len() {
+            self.text.reserve_exact(capacity / 4);
+        }
+        let start = self.text.len() as u32;
+        self.text.push_str(thing);
+        self.offsets.push([start, self.text.len() as u32]);
+        self.text.push_str(suffix);
+    }
+}
+
+#[derive(Default)]
 struct Inputs {
     need: lines::Name,
     payer: lines::Name,
     rows: Vec<Input>,
-    sources: HashMap<lines::Name, lines::Name>,
+    sources: Suppliers,
     complete: bool,
 }
 
@@ -835,7 +872,7 @@ impl Inputs {
                 let required = product.takes.iter().copied().filter(|thing| !has.iter().any(|s| s == *thing));
                 let same = self.need == need && self.payer == claim.payer;
                 if !same {
-                    self.sources.clear();
+                    self.sources = Suppliers::default();
                     self.complete = false;
                     self.need = need.into();
                     self.payer.clone_from(&claim.payer);
@@ -846,10 +883,10 @@ impl Inputs {
                 result.clear();
                 let mut pending = HashMap::new();
                 for thing in required {
-                    let source = self
-                        .sources
-                        .get(thing)
-                        .and_then(|from| deals.find(from).map(|other| (from.clone(), Source::of(&other))));
+                    let source = self.sources.suffix(thing).and_then(|suffix| {
+                        let from = lines::name!("{need}{suffix}");
+                        deals.find(&from).map(|other| (from, Source::of(&other)))
+                    });
                     if source.is_none() && product.takes.len() > 1 {
                         pending.insert(thing, result.len());
                     }
@@ -879,8 +916,8 @@ impl Inputs {
                                 } else {
                                     pending.remove(thing)
                                 };
-                                if same && self.sources.len() < INDEXED_INPUTS {
-                                    self.sources.entry(thing.into()).or_insert_with(|| from.as_str().into());
+                                if same {
+                                    self.sources.record(thing, &from[need.len()..]);
                                 }
                                 if let Some(i) = index {
                                     result[i].1 = Some((from.as_str().into(), Source::of(&other)));

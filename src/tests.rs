@@ -834,6 +834,37 @@ fn who_calls_a_thing_by_another_name_is_told() {
 }
 
 #[test]
+fn indexed_suppliers_keep_utf8_names_and_rounds_across_large_offsets() {
+    let folder = Folder::new("supplier-offsets");
+    let need = "수요".repeat(16);
+    let item = "재료".repeat(15);
+    let mut needs = format!("need {need} by ann wants result\n");
+    let mut ledger = String::from("deposit ann 50000\ndeposit eve 50000\n");
+    for i in 0..1000 {
+        needs.push_str(&format!("product 가{i:04} by bob gives {item}{i} cost=5\n"));
+        ledger.push_str(&format!("offer {need}.07.가{i:04} ann 5 bob\n"));
+    }
+    for (i, name) in
+        ["missing".to_owned(), "absent".to_owned(), format!("{item}999"), format!("{item}9"), format!("{item}99")]
+            .iter()
+            .enumerate()
+    {
+        needs.push_str(&format!("product s{i} by eve takes {name} gives result cost=5\n"));
+        ledger.push_str(&format!("offer {need}.0{i}.s{i} ann 5 eve\n"));
+    }
+    let mut market = folder.market(&needs, &ledger);
+    let answer = market.ask("next", "eve").unwrap();
+    for (task, source) in [(2, 999), (3, 9), (4, 99)] {
+        assert!(
+            answer.contains(&format!(
+                "# {need}.0{task}.s{task} has to wait: bob hasn't given {item}{source} yet, as {need}.07.가{source:04}"
+            )),
+            "{answer}"
+        );
+    }
+}
+
+#[test]
 fn input_index_preserves_first_provider_and_falls_back_beyond_capacity() {
     for count in [2, 1023, 1024, 1025] {
         let folder = Folder::new("input-index");
