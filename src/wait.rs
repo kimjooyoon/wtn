@@ -25,7 +25,7 @@ fn unseen(actions: &mut Actions<'_>, who: &str, told: &mut BTreeSet<&str>, limit
     let mut retained = BTreeSet::new();
     let mut new = Vec::new();
     let mut earlier = HashSet::new();
-    let _ = actions.for_agent(who, LOOKED_AT, told, |action| {
+    let _ = actions.for_agent(who, LOOKED_AT, Some(told), |action| {
         for line in action.lines() {
             let Some(key) = deed(line) else { continue };
             if let Some(&old) = told.get(key) {

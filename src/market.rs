@@ -311,7 +311,7 @@ impl Market {
         let deals = self.deals.read()?;
         let document = self.needs.ready(["gaps"])?;
         let mut lines = Vec::new();
-        let _ = Actions::new(deals, document).for_agent(who, shown, &BTreeSet::new(), |line| {
+        let _ = Actions::new(deals, document).for_agent(who, shown, None, |line| {
             lines.push(line);
             ControlFlow::Continue(())
         });
@@ -426,21 +426,25 @@ impl<'a> Actions<'a> {
         &mut self,
         who: &str,
         shown: usize,
-        told: &BTreeSet<&str>,
+        notifications: Option<&BTreeSet<&str>>,
         mut emit: impl FnMut(String) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let (deals, needs) = (self.deals, self.needs);
         let todo = deals::todo(deals, who);
+        let empty = BTreeSet::new();
+        let told = notifications.unwrap_or(&empty);
         let mut prior = Inputs::default();
         let line = |(event, why): (String, String)| -> Vec<String> {
             let id = event.split(' ').nth(1).unwrap_or_default();
             let need = parts(id).0;
-            let says = needs.get(need, |s, _| s.by != who && !s.text.is_empty()).unwrap_or_default();
             let claim = deals.find(id).unwrap_or_default();
-            let wanted = (says && !event.starts_with("refute ")).then(|| match part(needs, id, &claim.by) {
-                Some(part) => format!("why {need} # what is wanted in the end; {} gives {part} for it", claim.by),
-                None => format!("why {need} # what is wanted"),
-            });
+            let wanted = || {
+                let says = needs.get(need, |s, _| s.by != who && !s.text.is_empty()).unwrap_or_default();
+                (says && !event.starts_with("refute ")).then(|| match part(needs, id, &claim.by) {
+                    Some(part) => format!("why {need} # what is wanted in the end; {} gives {part} for it", claim.by),
+                    None => format!("why {need} # what is wanted"),
+                })
+            };
             let done = event.strip_prefix("claim ");
             let early = who == claim.payer && deals.day < Ledger::due(&claim);
             let inputs = if claim.phase == Phase::Offered && (done.is_some() || early) {
@@ -453,6 +457,9 @@ impl<'a> Actions<'a> {
                 if let Some((thing, (from, input))) =
                     inputs.clone().find(|(_, (_, input))| input.phase == Phase::Offered)
                 {
+                    if notifications.is_some() {
+                        return Vec::new();
+                    }
                     return vec![format!("# {id} has to wait: {} hasn't given {thing} yet, as {from}", input.by)];
                 }
                 let asked = |why: String| match part(needs, id, &claim.by) {
@@ -470,7 +477,7 @@ impl<'a> Actions<'a> {
                     Some(_) => format!("read {from} # the {thing} from {}, for {id}{}", input.by, wrong(from, input)),
                     None => format!("# {} says that {thing} is there, without a text: {from}", input.by),
                 });
-                return wanted
+                return wanted()
                     .into_iter()
                     .chain(inputs)
                     .chain([format!("# give {done} TEXT # {}", asked(why))])
@@ -485,10 +492,10 @@ impl<'a> Actions<'a> {
             let given = Some(&claim).filter(|claim| claim.content.is_some() && !event.starts_with("refute "));
             let given = given.map(|claim| format!("read {id} # what {} gave", claim.by));
             let line = format!("{}add {event} # {why}", if event.starts_with("cancel ") { "" } else { "# " });
-            wanted.into_iter().chain(given).chain([line]).collect()
+            wanted().into_iter().chain(given).chain([line]).collect()
         };
         let mut cancelled = HashSet::new();
-        for action in todo.take(shown).flat_map(line) {
+        for action in todo.map(line).filter(|rows| notifications.is_none() || !rows.is_empty()).take(shown).flatten() {
             if let Some(id) = action.strip_prefix("add cancel ").and_then(|s| s.split(' ').next())
                 && let Some(claim) = deals.find(id)
             {
@@ -812,7 +819,7 @@ impl Source {
 }
 
 type Input = (String, Option<(lines::Name, Source)>);
-const INDEXED_INPUTS: usize = 1024;
+const INDEXED_INPUTS: usize = 12 * 1024;
 
 #[derive(Default)]
 struct Suppliers {
@@ -826,6 +833,10 @@ impl Suppliers {
         self.offsets.len()
     }
 
+    fn full(&self) -> bool {
+        self.len() >= INDEXED_INPUTS || self.text.len() >= 256 * 1024
+    }
+
     fn suffix(&self, thing: &str) -> Option<&str> {
         let i = self.keys.find(thing, |i| {
             let [start, split] = self.offsets[i as usize];
@@ -836,7 +847,7 @@ impl Suppliers {
     }
 
     fn record(&mut self, thing: &str, suffix: &str) {
-        if self.len() == INDEXED_INPUTS || self.suffix(thing).is_some() {
+        if self.full() || self.suffix(thing).is_some() {
             return;
         }
         self.keys.push(thing);
@@ -895,10 +906,10 @@ impl Inputs {
                 if self.complete || result.iter().all(|row| row.1.is_some()) {
                     return result;
                 }
-                let mut extra = self.sources.len().min(INDEXED_INPUTS - self.sources.len());
+                let mut extra = self.sources.len().min(1024);
                 for (from, other) in deals.called(need) {
                     if pending.is_empty() && result[0].1.is_some() {
-                        if extra == 0 {
+                        if extra == 0 || self.sources.full() {
                             return result;
                         }
                         extra -= 1;
@@ -926,7 +937,7 @@ impl Inputs {
                         }
                     });
                 }
-                self.complete = same && self.sources.len() < INDEXED_INPUTS;
+                self.complete = same && !self.sources.full();
                 result
             })
             .unwrap_or_default()

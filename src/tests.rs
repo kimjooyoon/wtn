@@ -840,12 +840,12 @@ fn indexed_suppliers_keep_utf8_names_and_rounds_across_large_offsets() {
     let item = "재료".repeat(15);
     let mut needs = format!("need {need} by ann wants result\n");
     let mut ledger = String::from("deposit ann 50000\ndeposit eve 50000\n");
-    for i in 0..1000 {
+    for i in 0..2700 {
         needs.push_str(&format!("product 가{i:04} by bob gives {item}{i} cost=5\n"));
         ledger.push_str(&format!("offer {need}.07.가{i:04} ann 5 bob\n"));
     }
     for (i, name) in
-        ["missing".to_owned(), "absent".to_owned(), format!("{item}999"), format!("{item}9"), format!("{item}99")]
+        ["missing".to_owned(), "absent".to_owned(), format!("{item}2699"), format!("{item}9"), format!("{item}99")]
             .iter()
             .enumerate()
     {
@@ -854,7 +854,7 @@ fn indexed_suppliers_keep_utf8_names_and_rounds_across_large_offsets() {
     }
     let mut market = folder.market(&needs, &ledger);
     let answer = market.ask("next", "eve").unwrap();
-    for (task, source) in [(2, 999), (3, 9), (4, 99)] {
+    for (task, source) in [(2, 2699), (3, 9), (4, 99)] {
         assert!(
             answer.contains(&format!(
                 "# {need}.0{task}.s{task} has to wait: bob hasn't given {item}{source} yet, as {need}.07.가{source:04}"
@@ -866,13 +866,13 @@ fn indexed_suppliers_keep_utf8_names_and_rounds_across_large_offsets() {
 
 #[test]
 fn input_index_preserves_first_provider_and_falls_back_beyond_capacity() {
-    for count in [2, 1023, 1024, 1025] {
+    for count in [2, 1023, 1024, 1025, 12289] {
         let folder = Folder::new("input-index");
         let mut needs = String::from("need n by ann wants result\n");
-        let mut ledger = String::from("deposit ann 50000\ndeposit eve 50000\ndeposit pal 50000\n");
+        let mut ledger = String::from("deposit ann 100000\ndeposit eve 50000\ndeposit pal 50000\n");
         for i in 0..count {
-            needs.push_str(&format!("product p{i:04} by bob gives t{i} cost=5\n"));
-            ledger.push_str(&format!("offer n.p{i:04} ann 5 bob\n"));
+            needs.push_str(&format!("product p{i:05} by bob gives t{i} cost=5\n"));
+            ledger.push_str(&format!("offer n.p{i:05} ann 5 bob\n"));
         }
         needs.push_str("product z by mal gives t0 cost=5\n");
         ledger.push_str("offer n.z ann 5 mal\n");
@@ -883,8 +883,8 @@ fn input_index_preserves_first_provider_and_falls_back_beyond_capacity() {
         }
         let mut market = folder.market(&needs, &ledger);
         let answer = market.ask("next", "eve").unwrap();
-        assert_eq!(answer.matches("as n.p0000").count(), 3, "{answer}");
-        assert!(answer.contains(&format!("as n.p{:04}", count - 1)), "{answer}");
+        assert_eq!(answer.matches("as n.p00000").count(), 3, "{answer}");
+        assert!(answer.contains(&format!("as n.p{:05}", count - 1)), "{answer}");
         for i in [1, 4, 5] {
             assert!(answer.contains(&format!("# give n.s{i} eve")), "{answer}");
         }
@@ -1861,6 +1861,36 @@ fn poll_pages_matches_separate_pages_even_with_repeated_instructions() {
     for (cmd, args) in [("poll", names), ("wait", "ann 0"), ("poll-groups", names)] {
         assert_eq!(single.ask(cmd, args), many.ask(cmd, args));
     }
+}
+
+#[test]
+fn blocked_tasks_do_not_spend_notification_slots() {
+    let folder = Folder::new("blocked-delivery");
+    let needs = "need n by ann wants result\nproduct s by eve takes table gives result cost=5\n\
+        product t by eve gives result cost=5\nproduct z by bob gives table cost=5\n";
+    let mut ledger = String::from("deposit eve 50000\ndeposit ann 50000\ndeposit bob 100\noffer n.z ann 5 bob\n");
+    for i in 0..1025 {
+        let product = if i < 1001 { "s" } else { "t" };
+        ledger.push_str(&format!("offer n.{i:04}.{product} ann 5 eve\n"));
+    }
+    let mut m = folder.market(needs, &ledger);
+    let preview = m.next("eve", 20).unwrap();
+    assert_eq!(preview.matches("has to wait").count(), 20);
+    assert!(!preview.contains("# give"));
+    let first = m.ask("wait", "eve 0").unwrap();
+    assert_eq!(first.lines().count(), 20);
+    for (i, line) in first.lines().enumerate() {
+        assert!(line.starts_with(&format!("# give n.{}.t eve TEXT", 1001 + i)), "{line}");
+    }
+    let next: lines::Value = m.ask("poll", "eve").unwrap().parse().unwrap();
+    let last = next["eve"].as_str().unwrap();
+    assert_eq!(last.lines().count(), 4);
+    assert!(last.starts_with("# give n.1021.t"));
+    assert_eq!(m.ask("poll-index", "1 eve").unwrap(), "[[],[]]");
+    assert_eq!(m.ask("wait", "eve 0").unwrap(), "# nothing new for eve");
+    m.ask("give", "n.z bob data").unwrap();
+    let fresh = m.ask("wait", "eve 0").unwrap();
+    assert!(fresh.contains("read n.z") && fresh.contains("# give n.0000.s"), "{fresh}");
 }
 
 #[test]
