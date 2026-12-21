@@ -45,6 +45,7 @@ enum Kind {
     CommitRevision,
     Limit(u64),
     MinEarned(u64),
+    Tickets,
     Names(usize),
     Candidates,
     CompactIds(usize),
@@ -542,6 +543,12 @@ const TOOLS: &[Tool] = &[
         true,
     ),
     Tool(
+        "commit_group",
+        "Publish 2–256 reviewed groupable tickets from this trusted router at one revision in ticket order. Disjoint jobs only. Up to 32768 jobs and 1048576 event bytes total. Returns results with earnings per ticket. On verify_ids reconcile without resubmitting.",
+        &[("tickets", Tickets)],
+        true,
+    ),
+    Tool(
         "commit_exact",
         "Publish only the prepared reuse_exact events at their reviewed revision. Supply the preview ticket once in this session. On verify_ids check earnings without resubmitting.",
         &[
@@ -595,6 +602,12 @@ const TOOLS: &[Tool] = &[
             ),
             ("resume", OptionalName),
             ("since", OptionalName),
+            (
+                "groupable",
+                Flag(
+                    "With prepare:true and --sessions, permit the trusted router to publish this ticket using commit_group.",
+                ),
+            ),
             (
                 "prepare",
                 Flag(
@@ -785,6 +798,9 @@ impl Tool {
                          "properties":{"prefix":{"type":"string"},"suffixes":{"type":"string","minLength":1}},
                          "description":"Prepend prefix literally to each of 1–1024 distinct suffixes joined with single ASCII spaces. Each resulting ID must fit in 500 bytes."}],
                     "description":"Rank only these IDs, e.g. offer_changes.added. Skip unavailable or ineligible jobs. Empty selects none. Omit for the whole market. Repeat the same list on commit."})
+                }
+                Tickets => {
+                    json!({"type":"array","minItems":2,"maxItems":256,"uniqueItems":true,"items":{"type":"string","minLength":1}})
                 }
                 Names(max) | CompactIds(max) => {
                     let array =
@@ -1059,6 +1075,13 @@ impl Tool {
                                     && (!v.is_object() || prefix.len() + id.len() <= lines::events::LONG_NAME)
                                     && name(id)
                             })
+                    }),
+                    Tickets => v.as_array().is_some_and(|list| {
+                        (2..=256).contains(&list.len())
+                            && list
+                                .iter()
+                                .enumerate()
+                                .all(|(i, t)| t.as_str().is_some_and(name) && !list[..i].contains(t))
                     }),
                     Names(max) | CompactIds(max) => v.as_array().is_some_and(|names| {
                         (1..=max).contains(&names.len()) && names.iter().all(|n| n.as_str().is_some_and(name))
@@ -1623,6 +1646,72 @@ fn snapshot<'a>(m: &'a mut Market, expected: &str, revision: &mut Option<String>
     }
     *revision = Some(current);
     Ok(ledger)
+}
+
+// Only explicitly delegated tickets from this trusted router may cross slots.
+// Keep the reviewed order and use one revision check under the writer lock.
+fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], tickets: &[Value]) -> Result<Value, String> {
+    let mut slots = Vec::with_capacity(tickets.len());
+    let mut events = String::new();
+    let mut revision = None;
+    let mut cost = 0;
+    let mut count = 0;
+    for ticket in tickets {
+        let (slot, batch) = sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| Some((i, s.pending.as_ref()?)))
+            .find(|(_, b)| b.groupable && ticket == &b.ticket)
+            .ok_or("preview_expired: expected a pending groupable ticket")?;
+        if *revision.get_or_insert(&batch.revision) != &batch.revision {
+            return Err("preview_expired: group revisions differ".into());
+        }
+        if batch.end > LIMIT - events.len() {
+            return Err("Group exceeds 1048576 event bytes".into());
+        }
+        let text = batch.events.materialize(batch.end, who)?;
+        count += text.lines().count();
+        if count > 32768 {
+            return Err("Group exceeds 32768 jobs".into());
+        }
+        slots.push((slot, events.len()..events.len() + batch.end, batch.cost));
+        events.push_str(&text);
+        cost += batch.cost;
+    }
+    let revision = revision.unwrap().clone();
+    let write = m.deals.add_at_with(&events, &revision, |ledger| {
+        slots
+            .iter()
+            .map(|(_, span, cost)| earnings(ledger, who, Jobs::Published(&events[span.clone()]), *cost, true))
+            .collect::<Vec<_>>()
+    });
+    let (next, receipts) = match write {
+        Ok(pair) => pair,
+        Err(error) => {
+            let mut result = uncertain_exact(error, &revision, who, &events, cost, false)?;
+            for (slot, _, _) in slots {
+                sessions[slot].pending = None;
+            }
+            result["tickets"] = json!(tickets);
+            return Ok(result);
+        }
+    };
+    let mut results = Vec::with_capacity(slots.len());
+    for ((slot, span, _), receipt) in slots.into_iter().zip(receipts) {
+        let session = &mut sessions[slot];
+        let batch = session.pending.take().unwrap();
+        if let Some(terms) = batch.retained
+            && let Some(set) = &mut session.retained
+            && set.revision == revision
+        {
+            set.paid += terms.count;
+            set.revision.clone_from(&next);
+        }
+        let mut item = json!({"ticket":batch.ticket,"slot":slot});
+        attach_earnings(&mut item, &next, &events[span], true, receipt);
+        results.push(item);
+    }
+    Ok(json!({"status":"paid","next_revision":next,"results":results}))
 }
 
 fn publish_exact(
@@ -4561,6 +4650,7 @@ impl Settlement {
 }
 
 struct Prepared {
+    groupable: bool,
     settlement: Option<Box<Settlement>>,
     retained: Option<RetainedBatch>,
     cost: i64,
@@ -4865,11 +4955,14 @@ impl BatchSummary {
     }
 }
 
-fn exact_ticket(revision: &str, unit: u64, minimum: u64, hash: &str, slot: Option<u8>) -> String {
+fn exact_ticket(revision: &str, unit: u64, minimum: u64, hash: &str, slot: Option<u8>, groupable: bool) -> String {
     use std::fmt::Write;
     let mut binding = format!("{revision} {unit} {minimum} {hash}");
     if let Some(slot) = slot {
         write!(binding, " session {slot}").unwrap();
+    }
+    if groupable {
+        binding.push_str(" groupable");
     }
     deals::hash(binding.as_bytes())
 }
@@ -5185,6 +5278,10 @@ fn reuse_exact(
     session: &mut Session,
     peers: (&[Session], &[Session]),
 ) -> Result<Value, String> {
+    let groupable = args["groupable"] == true;
+    if groupable && (session.slot.is_none() || args["prepare"] != true) {
+        return Err("groupable requires --sessions and prepare:true".into());
+    }
     let saved = if let Some(token) = args["policy"].as_str() {
         Some(
             session
@@ -5255,9 +5352,10 @@ fn reuse_exact(
             result["ids"] = selection.ids.clone();
             result["source"] = json!(selection.source);
             if eligible {
-                let ticket = exact_ticket(&revision, unit, minimum, &batch.events.hash, session.slot);
+                let ticket = exact_ticket(&revision, unit, minimum, &batch.events.hash, session.slot, groupable);
                 result["ticket"] = json!(ticket);
                 session.pending = Some(Prepared {
+                    groupable,
                     settlement: Settlement::review(ledger, who, &summary.totals),
                     retained: None,
                     ticket,
@@ -5279,9 +5377,10 @@ fn reuse_exact(
                 session.declined = Some(summary);
                 return result;
             }
-            let ticket = exact_ticket(&revision, price, required, &events.digest(end), session.slot);
+            let ticket = exact_ticket(&revision, price, required, &events.digest(end), session.slot, groupable);
             result["ticket"] = json!(ticket);
             session.pending = Some(Prepared {
+                groupable,
                 settlement: Settlement::review(ledger, who, &summary.totals),
                 retained: None,
                 ticket,
@@ -5710,7 +5809,7 @@ fn reuse_exact(
         }
         // Bind the ticket to the exact ordered events and the reviewed economic terms.
         let hash = deals::hash(events.as_bytes());
-        let ticket = exact_ticket(&revision, unit, minimum, &hash, session.slot);
+        let ticket = exact_ticket(&revision, unit, minimum, &hash, session.slot, groupable);
         debug_assert_eq!(events.len(), event_bytes);
         // Share only identical event representations, keeping economic terms local.
         let range = compress.then(|| {
@@ -5723,6 +5822,7 @@ fn reuse_exact(
             .unwrap_or_else(|| Rc::new(BatchEvents { text: events, range, hash, prefixes }));
         result["ticket"] = json!(ticket);
         session.pending = Some(Prepared {
+            groupable,
             settlement,
             retained: from_retained.then_some(RetainedBatch { count, unit, minimum, limit, budget }),
             ticket,
@@ -6422,6 +6522,7 @@ fn reply(
     let session = &mut sessions[slot];
     let tools = TOOLS.iter().filter(|t| match t.0 {
         "phase_alerts" => multiplex,
+        "commit_group" => multiplex && actor.is_some() && !sponsor,
         "review_reward" | "reward_demand" => sponsor,
         _ => !t.3 || (actor.is_some() && !sponsor),
     });
@@ -6453,6 +6554,8 @@ fn reply(
             }
             let response = if tool.0 == "phase_alerts" {
                 phase_alerts(m, sessions, args)
+            } else if tool.0 == "commit_group" {
+                commit_group(m, actor.unwrap(), sessions, args["tickets"].as_array().unwrap())
             } else if matches!(tool.0, "quote" | "quotes") {
                 quotes.answer(m, args, sessions.len())
             } else {
@@ -6461,7 +6564,10 @@ fn reply(
                 tool.run(m, actor, args, current, (left, right))
             };
             match response {
-                Ok(value) if matches!(tool.0, "commit_exact" | "reuse_exact") && value.get("verify_ids").is_some() => {
+                Ok(value)
+                    if matches!(tool.0, "commit_exact" | "reuse_exact" | "commit_group")
+                        && value.get("verify_ids").is_some() =>
+                {
                     let text = if structured_only { value["error"].clone() } else { Value::String(value.to_string()) };
                     let mut result = json!({"isError":true,"content":[{"type":"text","text":text}]});
                     result["structuredContent"] = value;
@@ -8144,5 +8250,60 @@ fn interleaved_quotes_drop_aliases_on_eviction_or_revision() {
     std::fs::write(&file, format!("{data}product cheaper by bob gives x cost=2\n")).unwrap();
     let fresh = cache.answer(&mut m, &args, 1).unwrap();
     assert_eq!(fresh["items"][2]["offers"][0], "offer longer.cheaper ann 2 bob");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn commit_group_requires_delegation_one_revision_and_disjoint_reviewed_jobs() {
+    let dir = std::env::temp_dir().join(format!("wtn-group-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let h = format!("sha256-{}", deals::hash(b"x"));
+    let text = format!(
+        "deposit p 500\noffer src p 10 {h}\nprove src m 78\noffer a p 20 {h}\noffer b p 25 {h}\noffer c p 30 {h}\noffer d p 40 {h}\n"
+    );
+    std::fs::write(&path, &text).unwrap();
+    let mut m = Market::connect(dir.to_str().unwrap());
+    let mut sessions: [Session; 3] =
+        std::array::from_fn(|i| Session { ready: true, slot: Some(i as u8), ..Session::default() });
+    let mut ask = |slot: usize, name: &str, args: Value| {
+        let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":name,"arguments":args,"_meta":{"io.github.kimjooyoon/session":slot}}});
+        reply(&mut m, Some("m"), false, &mut sessions, &mut Quotes::default(), request).unwrap()
+    };
+    let preview = |id: &str, cost: usize, groupable: bool| json!({"prepare":true,"candidates":[id],"unit_cost":cost,"min_margin":1,"groupable":groupable});
+    let ticket = |r: Value| {
+        assert!(r["result"]["structuredContent"]["ticket"].is_string(), "{r}");
+        r["result"]["structuredContent"]["ticket"].clone()
+    };
+    let group = |a: &Value, b: &Value| json!({"tickets":[a,b]});
+    let private = ticket(ask(0, "reuse_exact", preview("a", 1, false)));
+    let b = ticket(ask(1, "reuse_exact", preview("b", 2, true)));
+    assert_eq!(ask(2, "commit_group", group(&private, &b))["result"]["isError"], true);
+    let a = ticket(ask(0, "reuse_exact", preview("a", 1, true)));
+    assert_ne!(a, private);
+    assert_eq!(ask(2, "commit_group", group(&a, &a))["error"]["code"], -32602);
+    let overlap = ticket(ask(2, "reuse_exact", preview("a", 3, true)));
+    assert_eq!(ask(2, "commit_group", group(&a, &overlap))["result"]["isError"], true);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    let paid = ask(2, "commit_group", group(&b, &a));
+    let receipt = &paid["result"]["structuredContent"];
+    assert_eq!(receipt["status"], "paid", "{paid}");
+    for (i, (slot, t)) in [(1, &b), (0, &a)].into_iter().enumerate() {
+        let item = &receipt["results"][i];
+        assert_eq!(item["slot"], slot);
+        assert_eq!(&item["ticket"], t);
+        assert_eq!(item["earnings"]["cost"], slot + 1);
+        assert_eq!(item["earnings"]["counts"]["paid"], 1);
+        assert_eq!(item["earnings"]["revision"], receipt["next_revision"]);
+    }
+    assert_eq!(ask(2, "commit_group", group(&b, &a))["result"]["isError"], true);
+    assert_eq!(ask(0, "commit_exact", json!({"ticket":a}))["result"]["isError"], true);
+    let c = ticket(ask(0, "reuse_exact", preview("c", 3, true)));
+    assert_eq!(ask(1, "commit_group", group(&c, &overlap))["result"]["isError"], true);
+    let d = ticket(ask(1, "reuse_exact", preview("d", 4, true)));
+    let expected = format!("{text}reuse b m src\nreuse a m src\ndeposit p 1\n");
+    std::fs::write(&path, &expected).unwrap();
+    assert_eq!(ask(1, "commit_group", group(&c, &d))["result"]["isError"], true);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
     std::fs::remove_dir_all(dir).unwrap();
 }
