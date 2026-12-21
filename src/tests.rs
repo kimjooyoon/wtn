@@ -2588,3 +2588,37 @@ fn snapshot_phase_limits_reject_whole_lines_and_recover() {
     assert_eq!(rows[5]["counts"]["missing"], 1);
     assert_eq!(rows[6]["counts"]["offered"], 2);
 }
+
+#[test]
+fn paid_lines_preserve_escaped_fields_and_day_across_output_buffers() {
+    let mut escaped = Vec::new();
+    crate::paid_line(&mut escaped, "x\n", "a\"b", "한\\글", b"}\n").unwrap();
+    let row: lines::Value = serde_json::from_slice(&escaped).unwrap();
+    assert_eq!(row["claim"], "a\"b");
+    assert_eq!(row["by"], "x\n");
+    assert_eq!(row["payer"], "한\\글");
+    let folder = Folder::new("paid-escaped");
+    let mut market = folder.market(
+        "",
+        r#"deposit 갑-x 200
+deposit 을.y 200
+offer a.끝 갑-x 10 을.y
+claim a.끝 을.y
+accept a.끝 갑-x
+day"#,
+    );
+    let ledger = market.ledger();
+    let id = r#"a.끝"#;
+    let (_, expected) = ledger.inspect(id).unwrap();
+    assert_eq!(expected["phase"], "paid");
+    assert_eq!(expected["today"], 1);
+    let input = format!(" claim  {id} \r\n").repeat(1024);
+    let mut out = Vec::new();
+    crate::stream(ledger, None, input.as_bytes(), &mut out).unwrap();
+    assert!(out == format!("{expected}\n").repeat(1024).as_bytes());
+    let mut short = [0; 64];
+    assert_eq!(
+        crate::stream(ledger, None, input.as_bytes(), &mut short[..]).unwrap_err().kind(),
+        std::io::ErrorKind::WriteZero
+    );
+}

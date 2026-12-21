@@ -58,6 +58,16 @@ fn write_answer(output: &mut impl Write, answer: &impl serde::Serialize) -> io::
     output.write_all(b"\n")
 }
 
+fn paid_line(out: &mut impl Write, by: &str, id: &str, payer: &str, tail: &[u8]) -> io::Result<()> {
+    out.write_all(br#"{"amount":null,"bond":null,"by":"#)?;
+    serde_json::to_writer(&mut *out, by)?;
+    out.write_all(br#","claim":"#)?;
+    serde_json::to_writer(&mut *out, id)?;
+    out.write_all(br#","due_on_day":null,"payer":"#)?;
+    serde_json::to_writer(&mut *out, payer)?;
+    out.write_all(tail)
+}
+
 fn stream(
     ledger: &deals::Ledger,
     quotes: Option<&needs::Document>,
@@ -65,7 +75,8 @@ fn stream(
     output: impl Write,
 ) -> io::Result<()> {
     let mut input = io::BufReader::new(input);
-    let mut output = io::BufWriter::new(output);
+    let mut output = io::BufWriter::with_capacity(64 << 10, output);
+    let tail = format!(",\"phase\":\"paid\",\"reward\":null,\"stake\":null,\"today\":{}}}\n", ledger.day);
     let mut claims = ledger.claim_views();
     let mut phases = ledger.phase_labels();
     let mut line = String::new();
@@ -82,7 +93,13 @@ fn stream(
             } else if name == "claim" && !argument.is_empty() {
                 let id = argument.trim();
                 if let Some(claim) = claims(id) {
-                    write_answer(&mut output, &claim.answer(id, Some(ledger.day)))?;
+                    if claim.phase == deals::Phase::Paid
+                        && [claim.reward, claim.bond, claim.stake] == [deals::Purse::default(); 3]
+                    {
+                        paid_line(&mut output, claim.by, id, claim.payer, tail.as_bytes())?;
+                    } else {
+                        write_answer(&mut output, &claim.answer(id, Some(ledger.day)))?;
+                    }
                     continue;
                 }
                 Err(format!("there is no claim {id}"))
