@@ -1364,8 +1364,9 @@ impl Tool {
                 let mut changes = Vec::new();
                 if watch.dirty != [0; 4] {
                     for i in 0..receipt.parts.len() {
-                        let (part, cost) = watch.rows.at(i, receipt.parts.len());
+                        let part = watch.rows.part(i, receipt.parts.len());
                         if watch.changed(part) {
+                            let cost = watch.rows.at(i, receipt.parts.len()).1;
                             changes.push(Value::Array(vec![i.into(), receipt.parts[part].row(cost)]));
                         }
                     }
@@ -7599,7 +7600,7 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Resu
             if !parts.is_empty() {
                 let mut inverse = [0u8; 256];
                 for row in 0..n {
-                    inverse[watch.rows.at(row, n).0] = row as u8;
+                    inverse[watch.rows.part(row, n)] = row as u8;
                 }
                 if compact && slots.is_empty() {
                     base = inverse;
@@ -7756,7 +7757,26 @@ enum WatchRows {
 // The base is always a Run or Priced schedule, never another Sparse view.
 struct SparseCosts {
     base: WatchRows,
-    exceptions: Box<[(u8, i64)]>,
+    mask: [u64; 4],
+    width: usize,
+    values: Box<[u8]>,
+}
+
+impl SparseCosts {
+    fn price(&self, i: usize, default: i64) -> i64 {
+        let word = i / 64;
+        let bit = 1u64 << (i % 64);
+        if self.mask[word] & bit == 0 {
+            return default;
+        }
+        // Count overrides before this row, including partial final words.
+        let earlier: u32 = self.mask[..word].iter().map(|w| w.count_ones()).sum();
+        let rank = earlier + (self.mask[word] & (bit - 1)).count_ones();
+        let start = rank as usize * self.width;
+        let mut bytes = [0; 8];
+        bytes[..self.width].copy_from_slice(&self.values[start..start + self.width]);
+        i64::from_le_bytes(bytes)
+    }
 }
 
 impl WatchRows {
@@ -7800,40 +7820,78 @@ impl WatchRows {
         if (2..n).all(|i| value(i) == cost + i as i64 * delta) {
             return self.priced(n, cost, delta);
         }
-        if n >= 32 {
-            // Try disjoint pairs so an outlier in either opening row can be
-            // recovered. Verify every prediction before keeping a schedule.
-            for j in [0, n / 2, n - 2] {
-                let delta = value(j + 1) - value(j);
-                let cost = value(j) - j as i64 * delta;
-                let mut exceptions = [(0u8, 0i64); 8];
-                let mut count = 0;
-                for i in 0..n {
-                    let actual = value(i);
-                    if actual != cost + i as i64 * delta {
-                        if count == exceptions.len() {
-                            count += 1;
-                            break;
-                        }
-                        exceptions[count] = (i as u8, actual);
-                        count += 1;
-                    }
+        if n < 32 {
+            return Self::pack(n, |i| (self.at(i, n).0, value(i)));
+        }
+        let mut costs = [0; 256];
+        for (i, v) in costs[..n].iter_mut().enumerate() {
+            *v = value(i);
+        }
+        self.indexed_costs(&costs[..n])
+    }
+
+    fn indexed_costs(self, costs: &[i64]) -> Self {
+        let n = costs.len();
+        // Compare actual payload sizes. A zero override still sets a bit,
+        // even when the entire payload needs zero bytes.
+        let candidate = |cost: i64, delta: i64| {
+            let mut mask = [0u64; 4];
+            let mut count = 0;
+            let mut bits = 0i64;
+            for (i, &v) in costs.iter().enumerate() {
+                if v != cost + i as i64 * delta {
+                    mask[i / 64] |= 1 << (i % 64);
+                    bits |= v;
+                    count += 1;
                 }
-                if count <= exceptions.len() {
-                    let data =
-                        SparseCosts { base: self.priced(n, cost, delta), exceptions: exceptions[..count].into() };
-                    return Self::Sparse(Rc::new(data), 0);
+            }
+            let width = 8 - bits.leading_zeros() as usize / 8;
+            (count * width, width, mask, cost, delta)
+        };
+        // Skip implausible lines cheaply. The probe selects a representation
+        // only; candidate still checks every cost, including the sample rows.
+        let mut best = candidate(0, 0);
+        for (j, step) in [(0, 1), (n / 2, 1), (n - 3, 1), (1, 2), (0, 2)] {
+            let delta = (costs[j + step] - costs[j]) / step as i64;
+            let cost = costs[j] - j as i64 * delta;
+            if (cost, delta) == (best.3, best.4) || costs[j + 2 * step] != costs[j] + 2 * step as i64 * delta {
+                continue;
+            }
+            let trial = candidate(cost, delta);
+            if trial.0 < best.0 {
+                best = trial;
+                if best.0 == 0 {
+                    break;
                 }
             }
         }
-        Self::pack(n, |i| (self.at(i, n).0, value(i)))
+        let (size, width, mask, cost, delta) = best;
+        if size + std::mem::size_of::<SparseCosts>() >= std::mem::size_of_val(costs) {
+            return Self::pack(n, |i| (self.at(i, n).0, costs[i]));
+        }
+        let mut values = Vec::with_capacity(size);
+        for (i, &v) in costs.iter().enumerate() {
+            if mask[i / 64] & (1 << (i % 64)) != 0 {
+                values.extend_from_slice(&v.to_le_bytes()[..width]);
+            }
+        }
+        let data = SparseCosts { base: self.priced(n, cost, delta), mask, width, values: values.into_boxed_slice() };
+        Self::Sparse(Rc::new(data), 0)
+    }
+
+    fn part(&self, i: usize, n: usize) -> usize {
+        if let Self::Sparse(data, start) = self {
+            data.base.at((i + usize::from(*start)) % n, n).0
+        } else {
+            self.at(i, n).0
+        }
     }
 
     // The first local row determines the only possible offset. Two validated
     // modular permutations with equal steps need no further comparison.
     fn offset(&self, base: &[u8], base_rows: Option<&Self>) -> Option<usize> {
         let n = base.len();
-        let first = usize::from(base[self.at(0, n).0]);
+        let first = usize::from(base[self.part(0, n)]);
         let offset = (n - first) % n;
         if let Some(base_rows) = base_rows {
             if let (Self::Run { step: a, .. }, Self::Run { step: b, .. }) = (base_rows, self) {
@@ -7845,7 +7903,7 @@ impl WatchRows {
                 return Some(offset);
             }
         }
-        (1..n).all(|i| usize::from(base[self.at(i, n).0]) == (first + i) % n).then_some(offset)
+        (1..n).all(|i| usize::from(base[self.part(i, n)]) == (first + i) % n).then_some(offset)
     }
 
     // Invert the validated ledger-to-ticket permutation before checking the
@@ -7902,8 +7960,7 @@ impl WatchRows {
             }
             Self::Sparse(data, _) => {
                 let (part, cost) = data.base.at(i, n);
-                let price = data.exceptions.iter().find(|(row, _)| usize::from(*row) == i).map_or(cost, |&(_, v)| v);
-                (part, price)
+                (part, data.price(i, cost))
             }
             Self::Exact(rows, _) => ((rows[i] & 255) as usize, (rows[i] >> 8) as i64),
         }
@@ -11381,7 +11438,7 @@ fn earnings_sparse_exceptions_follow_rotations_and_reset_on_repricing() {
                 let mut rows = base.clone();
                 for shift in [1, n - 1, n / 2] {
                     rows = rows.with_costs(n, price).rotated(shift, n);
-                    assert_eq!(matches!(rows, WatchRows::Sparse(..)), n >= 32 && count <= 8);
+                    assert_eq!(matches!(rows, WatchRows::Sparse(..)), n >= 32);
                     for i in 0..n {
                         assert_eq!(rows.at(i, n).1, price((i + shift) % n));
                     }
@@ -11389,6 +11446,27 @@ fn earnings_sparse_exceptions_follow_rotations_and_reset_on_repricing() {
                 let fresh = rows.clone().priced(n, 7, 2);
                 for i in 0..n {
                     assert_eq!(fresh.at(i, n), (rows.at(i, n).0, 7 + 2 * i as i64));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn earnings_indexed_costs_roundtrip_widths_and_mask_boundaries() {
+    for n in [32, 63, 64, 65, 127, 128, 129, 191, 192, 193, 255, 256] {
+        for high in [0, 1, 255, 256, 65535, 65536, 1 << 24, 1 << 32, 1 << 40, MAX_BATCH_COST as i64] {
+            for stride in [1, 2, 7, 31, 63, 64, 65] {
+                let price = |i: usize| if i.is_multiple_of(stride) || i + 1 == n { high } else { i as i64 + 500 };
+                let base = WatchRows::pack(n, |i| (if i < 2 { 1 - i } else { i }, 0));
+                let rows = base.clone().with_costs(n, price);
+                for shift in [0, n - 1, n / 2] {
+                    let rotated = rows.rotated(shift, n);
+                    for i in 0..n {
+                        let j = (i + shift) % n;
+                        assert_eq!(rotated.at(i, n), (base.at(j, n).0, price(j)));
+                        assert_eq!(rotated.part(i, n), base.at(j, n).0);
+                    }
                 }
             }
         }
