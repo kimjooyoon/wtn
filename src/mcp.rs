@@ -2363,6 +2363,35 @@ fn retained_receipt_blocks_preserve_bindings_and_positions() {
     assert!(saved.words(32768).is_err());
 }
 
+#[test]
+fn receipt_lookahead_preserves_exact_cursor_budgets() {
+    let ledger = deals::Ledger::default();
+    let revision = "a".repeat(64);
+    for count in [1usize, 2, 9, 10, 11, 99, 100, 101, 1001, 10001, 32768] {
+        let mut args = json!({"ids":vec!["한";count].join(" ")});
+        let mut query = |start, limit| receipts(&ledger, &mut args, Some((limit, start, revision.clone())), None);
+        for start in [count.saturating_sub(2), count - 1] {
+            let end = query(start, 1024).unwrap();
+            let size = json_bytes(&end);
+            assert_eq!(end["next_cursor"], Value::Null);
+            assert_eq!(end["positions"].as_array().unwrap().len(), count - start);
+            assert_eq!(query(start, size).unwrap(), end);
+            let smaller = query(start, size - 1);
+            if start + 1 == count {
+                assert!(smaller.unwrap_err().contains(&format!("{size} bytes")));
+            } else {
+                let page = smaller.unwrap();
+                assert_eq!(page["next_cursor"], (count - 1).to_string());
+                assert_eq!(page["positions"], json!([null]));
+                let exact = json_bytes(&page);
+                assert_eq!(query(start, exact).unwrap(), page);
+                assert!(query(start, exact - 1).is_err());
+            }
+        }
+        assert_eq!(query(count, 1024).unwrap_err(), "cursor outside receipt IDs");
+    }
+}
+
 fn receipts(
     ledger: &deals::Ledger,
     args: &mut Value,
@@ -2399,35 +2428,26 @@ fn receipts(
         let mut buffer = prefix.to_owned();
         let mut positions = Vec::new();
         if let Some((limit, start, revision)) = options {
-            let total = match &mut jobs {
-                JobIds::Sequence { numbers, .. } => {
-                    let count = numbers.len();
-                    if start > 0 {
-                        numbers.nth(start - 1);
-                    }
-                    count
-                }
+            match &mut jobs {
                 JobIds::Borrowed(words) if let Some(saved) = saved => {
                     *words = Box::new(saved.words(start)?);
-                    saved.count
                 }
-                JobIds::Borrowed(words) => {
-                    if start > 0 {
-                        words.nth(start - 1);
-                    }
-                    ids.as_array().map_or_else(|| compact_ids(ids).unwrap().1.split(' ').count(), Vec::len)
+                JobIds::Borrowed(words) if start > 0 => {
+                    words.nth(start - 1);
                 }
-            };
-            if start >= total {
-                return Err("cursor outside receipt IDs".into());
+                JobIds::Sequence { numbers, .. } if start > 0 => {
+                    numbers.nth(start - 1);
+                }
+                _ => {}
             }
+            let mut id = jobs.next().ok_or("cursor outside receipt IDs")?;
             page["revision"] = revision.into();
             page["next_cursor"] = Value::Null;
             if let Some(saved) = saved {
                 page["resume"] = saved.token.as_str().into();
             }
             let mut bytes = json_bytes(&page) - 4;
-            while let Some(id) = jobs.next() {
+            loop {
                 let old = rows.len();
                 let value = position(lookup_id(&mut buffer, prefix, id), &mut rows);
                 let next = start + positions.len() + 1;
@@ -2435,7 +2455,8 @@ fn receipts(
                 if old < rows.len() {
                     bytes += json_bytes(&rows[old]) + usize::from(old > 0);
                 }
-                let needed = bytes + if next == total { 4 } else { 3 + next.ilog10() as usize };
+                let following = jobs.next();
+                let needed = bytes + if following.is_none() { 4 } else { 3 + next.ilog10() as usize };
                 if needed > limit {
                     if positions.is_empty() {
                         return Err(format!("First receipt needs {needed} bytes. Increase max_bytes."));
@@ -2445,6 +2466,8 @@ fn receipts(
                     break;
                 }
                 positions.push(value);
+                let Some(following) = following else { break };
+                id = following;
             }
         } else {
             while let Some(id) = jobs.next() {
