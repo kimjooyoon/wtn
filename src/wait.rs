@@ -243,14 +243,33 @@ impl Packed {
     }
 }
 
+pub(crate) struct Idle {
+    who: String,
+    deals: String,
+    needs: String,
+    history: [u8; 32],
+}
+
 impl Market {
     pub fn drain(&mut self, who: &str) -> Result<String, String> {
         if !wtn::id_word(who) {
             return Err("poll-drain requires one name".into());
         }
+        use sha2::{Digest, Sha256};
         let remembered = self.deals.remembered(who);
+        let (ledger, deals) = self.deals.read_versioned()?;
+        let (document, needs) = self.needs.ready_versioned(["gaps"])?;
+        let history = || -> [u8; 32] { Sha256::digest(remembered.as_bytes()).into() };
+        if let Some(idle) = &self.idle
+            && idle.who == who
+            && idle.deals == deals
+            && idle.needs == needs
+            && idle.history == history()
+        {
+            return Ok("[]".into());
+        }
         let mut told = history_keys(&remembered);
-        let mut actions = Actions::new(self.deals.read()?, self.needs.ready(["gaps"])?);
+        let mut actions = Actions::new(ledger, document);
         let mut pack = Packed::default();
         let new = unseen(&mut actions, who, &mut told, DRAIN_LINES, Some(&mut pack));
         let answer = serde_json::to_string(&pack.rows).map_err(|e| e.to_string())?;
@@ -258,6 +277,8 @@ impl Market {
         if !new.is_empty() || told.len() != remembered.lines().count() {
             record_page(&mut told, &new);
             self.deals.remember(who, &told.join("\n"));
+        } else if who.len() <= lines::events::LONG_NAME {
+            self.idle = Some(Box::new(Idle { who: who.into(), deals, needs, history: history() }));
         }
         Ok(answer)
     }

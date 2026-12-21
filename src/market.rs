@@ -82,6 +82,7 @@ const COUNTED: i64 = 100;
 pub struct Market {
     pub needs: Store<Document>,
     pub deals: Store<Ledger>,
+    pub(crate) idle: Option<Box<crate::wait::Idle>>,
 }
 
 impl Market {
@@ -96,6 +97,7 @@ impl Market {
 
     pub fn connect(folder: &str) -> Market {
         Market {
+            idle: None,
             needs: Store::new(&format!("{folder}/market.needs")),
             deals: Store::new(&format!("{folder}/market.deals")),
         }

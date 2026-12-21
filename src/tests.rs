@@ -33,7 +33,11 @@ impl Folder {
     fn with_keys(&self, keys: &str) -> Market {
         let store = |name: &str| (self.0.join(name).to_str().unwrap().to_string(), self.0.join(keys));
         let ((needs, keys), (deals, _)) = (store("market.needs"), store("market.deals"));
-        Market { needs: lines::Store::with_keys(&needs, keys.clone()), deals: lines::Store::with_keys(&deals, keys) }
+        Market {
+            idle: None,
+            needs: lines::Store::with_keys(&needs, keys.clone()),
+            deals: lines::Store::with_keys(&deals, keys),
+        }
     }
 
     fn market(&self, needs: &str, deals: &str) -> Market {
@@ -744,7 +748,7 @@ fn who_waits_is_woken_once_for_each_thing() {
         let store = |name: &str| (folder.0.join(name).to_str().unwrap().to_string(), folder.0.join("keys"));
         let ((needs, keys), (deals, _)) = (store("market.needs"), store("market.deals"));
         let needs = lines::Store::with_keys(&needs, keys.clone()).with_cache(cache.clone());
-        Market { needs, deals: lines::Store::with_keys(&deals, keys).with_cache(cache.clone()) }
+        Market { idle: None, needs, deals: lines::Store::with_keys(&deals, keys).with_cache(cache.clone()) }
     };
     let ask = |tool: &str, argument: &str| open().ask(tool, argument).unwrap();
     assert_eq!(ask("wait", "bob 0"), "# nothing new for bob");
@@ -790,7 +794,7 @@ fn who_has_much_to_do_still_hears_of_more() {
         let store = |name: &str| (file(name), folder.0.join("keys"), folder.0.join("cache"));
         let ((needs, keys, cache), (deals, ..)) = (store("market.needs"), store("market.deals"));
         let needs = lines::Store::with_keys(&needs, keys.clone()).with_cache(cache.clone());
-        Market { needs, deals: lines::Store::with_keys(&deals, keys).with_cache(cache) }
+        Market { idle: None, needs, deals: lines::Store::with_keys(&deals, keys).with_cache(cache) }
     };
     let ask = |tool: &str, argument: &str| open().ask(tool, argument).unwrap();
     let claims = |answer: &str| answer.lines().filter(|line| line.starts_with("# give")).count();
@@ -2398,4 +2402,32 @@ fn drain_shares_history_and_preserves_recipient_order() {
     assert_eq!(pages.deals.remembered("eve"), drain.deals.remembered("eve"));
     assert_eq!(drain.ask("poll-drain", "eve").unwrap(), "[]");
     assert!(drain.deals.remembered("bob").is_empty());
+}
+
+#[test]
+fn idle_drain_rechecks_both_revisions_recipient_and_external_history() {
+    let folder = Folder::new("idle-drain");
+    let mut reader = folder.market("need n by ann wants x", "deposit ann 100\ndeposit bob 100\noffer first ann 5 bob");
+    let mut writer = Market::open(folder.0.to_str().unwrap()).unwrap();
+    let poll = |m: &mut Market, who: &str| m.ask("poll-drain", who).unwrap();
+    for _ in 0..3 {
+        assert_eq!(poll(&mut reader, "ann"), "[]");
+    }
+    let first = poll(&mut reader, "bob");
+    assert!(first.contains("# give first bob TEXT"));
+    for _ in 0..2 {
+        assert_eq!(poll(&mut reader, "bob"), "[]");
+    }
+    writer.deals.remember("bob", "");
+    assert_eq!(poll(&mut reader, "bob"), first);
+    assert_eq!(poll(&mut reader, "bob"), "[]");
+    writer.ask("add", "offer second ann 5 bob").unwrap();
+    let second = poll(&mut reader, "bob");
+    assert!(second.contains("# give second bob TEXT") && !second.contains("first"));
+    assert_eq!(poll(&mut reader, "ann"), "[]");
+    writer.ask("add", "product p by bob gives x cost=10").unwrap();
+    assert!(poll(&mut reader, "ann").contains("buy n # costs 10"));
+    assert_eq!(poll(&mut reader, "ann"), "[]");
+    std::fs::remove_file(folder.0.join("market.deals")).unwrap();
+    assert!(reader.ask("poll-drain", "ann").is_err());
 }
