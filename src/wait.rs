@@ -243,11 +243,29 @@ impl Packed {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct Idle {
-    who: String,
-    deals: String,
-    needs: String,
-    history: [u8; 32],
+    keys: Vec<[u8; 32]>,
+}
+
+impl Idle {
+    fn key(deals: &str, needs: &str, who: &str, history: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for field in [deals, needs, who, history] {
+            hash.update(field.len().to_le_bytes());
+            hash.update(field.as_bytes());
+        }
+        hash.finalize().into()
+    }
+
+    fn insert(&mut self, key: [u8; 32]) {
+        if self.keys.len() <= u8::MAX as usize {
+            self.keys.push(key);
+        } else {
+            self.keys[usize::from(key[0])] = key;
+        }
+    }
 }
 
 impl Market {
@@ -255,17 +273,11 @@ impl Market {
         if !wtn::id_word(who) {
             return Err("poll-drain requires one name".into());
         }
-        use sha2::{Digest, Sha256};
         let remembered = self.deals.remembered(who);
         let (ledger, deals) = self.deals.read_versioned()?;
         let (document, needs) = self.needs.ready_versioned(["gaps"])?;
-        let history = || -> [u8; 32] { Sha256::digest(remembered.as_bytes()).into() };
-        if let Some(idle) = &self.idle
-            && idle.who == who
-            && idle.deals == deals
-            && idle.needs == needs
-            && idle.history == history()
-        {
+        let key = Idle::key(&deals, &needs, who, &remembered);
+        if self.idle.keys.contains(&key) {
             return Ok("[]".into());
         }
         let mut told = history_keys(&remembered);
@@ -277,8 +289,8 @@ impl Market {
         if !new.is_empty() || told.len() != remembered.lines().count() {
             record_page(&mut told, &new);
             self.deals.remember(who, &told.join("\n"));
-        } else if who.len() <= lines::events::LONG_NAME {
-            self.idle = Some(Box::new(Idle { who: who.into(), deals, needs, history: history() }));
+        } else {
+            self.idle.insert(key);
         }
         Ok(answer)
     }
@@ -505,4 +517,21 @@ fn drain_keeps_escaped_ids_and_run_boundaries() {
             ["buy ", ["a", "b"], ""]
         ])
     );
+}
+
+#[test]
+fn idle_drain_bounds_storage_and_checks_the_whole_key() {
+    let mut idle = Idle::default();
+    for byte in 0..=u8::MAX {
+        idle.insert([byte; 32]);
+    }
+    let mut next = [7; 32];
+    next[31] = 8;
+    assert!(!idle.keys.contains(&next));
+    idle.insert(next);
+    assert_eq!(idle.keys.len(), 256);
+    assert!(idle.keys.contains(&next));
+    assert!(!idle.keys.contains(&[7; 32]));
+    assert!(idle.keys.contains(&[8; 32]));
+    assert_ne!(Idle::key("d", "n", "ab", "c"), Idle::key("d", "n", "a", "bc"));
 }

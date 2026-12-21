@@ -34,7 +34,7 @@ impl Folder {
         let store = |name: &str| (self.0.join(name).to_str().unwrap().to_string(), self.0.join(keys));
         let ((needs, keys), (deals, _)) = (store("market.needs"), store("market.deals"));
         Market {
-            idle: None,
+            idle: Default::default(),
             needs: lines::Store::with_keys(&needs, keys.clone()),
             deals: lines::Store::with_keys(&deals, keys),
         }
@@ -748,7 +748,11 @@ fn who_waits_is_woken_once_for_each_thing() {
         let store = |name: &str| (folder.0.join(name).to_str().unwrap().to_string(), folder.0.join("keys"));
         let ((needs, keys), (deals, _)) = (store("market.needs"), store("market.deals"));
         let needs = lines::Store::with_keys(&needs, keys.clone()).with_cache(cache.clone());
-        Market { idle: None, needs, deals: lines::Store::with_keys(&deals, keys).with_cache(cache.clone()) }
+        Market {
+            idle: Default::default(),
+            needs,
+            deals: lines::Store::with_keys(&deals, keys).with_cache(cache.clone()),
+        }
     };
     let ask = |tool: &str, argument: &str| open().ask(tool, argument).unwrap();
     assert_eq!(ask("wait", "bob 0"), "# nothing new for bob");
@@ -794,7 +798,7 @@ fn who_has_much_to_do_still_hears_of_more() {
         let store = |name: &str| (file(name), folder.0.join("keys"), folder.0.join("cache"));
         let ((needs, keys, cache), (deals, ..)) = (store("market.needs"), store("market.deals"));
         let needs = lines::Store::with_keys(&needs, keys.clone()).with_cache(cache.clone());
-        Market { idle: None, needs, deals: lines::Store::with_keys(&deals, keys).with_cache(cache) }
+        Market { idle: Default::default(), needs, deals: lines::Store::with_keys(&deals, keys).with_cache(cache) }
     };
     let ask = |tool: &str, argument: &str| open().ask(tool, argument).unwrap();
     let claims = |answer: &str| answer.lines().filter(|line| line.starts_with("# give")).count();
@@ -2430,4 +2434,27 @@ fn idle_drain_rechecks_both_revisions_recipient_and_external_history() {
     assert_eq!(poll(&mut reader, "ann"), "[]");
     std::fs::remove_file(folder.0.join("market.deals")).unwrap();
     assert!(reader.ask("poll-drain", "ann").is_err());
+}
+
+#[test]
+fn idle_drain_preserves_delivery_across_rotation_and_eviction() {
+    let folder = Folder::new("idle-rotation");
+    let mut market = folder.market("", "deposit payer 1000\ndeposit a0 100\ndeposit a256 100");
+    for i in 0..300 {
+        assert_eq!(market.drain(&format!("a{i}")).unwrap(), "[]");
+    }
+    market.ask("add", "offer first payer 5 a0\noffer last payer 5 a256").unwrap();
+    let a = market.drain("a0").unwrap();
+    assert!(a.contains("# give first a0 TEXT") && !a.contains("last"));
+    assert_eq!(market.drain("a1").unwrap(), "[]");
+    let b = market.drain("a256").unwrap();
+    assert!(b.contains("# give last a256 TEXT") && !b.contains("first"));
+    for _ in 0..2 {
+        for name in ["a0", "a1", "a256"] {
+            assert_eq!(market.drain(name).unwrap(), "[]");
+        }
+    }
+    market.deals.remember("a0", "");
+    assert_eq!(market.drain("a256").unwrap(), "[]");
+    assert_eq!(market.drain("a0").unwrap(), a);
 }
