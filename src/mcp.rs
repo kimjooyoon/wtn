@@ -2144,7 +2144,7 @@ fn reviewed_ranges<'a>(
         let limit = plan["limit"].as_u64().unwrap_or(10) as usize;
         let unit = plan["unit_cost"].as_u64()?;
         let (batch, maker) = sessions.iter().find_map(|session| {
-            let batch = session.pending.as_ref()?;
+            let batch = session.pending.as_deref()?;
             let range = batch.events.range.as_ref()?;
             let checked = range.review.as_ref()?;
             (checked.position == position
@@ -2227,7 +2227,7 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
             }
             (
                 plan,
-                Prepared {
+                Box::new(Prepared {
                     groupable: true,
                     group: None,
                     settlement: Settlement::review(ledger, who, facts),
@@ -2238,7 +2238,7 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
                     events: old.events.clone(),
                     end: old.end,
                     summary: None,
-                },
+                }),
             )
         } else {
             let mut temp = Session { slot: session.slot, ..Session::default() };
@@ -2308,7 +2308,7 @@ struct GroupTicket {
 }
 
 impl GroupTicket {
-    fn issue(staged: &[(usize, Prepared)]) -> Rc<Self> {
+    fn issue(staged: &[(usize, Box<Prepared>)]) -> Rc<Self> {
         use sha2::{Digest, Sha256};
         use std::sync::atomic::{AtomicU64, Ordering};
         static SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -6372,7 +6372,7 @@ fn exact_plan(
             if eligible {
                 let ticket = exact_ticket(&revision, unit, minimum, &batch.events.hash, session.slot, groupable);
                 result["ticket"] = json!(ticket);
-                session.pending = Some(Prepared {
+                session.pending = Some(Box::new(Prepared {
                     groupable,
                     group: None,
                     settlement: Settlement::review(ledger, who, &summary.totals),
@@ -6383,7 +6383,7 @@ fn exact_plan(
                     end: batch.end,
                     events: batch.events.clone(),
                     summary: Some(summary.clone()),
-                });
+                }));
             }
             return Ok(result);
         }
@@ -6398,7 +6398,7 @@ fn exact_plan(
             }
             let ticket = exact_ticket(&revision, price, required, &events.digest(end), session.slot, groupable);
             result["ticket"] = json!(ticket);
-            session.pending = Some(Prepared {
+            session.pending = Some(Box::new(Prepared {
                 groupable,
                 group: None,
                 settlement: Settlement::review(ledger, who, &summary.totals),
@@ -6409,7 +6409,7 @@ fn exact_plan(
                 events,
                 end,
                 summary: Some(summary),
-            });
+            }));
             result
         };
         let mut rising = 0usize;
@@ -6865,7 +6865,7 @@ fn exact_plan(
         } else {
             result["ticket"] = Value::String(ticket.clone());
         }
-        session.pending = Some(Prepared {
+        session.pending = Some(Box::new(Prepared {
             groupable,
             group: None,
             settlement,
@@ -6876,7 +6876,7 @@ fn exact_plan(
             end: event_bytes,
             summary,
             cost: cost as i64,
-        });
+        }));
         return Ok(result);
     }
     if commit.is_some() {
@@ -8276,7 +8276,7 @@ struct Session {
     ready: bool,
     slot: Option<u8>,
     reset_watches: bool,
-    pending: Option<Prepared>,
+    pending: Option<Box<Prepared>>,
     declined: Option<Rc<BatchSummary>>,
     retained: Option<Box<Arrivals>>,
     policy: Option<Rc<SavedPolicy>>,
@@ -8744,6 +8744,7 @@ fn oversized_group_returns_an_error_instead_of_partial_results() {
 
 #[test]
 fn initialize_slots_checks_every_slot_before_changing_any() {
+    assert!(std::mem::size_of::<Session>() <= 128);
     let mut market = Market::connect(".");
     let mut cache = RouterCache::default();
     for count in [1, 2, 3, 256] {
