@@ -12630,3 +12630,34 @@ fn earnings_patch_text_has_exactly_the_array_semantics() {
         assert_eq!(rows.at(i, 256), (255 - i, MAX_BATCH_COST as i64 - i as i64));
     }
 }
+
+#[test]
+fn graph_covers_the_live_tools_and_their_write_scope() {
+    let graph: Value = serde_json::from_str(include_str!("../spec/graph.json")).unwrap();
+    let mut expected = std::collections::BTreeMap::new();
+    for tool in TOOLS {
+        expected.insert(tool.0, if tool.3 { "mcp.write" } else { "mcp.read" });
+    }
+    let mut closures = std::collections::BTreeMap::<&str, std::collections::BTreeSet<&str>>::new();
+    for node in graph["nodes"].as_array().unwrap() {
+        let id = node["id"].as_str().unwrap();
+        let mut inputs = std::collections::BTreeSet::new();
+        if let Some(parents) = node["in"].as_array() {
+            for parent in parents {
+                let key = parent.as_str().unwrap();
+                inputs.insert(key);
+                inputs.extend(closures[key].iter().copied());
+            }
+        }
+        if let Some(op) = node["op"].as_str().filter(|s| s.starts_with("mcp.")) {
+            assert_eq!(expected.remove(id), Some(op), "{id}");
+            assert!(inputs.contains("mcp"), "{id}");
+            if op == "mcp.write" {
+                assert!(inputs.contains("actor") || inputs.contains("sponsor"), "{id}");
+            }
+            assert!(!(inputs.contains("actor") && inputs.contains("sponsor")), "{id}");
+        }
+        assert!(closures.insert(id, inputs).is_none());
+    }
+    assert!(expected.is_empty(), "{expected:?}");
+}
