@@ -25,9 +25,14 @@ libc = "0.2"
 opt-level = 1
 
 [profile.release]
+lto = "fat"
 strip = "symbols"
 overflow-checks = true
 
 [[example]]
 name = "contributions"
 test = true
+
+[profile.agent]
+inherits = "release"
+lto = false
