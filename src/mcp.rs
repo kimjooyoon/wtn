@@ -1639,7 +1639,12 @@ impl Tool {
                     let ledger = snapshot(m, if expected.is_empty() { "latest" } else { expected }, &mut version)?;
                     let version = version.unwrap();
                     let page = &mut cache.phases;
-                    if !page.as_ref().is_some_and(|p| p.version == version && p.ids == args["ids"]) {
+                    let totals = args["counts_only"] == true;
+                    let mut result = if let Some(saved) = page.as_ref().filter(|p| p.version == version)
+                        && let Some(window) = saved.window(&args["ids"])
+                    {
+                        saved.render(ledger.day, repeat, totals, window)
+                    } else {
                         let mut read = ledger.claim_views();
                         let mut id = String::with_capacity(prefix.len() + 9);
                         id.push_str(prefix);
@@ -1648,9 +1653,11 @@ impl Tool {
                             push_job_number(&mut id, n, width);
                             read(&id).map(|c| c.phase_name())
                         }));
-                        *page = Some(Box::new(PhasePage::new(version.clone(), args["ids"].clone(), codes)));
-                    }
-                    let mut result = page.as_ref().unwrap().render(ledger.day, repeat, args["counts_only"] == true);
+                        let saved = Box::new(PhasePage::new(version.clone(), args["ids"].clone(), codes));
+                        let result = saved.render(ledger.day, repeat, totals, None);
+                        *page = Some(saved);
+                        result
+                    };
                     if !expected.is_empty() {
                         result["revision"] = Value::String(version);
                     }
@@ -7385,38 +7392,125 @@ struct PhasePage {
     version: String,
     ids: Value,
     codes: Box<str>,
+    runs: Box<[(u16, u8)]>,
     legend: Value,
-    counts: Vec<(&'static str, usize)>,
+    counts: Vec<(Option<&'static str>, usize)>,
+}
+
+struct PhaseWindow {
+    offset: usize,
+    stride: usize,
+    count: usize,
 }
 
 impl PhasePage {
     fn new(version: String, ids: Value, encoded: PhaseCodes) -> Self {
         let PhaseCodes { codes, legend, labels } = encoded;
-        let mut counts: Vec<_> = labels.into_iter().map(|l| (l.unwrap_or("missing"), 0usize)).collect();
-        let codes = if counts.len() == 1 {
+        let mut counts: Vec<_> = labels.into_iter().map(|l| (l, 0usize)).collect();
+        let mut runs = Vec::new();
+        let mut start = 0;
+        if counts.len() == 1 {
             counts[0].1 = codes.len();
-            Box::default()
+            start = codes.len();
+            runs.push((start as u16, b'A'));
+        }
+        while start < codes.len() && runs.len() <= codes.len() / 16 {
+            let c = codes.as_bytes()[start];
+            let end = start + codes.as_bytes()[start..].iter().take_while(|&&v| v == c).count();
+            counts[usize::from(c - b'A')].1 += end - start;
+            runs.push((end as u16, c));
+            start = end;
+        }
+        let (codes, runs) = if start == codes.len() {
+            (Box::default(), runs.into_boxed_slice())
         } else {
-            for c in codes.bytes() {
+            for &c in &codes.as_bytes()[start..] {
                 counts[usize::from(c - b'A')].1 += 1;
             }
-            codes.into_boxed_str()
+            (codes.into_boxed_str(), Box::default())
         };
-        Self { version, ids, codes, legend, counts }
+        Self { version, ids, codes, runs, legend, counts }
     }
-    fn render(&self, day: u64, repeat: usize, totals: bool) -> Value {
+
+    fn window(&self, ids: &Value) -> Option<Option<PhaseWindow>> {
+        if self.ids == *ids {
+            return Some(None);
+        }
+        let first = self.ids["first"].as_str()?;
+        let start = ids["first"].as_str()?;
+        if self.ids["prefix"] != ids["prefix"] || first.len() != start.len() {
+            return None;
+        }
+        let delta = start.parse::<u64>().ok()?.checked_sub(first.parse().ok()?)?;
+        let base = self.ids["step"].as_u64().unwrap_or(1);
+        let step = ids["step"].as_u64().unwrap_or(1);
+        let count = ids["count"].as_u64()?;
+        if !delta.is_multiple_of(base)
+            || !step.is_multiple_of(base)
+            || (delta + (count - 1) * step) / base >= self.ids["count"].as_u64()?
+        {
+            return None;
+        }
+        Some(Some(PhaseWindow {
+            offset: (delta / base) as usize,
+            stride: (step / base) as usize,
+            count: count as usize,
+        }))
+    }
+
+    fn visit(&self, w: PhaseWindow, mut emit: impl FnMut(u8, usize)) {
+        if self.runs.is_empty() {
+            for c in self.codes.bytes().skip(w.offset).step_by(w.stride).take(w.count) {
+                emit(c, 1);
+            }
+            return;
+        }
+        let first = self.runs.partition_point(|&(end, _)| usize::from(end) <= w.offset);
+        let mut done = 0;
+        for &(end, c) in &self.runs[first..] {
+            let next = (usize::from(end) - w.offset).div_ceil(w.stride).min(w.count);
+            if next > done {
+                emit(c, next - done);
+            }
+            if next == w.count {
+                break;
+            }
+            done = next;
+        }
+    }
+
+    fn render(&self, day: u64, repeat: usize, totals: bool, window: Option<PhaseWindow>) -> Value {
         let mut out = json!({"day":day});
         if totals {
+            let mut values = self.counts.clone();
+            if let Some(w) = window {
+                for (_, n) in &mut values {
+                    *n = 0;
+                }
+                self.visit(w, |c, n| values[usize::from(c - b'A')].1 += n);
+            }
             out["counts"] = Value::Object(
-                self.counts.iter().map(|&(label, n)| (label.to_owned(), Value::from(n * repeat))).collect(),
+                values
+                    .into_iter()
+                    .filter(|(_, n)| *n > 0)
+                    .map(|(label, n)| (label.unwrap_or("missing").to_owned(), Value::from(n * repeat)))
+                    .collect(),
             );
-        } else {
+        } else if window.is_none() && self.runs.is_empty() {
             out["legend"] = self.legend.clone();
-            out["codes"] = Value::String(if self.counts.len() == 1 {
-                "A".repeat(self.counts[0].1 * repeat)
-            } else {
-                self.codes.repeat(repeat)
+            out["codes"] = Value::String(self.codes.repeat(repeat));
+        } else {
+            let w = window.unwrap_or_else(|| PhaseWindow {
+                offset: 0,
+                stride: 1,
+                count: self.ids["count"].as_u64().unwrap() as usize,
             });
+            let mut encoded = PhaseCodes::new(w.count);
+            self.visit(w, |c, n| encoded.push_run(self.counts[usize::from(c - b'A')].0, n));
+            if repeat > 1 {
+                encoded.codes = encoded.codes.repeat(repeat);
+            }
+            encoded.finish(&mut out);
         }
         out
     }
@@ -7432,14 +7526,26 @@ impl PhaseCodes {
         Self { labels: Vec::new(), legend: json!({}), codes: String::with_capacity(capacity) }
     }
     fn push(&mut self, label: Option<&'static str>) {
-        let Self { labels, legend, codes } = self;
+        let code = self.code(label);
+        self.codes.push(code);
+    }
+    fn push_run(&mut self, label: Option<&'static str>, n: usize) {
+        let code = self.code(label);
+        if n == 1 {
+            self.codes.push(code);
+        } else {
+            self.codes.extend(std::iter::repeat_n(code, n));
+        }
+    }
+    fn code(&mut self, label: Option<&'static str>) -> char {
+        let Self { labels, legend, .. } = self;
         let index = labels.iter().position(|&l| l == label).unwrap_or_else(|| {
             let i = labels.len();
             labels.push(label);
             legend[char::from(b'A' + i as u8).to_string()] = Value::from(label);
             i
         });
-        codes.push(char::from(b'A' + index as u8));
+        char::from(b'A' + index as u8)
     }
     fn finish(self, result: &mut Value) {
         result["codes"] = Value::String(self.codes);
@@ -12749,4 +12855,47 @@ fn streamed_positions_match_expanded_ranges_across_repeat_boundaries() {
     }
     let full = position_list(vec![0], 1, 32768, true);
     assert_eq!(serde_json::to_value(full).unwrap(), json!({"ranges":[[0,32768]]}));
+}
+
+#[test]
+fn phase_windows_match_direct_reads_and_reject_unaligned_ids() {
+    let base = json!({"prefix":"한","first":"00000","count":32768,"step":3});
+    for period in [1, 15, 16, 17, 511, 32768] {
+        let label = |i: usize| [None, Some("offered"), Some("cancelled")][i / period % 3];
+        let page = PhasePage::new("v".into(), base.clone(), phase_codes((0..32768).map(label)));
+        let storage = page.codes.len() + std::mem::size_of_val(&*page.runs);
+        assert!(storage <= 32768);
+        if period == 511 {
+            assert_eq!(page.runs.len(), 65);
+            assert!(storage * 100 < 32768);
+        }
+        for (start, stride, count) in [
+            (0, 1, 32768),
+            (1, 1, 32767),
+            (15, 16, 256),
+            (17, 2, 8192),
+            (511, 3, 1024),
+            (127, 128, 256),
+            (32512, 1, 256),
+        ] {
+            let ids = json!({"prefix":"한","first":format!("{:05}",start*3),"count":count,"step":stride*3});
+            let repeat = 32768 / count;
+            let direct = phase_codes((0..count).map(|i| label(start + i * stride)));
+            let mut totals = json!({});
+            for i in 0..count {
+                let name = label(start + i * stride).unwrap_or("missing");
+                totals[name] = json!(totals[name].as_u64().unwrap_or(0) + repeat as u64);
+            }
+            assert_eq!(
+                page.render(7, repeat, false, page.window(&ids).unwrap()),
+                json!({"day":7,"codes":direct.codes.repeat(repeat),"legend":direct.legend})
+            );
+            assert_eq!(page.render(7, repeat, true, page.window(&ids).unwrap()), json!({"day":7,"counts":totals}));
+        }
+        for (prefix, first, step) in
+            [("한", "00001", 3), ("한", "00000", 4), ("한", "0000", 3), ("한", "97539", 3), ("다", "00000", 3)]
+        {
+            assert!(page.window(&json!({"prefix":prefix,"first":first,"count":256,"step":step})).is_none());
+        }
+    }
 }
