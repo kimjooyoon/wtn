@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::ControlFlow;
 
 use deals::{Claim, Ledger, Phase};
 use lines::{Document as _, Store};
@@ -341,7 +342,11 @@ impl Market {
         }
         let deals = self.deals.read()?;
         let document = self.needs.ready(["gaps"])?;
-        let mut lines = Self::actions(deals, document, who, shown);
+        let mut lines = Vec::new();
+        let _ = Self::actions(deals, document, who, shown, |line| {
+            lines.push(line);
+            ControlFlow::Continue(())
+        });
         for gap in document.gaps(5, 1).missing {
             let (thing, people) = (gap.thing, gap.people);
             lines.push(format!(
@@ -356,7 +361,13 @@ impl Market {
     }
 
     // Notifications discard the market-wide gap ranking. Keep settlement for needs_of.
-    pub(crate) fn actions(deals: &Ledger, needs: &Document, who: &str, shown: usize) -> Vec<String> {
+    pub(crate) fn actions(
+        deals: &Ledger,
+        needs: &Document,
+        who: &str,
+        shown: usize,
+        mut emit: impl FnMut(String) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         let todo = deals::todo(deals, who);
         let line = |(event, why): (String, String)| -> Vec<String> {
             let id = event.split(' ').nth(1).unwrap_or_default();
@@ -411,7 +422,15 @@ impl Market {
             let line = format!("{}add {event} # {why}", if event.starts_with("cancel ") { "" } else { "# " });
             wanted.into_iter().chain(given).chain([line]).collect()
         };
-        let mut lines: Vec<String> = todo.take(shown).flat_map(line).collect();
+        let mut cancelled = HashSet::new();
+        for action in todo.take(shown).flat_map(line) {
+            if let Some(id) = action.strip_prefix("add cancel ").and_then(|s| s.split(' ').next())
+                && let Some(claim) = deals.find(id)
+            {
+                cancelled.insert((claim.by.to_string(), parts(id).1.to_string()));
+            }
+            emit(action)?;
+        }
         // Who has a part in a dispute says what they know, and a judge reads it with the need and the product.
         let list = if deals.judges.contains(who) { "disputes".to_string() } else { format!("in {who}") };
         let disputes = deals.list(&list, "");
@@ -422,38 +441,38 @@ impl Market {
                 let (said, name) = said(needs, &id, side);
                 if side != who {
                     // (who says more and more can't hide what others say)
-                    lines.extend(
-                        said.iter()
-                            .rev()
-                            .take(SAID)
-                            .map(|name| format!("why {name} # what {side} says of {id}, in their own words")),
-                    );
+                    for name in said.iter().rev().take(SAID) {
+                        emit(format!("why {name} # what {side} says of {id}, in their own words"))?;
+                    }
                 }
                 if said.is_empty() && side == who {
                     let due = Ledger::due(&claim);
-                    lines.push(format!("# add context {name} by {who}{} \"TEXT: why you are right, for the judge of {id}, before day {due}\"", sources(needs, &id)));
+                    emit(format!(
+                        "# add context {name} by {who}{} \"TEXT: why you are right, for the judge of {id}, before day {due}\"",
+                        sources(needs, &id)
+                    ))?;
                 } else if said.is_empty() {
                     silent.push(side.as_str());
                 }
             }
             if !silent.is_empty() && deals.judges.contains(who) {
-                lines.push(format!("# {} said nothing of {id} yet", silent.join(" and ")));
+                emit(format!("# {} said nothing of {id} yet", silent.join(" and ")))?;
             }
         }
         for (id, claim) in deals.offers(who, true, u64::MAX).take(shown) {
             let (proof, pays) = (&claim.proof, claim.amount - deals::fee(claim.amount));
             let Some(rules) = deals.rules(proof) else {
-                lines.push(format!(
+                emit(format!(
                     "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content that {proof} wants"
-                ));
+                ))?;
                 continue;
             };
             let short: String = rules.chars().take(RULES).collect();
             let rest = if short.len() < rules.len() { format!(" .. `rules {proof}` has all") } else { String::new() };
-            lines.push(format!(
+            emit(format!(
                 "# give {id} {who} TEXT # pays {pays} at once, {} less the fee, if TEXT is as follows: {short}{rest}",
                 claim.amount
-            ));
+            ))?;
         }
         let is_new = |claim: &Claim| deals.day < claim.since + ARRIVED;
         // (what people judge was told when it came)
@@ -461,19 +480,16 @@ impl Market {
             .bought(who)
             .take_while(|(_, claim)| is_new(claim))
             .filter(|(_, claim)| claim.content.is_some() && !claim.proof.is_empty());
-        lines.extend(came.take(shown).map(|(id, claim)| format!("read {id} # it came from {}", claim.by)));
+        for (id, claim) in came.take(shown) {
+            emit(format!("read {id} # it came from {}", claim.by))?;
+        }
 
         let mut has = has(deals, who);
-        let (mut buys, mut waits) = (Vec::new(), Vec::new());
+        let (mut buys, mut waits) = (0, Vec::new());
         let known = Known::default();
         // (who does these lines in turn doesn't buy again what they cancel first)
-        let cancelled = |line: &String| {
-            let id = line.strip_prefix("add cancel ")?.split(' ').next()?;
-            Some((deals.find(id)?.by.to_string(), parts(id).1.to_string()))
-        };
-        let cancelled: HashSet<(String, String)> = lines.iter().filter_map(cancelled).collect();
         for need in needs.needs_of(who, true, usize::MAX).chain(needs.needs_of(who, false, WAITING)) {
-            if buys.len() == shown {
+            if buys == shown {
                 break;
             }
             let waiting = |waits: &mut Vec<String>, why: String| {
@@ -499,12 +515,15 @@ impl Market {
                     let cost = price.cost;
                     has -= cost;
                     let warnings: String = offers.iter().map(|offer| warnings(deals, offer)).collect();
-                    buys.push(format!("buy {need} # costs {cost}{}", warnings.replace(" #", ";")));
+                    buys += 1;
+                    emit(format!("buy {need} # costs {cost}{}", warnings.replace(" #", ";")))?;
                 }
             }
         }
-        lines.extend(buys.into_iter().chain(waits));
-        lines
+        for wait in waits {
+            emit(wait)?;
+        }
+        ControlFlow::Continue(())
     }
 }
 

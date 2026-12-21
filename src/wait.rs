@@ -5,6 +5,7 @@
 //! as much as the time that passes (Gavrilov, arXiv:2612.25264).
 
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 use std::os::unix::process::parent_id;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -32,11 +33,28 @@ fn deed(line: &str) -> Option<&str> {
     line.split(" #").next().filter(|deed| !deed.starts_with('#') && !deed.is_empty())
 }
 
-fn unseen<'a>(answer: &'a str, told: &mut BTreeSet<&str>) -> Vec<&'a str> {
-    let there: BTreeSet<&str> = answer.lines().filter_map(deed).collect();
-    told.retain(|deed| there.contains(deed));
-    let is_new = |line: &&str| deed(line).is_some_and(|deed| !told.contains(deed));
-    answer.lines().filter(is_new).take(SHOWN).collect()
+// Only discard a remembered deed after checking the entire window. Once
+// every old deed is accounted for and the page is full, the rest cannot affect it.
+fn unseen(deals: &deals::Ledger, needs: &needs::Document, who: &str, told: &mut BTreeSet<&str>) -> Vec<String> {
+    let mut retained = BTreeSet::new();
+    let mut new = Vec::new();
+    let _ = Market::actions(deals, needs, who, LOOKED_AT, |action| {
+        for line in action.lines() {
+            let Some(key) = deed(line) else { continue };
+            if let Some(&old) = told.get(key) {
+                retained.insert(old);
+            } else if new.len() < SHOWN {
+                new.push(line.to_owned());
+            }
+        }
+        if new.len() == SHOWN && retained.len() == told.len() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    *told = retained;
+    new
 }
 
 impl Market {
@@ -46,7 +64,11 @@ impl Market {
         if names.is_empty() {
             return Err("poll needs at least one name".into());
         }
-        let mut ready = std::collections::BTreeMap::new();
+        use serde::ser::{SerializeMap, Serializer};
+        // Names are already sorted and unique. Encode each result once.
+        let mut output = Vec::new();
+        let mut json = serde_json::Serializer::new(&mut output);
+        let mut ready = json.serialize_map(None).map_err(|e| e.to_string())?;
         let mut updates = Vec::new();
         // Bound the number of delivery histories held while borrowing both documents.
         let mut names = names.into_iter();
@@ -56,24 +78,25 @@ impl Market {
             let needs = self.needs.ready(["gaps"])?;
             for (who, remembered) in notes {
                 let mut told = remembered.lines().collect();
-                let answer = Self::actions(deals, needs, who, LOOKED_AT).join("\n");
-                let new = unseen(&answer, &mut told);
+                let new = unseen(deals, needs, who, &mut told);
                 if !new.is_empty() {
-                    ready.insert(who, new.join("\n"));
+                    ready.serialize_entry(who, &new.join("\n")).map_err(|e| e.to_string())?;
                     updates.push((
                         who,
-                        told.into_iter().chain(new.into_iter().filter_map(deed)).collect::<Vec<_>>().join("\n"),
+                        told.into_iter().chain(new.iter().filter_map(|line| deed(line))).collect::<Vec<_>>().join("\n"),
                     ));
                 } else if told.len() != remembered.lines().count() {
                     updates.push((who, told.into_iter().collect::<Vec<_>>().join("\n")));
                 }
             }
         }
+        ready.end().map_err(|e| e.to_string())?;
+        let answer = String::from_utf8(output).map_err(|e| e.to_string())?;
         // Do not consume notifications if a later lookup fails.
         for (who, note) in updates {
             self.deals.remember(who, &note);
         }
-        Ok(lines::json!(ready).to_string())
+        Ok(answer)
     }
 
     /// Remembers what somebody was told to do, so that nobody wakes them for it again.
@@ -100,15 +123,13 @@ impl Market {
             if who.is_empty() {
                 return Err("next needs a name".into());
             }
-            let answer = Self::actions(self.deals.read()?, self.needs.ready(["gaps"])?, who, LOOKED_AT).join("\n");
+            let new = unseen(self.deals.read()?, self.needs.ready(["gaps"])?, who, &mut told);
             rested = rested.max(start.checked_sub(SAVED).unwrap_or(start)) + (start.elapsed() * REST).min(LONGEST);
-            let new = unseen(&answer, &mut told);
             if !new.is_empty() {
-                self.tell(who, told.into_iter().chain(new.iter().copied()));
+                self.tell(who, told.into_iter().chain(new.iter().map(String::as_str)));
                 return Ok(new.join("\n"));
             }
             // A sleeping agent needs only the stamps and the deeds it has seen.
-            drop(answer);
             self.needs.reopen();
             self.deals.reopen();
             loop {

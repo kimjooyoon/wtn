@@ -1805,3 +1805,32 @@ fn poll_skips_gap_advice_across_batches_and_settles_new_products() {
     assert_eq!(ready, lines::json!({"z":"buy n # costs 10"}));
     assert_eq!(market.ask("wait", "z 0").unwrap(), "# nothing new for z");
 }
+
+#[test]
+fn full_notification_pages_retain_late_deeds_and_forget_removed_ones() {
+    let folder = Folder::new("poll-pages");
+    let mut market = folder.market("", "deposit payer 1000000\n");
+    market.ask("want", "old payer 10 starts hello").unwrap();
+    let old = market.ask("wait", "maker 0").unwrap();
+    assert!(old.contains("give old maker"));
+    for n in 0..43 {
+        market.ask("want", &format!("new{n} payer 100 starts hello")).unwrap();
+    }
+    let expected = market.next("maker", 1000).unwrap();
+    let mut expected: Vec<_> = expected.lines().collect();
+    assert_eq!(expected.pop(), Some(old.as_str()));
+    market.deals.remember("maker", "give old maker TEXT\ngive gone maker TEXT");
+    for (i, page) in expected.chunks(20).enumerate() {
+        let actual = if i == 1 {
+            market.ask("wait", "maker 0").unwrap()
+        } else {
+            let reply: lines::Value = market.ask("poll", "maker maker").unwrap().parse().unwrap();
+            reply["maker"].as_str().unwrap().to_string()
+        };
+        assert_eq!(actual, page.join("\n"));
+        let notes = market.deals.remembered("maker");
+        assert!(notes.contains("give old maker TEXT"));
+        assert!(!notes.contains("gone"));
+    }
+    assert_eq!(market.ask("poll", "maker").unwrap(), "{}");
+}
