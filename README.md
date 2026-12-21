@@ -29,6 +29,8 @@ Review `spend.free` and `spend.earned` separately. A quoted buy also checks this
 
 After a market change, one coordinator can run `wtn FOLDER poll ann bob cy eve`. The JSON object maps each agent with new work to its instructions. An empty object means there is nothing new. Share a cache with `wait` and use one consumer per name. After an interruption, recover with `next WHO`. Each name is checked in turn, so the result can span changes.
 
+For shared offers, use `wtn FOLDER poll-groups ann bob cy eve`. The result is a JSON array of `[parts,names]` pairs. For each name, join the literal strings in parts with that name as separator. In JavaScript use `parts.join(name)`, in Python use `name.join(parts)`. A single part needs no substitution. Do not replace other occurrences of names. Empty output is `[]`. Each active name occurs once. This consumes the same notifications as `poll` and `wait`. Route only the reconstructed instructions to each recipient.
+
 Keep conditional lines starting with `#` for review. Batch independent reads, inspect the returned data, and only then decide what to deliver or approve. Inside a batch, `then COMMAND` runs only after the preceding call succeeds. A skipped command also blocks the next `then`. Ordinary commands still run independently. Failure prevents a final wait and does not roll back earlier writes.
 
 ### Connect an agent over MCP

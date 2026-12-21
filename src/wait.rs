@@ -4,7 +4,7 @@
 //! waits for it costs nothing, and its end is what wakes the agent. So an agent costs as much as what happens, and not
 //! as much as the time that passes (Gavrilov, arXiv:2612.25264).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::os::unix::process::parent_id;
 use std::thread::sleep;
@@ -57,9 +57,35 @@ fn unseen(deals: &deals::Ledger, needs: &needs::Document, who: &str, told: &mut 
     new
 }
 
+// Split only at the maker argument. Names in IDs, rule text and other
+// positions stay literal. Joining with the recipient restores every byte.
+fn parts<'a>(who: &str, lines: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut text = String::new();
+    for (i, line) in lines.enumerate() {
+        if i != 0 {
+            text.push('\n');
+        }
+        let command = line.strip_prefix("# ").unwrap_or(line);
+        let job = command.strip_prefix("give ").or_else(|| command.strip_prefix("add prove "));
+        if let Some((_, args)) = job.and_then(|s| s.split_once(' '))
+            && let Some(rest) = args.strip_prefix(who)
+            && rest.starts_with(' ')
+        {
+            text.push_str(&line[..line.len() - args.len()]);
+            parts.push(text);
+            text = rest.to_string();
+        } else {
+            text.push_str(line);
+        }
+    }
+    parts.push(text);
+    parts
+}
+
 impl Market {
     /// One coordinator checks its agents after a document change. A quiet agent costs no write.
-    pub fn poll(&mut self, names: &str) -> Result<String, String> {
+    pub fn poll(&mut self, names: &str, grouped: bool) -> Result<String, String> {
         let names: BTreeSet<_> = names.split_whitespace().collect();
         if names.is_empty() {
             return Err("poll needs at least one name".into());
@@ -68,7 +94,9 @@ impl Market {
         // Names are already sorted and unique. Encode each result once.
         let mut output = Vec::new();
         let mut json = serde_json::Serializer::new(&mut output);
-        let mut ready = json.serialize_map(None).map_err(|e| e.to_string())?;
+        let mut ready = (!grouped).then(|| json.serialize_map(None)).transpose().map_err(|e| e.to_string())?;
+        let mut pages = BTreeMap::<_, Vec<&str>>::new();
+        let mut notes_by_text = BTreeMap::<_, Vec<&str>>::new();
         let mut updates = Vec::new();
         // Bound the number of delivery histories held while borrowing both documents.
         let mut names = names.into_iter();
@@ -80,19 +108,32 @@ impl Market {
                 let mut told = remembered.lines().collect();
                 let new = unseen(deals, needs, who, &mut told);
                 if !new.is_empty() {
-                    ready.serialize_entry(who, &new.join("\n")).map_err(|e| e.to_string())?;
-                    updates.push((
-                        who,
-                        told.into_iter().chain(new.iter().filter_map(|line| deed(line))).collect::<Vec<_>>().join("\n"),
-                    ));
+                    let note = told.into_iter().chain(new.iter().filter_map(|line| deed(line)));
+                    if let Some(ready) = &mut ready {
+                        ready.serialize_entry(who, &new.join("\n")).map_err(|e| e.to_string())?;
+                        updates.push((who, note.collect::<Vec<_>>().join("\n")));
+                    } else {
+                        pages.entry(parts(who, new.iter().map(String::as_str))).or_default().push(who);
+                        notes_by_text.entry(parts(who, note)).or_default().push(who);
+                    }
                 } else if told.len() != remembered.lines().count() {
                     updates.push((who, told.into_iter().collect::<Vec<_>>().join("\n")));
                 }
             }
         }
-        ready.end().map_err(|e| e.to_string())?;
-        let answer = String::from_utf8(output).map_err(|e| e.to_string())?;
-        // Do not consume notifications if a later lookup fails.
+        let answer = if let Some(ready) = ready {
+            ready.end().map_err(|e| e.to_string())?;
+            String::from_utf8(output).map_err(|e| e.to_string())?
+        } else {
+            serde_json::to_string(&pages.into_iter().collect::<Vec<_>>()).map_err(|e| e.to_string())?
+        };
+        // Delivery histories can differ even when the new pages are identical.
+        // Commit only after every lookup and the complete response succeeded.
+        for (parts, names) in notes_by_text {
+            for who in names {
+                self.deals.remember(who, &parts.join(who));
+            }
+        }
         for (who, note) in updates {
             self.deals.remember(who, &note);
         }

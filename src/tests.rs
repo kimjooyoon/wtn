@@ -1834,3 +1834,53 @@ fn full_notification_pages_retain_late_deeds_and_forget_removed_ones() {
     }
     assert_eq!(market.ask("poll", "maker").unwrap(), "{}");
 }
+
+#[test]
+fn grouped_notifications_round_trip_and_keep_distinct_histories() {
+    let folder = Folder::new("grouped-notes");
+    let mut market = folder.market("", "deposit payer 1000000\n");
+    assert!(market.ask("poll-groups", "").is_err());
+    assert_eq!(market.ask("poll-groups", "ann bob").unwrap(), "[]");
+    market.want("old payer 20 starts private", Some("ann")).unwrap();
+    assert!(market.ask("wait", "ann 0").unwrap().contains("give old ann"));
+    market.ask("want", "ann payer 50 starts ann bob 새").unwrap();
+    market.ask("want", "bob payer 60 starts bob ann").unwrap();
+    let groups = market.ask("poll-groups", "bob ann bob payer").unwrap();
+    let groups: Vec<(Vec<String>, Vec<String>)> = serde_json::from_str(&groups).unwrap();
+    assert_eq!(groups.len(), 1);
+    let (parts, names) = &groups[0];
+    assert_eq!(names, &["ann", "bob"]);
+    assert_eq!(parts.len(), 3);
+    for name in names {
+        let full = market.next(name, 1000).unwrap();
+        let expected = full.lines().filter(|l| !l.contains("give old ")).collect::<Vec<_>>().join("\n");
+        assert_eq!(parts.join(name), expected);
+        assert!(expected.contains("starts ann bob 새"));
+        assert_eq!(market.deals.remembered(name).contains("give old ann TEXT"), name == "ann");
+    }
+    assert_eq!(market.ask("poll", "ann bob").unwrap(), "{}");
+    assert_eq!(market.ask("wait", "ann 0").unwrap(), "# nothing new for ann");
+    market.want("solo payer 20 starts solo", Some("bob")).unwrap();
+    let groups: Vec<(Vec<String>, Vec<String>)> =
+        serde_json::from_str(&market.ask("poll-groups", "ann bob").unwrap()).unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].1, ["bob"]);
+    assert!(groups[0].0.join("bob").contains("give solo bob"));
+}
+
+#[test]
+fn grouped_literal_actions_and_proofs_share_regular_delivery() {
+    let folder = Folder::new("grouped-literals");
+    let mut market = folder.market(NEEDS, DEALS);
+    let reply = market.ask("poll-groups", "ann ann eve").unwrap();
+    assert_eq!(reply, r#"[[["buy n # costs 30"],["ann"]]]"#);
+    assert_eq!(market.ask("poll", "ann").unwrap(), "{}");
+    let proof = deals::hash(b"answer");
+    market.ask("add", &format!("offer proof ann 10 sha256-{proof}")).unwrap();
+    let reply = market.ask("poll-groups", "eve bob").unwrap();
+    let groups: Vec<(Vec<String>, Vec<String>)> = serde_json::from_str(&reply).unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].1, ["bob", "eve"]);
+    assert_eq!(groups[0].0.len(), 2);
+    assert_eq!(groups[0].0.join("bob"), market.next("bob", 1000).unwrap());
+}
