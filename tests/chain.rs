@@ -1,4 +1,3 @@
-//! Independent validator processes using disposable keys and no network.
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;

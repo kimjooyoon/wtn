@@ -1,4 +1,3 @@
-//! Local experiment. No external programs, existing markets, network or real assets.
 use deals::{Ledger, Place};
 use lines::{Store, json};
 use needs::Document;
@@ -13,7 +12,6 @@ impl Drop for Sandbox {
     }
 }
 
-// Two built-in candidates make the check reproducible without executing an untrusted submission.
 #[derive(Clone, Copy)]
 enum Candidate {
     Rounded,
@@ -121,7 +119,6 @@ impl Round {
         let a = read("first", "alice")?;
         let b = read("second", "bob")?;
         let challenged = doc.get("challenge", |_, _| ()).is_some();
-        // A dissent or a new challenge holds the round until independent reproduction.
         let mut pays = vec![("alice", 100), ("bob", 100)];
         let replay = self.candidate.witness();
         let outcome = if challenged {
@@ -132,7 +129,6 @@ impl Round {
             pays.push(("finder", 200));
             "refuted"
         } else {
-            // Measured by independent runners in a real deployment. Fixtures here use synthetic units.
             let left = passes(&a)?;
             let right = passes(&b)?;
             if replay.is_some() && (left || right) {
@@ -163,7 +159,6 @@ impl Round {
     }
 }
 
-// Correctness, integrity and safety must all pass. Each cost is relative to a pinned baseline of 100.
 fn passes(report: &str) -> Result<bool> {
     let words = report.split_whitespace().collect::<Vec<_>>();
     let [checks, tail @ ..] = words.as_slice() else { return Err("missing checks".into()) };

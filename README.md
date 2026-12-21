@@ -3,5 +3,5 @@
 # wtn
 
 ```json
-{"execution":"none","graph":"spec/graph.json","in":"all prerequisite IDs","list":"cargo formal graph --list","order":"dependencies first","out":"result types","roots":["market","mcp","demand","buy","give_many","reuse_costs","commit_exact","earnings","reward_demand","chain","benchmark","contribute"],"select":"cargo formal graph ID..."}
+{"_links":{"entry":{"argv":["cargo","formal"],"href":"formal:graph"}}}
 ```

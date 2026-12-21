@@ -1,9 +1,3 @@
-//! A market: the document `market.needs` says what is wanted and made, and `market.deals` who pays whom for it.
-//!
-//! Every answer of `next` is a line that can be asked as it is, so an agent needs no other question to take part. What
-//! says something that only they can know, such as that some work is done, has a `#` before it: so whoever does all that
-//! they are told, without a thought, loses nothing.
-
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -12,7 +6,6 @@ use deals::{Claim, Ledger, Phase};
 use lines::{Document as _, Store};
 use needs::{Document, Held, Known, Statement};
 
-/// All that an agent has to know to take part.
 pub const START: &str = "\
 wtn FOLDER wait WHO: what WHO can do now, as lines to ask here; if that is nothing new, waits until there is something
 wtn FOLDER batch -: does the lines in the input, but for those with a #: take it away if it is true; if the last is `wait WHO`, the same call then waits for what is next
@@ -20,7 +13,6 @@ wtn FOLDER next WHO: all that WHO can do, also what was told before; for a start
 wtn FOLDER mcp: local MCP tools over stdio. Read-only unless started with --as WHO or --sponsor WHO
 wtn FOLDER help WORDS: the tools and statements that have these words";
 
-/// A whole trade, so that nobody has to ask for each word of it. A test does what it says.
 pub const TRADE: &str = "\
 trade: one from start to end. Bob sells, and needs 4 times the price as a bond: `add deposit bob 100`, `add product p by bob gives x cost=5`. Ann buys: `add deposit ann 100`, `add need n by ann wants x`, `buy n`. Bob delivers it: `give n.p bob The work`, and all can `read n.p`; if he never does, `next ann` tells in a few days how to take it back. He is paid 7 times `add day` later, unless Ann objects: `add dispute n.p ann \"It is empty\"`. Then a judge, whom `add judge jo` made one, says `add clear n.p jo` or `add refute n.p jo`. What Ann says of it counts for others who buy: `add complaint c by ann about p`, until `add retract c by ann`. A text that keeps rules is paid at once: `want t ann 5 words <= 9; has blue`, `give t bob The blue sky`. If all have to sign, each starts with `key NAME`, and the admin gives the tokens";
 
@@ -41,8 +33,6 @@ batch LINES: many of these, one on a line; the answers too, several lines as a J
 snapshot -: CLI only. Ask balance, claim, offers, audit, rules or read on one fixed ledger. One question per input line, one JSON value or {"error":"..."} per answer. Start again to see changes
 key NAME [KEY]: makes a key on this computer. In an empty market NAME is the admin then, and from then on everybody has to sign. Others do it where they are, and are told what the admin has to do to let them in"#;
 
-/// The tools and what can be added by these names, and the names of those that only mention them; or else what has most of
-/// these words. All, without words: from a short list of names, new agents asked for each name and read more than this.
 fn help(words: &str) -> Result<String, String> {
     let events = deals::EVENTS.iter().map(|event| format!("add {}: {}", event.0, event.2));
     let tools =
@@ -51,7 +41,6 @@ fn help(words: &str) -> Result<String, String> {
     let lines: Vec<String> =
         tools.lines().map(str::to_string).chain(events).chain([format!("add {}", (needs::TOOL.statement)())]).collect();
     let lines: Vec<String> = lines.into_iter().filter(|line| !line.is_empty()).collect();
-    // (`add` is also the name of what has no event after it)
     let named = |line: &String| {
         let mut names = line.split([' ', ':']);
         let (tool, event) = (names.next().unwrap_or_default(), names.next().unwrap_or_default());
@@ -70,7 +59,6 @@ fn help(words: &str) -> Result<String, String> {
         let more = if others.is_empty() { others } else { format!("\nalso in: {others}") };
         return Ok(wanted.join("\n") + &more);
     }
-    // (what has most of them; without words that is all)
     let most = lines.iter().map(|line| words_in(&line)).max().unwrap_or(0);
     let is_found = |line: &&String| (most > 0 || words.is_empty()) && words_in(line) == most;
     let found: Vec<String> = lines.iter().filter(is_found).cloned().collect();
@@ -81,20 +69,13 @@ fn help(words: &str) -> Result<String, String> {
     Err(format!("nothing about {words}; there is {}", Vec::from_iter(names).join(", ")))
 }
 
-/// How many of each kind `next` shows.
 pub const SHOWN: usize = 20;
-/// For so many days it says that content came.
 const ARRIVED: u64 = 2;
-/// How many of the last things that one side says of an order a judge is shown.
 const SAID: usize = 3;
-/// How many makers without the bond it names, if nobody else makes what is wanted.
 const POOR: usize = 3;
-/// How much it shows of the rules for an offer. Anybody can write them, and long ones would cost all who read them.
 const RULES: usize = 300;
-/// How many of the needs that can't be met now it shows.
 const WAITING: usize = 5;
 
-/// `why` counts the praise of a product only so far.
 const COUNTED: i64 = 100;
 
 pub struct Market {
@@ -103,7 +84,6 @@ pub struct Market {
 }
 
 impl Market {
-    /// Makes the documents if the folder has none.
     pub fn open(folder: &str) -> Result<Market, String> {
         let path = |name: &str| format!("{folder}/market.{name}");
         for name in ["needs", "deals"] {
@@ -120,12 +100,7 @@ impl Market {
         }
     }
 
-    /// Gives somebody a key for both documents. The first one that gets one, in an empty market, is the admin, and from
-    /// then on everybody signs what they say. Others make theirs where they are, so that nobody else ever has it, and the
-    /// admin lets it in.
     pub fn key(&mut self, about: &str) -> Result<String, String> {
-        // (an empty document takes any key as its first, and nobody may become the admin of half a market;
-        // a line break alone is nothing)
         if self.needs.stamp()?.0 <= 1 {
             let_in(&mut self.deals, about)?;
             let_in(&mut self.needs, about)?;
@@ -160,7 +135,6 @@ impl Market {
                 let wrong = r#"give NAME WHO TEXT; in a batch on one line, as "LINE\nLINE" if it has many"#;
                 let (name, rest) = argument.trim_start().split_once([' ', '\n']).ok_or(wrong)?;
                 let (who, text) = rest.trim_start().split_once([' ', '\n']).ok_or(wrong)?;
-                // (people judge what has no rules)
                 let is_judged = self.deals.read()?.find(name).is_some_and(|claim| claim.proof.is_empty());
                 self.add(&format!("{} {name} {who} {}", if is_judged { "claim" } else { "prove" }, hex(text)))?;
                 Ok(match self.deals.read()?.find(name).filter(|_| is_judged) {
@@ -189,7 +163,6 @@ impl Market {
                         }))
                 })
                 .or_else(|error| deals::TOOL.ask(&mut self.deals, "claim", one()).map_err(|_| error)),
-            // (the statement and the question have the same name)
             "claim" if one().contains(' ') => self.add(&format!("claim {}", one())),
             _ if deals::TOOL.questions.iter().any(|question| question.name == tool) => {
                 deals::TOOL.ask(&mut self.deals, tool, one())
@@ -197,7 +170,6 @@ impl Market {
             _ if needs::TOOL.questions.iter().any(|question| question.name == tool) => {
                 needs::TOOL.ask(&mut self.needs, tool, argument)
             }
-            // (whoever leaves out the `add` means it)
             _ => self.add(&format!("{tool} {argument}")).map_err(|error| match error.contains("no kind") {
                 true => format!("no tool {tool}: ask `help WORDS`"),
                 false => error,
@@ -251,9 +223,7 @@ impl Market {
         }))
     }
 
-    /// The first word says which document it is. Lines for both at once could be added by halves.
     fn add(&mut self, statements: &str) -> Result<String, String> {
-        // (who objects says why in the same line)
         if let Some((event, why)) = statements.trim().split_once(" \"")
             && let ["dispute", id, who] = event.split_whitespace().collect::<Vec<_>>()[..]
         {
@@ -288,7 +258,6 @@ impl Market {
                 })
             }
             all if all == words.len() => {
-                // (what is paid is gone, so this is asked before)
                 for line in statements.lines().filter(|line| !line.contains('#')) {
                     let (["pay", _, who, ..] | ["deposit" | "grant", who, ..] | ["offer", _, _, _, who, ..]) =
                         line.split_whitespace().collect::<Vec<_>>()[..]
@@ -302,7 +271,6 @@ impl Market {
                         ));
                     }
                 }
-                // Who judges is told what came of it.
                 let judged = match statements.split_whitespace().collect::<Vec<_>>()[..] {
                     ["clear" | "refute", id, who] => self.deals.read()?.find(id).map(|claim| (id, who, claim)),
                     _ => None,
@@ -325,20 +293,17 @@ impl Market {
         }
     }
 
-    /// Offers a reward for text that keeps some rules.
     pub fn want(&mut self, argument: &str, maker: Option<&str>) -> Result<String, String> {
         let words: Vec<&str> = argument.trim().splitn(4, ' ').collect();
         let [name, who, reward, rules] = words[..] else { return Err("want NAME WHO N RULES".into()) };
         let proof = deals::hash(rules.as_bytes());
         let maker = maker.map(|by| format!(" {by}")).unwrap_or_default();
         self.add(&format!("check {}\noffer {name} {who} {reward}{maker} check-{proof}", hex(rules)))?;
-        // (who pays for anything may get it)
         let is_any = self.deals.read()?.attempt(name, &hex("."))?;
         let hint = if is_any { " # a dot would be paid: say what it `has`, or how many words at least" } else { "" };
         Ok(format!("offered {name}: {rules}{hint}"))
     }
 
-    /// As many of each kind as `shown`.
     pub fn next(&mut self, who: &str, shown: usize) -> Result<String, String> {
         if who.is_empty() {
             return Err("next needs a name".into());
@@ -364,8 +329,6 @@ impl Market {
     }
 }
 
-// A rule description is independent of the recipient and reward. Bind its
-// lifetime to the same ledger read as the offers that use it.
 pub(crate) struct Actions<'a> {
     deals: &'a Ledger,
     needs: &'a Document,
@@ -381,8 +344,6 @@ impl<'a> Actions<'a> {
         self.needs.needs_of(who, true, usize::MAX).chain(self.needs.needs_of(who, false, WAITING))
     }
 
-    // A short public page leaves room for personal reads and purchases.
-    // Exclude even potential recipients of those actions from sharing.
     pub(crate) fn shared_page<'n>(
         &self,
         names: impl Iterator<Item = &'n str> + Clone,
@@ -414,7 +375,6 @@ impl<'a> Actions<'a> {
             .partition(|&who| deals.proof_offers(who, true, u64::MAX).next().is_none())
     }
 
-    // The empty maker leaves exactly the slot consumed by parts("", ...).
     pub(crate) fn proof_templates(&mut self, who: &str, assigned: bool, limit: usize) -> Vec<(u64, String)> {
         let empty = BTreeSet::new();
         self.deals
@@ -427,8 +387,6 @@ impl<'a> Actions<'a> {
     fn proof_line(&mut self, id: &str, who: &str, claim: &deals::ClaimView<'_>, told: &BTreeSet<&str>) -> String {
         let deals = self.deals;
         let proof = claim.proof;
-        // Keep the deed in the current window without expanding an explanation
-        // the recipient has already seen. A module requires a different deed.
         if !told.is_empty() && proof.starts_with("check-") {
             let deed = format!("# give {id} {who} TEXT");
             if told.contains(&deed[2..]) && deals.has_text_rules(proof) {
@@ -464,7 +422,6 @@ impl<'a> Actions<'a> {
         )
     }
 
-    // Notifications discard the market-wide gap ranking. Keep settlement for needs_of.
     pub(crate) fn for_agent(
         &mut self,
         who: &str,
@@ -477,7 +434,6 @@ impl<'a> Actions<'a> {
         let line = |(event, why): (String, String)| -> Vec<String> {
             let id = event.split(' ').nth(1).unwrap_or_default();
             let need = parts(id).0;
-            // (who wrote what is wanted knows it)
             let says = needs.get(need, |s, _| s.by != who && !s.text.is_empty()).unwrap_or_default();
             let claim = deals.find(id).unwrap_or_default();
             let wanted = (says && !event.starts_with("refute ")).then(|| match part(needs, id, &claim.by) {
@@ -497,7 +453,6 @@ impl<'a> Actions<'a> {
                     Some(part) => why.replacen("it is done", &format!("TEXT is the {part}, and no more"), 1),
                     None => why,
                 };
-                // (who works with it sees first what is wrong with it)
                 let wrong = |from: &str, input: &Claim| {
                     if input.phase == Phase::Open {
                         format!("; if it is wrong: add dispute {from} {who} \"WHY\"")
@@ -515,7 +470,6 @@ impl<'a> Actions<'a> {
                     .chain([format!("# give {done} TEXT # {}", asked(why))])
                     .collect();
             }
-            // (who waits for another isn't late, nor on the day when it comes)
             let is_late = |(_, input): &(_, Option<(String, Claim)>)| {
                 input.as_ref().is_some_and(|(_, input)| input.phase != Phase::Offered && deals.day > input.since)
             };
@@ -536,7 +490,6 @@ impl<'a> Actions<'a> {
             }
             emit(action)?;
         }
-        // Who has a part in a dispute says what they know, and a judge reads it with the need and the product.
         let list = if deals.judges.contains(who) { "disputes".to_string() } else { format!("in {who}") };
         let disputes = deals.list(&list, "");
         for (_, id, claim) in disputes.take(shown) {
@@ -545,7 +498,6 @@ impl<'a> Actions<'a> {
             for side in sides {
                 let (said, name) = said(needs, &id, side);
                 if side != who {
-                    // (who says more and more can't hide what others say)
                     for name in said.iter().rev().take(SAID) {
                         emit(format!("why {name} # what {side} says of {id}, in their own words"))?;
                     }
@@ -568,7 +520,6 @@ impl<'a> Actions<'a> {
             emit(self.proof_line(&id, who, &claim, told))?;
         }
         let is_new = |claim: &Claim| deals.day < claim.since + ARRIVED;
-        // (what people judge was told when it came)
         let came = deals
             .bought(who)
             .take_while(|(_, claim)| is_new(claim))
@@ -580,7 +531,6 @@ impl<'a> Actions<'a> {
         let mut has = has(deals, who);
         let (mut buys, mut waits) = (0, Vec::new());
         let known = Known::default();
-        // (who does these lines in turn doesn't buy again what they cancel first)
         for need in self.personal_needs(who) {
             if buys == shown {
                 break;
@@ -604,7 +554,6 @@ impl<'a> Actions<'a> {
                 Some(why) => waiting(&mut waits, why),
                 None if offers.is_empty() => {}
                 None => {
-                    // (all of these can be bought, and not only each of them)
                     let cost = price.cost;
                     has -= cost;
                     let warnings: String = offers.iter().map(|offer| warnings(deals, offer)).collect();
@@ -639,8 +588,6 @@ fn command(line: &str) -> (&str, &str) {
     line.split_once(' ').unwrap_or((line, ""))
 }
 
-/// The calls of a batch, with each text to `give` on one line, also if its quotes go over many. Else its first line alone
-/// could be what an offer wants, and is paid.
 fn whole(calls: &str) -> std::borrow::Cow<'_, str> {
     if !calls.contains('"') {
         return calls.into();
@@ -649,7 +596,6 @@ fn whole(calls: &str) -> std::borrow::Cow<'_, str> {
     for line in calls.lines() {
         whole += if is_open { "\\n" } else { "\n" };
         whole += line;
-        // (a text in quotes starts with one: `5" of rain` is as it is)
         let is_odd = line.replace(r#"\\"#, "").replace(r#"\""#, "").matches('"').count() % 2 == 1;
         let (tool, argument) = command(line);
         let gives = tool == "give" || tool == "then" && command(argument).0 == "give";
@@ -658,7 +604,6 @@ fn whole(calls: &str) -> std::borrow::Cow<'_, str> {
     whole.into()
 }
 
-/// What ends with a text in quotes, with the text as it is meant: in a batch, no shell takes the quotes away.
 fn unquoted(argument: &str) -> Result<String, String> {
     let Some((before, text)) = argument.split_once(" \"") else { return Ok(argument.into()) };
     match format!("\"{text}").parse::<lines::Value>().ok().as_ref().and_then(|text| text.as_str()) {
@@ -671,7 +616,6 @@ pub(crate) fn hex(text: &str) -> String {
     lines::to_hex(text.as_bytes())
 }
 
-/// Judged work needs a second amount available to dispute it. Comments never cost anything.
 #[derive(Default)]
 struct Price {
     cost: u64,
@@ -679,7 +623,6 @@ struct Price {
 }
 
 impl Price {
-    // Bind the free-first allocation to the reviewed offers. Unrelated deposits need not invalidate them.
     fn id(&self, offers: &str, free: u64) -> String {
         deals::hash(format!("wtn quote v2\n{}\n{offers}", free.min(self.cost)).as_bytes())
     }
@@ -703,7 +646,6 @@ impl Price {
             return Some(format!("it costs {cost}{more}, and {who} has {has}"));
         }
         for offer in offers.iter().filter(|s| s.starts_with("offer ")) {
-            // The ledger would read a last word starting with check- or sha256- as a proof, leaving the maker unset.
             if let Some(maker) = offer.split(' ').nth(4).filter(|maker| deals::is_proof(maker))
                 && offer.split(' ').count() == 5
             {
@@ -741,8 +683,6 @@ impl Order {
     }
 }
 
-// Keep only the inputs to the public response. The need is already
-// the cache key and the reviewed ID is a function of these exact offers.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Quote {
     payer: String,
@@ -758,8 +698,6 @@ pub(crate) struct Quote {
 }
 
 impl Quote {
-    // Only the order names may differ. History can change prerequisites,
-    // retries and budget, and comments can contain need-specific advice.
     pub(crate) fn rebind(
         document: &Document,
         deals: &Ledger,
@@ -786,7 +724,6 @@ impl Quote {
         (price.refused(deals, &quote.offers, &quote.payer, quote.balance) == quote.refused).then_some(quote)
     }
 
-    // Only for pairs checked by rebind at these exact document and ledger revisions.
     pub(crate) fn renamed(old: &str, need: &str, packed: &str) -> Option<Self> {
         let mut quote: Self = serde_json::from_str(packed).ok()?;
         for line in &mut quote.offers {
@@ -833,13 +770,10 @@ pub fn quote(document: &Document, deals: &Ledger, need: &str) -> Result<lines::V
     Ok(value)
 }
 
-/// What somebody has that nothing holds.
 fn has(deals: &Ledger, who: &str) -> u64 {
     deals.purse(&deals::Place::Person(who.into())).sum()
 }
 
-/// The need and the product of an order, which is called `NEED.PRODUCT`, and `NEED.2.PRODUCT` when it comes again.
-/// (`a.b.product` is for the need `a.b`, and not for `a`)
 fn parts(id: &str) -> (&str, &str) {
     let (need, product) = id.rsplit_once('.').unwrap_or((id, ""));
     match need.rsplit_once('.') {
@@ -852,15 +786,12 @@ fn owned(things: &[&str]) -> Vec<String> {
     things.iter().map(|thing| thing.to_string()).collect()
 }
 
-/// What the next order of a product for a need is called.
 fn free_name(deals: &Ledger, need: &str, product: &str) -> String {
     let again = (1..).map(|round| format!("{need}.{round}.{product}"));
     let mut names = std::iter::once(format!("{need}.{product}")).chain(again);
     names.find(|name| !deals.has(name)).unwrap_or_default()
 }
 
-/// What an order builds on: each thing that its product takes and the need doesn't have, and the last order for the same
-/// need that brings it, if there is one.
 fn inputs(document: &Document, deals: &Ledger, id: &str, claim: &Claim) -> Vec<(String, Option<(String, Claim)>)> {
     let (need, name) = parts(id);
     let has = document.get(need, |need, _| owned(&need.has)).unwrap_or_default();
@@ -876,7 +807,6 @@ fn inputs(document: &Document, deals: &Ledger, id: &str, claim: &Claim) -> Vec<(
     takes.map(|thing| (thing.clone(), deals.called(need).find(|order| brings(&thing, order)))).collect()
 }
 
-/// What a maker gives for a need, if it isn't what is wanted in the end.
 fn part(document: &Document, id: &str, maker: &str) -> Option<String> {
     let (need, product) = parts(id);
     let wants = document.get(need, |need, _| owned(&need.wants)).unwrap_or_default();
@@ -887,7 +817,6 @@ fn part(document: &Document, id: &str, maker: &str) -> Option<String> {
     document.get(product, part).flatten()
 }
 
-/// What somebody says of an order is from its need and its product, as far as they are there.
 fn sources(needs: &Document, id: &str) -> String {
     let names: String = <[_; 2]>::from(parts(id))
         .into_iter()
@@ -897,9 +826,6 @@ fn sources(needs: &Document, id: &str) -> String {
     if names.is_empty() { names } else { format!(" from{names}") }
 }
 
-/// What was bought for a need, and is under way or done. If the need comes back, only what was offered since then counts,
-/// and what still has to be taken or judged: no one buys more from a maker who doesn't deliver.
-/// Also the products whose last order for it was taken back.
 fn held(document: &Document, deals: &Ledger, need: &str) -> (Held, HashSet<String>) {
     let (mut held, mut last) = (Held::default(), HashMap::new());
     let Some((payer, every)) = document.get(need, |need, _| (need.by.to_string(), need.every)) else {
@@ -916,12 +842,10 @@ fn held(document: &Document, deals: &Ledger, need: &str) -> (Held, HashSet<Strin
             Phase::Open | Phase::Paid => is_new,
             _ => false,
         };
-        // (the last one comes first)
         last.entry(product.to_string()).or_insert(claim.phase);
         if !counts {
             continue;
         }
-        // (also if its maker has retracted it)
         document.get(product, |product, _| {
             if product.kind == "product" && product.by == claim.by {
                 held.gives.extend(owned(&product.gives));
@@ -936,8 +860,6 @@ fn held(document: &Document, deals: &Ledger, need: &str) -> (Held, HashSet<Strin
     (held, last.into_keys().collect())
 }
 
-/// What a product gives, if that is one thing with a name like `sha256-HASH` or `check-HASH`. Then the ledger can see
-/// whether it came.
 fn proof(deals: &Ledger, product: &Statement) -> Option<String> {
     match product.gives[..] {
         [thing] if deals.proof(thing).is_ok() => Some(thing.to_string()),
@@ -945,7 +867,6 @@ fn proof(deals: &Ledger, product: &Statement) -> Option<String> {
     }
 }
 
-/// What somebody says of an order, and a name that is free for more. What they took back they don't say.
 fn said(needs: &Document, id: &str, who: &str) -> (Vec<String>, String) {
     let mut said = Vec::new();
     for name in needs::names(&format!("{id}.{who}")) {
@@ -957,15 +878,10 @@ fn said(needs: &Document, id: &str, who: &str) -> (Vec<String>, String) {
     unreachable!("there is always another name")
 }
 
-/// How many more of its buyers speak for a product than against it, or at least `enough`. Also how many were asked. Only who paid its price to its
-/// maker is heard, or who ordered it and got nothing, and only the last order of each. Else a rival could ruin a name, and a
-/// friend make one, with a word. What is free can't be bought, so there everybody is heard.
 pub(crate) fn praise(document: &Document, deals: &Ledger, product: &Statement, enough: i64) -> Option<(i64, usize)> {
     let cost = product.cost.filter(|cost| *cost > 0)?;
-    // (that many can still speak against it)
     let mut against = deals.failed(product.by, product.name) as i64 + i64::from(document.against(product.name));
     let (mut heard, mut score) = (HashSet::new(), 0);
-    // (an offer can be called like an order of the product, and be for something else, or for what nobody can make)
     let proof = proof(deals, product).unwrap_or_default();
     let is_order = |claim: &Claim| claim.amount >= cost && *claim.proof == *proof;
     let mut orders = deals.ordered(product.by, product.name).filter(|(_, claim)| is_order(claim));
@@ -981,8 +897,6 @@ pub(crate) fn praise(document: &Document, deals: &Ledger, product: &Statement, e
     Some((score, heard.len()))
 }
 
-/// What the last order of this product by this buyer came to, if it was nothing. Then they have to order it themselves to
-/// try it again.
 fn has_failed(deals: &Ledger, product: &Statement, buyer: &str) -> Option<Phase> {
     let is_it = |(id, claim): &(String, Claim)| {
         claim.by == product.by
@@ -994,7 +908,6 @@ fn has_failed(deals: &Ledger, product: &Statement, buyer: &str) -> Option<Phase>
     (last != Phase::Paid).then_some(last)
 }
 
-/// Who sells can have a name like that of somebody better known, or a new name for what was found wrong.
 fn warnings(deals: &Ledger, offer: &str) -> String {
     let maker = offer.split(' ').nth(4).unwrap_or_default();
     let alike = deals.like(maker).map_or(String::new(), |other| format!(" # {maker} isn't {other}"));
@@ -1004,9 +917,6 @@ fn warnings(deals: &Ledger, offer: &str) -> String {
     }
 }
 
-/// The offers that are still to be made to meet a need, and what to say if something free isn't what it seems.
-///
-/// A name can be used once, by anybody. So that nobody can stop an order by taking its names, it gets a number then.
 fn open_offers(
     document: &Document,
     deals: &Ledger,
@@ -1035,7 +945,6 @@ fn open_offers_at(
     let plan = |held: &Held, gone: &HashSet<String>| {
         let (failed, poor) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
         let can_take = |product: &Statement| {
-            // Who can neither prove what they sell nor has the bond for it would keep the buyer waiting for nothing.
             let bond = deals::bond(product.cost.unwrap_or(0).max(deals::least()));
             let has = has(deals, product.by);
             if has < bond && proof(deals, product).is_none() {
@@ -1061,7 +970,6 @@ fn open_offers_at(
             }
             has_failed.is_none()
         };
-        // (what is known of a product is for all needs, but not which orders were taken back)
         let own = Known::default();
         let order = needs::offers_at_least(
             document,
@@ -1079,12 +987,10 @@ fn open_offers_at(
         Ok::<_, String>((order, failed))
     };
     let (held, gone) = held(document, deals, need);
-    // Who took back an order gets another product, if there is one: else the cheapest could be one that never comes.
     let plan = |held: &Held| {
         plan(held, &gone).or_else(|error| if gone.is_empty() { Err(error) } else { plan(held, &HashSet::new()) })
     };
     let mut best = plan(&held);
-    // What is ordered already may take something that costs more now than to begin again.
     if !held.takes.is_empty()
         && let Ok(anew) = plan(&Held { cost: held.cost, ..Held::default() })
         && best.as_ref().map_or(true, |best| Price::of(&anew.0).cost < Price::of(&best.0).cost)
@@ -1097,15 +1003,10 @@ fn open_offers_at(
         Some(rest) => document.get(parts(rest.split(' ').next()?).1, |product, _| offer(product)),
         None => Some(line).filter(|line| line.starts_with("# add ")),
     });
-    // (who won a dispute isn't told how to buy from the same maker again)
     let open: Vec<String> = open.chain(failed.into_iter().filter(|why| why.contains(": add "))).collect();
-    // The ledger's minimum payable amount can exceed the catalog price.
-    // Check the final offers before suggesting, quoting or publishing them.
     if let Some(limit) = budget {
         let total = u128::from(held.cost) + u128::from(Price::of(&open).cost);
         if total > u128::from(limit) {
-            // Only reconsider a quote that already failed. Keep valid quote
-            // IDs and run the same seller checks and final guard on retry.
             if minimum == 0
                 && deals::least() > 1
                 && let Ok(alternative) = open_offers_at(document, deals, need, known, cancelled, deals::least() as u32)
@@ -1124,7 +1025,6 @@ fn open_offers_at(
     Ok(open)
 }
 
-/// For tests: where all tokens are.
 #[cfg(test)]
 impl Market {
     pub fn ledger(&mut self) -> &Ledger {

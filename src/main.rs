@@ -1,5 +1,3 @@
-//! `wtn FOLDER TOOL ARGUMENT` asks a market; `cargo plan TOOL ARGUMENT` asks the plan.
-
 mod market;
 mod mcp;
 #[cfg(target_os = "macos")]
@@ -55,7 +53,6 @@ fn main() -> ExitCode {
     )
 }
 
-/// One ledger version for the whole input. Never dispatch events, even when a question shares their name.
 fn stream(
     ledger: &deals::Ledger,
     quotes: Option<&needs::Document>,
@@ -86,7 +83,6 @@ fn stream(
             writeln!(output, "{value}")?;
         }
         line.clear();
-        // A client can wait for the answer before sending another question.
         if !input.buffer().contains(&b'\n') {
             output.flush()?;
         }

@@ -1,9 +1,6 @@
-//! Market activity shared by local agents and validating nodes.
-
 pub mod job_ids;
 pub use job_ids::same_job_ids;
 
-/// Settled work for one payer. Named transfers and zero-value settlements never count as purchases.
 pub fn usage(ledger: &deals::Ledger, payer: &str) -> serde_json::Value {
     ledger.usage(payer)
 }
@@ -11,10 +8,6 @@ pub fn usage(ledger: &deals::Ledger, payer: &str) -> serde_json::Value {
 use serde::Serialize;
 use serde_json::{Value, json};
 
-/// Price a `reuse_costs` curve without allocating. Pass the returned cumulative
-/// totals in order, optionally truncated to a smaller job limit. Adjacent
-/// differences from zero must be positive and nonincreasing. Returns the
-/// count and total earned before costs for rewards strictly above `unit`.
 pub fn profitable_prefix(totals: &[u64], unit: u64) -> (usize, u64) {
     let sum = |count: usize| if count == 0 { 0 } else { totals[count - 1] };
     let (mut low, mut high) = (0, totals.len());
@@ -29,17 +22,11 @@ pub fn profitable_prefix(totals: &[u64], unit: u64) -> (usize, u64) {
     (low, sum(low))
 }
 
-/// Largest integer unit cost leaving a nonempty profitable prefix with
-/// at least `minimum` margin. Use the same cumulative curve as `profitable_prefix`.
-/// None means that even zero cost cannot meet the requirement.
 pub fn unit_cost_ceiling(totals: &[u64], minimum: u64) -> Option<u64> {
     let target = minimum.max(1);
     if *totals.last()? < target {
         return None;
     }
-    // At the nth payout, the first n orders leave S[n] - n * payout[n].
-    // This increases monotonically as payouts fall. Find the last prefix
-    // whose marginal order must still be profitable to reach the target.
     let (mut low, mut high) = (0, totals.len());
     while low < high {
         let mid = (low + high) / 2;
@@ -78,7 +65,6 @@ fn ceiling_matches_every_integer_price_on_small_curves() {
     assert_eq!(unit_cost_ceiling(&[u64::MAX - 1, u64::MAX], u64::MAX), Some(0));
 }
 
-/// Whether a string is one nonempty MCP identifier word, before length and ledger checks.
 pub fn id_word(s: &str) -> bool {
     if s.is_ascii() {
         return !s.is_empty() && s.bytes().all(|b| (b'!'..=b'~').contains(&b) && !matches!(b, b'#' | b'"'));
@@ -86,8 +72,6 @@ pub fn id_word(s: &str) -> bool {
     !s.contains(['#', '"']) && !s.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// Encode a sufficiently long ascending arithmetic sequence of job IDs without
-/// changing order or padding. Returns None for irregular or oversized sequences.
 pub fn ordered_range<'a>(ids: impl Iterator<Item = &'a str>) -> Option<Value> {
     numeric_ids(ids, false)
 }
@@ -130,7 +114,6 @@ fn numeric_ids<'a>(mut ids: impl Iterator<Item = &'a str>, allow_gaps: bool) -> 
             }
             let mut buffer = itoa::Buffer::new();
             if gaps.is_empty() {
-                // Only materialize the constant run once a different step appears.
                 gaps.reserve(2 * size);
                 let initial = buffer.format(step);
                 for _ in 1..count {
@@ -150,8 +133,6 @@ fn numeric_ids<'a>(mut ids: impl Iterator<Item = &'a str>, allow_gaps: bool) -> 
         return None;
     }
     if !gaps.is_empty() {
-        // The unchanged first ID is split between prefix and first. Bound
-        // the object overhead against the remaining array items.
         if gaps.len() + 48 >= (count - 1) * (head.len() + 3) {
             return None;
         }
@@ -169,8 +150,6 @@ fn numeric_ids<'a>(mut ids: impl Iterator<Item = &'a str>, allow_gaps: bool) -> 
     Some(range)
 }
 
-/// Serialize MCP candidates as an exact numeric range or gap list when smaller, otherwise
-/// serialize the original strings in order. The server still validates the plan.
 pub struct Candidates<'a, T>(pub &'a [T]);
 
 impl<T: AsRef<str>> Serialize for Candidates<'_, T> {
@@ -210,7 +189,6 @@ fn id_words_keep_the_same_character_rules() {
     }
 }
 
-/// Maximum cost of one earnings batch.
 pub const MAX_BATCH_COST: u64 = 32_768_000_000_000;
 
 fn cost_text(costs: &[u64], capacity: usize) -> Value {
@@ -225,8 +203,6 @@ fn cost_text(costs: &[u64], capacity: usize) -> Value {
     Value::String(text)
 }
 
-/// Build one earnings_fork target for slots sharing a full local cost table.
-/// Each pair is (slot, rotation). Discover support via targets.items.properties.slots.
 pub fn earnings_shared_target(slots: &[(u8, u8)], costs: &[u64]) -> Result<Value, &'static str> {
     if !(1..=255).contains(&slots.len())
         || !(1..=256).contains(&costs.len())
@@ -273,15 +249,10 @@ fn earnings_shared_target_keeps_slot_order_and_bounds() {
     assert!(earnings_shared_target(&[(0, 255)], &[1; 256]).is_ok());
 }
 
-/// Build earnings_fork targets on routers supporting slots and string patches.
-/// Each tuple is (slot, rotation, final local costs). Equal tables can be grouped
-/// across intervening slots, so match returned watches by slot, not position.
 pub fn earnings_fork_targets(source: &[u64], targets: &[(u8, u8, &[u64])]) -> Result<Vec<Value>, &'static str> {
     if !(1..=255).contains(&targets.len()) || !(1..=256).contains(&source.len()) {
         return Err("need 1..255 targets and 1..256 rows");
     }
-    // At most 255 targets, so every input index fits below the end marker.
-    // Build chains backwards to preserve both group and member order.
     const END: u8 = u8::MAX;
     let mut heads = std::collections::BTreeMap::new();
     let mut next = [END; 255];
@@ -318,13 +289,9 @@ pub fn earnings_fork_targets(source: &[u64], targets: &[(u8, u8, &[u64])]) -> Re
         }
         let slots = &members[..count];
         let start = out.len();
-        // Compare wire sizes without serializing either alternative. Commas
-        // between items cancel spaces between pairs. Every saving is positive.
         let fixed = r#"{"slots":"","costs":""}"#.len()
             + costs.iter().map(|&v| v.max(1).ilog10() as usize + 2).sum::<usize>()
             - 1;
-        // Slot digits cancel too. A zero rotation is omitted in a single
-        // target, but occupies one digit in a shared pair.
         let mut saved = slots.len() * (r#"{"slot":}"#.len() - 2)
             + slots.iter().filter(|(_, r)| *r != 0).count() * (r#","rotate":"#.len() + 1);
         for &(slot, rotate) in slots {
@@ -420,19 +387,14 @@ fn earnings_fork_targets_check_every_slot_before_grouping() {
     }
 }
 
-/// Build one MCP earnings_fork target. Supply the original saved costs and
-/// the desired costs in final target order. Slot readiness is checked by the router.
 pub fn earnings_target(slot: u8, rotate: usize, source: &[u64], target: &[u64]) -> Result<Value, &'static str> {
     build_earnings_target(slot, rotate, source, target, false).map(|(item, _)| item)
 }
 
-/// Use with routers whose earnings_fork schema accepts string patches.
-/// Compare decimal costs with row:cost overrides without a changed-row cutoff.
 pub fn earnings_target_packed(slot: u8, rotate: usize, source: &[u64], target: &[u64]) -> Result<Value, &'static str> {
     build_earnings_target(slot, rotate, source, target, true).map(|(item, _)| item)
 }
 
-// Return the selected cost field value length as well (zero for omitted costs).
 fn build_earnings_target(
     slot: u8,
     rotate: usize,
@@ -456,8 +418,6 @@ fn build_earnings_target(
         return Ok((out, 0));
     }
 
-    // With k errors at most k disjoint pairs can be wrong,
-    // so a majority of the first 2k+1 pairs identifies any eligible line.
     let k = n / 8;
     let limit = if packed { n } else { k };
     let mut line = None;
@@ -478,8 +438,6 @@ fn build_earnings_target(
     }
 
     let digits = |v: u64| v.max(1).ilog10() as usize + 1;
-    // Share each decimal width across all candidates. Include one separator per
-    // entry and account for the missing first separator in the fixed overhead.
     let mut dense = 1;
     let mut inherited = (0, 0);
     let mut scheduled = (0, 0);

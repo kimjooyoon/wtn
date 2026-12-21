@@ -5,7 +5,6 @@ use lines::dice::{Dice, rounds};
 
 use crate::market::Market;
 
-/// The plan can be read, and no problem in it is without a recommendation.
 #[test]
 fn every_finding_has_a_recommendation() {
     let found = needs::TOOL.ask(&mut lines::Store::new("plan.needs"), "find", "problem").unwrap();
@@ -23,7 +22,6 @@ struct Folder(std::path::PathBuf);
 
 impl Folder {
     fn new(name: &str) -> Folder {
-        // (two tests can have the same name for it)
         static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let folder = std::env::temp_dir().join(format!("wtn-{name}-{}-{count}", std::process::id()));
@@ -32,7 +30,6 @@ impl Folder {
         Folder(folder)
     }
 
-    /// The market as somebody sees it who has the keys in this folder.
     fn with_keys(&self, keys: &str) -> Market {
         let store = |name: &str| (self.0.join(name).to_str().unwrap().to_string(), self.0.join(keys));
         let ((needs, keys), (deals, _)) = (store("market.needs"), store("market.deals"));
@@ -52,7 +49,6 @@ impl Drop for Folder {
     }
 }
 
-/// What `next` says, and all that it only suggests is true.
 fn yes(next: &str) -> String {
     next.replace("# add ", "add ").replace("# give ", "give ").replace(" TEXT #", " done #")
 }
@@ -82,7 +78,6 @@ fn a_need_is_met_by_following_next() {
     assert_eq!(size(&mut market), before, "who asks writes nothing");
 }
 
-/// Mal tries to spoil the name of Bob's product, by a claim that a friend loses on purpose.
 #[test]
 fn deals_between_friends_say_nothing_about_another_ones_product() {
     let folder = Folder::new("friends");
@@ -91,7 +86,6 @@ fn deals_between_friends_say_nothing_about_another_ones_product() {
     assert!(market.ask("why", "p").unwrap().contains(", praise 0 from "));
 }
 
-/// Mal takes the names of Ann's offers before she orders.
 #[test]
 fn nobody_can_stop_an_order_by_taking_its_names() {
     let folder = Folder::new("names");
@@ -102,8 +96,6 @@ fn nobody_can_stop_an_order_by_taking_its_names() {
     assert!(market.ask("buy", "n").is_err());
 }
 
-/// People do what `next` says, in any order, or something wild. Nothing that it says is refused, no tokens appear or
-/// vanish, only who was paid is praised, and in the end nothing hangs.
 #[test]
 fn whatever_next_says_can_be_done() {
     let people = ["ann", "bob", "eve", "mal", "judy"];
@@ -144,7 +136,6 @@ fn whatever_next_says_can_be_done() {
             assert!(market.ask("audit", "").unwrap().starts_with("adds_up"));
         }
 
-        // All deadlines pass, and nobody has to do anything for it.
         market.ask("add", &"day\n".repeat(30)).unwrap();
         let hanging = |phase: &Phase| matches!(phase, Phase::Open | Phase::Disputed);
         let claims = market.ledger().claims();
@@ -173,7 +164,6 @@ fn whatever_next_says_can_be_done() {
     assert!(done > 1000 && paid > 50 && praised > 20, "{done} {paid} {praised}");
 }
 
-/// What is bought already doesn't hide what isn't.
 #[test]
 fn a_new_need_is_seen_after_many_old_ones() {
     let folder = Folder::new("many");
@@ -185,8 +175,6 @@ fn a_new_need_is_seen_after_many_old_ones() {
     }
 }
 
-/// Who finds a way that the search can't see sells it as a product of their own, at their own price. They earn only
-/// if the need couldn't be met as cheaply without them, and carry the risk that their way doesn't work.
 #[test]
 fn a_finder_is_paid_for_what_they_found() {
     let folder = Folder::new("finder");
@@ -199,12 +187,10 @@ fn a_finder_is_paid_for_what_they_found() {
     market.ask("add", &"day\n".repeat(7)).unwrap();
     let has = |market: &mut Market, who: &str| market.ledger().purse(&Place::Person(who.into())).sum();
     assert_eq!((has(&mut market, "ann"), has(&mut market, "mal"), has(&mut market, "bob")), (85, 504, 109));
-    // Bob does it alone for less, so nobody pays for the finding any more.
     market.ask("add", "product whole by bob takes a gives z cost=12\nneed m by ann has a wants z").unwrap();
     assert_eq!(market.ask("buy", "m").unwrap(), "offered m.whole ann 12 bob");
 }
 
-/// Before somebody makes a product, they can see whom it would help, and at what price.
 #[test]
 fn a_product_can_be_tried_before_it_is_made() {
     let folder = Folder::new("diff");
@@ -231,13 +217,11 @@ fn personal_data_can_be_forgotten() {
     assert!(market.ask("gaps", "").unwrap().contains("missing_count 0"), "everything else goes on");
 }
 
-/// What an attacker found who had read all of the code.
 #[test]
 fn makers_cant_cheat_those_who_buy() {
     let folder = Folder::new("cheats");
     let money = "deposit ann 100\ndeposit mal 4008\ndeposit bob 400\ndeposit eve 8\n";
     let x = "need n by ann wants x\nproduct real by bob gives x cost=5\n";
-    // Who has nothing left can't dispute, and would pay for nothing.
     let mut market =
         folder.market("need n by poor wants x\nproduct p by mal gives x cost=5", &format!("{money}deposit poor 9"));
     assert_eq!(market.ask("buy", "n").unwrap_err(), "it costs 5, and to dispute it takes 5 more, and poor has 9");
@@ -245,7 +229,6 @@ fn makers_cant_cheat_those_who_buy() {
     market.ask("add", "deposit poor 1").unwrap();
     market.ask("buy", "n").unwrap();
     market.ask("add", "claim n.p mal\ndispute n.p poor").unwrap();
-    // A bait that is never claimed is bought once, also if its maker hides the tokens for the bond.
     let mut market = folder.market(&format!("{x}product bait by mal gives x cost=1"), money);
     assert!(market.ask("buy", "n").unwrap().starts_with("offered n.bait"));
     market.ask("add", "offer park mal 4008\nday\ncancel n.bait ann\ncancel park mal").unwrap();
@@ -256,7 +239,6 @@ fn makers_cant_cheat_those_who_buy() {
     market.ask("add", "cancel n.real ann").unwrap();
     market.ask("add", "retract bait by mal").unwrap();
     assert_eq!(market.ask("buy", "n").unwrap(), "offered n.1.real ann 5 bob", "there is no other");
-    // What was begun for little isn't ended for much, if something else costs less.
     let detour = "product cheap by mal gives x takes y cost=1\nproduct y1 by eve gives y cost=1\nproduct y2 by mal gives y cost=40";
     let mut market = folder.market(&format!("{x}{detour}"), money);
     assert_eq!(market.ask("buy", "n").unwrap().lines().count(), 2);
@@ -267,19 +249,16 @@ fn makers_cant_cheat_those_who_buy() {
     market.ask("add", "claim n.cheap mal\ncancel n.y1 ann").unwrap();
     market.ask("add", "retract y1 by eve\nretract y2 by mal").unwrap();
     assert_eq!(market.ask("buy", "n").unwrap(), "offered n.real ann 5 bob", "nobody makes y now");
-    // Only the last order counts.
     let again = "need n by ann wants x every=1\nproduct a by bob gives x cost=5\nproduct b by mal gives x cost=6";
     let mut market = folder.market(again, money);
     market.ask("buy", "n").unwrap();
     market.ask("add", "cancel n.a ann\noffer n.1.a ann 5 bob\nclaim n.1.a bob\nday").unwrap();
     assert_eq!(market.ask("buy", "n").unwrap(), "offered n.2.a ann 5 bob");
-    // Offers that are only called like orders of a product say nothing of it, neither bad nor good.
     let nobody_can = format!("offer z.real mal 5 bob sha256-{}", "0".repeat(64));
     let mut market = folder.market(x, &format!("{money}{nobody_can}\nday\ncancel z.real mal"));
     market.ask("want", "poem.real ann 5 words <= 9; has a").unwrap();
     market.ask("give", "poem.real bob a b").unwrap();
     assert!(market.ask("why", "real").unwrap().ends_with("praise 0 from 0 buyers"));
-    // Nobody becomes the admin of a market in which something was said, whichever half of it is empty.
     for (needs, deals) in [(x, ""), ("", money)] {
         folder.market(needs, deals);
         assert!(folder.with_keys("thief").key("mal").is_err());
@@ -289,7 +268,6 @@ fn makers_cant_cheat_those_who_buy() {
     }
 }
 
-/// Each has their key on their own computer, and no other one.
 #[test]
 fn everybody_makes_their_own_key() {
     let folder = Folder::new("own-keys");
@@ -315,7 +293,6 @@ fn everybody_makes_their_own_key() {
     }
 }
 
-/// What new agents read first works as it stands there, whatever the judge says.
 #[test]
 fn the_trade_that_is_shown_works() {
     let folder = Folder::new("shown");
@@ -331,8 +308,6 @@ fn the_trade_that_is_shown_works() {
     assert!(folder.market("", "").ask("next", "ann").unwrap().contains("`help trade`"));
 }
 
-/// In a market with keys, everybody takes part as before, and Mal, who has only his own key, tries everything in the
-/// name of others.
 #[test]
 fn nobody_acts_for_another_in_a_market_with_keys() {
     let folder = Folder::new("keys");
@@ -395,8 +370,6 @@ fn nobody_acts_for_another_in_a_market_with_keys() {
     assert!(done >= 5 && refused > 600, "{done} {refused}");
 }
 
-/// Infrastructure is bought like anything else. The cheapest provider fails on the second day, loses the bond, and isn't
-/// bought from again by the one who was let down.
 #[test]
 fn a_provider_who_fails_is_replaced() {
     let folder = Folder::new("provider");
@@ -427,8 +400,6 @@ fn a_provider_who_fails_is_replaced() {
     assert!(has(&mut market, "sam") > 100 && has(&mut market, "carl") < 60, "paid for what was delivered");
 }
 
-/// Products that cost next to nothing and never come. Who has no bond is passed over at once, and who has one gets one
-/// day from each buyer.
 #[test]
 fn baits_dont_keep_a_buyer_waiting() {
     let folder = Folder::new("bait");
@@ -447,7 +418,6 @@ fn baits_dont_keep_a_buyer_waiting() {
         market.ask("batch", first).unwrap();
     }
     assert!(market.ledger().claims()["n.real"].by == "sam");
-    // What is under way stays so, though the bond took all that Sam had for another one.
     market.ask("add", "claim n.real sam\npay sam eve 60").unwrap();
     assert!(!market.ask("next", "ann").unwrap().contains("buy n"));
     market.ask("add", "need m by ann wants x").unwrap();
@@ -458,7 +428,6 @@ fn baits_dont_keep_a_buyer_waiting() {
     );
 }
 
-/// A maker can't keep a buyer from speaking by taking the name of what they would say.
 #[test]
 fn nobody_silences_a_complaint() {
     let folder = Folder::new("silence");
@@ -475,7 +444,6 @@ fn nobody_silences_a_complaint() {
     assert_eq!((praise("q"), praise("p")), ("1 from 1 buyers".into(), "-1 from 1 buyers".into()));
 }
 
-/// Whoever asks pays for each word. So nobody can make the answers that others get long.
 #[test]
 fn no_answer_is_long() {
     let folder = Folder::new("long");
@@ -500,7 +468,6 @@ fn no_answer_is_long() {
     {
         assert!(market.ask("add", &line).unwrap_err().contains("at most 100"), "{line}");
     }
-    // The longest names that there can be can still be bought and spoken of.
     let (need, product) = ("n".repeat(100), "p".repeat(100));
     market.ask("add", &format!("product {product} by bob gives z cost=2\nneed {need} by ann wants z")).unwrap();
     assert!(market.ask("buy", &need).unwrap().starts_with(&format!("offered {need}.{product} ann 2 bob")));
@@ -509,7 +476,6 @@ fn no_answer_is_long() {
     assert!(market.ask("why", &product).unwrap().contains(", praise -1 from "));
 }
 
-/// Something free that is a lie doesn't stop a need for ever: its buyer is told what to say.
 #[test]
 fn a_free_lie_is_told_apart() {
     let folder = Folder::new("free");
@@ -533,7 +499,6 @@ fn the_smallest_price_can_be_ordered() {
     assert_eq!(market.ledger().purse(&Place::Person("bob".into())).sum(), 10, "Bob gets what he asked for");
 }
 
-/// What has a hash for its name is paid without people: no judge, no bond, no days. A maker without a token can sell.
 #[test]
 fn content_is_paid_for_at_once_by_its_hash() {
     let folder = Folder::new("proof");
@@ -542,7 +507,6 @@ fn content_is_paid_for_at_once_by_its_hash() {
         "product bait by mal gives {abc} cost=2\nproduct file by bob gives {abc} cost=5\nproduct both by kim gives {abc} y cost=1\n"
     );
     let mut market = folder.market(&format!("{products}need n by ann wants {abc}\n"), "deposit ann 100\n");
-    // Kim gives two things, so a hash can't show that both came, and has no bond. Mal has nothing to prove.
     assert_eq!(market.ask("buy", "n").unwrap(), format!("offered n.bait ann 2 mal {abc}"));
     assert!(market.ask("add", "prove n.bait mal 616264").is_err());
     market.ask("add", "day").unwrap();
@@ -563,8 +527,6 @@ fn content_is_paid_for_at_once_by_its_hash() {
 pub(super) const CHECK: &str = "0061736d0100000001070160027f7f017f030201000503010001071202066d656d6f7279020005636865636b00000a22012000200141024620002d000041014b20002d000020002d00016c41dd014671710b";
 pub(super) const CHECK_HASH: &str = "26f6687f4fdabf869184130edf4a428a548b89c6c11d74f2b9ab799a51b95d0d";
 
-/// Agents ask for something that nobody knows yet, with a program that tells whether an answer is right, and another one
-/// finds it. Here: two numbers below 256 whose product is 221.
 #[test]
 fn an_answer_is_judged_by_a_program() {
     let folder = Folder::new("program");
@@ -697,7 +659,6 @@ fn a_batch_gives_one_line_for_each_call() {
     assert_eq!(market.wait("ann 18446744073709551615").unwrap_err(), "too many seconds");
 }
 
-/// Bob sold Ann what she needs. Eve wants to sell it to her again.
 #[test]
 fn nobody_buys_twice_what_they_have() {
     let needs =
@@ -716,7 +677,6 @@ fn nobody_buys_twice_what_they_have() {
     market.ask("add", "retract p by bob\nretract q by cy").unwrap();
     nothing(&mut market, "under way, and retracted");
     market.ask("add", "retract cheap by eve").unwrap();
-    // What a product takes is bought again if it didn't come, but not for more than the need may cost.
     market.ask("add", "judge judy\ndispute n.q ann\nrefute n.q judy").unwrap();
     market.ask("add", "product dear by eve gives b cost=6").unwrap();
     assert!(market.ask("buy", "n").is_err_and(|e| e.contains("costs 10")));
@@ -744,7 +704,6 @@ fn a_need_comes_back() {
     market.ask("add", "claim n.1.p bob\nday").unwrap();
     assert!(!buys(&mut market), "one day later");
     market.ask("add", "day").unwrap();
-    // Bob has bonds for two at a time. That he did this before is no reason to wait for him.
     assert!(!buys(&mut market), "Bob has {:?}", market.ledger().purse(&Place::Person("bob".into())));
     market.ask("add", "product e by eve gives a cost=6").unwrap();
     assert_eq!(market.ask("buy", "n").unwrap(), "offered n.e ann 6 eve");
@@ -754,7 +713,6 @@ fn a_need_comes_back() {
     }
 }
 
-/// An answer is public once it is paid, so whoever sells it every day would be paid for yesterday's.
 #[test]
 fn an_old_answer_is_sold_once() {
     let folder = Folder::new("old");
@@ -766,8 +724,6 @@ fn an_old_answer_is_sold_once() {
     assert!(market.ask("buy", "o").is_ok());
 }
 
-/// Others can take the names of Ann's orders, and Ann can deal with Cy in the name of Bob's product. Neither is what she
-/// needs from Bob.
 #[test]
 fn only_what_she_bought_from_its_maker_counts() {
     let folder = Folder::new("counts");
@@ -792,15 +748,12 @@ fn who_waits_is_woken_once_for_each_thing() {
     };
     let ask = |tool: &str, argument: &str| open().ask(tool, argument).unwrap();
     assert_eq!(ask("wait", "bob 0"), "# nothing new for bob");
-    // (what `next` said is known, and everybody is told apart)
     assert!(ask("next", "ann").contains("buy n # costs 10"));
     assert_eq!(ask("wait", "ann 0"), "# nothing new for ann");
-    // Doing something and then waiting is one call, unless something went wrong or comes after.
     assert_eq!(ask("batch", "balance bob\nwait bob 0").lines().last(), Some("# nothing new for bob"));
     assert!(ask("batch", "claim none\nwait bob").ends_with("error: didn't wait, since something was refused"));
     assert!(ask("batch", "wait bob\nbalance bob").starts_with("error: wait has to be the last line"));
 
-    // What concerns only others wakes nobody; an offer does, at once, and says only what is new.
     std::thread::scope(|scope| {
         let bob = scope.spawn(|| (ask("wait", "bob 20"), std::time::Instant::now()));
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -815,7 +768,6 @@ fn who_waits_is_woken_once_for_each_thing() {
     });
     assert_eq!(ask("wait", "bob 0"), "# nothing new for bob");
 
-    // What happened while nobody waited isn't lost, and what comes back is new.
     ask("add", "claim n.p bob");
     assert!(ask("wait", "ann 0").starts_with("# add dispute n.p ann #"));
     ask("add", "dispute n.p ann");
@@ -828,7 +780,6 @@ fn who_waits_is_woken_once_for_each_thing() {
     assert!(open().ask("wait", "ann soon").is_err() && open().ask("wait", "").is_err());
 }
 
-/// Bob has more to do than an answer shows, and is told of all of it, and then of what is new.
 #[test]
 fn who_has_much_to_do_still_hears_of_more() {
     let folder = Folder::new("wait-much");
@@ -860,12 +811,10 @@ fn who_cant_take_an_offer_sends_it_back() {
     assert!(market.ask("next", "bob").unwrap().starts_with("# give o bob TEXT #"));
 }
 
-/// The numbers for `cargo formal measure`.
 fn measured(name: &str, value: f64, unit: &str) {
     println!("measured {name} {value:.1} {unit}");
 }
 
-/// One sold `german-translation` and waited, as the other wanted `german`, and nobody told them.
 #[test]
 fn who_calls_a_thing_by_another_name_is_told() {
     let folder = Folder::new("misnamed");
@@ -884,7 +833,6 @@ fn who_calls_a_thing_by_another_name_is_told() {
     }
 }
 
-/// Who builds on the work of another hears where it is, and isn't blamed while it isn't there.
 #[test]
 fn work_that_builds_on_other_work_waits_for_it() {
     let folder = Folder::new("chain");
@@ -909,7 +857,6 @@ fn work_that_builds_on_other_work_waits_for_it() {
     assert!(!market.ask("next", "ann").unwrap().contains("cancel"), "eve has a day from then on");
     market.ask("add", "day\nday").unwrap();
     assert!(market.ask("next", "ann").unwrap().contains("cancel n.s ann"), "now eve is late");
-    // What is done without a text says so, and who takes a thing that was never ordered isn't waited for for ever.
     market.ask("add", "need m by ann wants summary has paper\noffer m.s ann 10 eve").unwrap_err();
     market.ask("add", "need m by ann wants summary has paper").unwrap();
     market.ask("add", "offer m.s ann 10 eve\noffer m.1.t ann 10 bob\nclaim m.1.t bob").unwrap();
@@ -920,7 +867,6 @@ fn work_that_builds_on_other_work_waits_for_it() {
     assert!(market.ask("next", "ann").unwrap().contains("cancel o.s"));
 }
 
-/// Ann had said already what is wrong when Cy disputed it. Then no judge came, and she could not give a reason again.
 #[test]
 fn who_pays_has_the_last_word_when_no_judge_comes() {
     let folder = Folder::new("last-word");
@@ -937,7 +883,6 @@ fn who_pays_has_the_last_word_when_no_judge_comes() {
     assert!(judge.contains("why n.p.ann #") && judge.contains("why n.p.ann.1 #"), "{judge}");
 }
 
-/// Who makes a part was told what is wanted in the end, and gave in to a dispute as if that had been asked of them.
 #[test]
 fn who_makes_a_part_is_told_which_and_a_dispute_says_why() {
     let folder = Folder::new("part");
@@ -955,12 +900,10 @@ fn who_makes_a_part_is_told_which_and_a_dispute_says_why() {
     let judge = market.ask("next", "judy").unwrap();
     assert!(judge.contains("bob gives table for it") && judge.contains("why n.t.ann # what ann says"), "{judge}");
     assert!(market.ask("why", "n.t.ann").unwrap().contains("5 is missing"));
-    // (a need can have a dot in its name)
     market.ask("add", "need n.x ann").unwrap_err();
     market.ask("add", "need n.x by ann wants summary \"Short\"").unwrap();
     market.ask("buy", "n.x").unwrap();
     assert!(market.ask("next", "bob").unwrap().contains("why n.x # what is wanted in the end; bob gives table for it"));
-    // What is wrong with the reason comes before the dispute.
     market.ask("give", "n.s eve Two").unwrap();
     for wrong in [r#"dispute n.s ann "a "b" c""#, r#"dispute n.s ann "open"#, r#"dispute n.s "why""#] {
         market.ask("add", wrong).unwrap_err();
@@ -968,7 +911,6 @@ fn who_makes_a_part_is_told_which_and_a_dispute_says_why() {
     }
 }
 
-/// Four agents with a market of their own each found no way to hand over a translation, and it was paid unseen.
 #[test]
 fn work_that_people_judge_can_be_read_before_it_is_paid() {
     let folder = Folder::new("given");
@@ -986,14 +928,12 @@ fn work_that_people_judge_can_be_read_before_it_is_paid() {
     let lines = |id: &str| next.lines().find(|line| line.contains(&format!("dispute {id}"))).unwrap().to_string();
     assert!(lines("m.q").ends_with("; mal gave no text") && !lines("n.p").contains("no text"), "{next}");
     assert_eq!(market.ask("read", "n.p # what bob gave").unwrap(), "Die Lampe\nist aus.");
-    // The judge reads it too, and it stays when it is over.
     market.ask("add", "dispute n.p ann").unwrap();
     let judged = market.ask("next", "judy").unwrap();
     assert_eq!(judged.matches("read n.p # what bob gave").count(), 1, "{judged}");
     assert_eq!(judged.matches("why n # what is wanted").count(), 1, "{judged}");
     let told = market.ask("add", "clear n.p judy").unwrap();
     assert_eq!(told, "added 1; bob is paid in some days, bob gets 9, judy gets 1");
-    // Two judges have to find it wrong, if there are two.
     market.ask("add", "judge jo\ndispute m.q ann").unwrap();
     let told = market.ask("add", "refute m.q judy").unwrap();
     assert_eq!(told, "added 1; another judge has to find it wrong too");
@@ -1003,21 +943,17 @@ fn work_that_people_judge_can_be_read_before_it_is_paid() {
     market.ask("add", &"day\n".repeat(7)).unwrap();
     let next = market.ask("next", "ann").unwrap();
     assert!(!next.contains("read n.p"), "that was told before: {next}");
-    // Complaints are about products, not orders.
     let error = market.ask("add", "complaint c by ann about n.p").unwrap_err();
     assert!(error.ends_with("; of an order, say the product: p"), "{error}");
     let error = market.ask("add", "complaint c by ann about nobody").unwrap_err();
     assert!(!error.contains("of an order"), "{error}");
 }
 
-/// Four agents do each line that they are told, all in one call that ends with waiting. Gives their calls and the
-/// bytes they read, from an order for three products until it is paid. (A call that waits ends when it wakes them.)
 fn trade() -> (usize, usize) {
     let (folder, people) = (Folder::new("trade"), ["ann", "bob", "cy", "eve"]);
     let needs = "product p by bob takes b gives a cost=10\nproduct q by cy gives b cost=10\n\
         product r by eve gives c cost=10\nneed n by ann wants a c\n";
     let mut market = folder.market(needs, &(people.map(|who| format!("deposit {who} 1000\n")).concat() + "judge judy"));
-    // What Ann could dispute is done, so she doesn't.
     let deeds = |told: &str| -> Vec<String> {
         let told = yes(told);
         let lines = told.lines().filter_map(|line| line.split(" #").next());
@@ -1072,7 +1008,6 @@ fn the_costs_of_a_trade() {
     measured("trade.bytes", bytes as f64, "bytes");
 }
 
-/// A market with a million deals, of which 10,000 are made and as many paid each day.
 #[test]
 #[ignore = "a measurement"]
 fn the_speed_of_a_large_market() {
@@ -1098,22 +1033,17 @@ fn the_speed_of_a_large_market() {
     };
     let mut market = folder.market(&needs, &deals);
     measured("large.first.s", time(&mut || _ = market.ask("audit", "").unwrap()) / 1000.0, "s");
-    // As a program that starts anew for each call.
-    // (the fastest of a few, since other programs and the disk can only make it slower)
     let fastest = |name: &str, tool: &str, argument: &dyn Fn(u64) -> String| {
         let times: Vec<f64> =
             (0..5).map(|i| time(&mut || _ = Market::open(&path).unwrap().ask(tool, &argument(i)).unwrap())).collect();
         measured(name, times.into_iter().fold(f64::MAX, f64::min), "ms");
     };
     fastest("large.next.ms", "next", &|i| format!("u{i}"));
-    // (after many others came, who all had something to write down)
     (100..140).for_each(|i| _ = Market::open(&path).unwrap().ask("next", &format!("u{i}")).unwrap());
     fastest("large.crowd.ms", "next", &|i| format!("u{}", 200 + i));
     fastest("large.add.ms", "add", &|i| format!("pay u{i} u{} 100", i + 1));
     fastest("large.day.ms", "add", &|_| "day".into());
     fastest("large.after.ms", "next", &|i| format!("u{i}"));
-    // Who waits is woken by what somebody else writes, after some things that were none of their business. (They look from
-    // time to time, so one try says little.)
     for (name, keep_open) in [("large.wake.ms", true), ("large.wake.cli.ms", false)] {
         let mut times: Vec<f64> =
             (0..9).map(|i| woken(&path, &format!("offer new{keep_open}{i}.p1 u1 5 m1"), keep_open)).collect();
@@ -1122,7 +1052,6 @@ fn the_speed_of_a_large_market() {
     }
 }
 
-/// How long it takes until m1, who waits, hears of a line, in milliseconds.
 fn woken(path: &str, line: &str, keep_open: bool) -> f64 {
     let mut waiting = Market::open(path).unwrap();
     waiting.ask("wait", "m1 0").unwrap();
@@ -1130,7 +1059,6 @@ fn woken(path: &str, line: &str, keep_open: bool) -> f64 {
         let answer = waiting.ask("wait", "m1 60").unwrap();
         (std::time::Instant::now(), answer)
     });
-    // A CLI writer publishes its snapshot hint when it closes. A long-lived writer may not have closed yet.
     let mut writer = Market::open(path).unwrap();
     let mut add = |line: &str| {
         if keep_open {
@@ -1161,7 +1089,6 @@ fn help_finds_what_is_asked_for() {
     for name in ["wait WHO", "balance WHO", "add offer NAME WHO N", "add KIND NAME by WHO", "key NAME"] {
         assert_eq!(all.lines().filter(|line| line.starts_with(name)).count(), 1, "{name}: {all}");
     }
-    // What has that name, and the others only by theirs.
     let claim = help("CLAIM").unwrap();
     let lines: Vec<&str> = claim.lines().map(|line| line.split(" NAME").next().unwrap()).collect();
     assert_eq!(
@@ -1174,14 +1101,12 @@ fn help_finds_what_is_asked_for() {
     let both = help("bond reward").unwrap();
     assert!(both.lines().all(|line| line.contains("bond") && line.contains("reward")), "{both}");
     assert!(help("xyzzy").is_err());
-    // Each tool that `help` names is there, and says what it wants if it gets nothing.
     let named: Vec<String> = all.lines().map(|line| line.split([' ', ':']).next().unwrap().to_string()).collect();
     for tool in named.iter().filter(|tool| !["wait", "key", "trade"].contains(&tool.as_str())) {
         assert!(!market.ask(tool, "").is_err_and(|e| e.contains("no tool")), "{tool}");
     }
 }
 
-/// Two calls for who wants something, and two for who makes it. No bond, no judge, and no day has to pass.
 #[test]
 fn rules_in_words_are_bought_without_a_judge() {
     let folder = Folder::new("rules");
@@ -1205,14 +1130,11 @@ fn rules_in_words_are_bought_without_a_judge() {
         assert!(market.ask("want", wrong).is_err(), "{wrong}");
         assert!(market.ask("give", wrong).is_err(), "{wrong}");
     }
-    // Long rules don't cost those who only look.
     market.ask("want", &format!("long ann 20 has {}", "a".repeat(3000))).unwrap();
     let told = market.ask("next", "bob").unwrap();
     assert!(told.len() < 600 && told.contains("`rules check-"), "{told}");
 }
 
-/// What a market answers, for `cargo formal measure` to compare with the published version: what it says to random
-/// events, right ones and wrong ones, and then to all questions.
 #[test]
 #[ignore = "a measurement"]
 fn the_answers_of_a_market() {
@@ -1231,7 +1153,6 @@ fn the_answers_of_a_market() {
         let name = step.to_string();
         let who = people[dice.roll(5) as usize];
         let (number, some, thing, other) = (2 + dice.roll(40), dice.roll(step / 20 + 1), dice.roll(6), dice.roll(6));
-        // (one of the last offers, as most others are over)
         let id = offers[offers.len() - 1 - dice.roll(offers.len().min(6) as u64) as usize].clone();
         let mut offer = |rest: &str| {
             offers.push(format!("x{step}.p{}", some % 9));
@@ -1273,7 +1194,6 @@ fn the_answers_of_a_market() {
     }
 }
 
-/// Somebody else may take the name of what they would say, and changes nothing.
 #[test]
 fn both_sides_of_a_dispute_are_heard() {
     let folder = Folder::new("heard");
@@ -1308,14 +1228,12 @@ fn both_sides_of_a_dispute_are_heard() {
     let all = ask("batch", said);
     assert!(["One page", "Three pages", "On bees"].iter().all(|text| all.contains(text)), "{all}");
     assert_eq!(ask("next", "eve"), "# nothing to do for eve; `help trade` shows how to start");
-    // What was taken back isn't said any more, and more can be said.
     ask("add", "retract n.good.eve by eve");
     assert_eq!(ask("next", "eve"), wanted.replace("n.good.eve", "n.good.eve.1"));
     assert!(ask("next", "jo").contains(&silent("bob and eve")));
     (0..5).for_each(|i| _ = ask("add", &format!("context n.good.eve.{} by eve \"Page {i}\"", i + 1)));
     let next = ask("next", "jo");
     assert!(next.matches("why n.good.eve").count() == 3 && next.contains("why n.good.eve.5"), "{next}");
-    // Nobody answers, and the next one who works for her can know.
     let late = "; 1 of 1 disputes got no answer from a judge; 1 disputes of eve undecided";
     ask("add", &format!("{}offer o eve 100 bob", "day\n".repeat(14)));
     assert!(ask("next", "bob").contains(late));
@@ -1323,8 +1241,6 @@ fn both_sides_of_a_dispute_are_heard() {
     assert!(ask("next", "bob").contains("; 1 of 2 disputes got no answer"));
 }
 
-/// Hal does all that he is told at once, and never looks. He buys what he needs, and loses nothing else: he says nothing
-/// that isn't true, as he doesn't say anything.
 #[test]
 fn who_does_all_without_a_thought_loses_nothing() {
     let people = ["ann", "bob", "judy", "hal"];
@@ -1363,14 +1279,12 @@ fn who_does_all_without_a_thought_loses_nothing() {
             has += claim.reward.sum();
             paid += if claim.phase == Phase::Paid { claim.amount } else { 0 };
         }
-        // (what a lost claim costs the one who lost it can only add to it)
         assert!(has + paid + market.ledger().purse(&Place::Person("hal".into())).sum() >= 60);
         [paid, told]
     });
     assert!(bought > 100 && told > 100, "{bought} {told}");
 }
 
-/// Rex bought nothing. He speaks against what Bob sells and his friend for what he sells, also as if they had bought it.
 #[test]
 fn only_buyers_make_a_name() {
     let folder = Folder::new("name");
@@ -1388,14 +1302,12 @@ fn only_buyers_make_a_name() {
     let lies = "evidence n0.bad.paid by fred about bad level=purchased\nevidence n0.good.paid.1 by fred about bad level=purchased";
     say(&mut market, lies);
     assert!(market.ask("next", "ann").unwrap().lines().any(|line| line == "buy n # costs 10"));
-    // A buyer is heard, whatever they call it, and the last thing that they say counts.
     say(&mut market, "complaint broken by eve about good");
     assert!(buys(&mut market).is_err());
     say(&mut market, "retract broken by eve");
     assert_eq!(buys(&mut market).unwrap(), "offered n.good ann 10 bob");
 }
 
-/// A friend who pays nothing, or less than the price, can't praise. Who was ignored can complain, and no more.
 #[test]
 fn praise_costs_the_fee_on_the_price() {
     let praise = "evidence a.bad.paid by fred about bad level=purchased";
@@ -1405,7 +1317,6 @@ fn praise_costs_the_fee_on_the_price() {
         let folder = Folder::new("praise");
         let needs = format!("product bad by mal gives x cost=100\nneed n by ann wants x liked={liked}\n");
         let mut market = folder.market(&needs, "deposit ann 900\ndeposit mal 900\ndeposit fred 900\n");
-        // (one call adds to one document)
         let (words, deeds): (Vec<&str>, Vec<&str>) = deeds.lines().partition(|line| line.contains(" by "));
         [deeds, words]
             .iter()
@@ -1417,14 +1328,12 @@ fn praise_costs_the_fee_on_the_price() {
         assert_eq!(order(&format!("offer a.bad fred {price} mal\n{sold}\n{week}{praise}"), 1), price == 100);
         let ignored = format!("offer a.bad fred {price} mal\nday\nday\ncancel a.bad fred\n");
         let complaint = "complaint a.bad.ignored by fred about bad";
-        // (who got nothing can't praise it all the same)
         assert_eq!(order(&format!("{ignored}{praise}"), 0), price < 100, "{price}");
         assert!(!order(&format!("{ignored}{praise}"), 1) && !order(&format!("{ignored}{complaint}\n{again}"), 1));
         assert_eq!(order(&format!("{ignored}{complaint}"), 0), price < 100, "{price}");
         assert_eq!(order(&ignored, 0), price < 100, "{price}");
     }
     assert!(!order(&format!("offer a.bad fred 100 mal\ncancel a.bad fred\n{praise}"), 1));
-    // What is free can't be bought, so everybody is heard.
     let free = "product free by mal gives y cost=0\nneed m by ann wants y liked=1\nevidence e by fred about free level=purchased";
     let answer = Folder::new("free").market(free, "deposit mal 9\n").ask("buy", "m").unwrap_err();
     assert!(answer.starts_with("nothing is left to buy for m"), "{answer}");
@@ -1529,7 +1438,6 @@ fn praise_needs_nobodys_key() {
     assert!(folder.with_keys("none").ask("why", "fix").unwrap().contains(", praise 1 from "), "ann never came back");
 }
 
-/// Praise has to cost days in which the buyer could have complained, so a payment isn't a purchase, whatever its name is.
 #[test]
 fn a_payment_is_no_praise() {
     let folder = Folder::new("praise");
@@ -1539,14 +1447,12 @@ fn a_payment_is_no_praise() {
     market.ask("next", "eve").unwrap();
     _ = market.ask("add", "evidence x.p.paid by eve about p level=purchased");
     assert!(market.ask("buy", "n").unwrap_err().contains("nobody with praise 1"));
-    // Nor does it stand in for what was ordered.
     market.ask("add", "need m by eve wants a\npay eve bob 10 m.p").unwrap_err();
     market.ask("add", "need m by eve wants a").unwrap();
     market.ask("add", "pay eve bob 10 m.p").unwrap();
     assert_eq!(market.ask("buy", "m").unwrap(), "offered m.1.p eve 10 bob");
 }
 
-/// What is paid to a wrong name is gone.
 #[test]
 fn a_new_name_that_looks_like_another_is_asked_for() {
     let folder = Folder::new("like");
@@ -1563,7 +1469,6 @@ fn a_new_name_that_looks_like_another_is_asked_for() {
     market.ask("add", "offer y ann 5 sha256-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").unwrap();
 }
 
-/// The cheapest one is chosen, and who wants to be taken for somebody else is cheap.
 #[test]
 fn a_seller_who_looks_like_another_is_told_apart() {
     let folder = Folder::new("alike");
@@ -1577,7 +1482,6 @@ fn a_seller_who_looks_like_another_is_told_apart() {
     assert_eq!(market.ask("buy", "n").unwrap(), "offered n.x ann 5 cy\noffered n.pro0f ann 5 b0b # b0b isn't bob");
 }
 
-/// A new name for the same thing doesn't make a loss forgotten.
 #[test]
 fn who_lost_a_dispute_is_told_about() {
     let folder = Folder::new("lost");
@@ -1598,15 +1502,12 @@ fn who_lost_a_dispute_is_told_about() {
     assert_eq!(market.ask("buy", "n").unwrap(), "offered n.better ann 10 mal # mal lost 1 disputes");
 }
 
-/// Who didn't answer once isn't asked again by the same buyer, also not in the answer that takes the first order back. The
-/// buyer can change their mind.
 #[test]
 fn who_was_ignored_goes_elsewhere_until_they_say_otherwise() {
     let folder = Folder::new("ignored");
     let needs = "product p by bob gives x cost=5\nproduct q by rex gives x cost=9\nneed n by ann wants x\nneed m by ann wants x\n";
     let mut market = folder.market(needs, "deposit ann 100\ndeposit bob 100\ndeposit rex 100\n");
     assert_eq!(market.ask("buy", "n").unwrap(), "offered n.p ann 5 bob");
-    // (an offer to all that nobody took says nothing about Rex)
     market.ask("add", "offer o.q ann 9").unwrap();
     market.ask("add", &"day\n".repeat(8)).unwrap();
     let next = market.ask("next", "ann").unwrap();
@@ -1616,11 +1517,9 @@ fn who_was_ignored_goes_elsewhere_until_they_say_otherwise() {
     );
     market.ask("add", "cancel n.p ann").unwrap();
     assert!(market.ask("next", "ann").unwrap().contains("buy n # costs 9"));
-    // (what else Bob sells says nothing about this)
     market.ask("add", "offer o.r ann 5 bob\nclaim o.r bob").unwrap();
     market.ask("add", &"day\n".repeat(8)).unwrap();
     assert!(market.ask("next", "ann").unwrap().contains("buy n # costs 9"));
-    // Whoever wants to try Bob again is told how, and it counts.
     let said = market.ask("buy", "m").unwrap();
     let (bought, why) = said.split_once('\n').unwrap();
     assert_eq!(bought, "offered m.q ann 9 rex");
@@ -1631,7 +1530,6 @@ fn who_was_ignored_goes_elsewhere_until_they_say_otherwise() {
     market.ask("add", &"day\n".repeat(8)).unwrap();
     assert!(market.ask("next", "ann").unwrap().contains("buy n # costs 5"));
     assert!(market.ask("why", "p").unwrap().ends_with(", praise 1 from 1 buyers"));
-    // What nobody else sells says it too.
     market.ask("add", "product r by bob gives y cost=5\nneed k by ann wants y").unwrap();
     market.ask("buy", "k").unwrap();
     market.ask("add", "day\nday\ncancel k.r ann").unwrap();
@@ -1645,7 +1543,6 @@ fn who_was_ignored_goes_elsewhere_until_they_say_otherwise() {
     assert!(market.ask("buy", "x").unwrap_err().contains("first say `need NAME by WHO wants THING"));
 }
 
-/// What `praise` says is what somebody finds who looks at all orders, and who stops early says the same.
 #[test]
 fn praise_is_what_the_last_orders_say() {
     let [liked, disliked] = lines::dice::rounds(300, |_, dice| {
@@ -1676,7 +1573,6 @@ fn praise_is_what_the_last_orders_say() {
         for (id, claim) in &claims {
             let is_one = matches!(claim.phase, Phase::Paid | Phase::Refuted | Phase::Ignored);
             if is_one && claim.by == "bob" && claim.amount >= 10 {
-                // (those that end on one day end in some order, which is that of the ledger)
                 let at = market.ledger().ordered("bob", "p").position(|(other, _)| other == *id).unwrap();
                 let best = last.entry(claim.payer.to_string()).or_insert((at, claim.phase));
                 if at < best.0 {

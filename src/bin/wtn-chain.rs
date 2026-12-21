@@ -1,5 +1,3 @@
-//! Permissioned replication of signed WTN markets. The transport is a JSON stream on stdin/stdout.
-//! Each validator owns one private directory and records its vote before releasing the signature.
 #[cfg(target_os = "macos")]
 #[path = "../pages.rs"]
 mod pages;
@@ -75,7 +73,6 @@ fn bounded(reader: impl Read) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-// Publish a complete file or fail without overwriting an earlier decision.
 fn publish(node: &Path, name: &str, data: &[u8]) -> Result<()> {
     let tmp = node.join(format!(".pending-{}", std::process::id()));
     let mut file = File::options().write(true).create_new(true).mode(0o600).open(&tmp)?;
@@ -117,7 +114,6 @@ impl Block {
         {
             return Err("first ledger differs from the agreed allocation".into());
         }
-        // Leave room for all 64 votes, even if this node sees a proposal without votes.
         let body = (height, parent, &self.events);
         if serde_json::to_vec(&body)?.len() > LIMIT as usize - 16384 {
             return Err("split the proposal into smaller blocks".into());
@@ -166,13 +162,11 @@ impl Scratch {
         Ok(())
     }
 
-    // Replay signatures and application rules without trusting a cached market or importing private data.
     fn validate(&self, genesis: &Genesis) -> Result<lines::Store<deals::Ledger>> {
         let file = |i: usize| self.0.join(FILES[i]).to_str().map(String::from).ok_or("invalid path");
         lines::Store::<needs::Document>::with_keys(&file(0)?, self.0.clone()).read()?;
         let mut store = lines::Store::<deals::Ledger>::with_keys(&file(1)?, self.0.clone());
         let issued = store.read()?.issued;
-        // Both cumulative counters only increase. Spending or expiry cannot reopen issuance.
         if genesis.fixed.as_ref().is_some_and(|fixed| fixed.issued != issued) {
             return Err("additional issuance on a fixed chain".into());
         }
@@ -257,7 +251,6 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
         publish(node, "genesis", &serde_json::to_vec(&genesis)?)?;
         return digest(&genesis);
     }
-    // Read the pipeline first. An earlier stage can be using this same node.
     let input = matches!(command, "vote" | "commit").then(|| bounded(io::stdin().lock())).transpose()?;
     let lock = File::open(node.join("genesis"))?;
     lock.lock()?;

@@ -781,7 +781,6 @@ fn demand_rejects_excess_keys_instead_of_ranking_a_partial_scan() {
     let dir = Sandbox(std::env::temp_dir().join(format!("wtn-diverse-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
     let mut data = "deposit p 200000\n".to_string();
-    // At least one partition must exceed the budget, regardless of the hash distribution.
     for n in 0..16000 {
         let rule = format!("has x{n}");
         let hex = rule.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -2148,7 +2147,6 @@ fn compact_exact_checks_the_whole_event_budget_before_publication() {
     let path = dir.0.join("market.deals");
     let x = format!("sha256-{}", deals::hash(b"x"));
     let mut text = format!("deposit p 1000000\noffer s p 10 {x}\nprove s m 78\n");
-    // Each unsigned event takes 256 bytes including its newline.
     for n in 0..4097 {
         writeln!(text, "offer {n:0245} p 20 {x}").unwrap();
     }
@@ -5017,7 +5015,6 @@ fn draft_comparison_keeps_late_payer_winners_and_falls_back_at_the_payer_limit()
     for i in 0..=64 {
         if i > 0 {
             let id = format!("z{i:02}");
-            // The 65th payer loses the tie. The 66th beats the frozen cutoff.
             let reward = if i == 64 { 70 } else { 20 };
             data += &format!("deposit p{i} 100\noffer {id} p{i} {reward} m {proof}\n");
             ids.push(id);
@@ -5283,8 +5280,6 @@ fn shared_draft_sets_preserve_all_caps_when_new_payers_and_proofs_arrive() {
         let proof = deals::hash(format!("has {}", char::from(letter)).as_bytes());
         data.push_str(&format!("check 68617320{letter:02x}\n"));
         for j in 0..640 {
-            // A late, cheaper job can still win at cap one. The ninth
-            // proof forces the remaining jobs to merge with a ranked prefix.
             let payer = if j < 512 { j % [1, 3, 9, 64, 96, 17, 4, 2, 10][group as usize] } else { j % 100 };
             let reward = if group == 8 {
                 250

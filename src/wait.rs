@@ -1,9 +1,3 @@
-//! Waits for somebody until there is something new to do.
-//!
-//! An agent that asks again and again pays for all that it has in mind each time, also if nothing happened. A program that
-//! waits for it costs nothing, and its end is what wakes the agent. So an agent costs as much as what happens, and not
-//! as much as the time that passes (Gavrilov, arXiv:2612.25264).
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::os::unix::process::parent_id;
@@ -12,29 +6,21 @@ use std::time::{Duration, Instant};
 
 use crate::market::{Actions, Market, SHOWN};
 
-/// It rests this many times as long as it took to look at the documents, so many who wait cost little in a busy market.
 const REST: u32 = 30;
 
-/// The longest rest after one look.
 const LONGEST: Duration = Duration::from_secs(1);
 
-/// So much rest can be saved up. What comes after a quiet time is seen at once, and only what never ends is seen later.
 const SAVED: Duration = Duration::from_secs(10);
 
-/// How often it asks whether the files changed, which takes a few microseconds.
 const PAUSE: Duration = Duration::from_millis(5);
 
-/// How many things of each kind are looked at for something new. Who has more than this to do isn't woken for the rest.
 const LOOKED_AT: usize = 1000;
 
-/// What a line says to do, without the reason, which may change. Nothing, if it is only a remark.
 fn deed(line: &str) -> Option<&str> {
     let line = if line.starts_with("# add ") || line.starts_with("# give ") { &line[2..] } else { line };
     line.split(" #").next().filter(|deed| !deed.starts_with('#') && !deed.is_empty())
 }
 
-// Only discard a remembered deed after checking the entire window. Once
-// every old deed is accounted for and the page is full, the rest cannot affect it.
 fn unseen(actions: &mut Actions<'_>, who: &str, told: &mut BTreeSet<&str>, limit: usize) -> Vec<String> {
     let mut retained = BTreeSet::new();
     let mut new = Vec::new();
@@ -46,8 +32,6 @@ fn unseen(actions: &mut Actions<'_>, who: &str, told: &mut BTreeSet<&str>, limit
                 retained.insert(old);
             } else if new.len() < limit && !earlier.contains(key) {
                 new.push(line.to_owned());
-                // A separate poll would remember the completed page. Keep
-                // duplicates inside one page, but skip them on later pages.
                 if new.len() < limit && new.len().is_multiple_of(SHOWN) {
                     earlier.extend(new[new.len() - SHOWN..].iter().filter_map(|s| deed(s).map(str::to_owned)));
                 }
@@ -63,8 +47,6 @@ fn unseen(actions: &mut Actions<'_>, who: &str, told: &mut BTreeSet<&str>, limit
     new
 }
 
-// Split only at the maker argument. Names in IDs, rule text and other
-// positions stay literal. Joining with the recipient restores every byte.
 fn parts<'a>(who: &str, lines: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut parts = Vec::new();
     let mut text = String::new();
@@ -89,8 +71,6 @@ fn parts<'a>(who: &str, lines: impl Iterator<Item = &'a str>) -> Vec<String> {
     parts
 }
 
-// Keep one exact template per batch. Only maker positions may change.
-// A literal line for another maker must never become a match.
 fn same_history(template: &mut Vec<String>, who: &str, note: &str) -> bool {
     if note.is_empty() {
         return false;
@@ -108,8 +88,6 @@ fn same_history(template: &mut Vec<String>, who: &str, note: &str) -> bool {
 type Ranges = Vec<[usize; 2]>;
 type Groups<'a> = Vec<(Ranges, Vec<&'a str>)>;
 
-// Keep the original maker boundaries. One private offer often changes
-// just a few parts of a long public page.
 #[derive(Default)]
 struct Index<'a> {
     ids: HashMap<String, usize>,
@@ -150,8 +128,6 @@ impl<'a> Index<'a> {
     }
 }
 
-// Fresh proof orders have unique IDs. Match ranked_proof_offers (assigned
-// first on ties) and the exact history order of successive 20-line pages.
 fn merge_page(public: &[(u64, String)], assigned: &[(u64, String)], limit: usize) -> (Vec<String>, Vec<String>) {
     let mut open = public.iter().peekable();
     let mut own = assigned.iter().peekable();
@@ -170,7 +146,6 @@ fn merge_page(public: &[(u64, String)], assigned: &[(u64, String)], limit: usize
 }
 
 impl Market {
-    /// One coordinator checks its agents after a document change. A quiet agent costs no write.
     pub fn poll(&mut self, tool: &str, argument: &str) -> Result<String, String> {
         let grouped = tool != "poll";
         let indexed = tool == "poll-index";
@@ -188,22 +163,17 @@ impl Market {
             return Err("poll needs at least one name".into());
         }
         use serde::ser::{SerializeMap, Serializer};
-        // Names are already sorted and unique. Encode each result once.
         let mut output = Vec::new();
         let mut json = serde_json::Serializer::new(&mut output);
         let mut ready = (!grouped).then(|| json.serialize_map(None)).transpose().map_err(|e| e.to_string())?;
         let mut pages = BTreeMap::<_, Vec<&str>>::new();
         let mut notes_by_text = BTreeMap::<_, Vec<&str>>::new();
-        // Delivery histories may include private, previously seen deeds.
-        // Never put their fragments in the response dictionary.
         let mut response = Index::default();
         let mut history = Index::default();
         let mut updates = Vec::new();
-        // Bound the number of delivery histories held while borrowing both documents.
         let read_note = self.deals.note_reader();
         let mut names = names.into_iter();
         while names.len() != 0 {
-            // Finish the last history intact even if it exceeds the batch budget.
             let mut notes = Vec::new();
             let mut bytes = 0;
             let mut template = Vec::new();
@@ -215,7 +185,6 @@ impl Market {
                 if first || !repeated {
                     bytes += size;
                 }
-                // None can always be reconstructed for an ineligible recipient.
                 notes.push((who, (!repeated).then_some(note)));
                 if bytes >= 128 * 1024 {
                     break;
@@ -225,7 +194,6 @@ impl Market {
             let ((fresh, mixed), prior) = if grouped {
                 let fresh = notes.iter().filter_map(|(who, note)| (note.as_deref() == Some("")).then_some(*who));
                 let prior = notes.iter().filter_map(|(who, note)| note.is_none().then_some(*who));
-                // Known deeds can expose later payers and personal tasks.
                 (actions.shared_page(fresh, limit, true), actions.shared_page(prior, LOOKED_AT, false).0)
             } else {
                 Default::default()
@@ -281,14 +249,11 @@ impl Market {
         } else if indexed {
             serde_json::to_string(&response.finish()).map_err(|e| e.to_string())?
         } else {
-            // An individual reply can match a shared page between two of its names.
             for names in pages.values_mut() {
                 names.sort_unstable();
             }
             serde_json::to_string(&pages.into_iter().collect::<Vec<_>>()).map_err(|e| e.to_string())?
         };
-        // Delivery histories can differ even when the new pages are identical.
-        // Commit only after every lookup and the complete response succeeded.
         let (words, groups) = history.finish();
         for (ranges, names) in groups {
             let parts: Vec<_> = ranges
@@ -305,12 +270,10 @@ impl Market {
         Ok(answer)
     }
 
-    /// Remembers what somebody was told to do, so that nobody wakes them for it again.
     pub fn tell<'a>(&mut self, who: &str, told: impl Iterator<Item = &'a str>) {
         self.deals.remember(who, &told.filter_map(deed).collect::<Vec<_>>().join("\n"));
     }
 
-    /// `WHO`, or `WHO SECONDS` to wait no longer than that.
     pub fn wait(&mut self, argument: &str) -> Result<String, String> {
         let (who, seconds) = argument.split_once(' ').unwrap_or((argument, ""));
         let seconds = Some(seconds.trim()).filter(|seconds| !seconds.is_empty());
@@ -323,7 +286,6 @@ impl Market {
         let mut told: BTreeSet<&str> = remembered.lines().collect();
         let mut rested = Instant::now().checked_sub(SAVED).unwrap_or_else(Instant::now);
         loop {
-            // (from before the documents are read, so that what is written meanwhile isn't missed)
             let stamps = (self.needs.stamp()?, self.deals.stamp()?);
             let start = Instant::now();
             if who.is_empty() {
@@ -335,7 +297,6 @@ impl Market {
                 self.tell(who, told.into_iter().chain(new.iter().map(String::as_str)));
                 return Ok(new.join("\n"));
             }
-            // A sleeping agent needs only the stamps and the deeds it has seen.
             self.needs.reopen();
             self.deals.reopen();
             loop {

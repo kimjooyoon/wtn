@@ -1,4 +1,4 @@
-//! A local MCP tools server. Each connection has one fixed market and at most one acting identity.
+mod navigation;
 use crate::market::{self, Market};
 use lines::Document as _;
 use serde_json::{Value, json};
@@ -811,17 +811,12 @@ const TOOLS: &[Tool] = &[
     ),
 ];
 
-// Keep order and repetitions intact for positional replies.
-// Both encodings must produce the same order for reward ties and resume tokens.
 fn normalize_candidates(value: &mut Value, retain: bool) -> bool {
-    // Reuse canonical lexical ordering for tickets even across digit boundaries.
     if value.get("first").is_some() {
         let Some((_, width, numbers)) = job_range(value) else { return false };
         if numbers.len() > 1024 {
             return false;
         }
-        // Fixed-width progressions already follow the lexical tie order. Keep
-        // the descriptor until ranking unless the session needs owned suffixes.
         if !retain && numbers.maximum().unwrap() < 10u32.pow(width as u32) {
             return true;
         }
@@ -833,8 +828,6 @@ fn normalize_candidates(value: &mut Value, retain: bool) -> bool {
             }
             push_job_number(&mut suffixes, n, width);
         }
-        // job_range already validated the prefix and strictly positive steps.
-        // Equal-width decimal numbers are also in lexical order.
         let fixed = suffixes.len() == expected;
         let fields = value.as_object_mut().unwrap();
         fields.retain(|key, _| key == "prefix");
@@ -852,7 +845,6 @@ fn normalize_candidates(value: &mut Value, retain: bool) -> bool {
         if fields.len() != 2 || (!prefix.is_empty() && !name(prefix)) {
             return false;
         }
-        // Bound expansion and reject duplicates before allocating any full names.
         let mut suffixes = Vec::new();
         for suffix in text.split(' ') {
             if suffixes.len() == 1024 || prefix.len() + suffix.len() > lines::events::LONG_NAME || !name(suffix) {
@@ -1143,13 +1135,13 @@ impl Tool {
             let formats =
                 ["compact", "packed", "range_ids", "summary"].iter().filter(|&&field| args[field] == true).count();
             if (args.get("max_event_bytes").is_some() && (args["prepare"] != true || (since && !retain)))
-                || ((args["with_earnings"] == true || args["observe_on_error"] == true) && args.get("commit_revision").is_none())
+                || ((args["with_earnings"] == true || args["observe_on_error"] == true)
+                    && args.get("commit_revision").is_none())
                 || (retain && !watch && !since && args.get("candidates").is_none())
                 || (retain && args["prepare"] != true)
                 || (watch && (since || resume))
                 || (since && resume)
                 || ((watch || since || resume) && (args["prepare"] != true || args.get("candidates").is_some()))
-                // A consumed watch must never lose its tail to the event size cap.
                 || (limit > 512 && (watch || since || resume || retain) && args.get("max_event_bytes").is_none())
                 || (args.get("costs").is_some() && limit > 512)
                 || ((args["prepare"] == true || args.get("costs").is_some() || args.get("if_revision").is_some())
@@ -1201,7 +1193,7 @@ impl Tool {
                         let item = draft_item();
                         (1..=MAX_PLANS).contains(&plans.len()) && plans.iter().all(|p| item.valid_fields(p))
                     }),
-                    Candidates | GroupPlans => true, // checked and ordered above
+                    Candidates | GroupPlans => true,
                     OptionalName => args.get(field).is_none() || v.as_str().is_some_and(name),
                     Name => v.as_str().is_some_and(name),
                     Cursor => args.get(field).is_none() || v.as_str().is_some_and(|s| !s.is_empty()),
@@ -1407,7 +1399,6 @@ impl Tool {
                 let release = args["release"] == true;
                 let next = watch.next_token(&current, release);
                 if release {
-                    // Internal watch order is private. The validated index is still current.
                     receipt.watches.swap_remove(index);
                     cache.finish_earnings_release(ledger);
                 }
@@ -1448,7 +1439,6 @@ impl Tool {
                         rows: WatchRows::new(batches, order),
                     })
                 };
-                // Bound retained summaries to one per 64 jobs on average.
                 let min = cost.as_array().map_or(256, |list| 256.max(64 * list.len()));
                 if summary
                     && who.len() <= lines::events::LONG_NAME
@@ -1463,8 +1453,6 @@ impl Tool {
                         && who.len() <= lines::events::LONG_NAME
                         && let Some((range, order, lanes)) = contiguous_batches(ids, &batches, min)
                     {
-                        // Move the costs into ledger order, then reuse their storage
-                        // for rows in the original ticket order.
                         let watch = start_watch(&batches, &order);
                         let sorted = Value::Array(order.iter().map(|&i| batches[i].take()).collect());
                         let mut result = RangeReceipt::read(&mut cache.receipt, ledger, who, &range, sorted, lanes)?;
@@ -1504,7 +1492,6 @@ impl Tool {
                     let ranked =
                         rank_changes(&mut scratch, ledger, who, floor, limit, &added, false).map(|(order, _)| order);
                     page["reuse"] = if let Some(costs) = costs {
-                        // All positive-margin selections are prefixes of this one ranking.
                         let mut orders: Vec<_> = ranked.collect();
                         let mut sum = 0;
                         let totals: Vec<_> = orders
@@ -1529,7 +1516,6 @@ impl Tool {
             }
             "offers" if args["ids_only"] == true => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
-                // Reserve space for the next MCP request envelope.
                 let (ids, next) = ledger.offer_page(arg("cursor"), 32768, LIMIT - 4096);
                 let mut page = json!({"next_cursor":next});
                 page["ids"] = Value::String(ids);
@@ -1631,7 +1617,6 @@ impl Tool {
                     ledger.phase_delta(first, &current, counts)
                 }
                 .ok_or(expired)?;
-                // With fewer than eight copies, use the same run detection as for a single list.
                 if !compact || delta.copies < 8 {
                     delta.expand();
                 }
@@ -1699,7 +1684,6 @@ impl Tool {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let mut originals = std::collections::HashMap::new();
                 let mut read = |index: usize, id: &str, at: Option<u64>| -> Result<Value, String> {
-                    // Only shared ledger lines identify the same original. Checks may accept different texts.
                     if let Some(first) = at.and_then(|at| originals.get(&at)) {
                         return Ok(Value::from(*first));
                     }
@@ -1788,7 +1772,6 @@ impl Tool {
             "draft_plans" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let plans = args["plans"].as_array().unwrap();
-                // Only a failed incremental refresh needs a shared pass.
                 let mut batch = Some(plans.as_slice());
                 let mut shared = None;
                 let mut evaluate = |i: usize, above| {
@@ -1885,7 +1868,6 @@ impl Tool {
                 else {
                     return Ok(result);
                 };
-                // Only this revision-checked payment advances the retained prefix.
                 if let Some(terms) = batch.retained
                     && let Some(set) = &mut session.retained
                     && set.revision == batch.revision
@@ -1893,7 +1875,6 @@ impl Tool {
                     set.paid += terms.count;
                     set.revision = next;
                     if prepare_next && result.get("earnings_error").is_none() && result.get("reconcile_ids").is_none() {
-                        // Never publish a second batch or turn a failed preview into a failed payment.
                         let range = args["range_ids"] == true;
                         let mut request = json!({"resume":set.token,"if_revision":set.revision,
                             "unit_cost":terms.unit,"min_margin":terms.minimum,"limit":terms.limit,
@@ -1990,9 +1971,6 @@ fn snapshot<'a>(m: &'a mut Market, expected: &str, revision: &mut Option<String>
     Ok(ledger)
 }
 
-// With one literal prefix, equal IDs must have equal numeric suffixes,
-// even across a change in padding. Disjoint candidate bounds therefore
-// prove disjoint selections before ranking or materializing a single job.
 fn disjoint_candidates(plans: &[Value]) -> bool {
     disjoint_ranges(plans.iter().map(|plan| &plan["candidates"]))
 }
@@ -2018,14 +1996,11 @@ fn disjoint_ranges<'a>(ranges: impl ExactSizeIterator<Item = &'a Value>) -> bool
     if bounds.windows(2).all(|pair| pair[0].1 < pair[1].0) {
         return true;
     }
-    // With a shared stride, only intervals in the same residue class can collide.
     let Some(step @ 2..) = common else { return false };
     bounds.sort_unstable_by_key(|&(start, _)| (start % step, start));
     bounds.windows(2).all(|p| p[0].0 % step != p[1].0 % step || p[0].1 < p[1].0)
 }
 
-// Each plan selects a subset of its individually validated, distinct candidates.
-// Prices determine event order, so inspect every selected ID for the bounds.
 fn group_overlaps<'a>(events: impl ExactSizeIterator<Item = &'a str> + Clone, jobs: usize) -> bool {
     if jobs > 2 * events.len() {
         let mut bounds = Vec::with_capacity(events.len());
@@ -2041,7 +2016,6 @@ fn group_overlaps<'a>(events: impl ExactSizeIterator<Item = &'a str> + Clone, jo
                     high = id;
                 }
             }
-            // Neighboring slots often reveal interleaving before the full scan.
             if bounds.last().is_some_and(|&(start, end)| low <= end && start <= high) {
                 break;
             }
@@ -2054,7 +2028,6 @@ fn group_overlaps<'a>(events: impl ExactSizeIterator<Item = &'a str> + Clone, jo
             }
         }
     }
-    // Intersecting bounds alone do not prove a duplicate.
     let mut ids = Vec::with_capacity(jobs);
     for text in events {
         ids.extend(published_ids(text));
@@ -2063,8 +2036,6 @@ fn group_overlaps<'a>(events: impl ExactSizeIterator<Item = &'a str> + Clone, jo
     ids.windows(2).any(|w| w[0] == w[1])
 }
 
-// Use a single revision-local index only for a large group of validated
-// fixed-width ranges sharing the same namespace. All other plans scan normally.
 fn sparse_group(ledger: &deals::Ledger, who: &str, plans: &[Value]) -> Option<Vec<u32>> {
     let sample = &plans.first()?["candidates"];
     let prefix = sample["prefix"].as_str()?;
@@ -2076,7 +2047,6 @@ fn sparse_group(ledger: &deals::Ledger, who: &str, plans: &[Value]) -> Option<Ve
             return None;
         }
         count += if let Some(gaps) = ids["gaps"].as_str() {
-            // The first number and at least one validated gap.
             2 + gaps.bytes().filter(|&b| b == b' ').count()
         } else {
             ids["count"].as_u64()? as usize
@@ -2117,7 +2087,6 @@ fn selected_numbers<'a>(
         if matches!(numbers, JobNumbers::Range(_)) {
             return hits.find(|n| (n - *first).is_multiple_of(*step));
         }
-        // Merge the two ascending streams. Never infer membership from endpoints.
         loop {
             hits.peek()?;
             let n = numbers.next()?;
@@ -2131,8 +2100,6 @@ fn selected_numbers<'a>(
     })
 }
 
-// A common allocation identifies one successful disjointness check. Only the
-// same ordered selections can reuse that check, never a mix of unrelated rows.
 #[derive(PartialEq)]
 struct RangeReview {
     maker: Rc<str>,
@@ -2171,8 +2138,6 @@ fn reviewed_ranges<'a>(
     Some(matches)
 }
 
-// Candidate-only plans need neither a watch switch nor a separate file refresh.
-// Stage the tickets until the whole group can be reviewed and committed together.
 fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut Value) -> Result<Value, String> {
     let (ledger, revision) = m.deals.read_versioned()?;
     if args["if_revision"].as_str().is_some_and(|r| r != revision) {
@@ -2301,7 +2266,6 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
         sessions[slot].declined = None;
     }
     if compact {
-        // Staging only succeeded for eligible previews from the same ledger.
         reply["status"] = "preview".into();
         reply["eligible"] = true.into();
         reply["who"] = who.into();
@@ -2314,8 +2278,6 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
     Ok(reply)
 }
 
-// Slots share one immutable review. Replacing even one preparation breaks
-// membership, including when its economic terms happen to be identical.
 struct GroupTicket {
     key: String,
     slots: Box<[u8]>,
@@ -2381,8 +2343,6 @@ impl GroupTicket {
     }
 }
 
-// Only explicitly delegated tickets from this trusted router may cross slots.
-// Keep the reviewed order and use one revision check under the writer lock.
 fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Value) -> Result<Value, String> {
     let order = GroupTicket::resolve(sessions, &args["tickets"])?;
     let mut slots = Vec::with_capacity(order.len());
@@ -2412,10 +2372,7 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Valu
         cost += batch.cost;
     }
     let revision = revision.unwrap().clone();
-    // Keep borrowed previews and expanded ranges alive through receipt projection.
     let parts: Vec<&str> = events.iter().map(|text| text.as_ref()).collect();
-    // Capture the exact post-payment state under the lock. Allocate and
-    // encode JSON only after the write has succeeded and the lock is released.
     let mut receipts = Vec::with_capacity(parts.len());
     let maker = deals::Place::Person(who.into());
     let reviewed = slots.iter().any(|&(slot, _, _)| sessions[slot].pending.as_ref().unwrap().settlement.is_some());
@@ -2426,7 +2383,6 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Valu
         |ledger, balances| {
             let mut read = ledger.claim_views();
             for (i, (&(slot, _, jobs), text)) in slots.iter().zip(&parts).enumerate() {
-                // Compare each ticket separately. Errors in adjacent previews must never cancel.
                 if let Some(review) = &sessions[slot].pending.as_ref().unwrap().settlement
                     && balances[0] == Some((review.before, review.fees))
                     && jobs == review.count
@@ -2546,7 +2502,6 @@ fn publish_exact(
     Ok(Some(next))
 }
 
-// Only the attempted prefix belongs here. Never advance retained work or claim a paid revision.
 fn uncertain_exact(
     error: String,
     revision: &str,
@@ -2578,8 +2533,6 @@ fn uncertain_receipt(
     Ok(result)
 }
 
-// Prove the original order and padding, including a possible increase in digit width.
-// Sorting the IDs here would break their correspondence with the payment sources.
 fn published_names(events: &str, range: bool) -> Value {
     if range && let Some(ids) = ordered_range(published_ids(events)) {
         return ids;
@@ -2587,8 +2540,6 @@ fn published_names(events: &str, range: bool) -> Value {
     joined_ids(published_ids(events))
 }
 
-// This read happens after the append lock is released. A later writer may already
-// have advanced the ledger. Never promote this observation to a payment receipt.
 fn observe_uncertain(m: &mut Market, result: &Value) -> Result<Value, String> {
     let (ledger, revision) = m.deals.read_versioned()?;
     let ids = &result["verify_ids"];
@@ -2602,7 +2553,6 @@ fn observe_uncertain(m: &mut Market, result: &Value) -> Result<Value, String> {
     Ok(observed)
 }
 
-// Preserve ticket order. Only the temporary numeric bounds are sorted.
 fn verification_ids(parts: &[&str], range_ids: bool) -> Value {
     if range_ids
         && let Some(ranges) = parts.iter().map(|part| ordered_range(published_ids(part))).collect::<Option<Vec<_>>>()
@@ -2627,8 +2577,6 @@ fn joined_ids<'a>(names: impl Iterator<Item = &'a str>) -> Value {
 }
 
 fn attach_earnings(result: &mut Value, next: &str, events: &str, summary: bool, receipt: Result<Value, String>) {
-    // Keep the successful path small. On any discrepancy the caller still
-    // needs the exact paid batch for a revision-pinned reconciliation.
     if summary && !receipt.as_ref().is_ok_and(|totals| totals["counts"]["paid"] == totals["count"]) {
         result["reconcile_ids"] = published_names(events, false);
     }
@@ -2641,8 +2589,6 @@ fn attach_earnings(result: &mut Value, next: &str, events: &str, summary: bool, 
     }
 }
 
-// A single ledger cursor can follow a permutation of adjacent batches.
-// Require the same spelling of every ID, including padding across powers of ten.
 fn contiguous_batches(ids: &Value, batches: &[Value], min: usize) -> Option<(Value, Vec<usize>, Option<u32>)> {
     let ranges = ids.get("ranges")?.as_array()?;
     if ranges.len() != batches.len() {
@@ -2666,8 +2612,6 @@ fn contiguous_batches(ids: &Value, batches: &[Value], min: usize) -> Option<(Val
     let base = &ranges[first];
     let width = base["first"].as_str()?.len();
     let step = base["step"].as_u64().unwrap_or(1);
-    // A full set of interleaved tickets covers one dense range. Prove the
-    // exact length of each lane, including a possibly incomplete last round.
     let lanes = (step == order.len() as u64 && step > 1 && order[1].0 == next + 1).then_some(next);
     let mut digits = String::with_capacity(9);
     for (pos, (number, i)) in order.iter().copied().enumerate() {
@@ -2699,7 +2643,6 @@ fn contiguous_batches(ids: &Value, batches: &[Value], min: usize) -> Option<(Val
     Some((joined, order.into_iter().map(|(_, i)| i).collect(), lanes))
 }
 
-// One ledger marker and one set of amounts. Only watches keep their own costs and unread rows.
 struct RangeReceipt {
     marker: deals::ClaimMarker,
     watches: Vec<EarningsWatch>,
@@ -2776,8 +2719,6 @@ impl RangeReceipt {
             return Ok(last.result(ledger.day, cost));
         }
         let marker = ledger.track_claims(prefix, width, range).ok_or("Empty job range")?;
-        // Claims are often stored in ticket order. Finish each ticket before
-        // moving to the next, even when the tracked range is interleaved.
         let step = if lane_start.is_some() { len as u32 } else { ids["step"].as_u64().unwrap_or(1) as u32 };
         let mut read = ledger.claim_views();
         let mut id = String::with_capacity(prefix.len() + 9);
@@ -2804,8 +2745,6 @@ impl RangeReceipt {
         Ok(result)
     }
 
-    // Each old part donates its totals to the largest overlap. Only the
-    // remaining IDs need a lookup, even if the number of parts changes.
     fn repartition(&mut self, ledger: &deals::Ledger, mut next: Vec<ReceiptPart>, prefix: &str, width: usize) {
         let step = self.ids["step"].as_u64().unwrap_or(1) as u32;
         let first = |p: &ReceiptPart| p.last - (u32::from(p.count) - 1) * step;
@@ -2852,8 +2791,6 @@ impl RangeReceipt {
     fn refresh(&mut self, ledger: &deals::Ledger) -> Option<()> {
         let mut dirty = [0u64; 4];
         let mut read = ledger.claim_views();
-        // The marker only emits members of this increasing range. A newly
-        // settled claim changes amounts once; closed claims cannot be edited.
         ledger.visit_claim_changes(&mut self.marker, |number, id, before| {
             let index = match self.lane_start {
                 Some(first) => (number - first) as usize % self.parts.len(),
@@ -2870,7 +2807,6 @@ impl RangeReceipt {
             }
             Some(())
         })?;
-        // Fan out once per refresh, even when thousands of claims changed.
         if dirty != [0; 4] {
             let masks =
                 self.watches.iter_mut().map(|w| &mut w.dirty).chain(self.bundles.iter_mut().map(|g| &mut g.dirty));
@@ -2906,7 +2842,6 @@ enum Jobs<'a> {
 }
 
 fn published_ids(events: &str) -> impl Iterator<Item = &str> {
-    // These lines are our own accepted "reuse ID WHO SOURCE" events.
     events.split_terminator('\n').map(|line| line["reuse ".len()..].split_once(' ').unwrap().0)
 }
 
@@ -2972,7 +2907,6 @@ impl ClaimLabel {
     }
 }
 
-// At most 32,768 distinct jobs per receipt, including published payments.
 #[derive(Default)]
 struct ClaimCounts([u16; ClaimLabel::NAMES.len()]);
 
@@ -3075,7 +3009,6 @@ fn batch_earnings(
     mut batches: Vec<Value>,
     summary: bool,
 ) -> Result<Value, String> {
-    // Distinctness checks may sort. Partition only the original input stream.
     let ranges = ids.get("ranges").and_then(Value::as_array);
     let (prefix, mut jobs) = if let Some(ranges) = ranges {
         if ranges.len() != batches.len()
@@ -3097,7 +3030,6 @@ fn batch_earnings(
     };
     let mut buffer = prefix.to_owned();
     let mut read = ledger.claim_views();
-    // Replace each consumed input with its row. No partial result escapes on failure.
     for (i, batch) in batches.iter_mut().enumerate() {
         if let Some(ranges) = ranges
             && i > 0
@@ -3140,7 +3072,6 @@ fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64, summar
     let mut result = json!({});
     match jobs {
         Jobs::Published(events) => {
-            // A job can be paid only once. Stream the IDs without sorting or copying them.
             receipt_labels(&mut result, summary, published_ids(events).map(status));
         }
         Jobs::Input(value) => {
@@ -3153,7 +3084,6 @@ fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64, summar
                     std::iter::from_fn(move || distinct.next().map(|id| status(lookup_id(&mut buffer, prefix, id)))),
                 );
             } else {
-                // Positional codes and each status group follow the caller's order.
                 drop(distinct);
                 if let Some((_, text)) = compact_ids(value) {
                     let labels = text.split(' ').map(|id| status(lookup_id(&mut buffer, prefix, id)));
@@ -3173,7 +3103,6 @@ fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64, summar
     Ok(totals)
 }
 
-// Order names are single ledger tokens. Reuse the two buffers already needed by plan_work.
 #[derive(Default)]
 struct OrderIds {
     assigned: String,
@@ -3191,7 +3120,6 @@ impl OrderIds {
         self.assigned.capacity() + self.open.capacity()
     }
 
-    // A leading space cannot start a ledger name. It marks a separate prefix token.
     fn compact(list: &mut String) {
         if list.len() < 256 {
             return;
@@ -3291,7 +3219,6 @@ struct Ranking {
     tail: Option<DemandTail>,
 }
 
-// The best discarded group and the key budget of all discarded groups.
 struct DemandTail {
     score: (i64, i64),
     proof: lines::Name,
@@ -3308,8 +3235,6 @@ fn plan_work(
     if let Some((rank, _)) = scan_work(ledger, who, range, screened, assigned_only, None, None)? {
         return Ok(rank);
     }
-    // A proof belongs to exactly one partition. Its payer totals never need
-    // merging, and a global top-50 result must be in its local top 50.
     let part = |i| {
         scan_work(ledger, who, range, screened, assigned_only, Some(i), None)?
             .ok_or_else(|| "Too many distinct demand keys. Page with plan_work.".to_string())
@@ -3327,8 +3252,6 @@ fn plan_work(
     }
     rank.sort_rows();
     rank.thresholds.sort_unstable_by(|a, b| b.cmp(a));
-    // The largest original partition bounds the discarded bytes in every
-    // partition. Charging all retained keys against it can only force a rescan.
     rank.keep_top(largest, true);
     Ok(rank)
 }
@@ -3353,13 +3276,9 @@ fn scan_work(
         streaming = false;
         Box::new(ledger.proof_views(who, from))
     };
-    // Keep the lookup table small and sort the dense rows only after aggregation.
     let mut index = std::collections::HashMap::new();
-    // Borrow the first two payer names during the scan. Most groups never need a tree.
     let mut local = Vec::new();
     let mut rows: Vec<(lines::Name, Group)> = Vec::new();
-    // A mapped proof has a stable address during this read. Addresses only
-    // select hints. Check the entire key and fall back to the map on collisions.
     let mut hints = [u16::MAX; 4096];
     let (mut scanned, mut skipped) = (0, 0);
     let mut bytes = 0;
@@ -3409,11 +3328,9 @@ fn scan_work(
         } else if g.orders == 0 {
             bytes += 256;
         }
-        // Both traversal orders charge the same key budget, even if we can discard past payers.
         let len = c.payer.len();
         let [a, b] = &mut local[slot];
         let (subtotal, count) = if streaming {
-            // The payer index makes each account contiguous, even across interleaved groups.
             if a.0 != c.payer {
                 *a = (c.payer, (0, 0));
             }
@@ -3457,8 +3374,6 @@ fn scan_work(
         }
     }
     let next = jobs.next().map(|(place, ..)| place);
-    // Keep payer counts only on dense, bounded markets. Streaming scans
-    // deliberately discarded payer identities and cannot undo a withdrawal.
     let mut incremental = summary && !streaming && (partition.is_some() || only.is_some() || scanned >= 256);
     rows.retain(|(proof, g)| {
         if ledger.rules(proof).is_some() {
@@ -3484,15 +3399,12 @@ fn scan_work(
     let partial = summary
         && (partition.is_some()
             || !(incremental && fits_demand_cache(rank.total, rank.rows.iter().map(|(_, g)| g.accounts).sum(), bytes)));
-    // All 51 leading groups may come from one partition.
     if partial {
         rank.rows.truncate(DEMAND_LIMIT + 1);
         if partition.is_some() {
             rank.rows.shrink_to_fit();
         }
     }
-    // Copy only the retained payer names after sorting. The scan index still
-    // maps each proof to its original pair of borrowed subtotals.
     if !summary || rank.incremental {
         for (proof, group) in rank.rows.iter_mut().take(if partial { DEMAND_LIMIT } else { usize::MAX }) {
             for (payer, pair) in local[index[proof.as_str()]] {
@@ -3528,9 +3440,7 @@ impl Group {
     }
 
     fn update(&mut self, c: &deals::DemandChange, orders: isize) -> Option<()> {
-        // A withdrawal can leave a loose upper bound. New offers must always raise it when needed.
         self.most = self.most.max(c.reward.sum());
-        // Fees round per offer, even when the input is a run of identical offers.
         let (fee, payout) = c.reward.split_fee();
         let sign = orders as i64;
         let earned = sign.checked_mul(payout.earned as i64)?;
@@ -3589,7 +3499,6 @@ impl Ranking {
     fn sort(&mut self) {
         self.sort_rows();
         if self.screened {
-            // A full ranking has one threshold for every group.
             self.thresholds.resize(self.total, 0);
             for (value, (_, g)) in self.thresholds.iter_mut().zip(&self.rows) {
                 *value = g.primary(true);
@@ -3597,7 +3506,6 @@ impl Ranking {
         }
     }
 
-    // Any failure discards this cache and restarts from the settled ledger.
     fn refresh(
         &mut self,
         ledger: &deals::Ledger,
@@ -3627,8 +3535,6 @@ impl Ranking {
                     ledger.rules(&c.proof)?;
                     let mut g = Group::default();
                     if self.tail.is_some() {
-                        // One omitted proof changed. Recover its previous totals by undoing
-                        // the single run on the settled group, then use the usual update.
                         if changed || changes.peek().is_some() || self.rows.len() >= 640 {
                             return None;
                         }
@@ -3659,8 +3565,6 @@ impl Ranking {
                 self.rows.swap_remove(i);
             }
             if self.tail.is_some() && old != new {
-                // Tracked groups may fall below the visible page. Update the sorted
-                // multiset, preserving all the untracked groups at equal scores.
                 if let Some(old) = old {
                     self.total = self.total.checked_sub(1)?;
                     if self.screened {
@@ -3694,8 +3598,6 @@ impl Ranking {
                 let tail = self.tail.as_ref()?;
                 let (proof, last) = self.rows.get(DEMAND_LIMIT - 1)?;
                 let score = last.score(self.screened);
-                // The original boundary still bounds every untracked group. Crossing it, even on
-                // a proof-ID tie break, requires a fresh global ranking.
                 if bytes + tail.bytes > LIMIT || score < tail.score || (score == tail.score && proof > &tail.proof) {
                     return None;
                 }
@@ -3736,7 +3638,6 @@ impl Ranking {
                     }
                 }
             }
-            // Stage misses separately so a failed or oversized scan cannot leave partial IDs.
             for (assigned, mut remaining) in [false, true].into_iter().zip(remaining) {
                 if remaining == 0 {
                     continue;
@@ -3825,7 +3726,6 @@ fn reuse_top(ledger: &deals::Ledger, who: &str, unit_cost: u64, limit: usize) ->
 
 type ReuseOrder = (lines::Name, lines::Name, u64, bool);
 
-// Keep only one expanded ID during a scan. Suffix order is full ID order for a fixed prefix.
 fn lookup_id<'a>(buffer: &'a mut String, prefix: &str, id: &'a str) -> &'a str {
     if prefix.is_empty() {
         return id;
@@ -3835,8 +3735,6 @@ fn lookup_id<'a>(buffer: &'a mut String, prefix: &str, id: &'a str) -> &'a str {
     buffer
 }
 
-// Array positions and byte offsets follow the validated lexical order. Only
-// these positions, never references into a previous plan, enter shared scratch.
 type ArrivalRow<K> = std::cmp::Reverse<(u64, u64, std::cmp::Reverse<K>, lines::Name, bool)>;
 
 fn rank_changes<'a, 'id: 'a>(
@@ -3852,7 +3750,6 @@ fn rank_changes<'a, 'id: 'a>(
     rank_arrivals(scratch, ledger, who, (unit, limit), ("", exact), names, std::convert::identity)
 }
 
-// Rank both encodings with one lookup buffer. The heap only needs an ordered key.
 trait ArrivalId {
     fn expand<'a>(&'a self, buffer: &'a mut String, prefix: &str) -> &'a str;
 }
@@ -3892,15 +3789,12 @@ fn rank_arrivals<'s, K: Ord, I: ArrivalId + 's>(
         if earned <= unit || c.proof.is_empty() || (exact && !c.proof.starts_with("sha256-")) {
             continue;
         }
-        // Match reuse_top ties by gross reward then ascending ID. Arrivals already follow ID order.
         if best.len() == limit && best.peek().is_some_and(|Reverse((e, g, _, _, _))| (earned, c.amount) <= (*e, *g)) {
             continue;
         }
         let Some(source) = sources.lookup(c.proof).cloned() else { continue };
         let row = Reverse((earned, c.amount, Reverse(key), source, !c.by.is_empty()));
         if best.len() == limit {
-            // The cutoff above already rejected worse rows and later ties.
-            // Replace the root without growing a full heap for one extra item.
             *best.peek_mut().unwrap() = row;
         } else {
             best.push(row);
@@ -3908,7 +3802,6 @@ fn rank_arrivals<'s, K: Ord, I: ArrivalId + 's>(
     }
     *scratch = best.into_vec();
     scratch.sort_unstable();
-    // Dropping a partially consumed drain also discards the unreviewed tail.
     scratch.drain(..).map(move |Reverse((earned, amount, Reverse(key), src, assigned))| {
         ((src, resolve(key).expand(&mut buffer, prefix).into(), earned, assigned), amount)
     })
@@ -3963,7 +3856,6 @@ fn reuse_plan(ledger: &deals::Ledger, who: &str, from: &str, minimum: u64) -> Re
         if c.payer == who || earned < minimum {
             continue;
         }
-        // Cache misses as well as hits for this page only.
         let batch = groups.entry(c.proof).or_insert_with_key(|proof| {
             ledger.paid_source(who, proof).map(|source| Batch { source, ids: Vec::new(), assigned: 0, earned: 0 })
         });
@@ -4025,8 +3917,6 @@ impl JobIds<'_> {
     }
 }
 
-// Residues identify exact IDs only within one bitmap span. Keep the
-// bitmap for gaps, and reject collisions here for exact sorting below.
 fn job_sequence(text: &str) -> Option<JobIds<'_>> {
     let first = text.split(' ').next()?;
     let mut width = first.bytes().rev().take(9).take_while(u8::is_ascii_digit).count();
@@ -4036,8 +3926,6 @@ fn job_sequence(text: &str) -> Option<JobIds<'_>> {
     let start = first.len() - width;
     let stem = &first[..start];
     let mut storage = [0u64; JOB_WORDS];
-    // The first ID estimates the count. A small estimate can only send
-    // us back to exact sorting. Use a power of two for the residue mask.
     let words = ((text.len() + 1) / (first.len() + 1)).div_ceil(8).next_power_of_two().min(JOB_WORDS);
     let seen = &mut storage[..words];
     let (mut low, mut high, mut count) = (u32::MAX, 0, 0);
@@ -4047,7 +3935,6 @@ fn job_sequence(text: &str) -> Option<JobIds<'_>> {
         if !(1..=9).contains(&digits.len()) || !digits.as_bytes()[0].is_ascii_digit() {
             return None;
         }
-        // One minimum width must reproduce every suffix, including zeros.
         width = width.min(digits.len());
         if digits.starts_with('0') {
             padded = padded.max(digits.len());
@@ -4080,8 +3967,6 @@ fn job_sequence(text: &str) -> Option<JobIds<'_>> {
     })
 }
 
-// Only compare bytes while sorting. All boundaries come from the validated
-// space-separated input, so the final slices preserve the original UTF-8.
 fn ordered_slices<'a, T: Copy + 'a>(
     text: &'a str,
     mut positions: Vec<T>,
@@ -4095,8 +3980,6 @@ fn ordered_slices<'a, T: Copy + 'a>(
     Ok(JobIds::Borrowed(Box::new(positions.into_iter().map(move |i| &text[span(i)]))))
 }
 
-// Strict order proves uniqueness before any ledger lookup. A common prefix
-// preserves both ordering and equality, so only suffixes need comparison.
 fn distinct_job_ids(value: &Value) -> Result<(&str, JobIds<'_>), String> {
     if value.get("first").is_some() {
         return compact_jobs(value).ok_or_else(|| "Invalid job range".into());
@@ -4114,7 +3997,6 @@ fn distinct_job_ids(value: &Value) -> Result<(&str, JobIds<'_>), String> {
         {
             return Ok((prefix, sequence));
         }
-        // Equal byte widths let us sort positions instead of string slices.
         let width = text.split(' ').next().unwrap().len();
         let stride = width + 1;
         let count = (text.len() + 1) / stride;
@@ -4125,8 +4007,6 @@ fn distinct_job_ids(value: &Value) -> Result<(&str, JobIds<'_>), String> {
             })?;
             return Ok((prefix, sorted));
         }
-        // The 1 MiB request bound leaves 12 bits for the byte length.
-        // Plain strings can contain longer IDs; keep the general path for them.
         const LENGTH_BITS: u32 = 12;
         const LENGTH_MASK: u32 = (1 << LENGTH_BITS) - 1;
         if (1024..=1 << (u32::BITS - LENGTH_BITS)).contains(&text.len()) {
@@ -4156,10 +4036,8 @@ fn distinct_job_ids(value: &Value) -> Result<(&str, JobIds<'_>), String> {
     Ok((prefix, JobIds::Borrowed(Box::new(ids.into_iter()))))
 }
 
-// No draft text or acceptance result survives a call.
 type DraftOrder = std::cmp::Reverse<(u64, std::cmp::Reverse<lines::Name>, u64, u64)>;
 
-// Order, payer and whether the maker has an exclusive assignment.
 type DraftEntry = (DraftOrder, lines::Name, bool);
 
 struct DraftRank<P> {
@@ -4185,8 +4063,6 @@ impl<P: Ord + Clone + AsRef<str>> DraftRank<P> {
         if best.len() == capacity && !beats(&best.peek().unwrap().0) {
             return;
         }
-        // Replace the weakest job from a full account before considering
-        // the global cutoff. Only the selected jobs need payer identities.
         if max_per_payer < capacity && best.len() >= max_per_payer {
             let mut seen = 0;
             let worst = best
@@ -4209,7 +4085,6 @@ impl<P: Ord + Clone + AsRef<str>> DraftRank<P> {
         if best.len() == capacity {
             *best.peek_mut().unwrap() = job;
         } else {
-            // Keep the final growth within the page, including one-job pages.
             if best.len() == best.capacity() && (best.len() * 2).max(4) > capacity {
                 best.reserve_exact(capacity - best.len());
             }
@@ -4226,8 +4101,6 @@ impl<P: Ord + Clone + AsRef<str>> DraftRank<P> {
         (*earned, Reverse(id.as_str()))
     }
 
-    // Each price bucket is in ID order. Rounding can leave the next
-    // cheaper bucket tied on earnings, with competitive IDs again.
     fn past_cutoff(&self, amount: u64, id: &str) -> bool {
         use std::cmp::Reverse;
         if self.best.len() < self.capacity {
@@ -4246,17 +4119,12 @@ impl DraftRank<&str> {
     }
 }
 
-// A third distinct proof on the same side suggests a sweep. Collect the
-// first page of other proofs while reading those rows anyway. Never start
-// a group partway through the walk or keep a partial ranking.
 #[derive(Default)]
 struct DraftSweep<'a>(std::collections::HashMap<&'a str, Option<SweepGroup<'a>>>);
 
 struct SweepGroup<'a> {
     scanned: usize,
     positive: usize,
-    // SweepGroup rejects heap-backed names. Inline payers let the cache
-    // take the heap's allocation directly without copying every winner.
     rank: DraftRank<lines::Name>,
     payers: std::collections::HashSet<&'a str>,
 }
@@ -4272,8 +4140,6 @@ impl<'a> DraftSweep<'a> {
         if !c.proof.starts_with("check-") {
             return;
         }
-        // Reserve a complete page per proof. A payer comparison needs
-        // two full pages, so the same slot budget covers half as many.
         let group = if self.0.len() < DRAFT_GROUPS && (self.0.len() + 1) * n <= SWEEP_SLOTS {
             self.0.entry(c.proof).or_insert_with(|| {
                 if cache.recent.iter().any(|(_, g)| g.proof == c.proof) {
@@ -4290,7 +4156,6 @@ impl<'a> DraftSweep<'a> {
     }
 
     fn collect(group: &mut Option<SweepGroup<'a>>, id: &str, c: &deals::ClaimView<'a>) {
-        // Keep speculative IDs and payers inline, even during the scan.
         if id.len() > size_of::<lines::Name>() || c.payer.len() > size_of::<lines::Name>() {
             *group = None;
         }
@@ -4343,7 +4208,6 @@ impl<'a> DraftSweep<'a> {
     }
 }
 
-// Small pages can share the same byte budget across more proofs.
 const DRAFT_GROUPS: usize = 128;
 const SWEEP_SLOTS: usize = DRAFT_GROUPS * 64;
 
@@ -4355,8 +4219,6 @@ struct DraftCache {
 }
 
 impl DraftCache {
-    // Batches tell us which proofs to rank before we touch any offers.
-    // Repeated proofs share the largest requested page, even for different texts.
     fn prepare(&mut self, ledger: &deals::Ledger, who: &str, plans: &[Value], current: &str) -> bool {
         if plans.len() < 2 {
             return false;
@@ -4390,8 +4252,6 @@ impl DraftCache {
                 DraftSweep::collect(group, id, &c);
             }
         }
-        // select() has already detached the missed group. Discard its
-        // partially refreshed state and any superseded copies before saving.
         self.active = None;
         let mut old = std::mem::take(&mut self.recent);
         old.retain(|(_, g)| g.scope != scope || !sweep.0.contains_key(g.proof.as_str()));
@@ -4409,8 +4269,6 @@ impl DraftCache {
         self.active.is_some()
     }
 
-    // Charge groups on the way out, after any changes to their candidates.
-    // The active group stays outside this budget, as for a single proof.
     fn select(&mut self, proof: &str, scope: &str) -> Option<&mut DraftGroup> {
         let matches = |g: &DraftGroup| g.proof == proof && g.scope == scope;
         if !self.active.as_deref().is_some_and(matches) {
@@ -4422,8 +4280,6 @@ impl DraftCache {
             {
                 let mut total = bytes + self.recent.iter().map(|(n, _)| n).sum::<usize>();
                 while self.recent.len() >= DRAFT_GROUPS - 1 || total > LIMIT {
-                    // Always evicting the oldest misses every group in a
-                    // 65-group cycle. Alternate ends so old groups still age out.
                     let removed = if self.evict_oldest { self.recent.pop_front() } else { self.recent.pop_back() };
                     self.evict_oldest = !self.evict_oldest;
                     total -= removed.unwrap().0;
@@ -4445,22 +4301,17 @@ struct DraftGroup {
     positive: usize,
     max_per_payer: usize,
     orders: Vec<DraftEntry>,
-    // An unbroken prefix before payer limits. If 64 orders remain after
-    // applying a new cap, no omitted order can improve the result.
     prefix: Vec<DraftEntry>,
     payer_bound: usize,
     alternatives: std::cell::OnceCell<DraftChoices>,
 }
 
 impl DraftGroup {
-    // Uncapped winners can borrow the prefix until a ledger edit requires
-    // changing the two rankings independently.
     fn winners(&self) -> &[DraftEntry] {
         if self.orders.is_empty() { &self.prefix[..self.prefix.len().min(64)] } else { &self.orders }
     }
 
     fn park(&mut self) -> usize {
-        // The prefix alone is enough for every uncapped page in this case.
         if self.max_per_payer == 64 && self.prefix.len() >= self.positive.min(64) {
             self.orders = Vec::new();
         }
@@ -4493,16 +4344,10 @@ impl DraftGroup {
         (complete || picks.len() == 64).then_some(picks)
     }
 
-    // Each side is ordered by gross reward. A later order can earn at most
-    // gross minus fees, even if the current order contains free tokens.
     fn refill(&mut self, ledger: &deals::Ledger, who: &str, cap: usize, positive: usize) -> Option<Vec<DraftEntry>> {
-        // With too few payers the previous scan could not fill a delivery.
-        // An unchanged or tighter cap is unlikely to produce a useful cutoff.
         if self.orders.len() < 64 && cap <= self.max_per_payer && self.scanned > 256 {
             return None;
         }
-        // Reuse the bounded walk to restore the next page as well. A capped
-        // ranking alone cannot certify the next removal or a change of cap.
         let restore = self.prefix.len() < 64 && positive >= 64;
         let mut rank = if restore { DraftRank::new(128, 128) } else { DraftRank::new(64, cap) };
         let mut budget = (self.scanned / 16).clamp(256, 4096);
@@ -4545,8 +4390,6 @@ impl DraftGroup {
         if !refill && marker.skipped_since(&self.marker).is_some() {
             return (!self.orders.is_empty() || self.prefix.len() >= self.positive.min(limit)).then_some(arrivals);
         }
-        // A short page can absorb changes while the proven prefix still
-        // covers this request. Never merge it as a complete set of winners.
         let short = self.orders.is_empty() && self.prefix.len() < self.positive.min(64);
         let (mut scanned, mut positive) = (self.scanned, self.positive);
         for (id, c) in ledger.demand_edits_since(&self.marker, marker)? {
@@ -4560,7 +4403,6 @@ impl DraftGroup {
             let earned = payout.earned;
             if earned > 0 && !self.prefix.is_empty() {
                 let order = Reverse((earned, Reverse(lines::Name::from(id)), fee.sum(), payout.free));
-                // Deletions shrink the proven prefix. Never extend it across a gap.
                 match self.prefix.binary_search_by(|(old, ..)| old.cmp(&order)) {
                     Ok(at) if !c.added => {
                         self.prefix.remove(at);
@@ -4576,7 +4418,6 @@ impl DraftGroup {
                 scanned += 1;
                 if earned != 0 {
                     positive += 1;
-                    // A new payer can enter even below the current prefix.
                     self.payer_bound = self.payer_bound.saturating_add(1);
                     if let Some(choices) = self.alternatives.get_mut() {
                         choices.add(id, fee.sum(), payout, &c.payer, c.assigned, 64);
@@ -4591,7 +4432,6 @@ impl DraftGroup {
                 }
             } else {
                 let removed = |(Reverse((_, Reverse(old), _, _)), ..): &DraftEntry| old == id;
-                // Only removal of a retained candidate can expose an omitted job.
                 if let Some(choices) = self.alternatives.get_mut()
                     && choices.0.iter().any(removed)
                 {
@@ -4616,7 +4456,6 @@ impl DraftGroup {
             refill = true;
         }
         if refill {
-            // The selected source already includes all competitive arrivals.
             self.orders = self.select_prefix(cap, positive).or_else(|| self.refill(ledger, who, cap, positive))?;
             self.max_per_payer = cap;
             arrivals.clear();
@@ -4628,14 +4467,11 @@ impl DraftGroup {
     }
 }
 
-// Caps up to n still take the same number from the changed payer before
-// reaching the tail. At n+1 and above the prefix must fill the whole page.
 fn prefix_covers_removal(prefix: &[DraftEntry], payer: &str) -> bool {
     if prefix.len() < 64 {
         return false;
     }
     let n = prefix.iter().filter(|(_, p, _)| p == payer).take(32).count();
-    // With 32 from this payer, even concentrating the rest in one other payer suffices.
     n == 32 || capped(prefix, n + 1).nth(63).is_some()
 }
 
@@ -4663,8 +4499,6 @@ struct PayerComparison<'a> {
 
 impl PayerComparison<'_> {
     fn choose(&self, cap: usize, minimum: u64, remaining: u64) -> Option<usize> {
-        // A larger cap may move jobs between assigned and public payers.
-        // The remaining earnings are not monotone, so test every allowed cap.
         (0..cap.min(self.counts.len()))
             .filter(|&i| {
                 self.counts[i] != 0 && self.earned[i] >= minimum && self.assigned_without_largest[i] >= remaining
@@ -4702,8 +4536,6 @@ impl DraftChoices {
             if *by_maker {
                 *total += amount;
             }
-            // At cap k, this job follows every earlier job of its payer
-            // or is excluded. Larger caps fill at least as soon.
             for i in *prior..limit {
                 if counts[i] == limit {
                     break;
@@ -4732,8 +4564,6 @@ impl DraftChoices {
     }
 }
 
-// A 64-job delivery cannot need a payer's 65th ranked job. Only the
-// current dense scan lends these IDs. Equal rewards prefer the smaller ID.
 type PayerSamples<'a> = std::collections::HashMap<
     &'a str,
     std::collections::BinaryHeap<std::cmp::Reverse<(u64, std::cmp::Reverse<&'a str>)>>,
@@ -4757,13 +4587,9 @@ impl DraftGroup {
         DraftChoices::compare(Cow::Borrowed(rows), limit)
     }
 
-    // Reduce at the maximum page size so all smaller limits can reuse
-    // these same candidates. At most sum(floor(64/j)) = 280 survive.
     fn collect_alternatives(&self, ledger: &deals::Ledger, who: &str, samples: &PayerSamples<'_>) -> DraftChoices {
         let public = self.scope != "assigned";
         let assigned = self.scope != "open";
-        // If cap k fills the page from this prefix, so does every larger
-        // cap. A payer with k-1 prefix jobs is also covered at smaller caps.
         let mut covered = std::collections::HashMap::new();
         let mut choices = DraftChoices::default();
         if self.prefix.len() >= 64 {
@@ -4786,8 +4612,6 @@ impl DraftGroup {
                 }
             }
         };
-        // Probe only when the sample spans all competitive payers and the uncovered
-        // IDs are sparse. Otherwise a sequential walk can cost less.
         if !samples.is_empty()
             && samples.len() <= 64
             && samples.iter().filter(|(p, _)| !covered.contains_key(*p)).map(|(_, jobs)| jobs.len()).sum::<usize>()
@@ -4820,10 +4644,6 @@ impl DraftGroup {
     }
 }
 
-// Keep the union of the winning pages for caps 1..=limit. With j
-// earlier jobs from this payer, the next job needs cap j+1 or higher.
-// If that page is full, every larger cap is full too. Adding orders
-// can only increase the number of earlier jobs admitted at each cap.
 #[derive(Default)]
 struct DraftCutoff {
     end: usize,
@@ -4876,8 +4696,6 @@ impl DraftCutoff {
         }
     }
 
-    // A worse job cannot win at a full cap, or at a smaller cap
-    // already exhausted by this payer in the retained prefix.
     fn excludes(&self, rows: &[DraftEntry], payer: &str, earned: u64, id: &str) -> bool {
         use std::cmp::Reverse;
         if self.end == 0 {
@@ -4889,17 +4707,12 @@ impl DraftCutoff {
     }
 }
 
-// One snapshot and maker, one consecutive run of identical explicit IDs.
-// A draft accepts all or none of a proof. Merging other accepted proofs
-// can only add competition for each job, including within its payer.
 enum DraftPool<'a> {
     Fixed(DraftRank<&'a str>),
     Varying(DraftChoices, DraftCutoff),
 }
 
 struct DraftSet<'a> {
-    // A single proof needs only the ordinal within its payer to apply
-    // any cap. Fixed caps are already enforced by the heap.
     ordinals: Vec<u8>,
     complete: bool,
     scanned: usize,
@@ -4920,9 +4733,6 @@ impl<'a> DraftSet<'a> {
                 && plan.get("min_total_earned").is_none()
                 && plan.get("min_assigned_without_largest").is_none();
         }
-        // With a single cap, merging more proofs can only increase the
-        // number of earlier jobs admitted per payer. One heap suffices.
-        // The normal path reports invalid IDs in the original error order.
         let (prefix, mut ids) = distinct_job_ids(input).ok()?;
         let mut buffer = prefix.to_owned();
         let mut scanned = 0;
@@ -4938,10 +4748,7 @@ impl<'a> DraftSet<'a> {
             }
             let i = groups.iter().position(|(proof, _, _)| *proof == c.proof).unwrap_or(groups.len());
             if i == groups.len() {
-                // Bound temporary storage even for unrelated orders.
                 if i == 8 {
-                    // Keep the prefix even when a new group first appears
-                    // at the very end. Replay this order with the suffix.
                     scanned -= 1;
                     complete = false;
                     break;
@@ -4975,7 +4782,6 @@ impl<'a> DraftSet<'a> {
                         }
                         choices.0.shrink_to_fit();
                         if single {
-                            // Reuse the final counts instead of building a map per draft.
                             ordinals.resize(choices.0.len(), 0);
                             for (j, (_, payer, _)) in ordinals.iter_mut().zip(&choices.0).rev() {
                                 let n = cutoff.seen.get_mut(payer).unwrap();
@@ -5026,14 +4832,12 @@ fn draft_above(
     let orders: &[DraftEntry] = if let Some(proof) = input["proof"].as_str() {
         let scope = input["scope"].as_str().unwrap();
         let marker = ledger.demand_marker(who);
-        // Marker identity includes the maker and ledger. Digest and own orders cannot enter this group.
         if let Some(g) = session.draft.select(proof, scope)
             && let Some(arrivals) = g.refresh(ledger, who, &marker, max_per_payer, limit)
         {
             if !arrivals.is_empty() {
                 let winners = g.orders.iter().map(|(Reverse((_, Reverse(id), _, _)), ..)| id.as_str());
                 for id in winners.chain(arrivals) {
-                    // An arrival can also leave before the next poll. IDs are never reused.
                     if let Some(c) = available_offer(ledger, id, who) {
                         let (fee, payout) = c.reward.split_fee();
                         rank.add(id, fee.sum(), payout, c.payer, !c.by.is_empty());
@@ -5043,8 +4847,6 @@ fn draft_above(
             }
         } else if !batch
             .take_if(|_| {
-                // One cancellation can invalidate only its own proof. Leave
-                // the shared pass available for an unrelated miss later.
                 !session.draft.active.as_ref().is_some_and(|g| {
                     ledger.demand_edits_since(&g.marker, &marker).is_some_and(|mut edits| {
                         edits.next().is_some_and(|(_, e)| !e.added && e.proof == proof) && edits.next().is_none()
@@ -5073,8 +4875,6 @@ fn draft_above(
             let matches = counts.map(|n| (0..2).filter(|&i| sides[i]).map(|i| n[i]).sum());
             let mut payer_bound = usize::MAX;
             if let Some(rows) = ledger.dense_offers(who, public, assigned, matches) {
-                // A parked group can return with payer comparison enabled.
-                // Remember small payer sets while the rows are already in hand.
                 let track_payers = compare || !session.draft.recent.is_empty();
                 let mut sweep = (max_per_payer == 64
                     && session.draft.recent.len() == 2
@@ -5084,8 +4884,6 @@ fn draft_above(
                         .iter()
                         .all(|(_, g)| g.scope == scope && marker.skipped_since(&g.marker).is_some()))
                 .then(DraftSweep::default);
-                // Prices may increase with ID. Start at the higher-paying end of
-                // each block to reduce replacements without changing the tie break.
                 const BLOCK: usize = 512;
                 let mut cutoff = None;
                 let mut matches = rows
@@ -5110,8 +4908,6 @@ fn draft_above(
                                     } else if jobs.peek().is_some_and(|worst| next < *worst) {
                                         *jobs.peek_mut().unwrap() = next;
                                     }
-                                    // Once 64 distinct payers have better jobs, no cap can
-                                    // select a worse job. Freeze this bound for this scan.
                                     if cutoff.is_none() && samples.len() == 64 {
                                         cutoff = samples.values().filter_map(|jobs| jobs.iter().min()).copied().max();
                                     }
@@ -5122,8 +4918,6 @@ fn draft_above(
                     });
                 let mut block = Vec::with_capacity(BLOCK);
                 loop {
-                    // Both cutoffs can only rise during this scan. Count every
-                    // order but buffer only those still able to enter either heap.
                     let mut floor = prefix.floor();
                     if max_per_payer < 64 {
                         floor = floor.min(rank.floor());
@@ -5269,8 +5063,6 @@ fn draft_above(
             if compare && choices.0.len() >= limit {
                 cutoff.reduce(&mut choices.0, limit);
             }
-            // Consecutive jobs often repeat a proof. Keep its tri-state
-            // verdict only for this draft and snapshot.
             let mut previous = None;
             let mut buffer = prefix.to_owned();
             while let Some(suffix) = ids.next() {
@@ -5475,7 +5267,6 @@ fn work(ledger: &deals::Ledger, who: &str, limit: usize) -> Result<Value, String
     Ok(result)
 }
 
-// A shared proof says nothing about which maker can collect a particular reward.
 fn available_offer<'a>(ledger: &'a deals::Ledger, id: &str, who: &str) -> Option<deals::ClaimView<'a>> {
     ledger
         .active_claim(id)
@@ -5523,13 +5314,11 @@ impl RetainedIds {
     fn numbers(first: &str, step: i64, ranks: Vec<usize>) -> Self {
         let width = first.len();
         let start = first.parse::<i64>().unwrap();
-        // Decimal watches have at most nine digits. Their ranks are increasing.
         let number = |i: usize| u32::try_from(start + step * i as i64).unwrap();
         let low = number(ranks[0]);
         let high = number(*ranks.last().unwrap());
         let digits = |v: u32| width.max(v.max(1).ilog10() as usize + 1);
         if digits(low) != digits(high) {
-            // Padded numbers that grow can sort differently from their numeric order.
             let mut ids: Vec<_> =
                 ranks.into_iter().map(|i| lines::name!("{:0width$}", number(i), width = width)).collect();
             ids.sort_unstable();
@@ -5554,7 +5343,6 @@ struct Arrivals {
     marker: Option<deals::ExactMarker>,
     ranked: Vec<u16>,
     paid: usize,
-    // Some(reverse) when every ID qualifies in forward or reverse order.
     sequential: Option<bool>,
 }
 
@@ -5585,8 +5373,6 @@ impl Arrivals {
     fn watched(group: deals::PhaseIds, token: String) -> Self {
         let (prefix, ids) = match group {
             deals::PhaseIds::Names { mut prefix, mut tails } => {
-                // A watch can store the entire shortest ID as its prefix.
-                // Packed previews need a nonempty suffix for every order.
                 if tails.first().is_some_and(String::is_empty)
                     && let Some(last) = prefix.pop()
                 {
@@ -5617,8 +5403,6 @@ impl Arrivals {
                 if earned == 0 || !c.proof.starts_with("sha256-") {
                     continue;
                 }
-                // Deals caps every order at one billion. Input positions are in
-                // lexical order and fit in u16 even for a full 32768-position watch.
                 let key = (
                     Reverse(u32::try_from(earned).unwrap()),
                     Reverse(u32::try_from(c.amount).unwrap()),
@@ -5666,7 +5450,6 @@ impl Arrivals {
     }
 }
 
-// Preserve the reviewed amount. Only whole-market scans have an absolute position.
 type ExactRow = (lines::Name, lines::Name, u64, u64, usize);
 
 enum ExactOrder<'a> {
@@ -5688,8 +5471,6 @@ struct RetainedBatch {
     budget: Option<usize>,
 }
 
-// A reuse batch only credits its maker and the fee pool. Keep their starting
-// balances at the reviewed revision, never a second list of claim IDs.
 struct Settlement {
     before: deals::Purse,
     fees: u64,
@@ -5713,8 +5494,6 @@ impl Settlement {
         })
     }
 
-    // Called only after Deals accepted every positive-margin reuse in order
-    // under the revision lock. On disagreement read every claim as usual.
     fn delta(&self, (before, fees): (deals::Purse, u64), (after, total): (deals::Purse, u64)) -> Option<Earnings> {
         let earned = after.earned.checked_sub(before.earned)?;
         let free = after.free.checked_sub(before.free)?;
@@ -5770,8 +5549,6 @@ struct BatchEvents {
     prefixes: Option<Box<PrefixIndex>>,
 }
 
-// A run contains consecutive scan positions with equal rewards and event
-// widths. Keep cumulative values at the end, so any earlier cut is exact.
 struct PrefixRun {
     count: usize,
     scanned: usize,
@@ -5795,8 +5572,6 @@ impl PrefixIndex {
 
     fn record(&mut self, i: usize, scanned: usize, amount: u64, earned: u64, width: usize) {
         let last = self.runs.last();
-        // A mixed payout can reorder the price scan. Never resume beyond
-        // a gap, even when the following matches are fully earned again.
         let charge = deals::fee(amount);
         if last.map_or(0, |r| r.count) != i || earned != amount - charge {
             return;
@@ -5820,7 +5595,6 @@ impl PrefixIndex {
 impl BatchEvents {
     const BLOCK: usize = 16384;
 
-    // Rebuild only the reviewed sequence, never rerank against the current ledger.
     fn materialize(&self, end: usize, who: &str) -> Result<Cow<'_, str>, String> {
         let Some(range) = &self.range else { return Ok(Cow::Borrowed(&self.text[..end])) };
         let mismatch = "preview_expired: stored range does not match the reviewed events";
@@ -5869,9 +5643,6 @@ impl BatchEvents {
 }
 
 impl BatchEvents {
-    // After a rising sequence, bound speculation by both the current
-    // request and the maximum number of session slots. Never issue a
-    // ticket here: a verified prefix must still prove the requested cut.
     fn ahead(
         ledger: &deals::Ledger,
         who: &str,
@@ -5912,7 +5683,6 @@ impl BatchEvents {
         (unit, minimum): (u64, u64),
     ) -> Option<(Rc<BatchSummary>, usize)> {
         let index = self.prefixes.as_ref()?;
-        // The same event text may be interned across ledger revisions.
         if index.revision != revision {
             return None;
         }
@@ -5925,13 +5695,10 @@ impl BatchEvents {
         let tail = run.count - limit;
         let end = run.end - tail * run.width;
         if end == self.text.len() {
-            // No witness for the next scan position at the very last row.
             return None;
         }
         let gross = run.gross - tail as u64 * run.amount;
         let fee = run.fee - tail as u64 * charge;
-        // The longer result proves there is another candidate. Its gross
-        // upper bound cannot beat the last fully earned reward at this cut.
         let totals = BatchTotals {
             count: limit,
             scanned: run.scanned - tail + 1,
@@ -5957,8 +5724,6 @@ impl BatchEvents {
     }
 }
 
-// Keep only the numeric facts needed to quote the same orders again.
-// Render both cold and reused previews through the same path.
 #[derive(Clone, Copy, PartialEq)]
 struct BatchTotals {
     count: usize,
@@ -6024,8 +5789,6 @@ struct BatchSummary {
 }
 
 impl BatchSummary {
-    // When the scalar scan ran out of orders before either cap, neither
-    // cap raised the scan floor. A byte cutoff or policy can hide a tail.
     fn covers(&self, limit: usize, budget: Option<usize>) -> bool {
         self.budget == budget
             && (limit == self.limit
@@ -6034,9 +5797,6 @@ impl BatchSummary {
                     && self.totals.count < self.limit.min(limit)))
     }
 
-    // A filled prefix is independent of price below its lowest payout.
-    // Both scans reach the same cutoff: until the heap fills with better
-    // payouts the gross upper bound cannot stop either scan.
     fn reprice(&self, unit: u64, minimum: u64, saved: Option<&SavedPolicy>) -> Option<Terms> {
         let count = self.totals.count as u64;
         let full = self.totals.count == self.limit;
@@ -6100,7 +5860,6 @@ fn retained_set<'a>(retained: &'a mut Option<Box<Arrivals>>, token: &str) -> Res
         .ok_or_else(|| "arrivals_expired: reconcile outstanding offers before restarting the watch".into())
 }
 
-// Only the market prefix is shared. Retained prefixes live with their own arrivals.
 struct RewardCurve {
     marker: deals::ExactMarker,
     floor: u64,
@@ -6118,7 +5877,6 @@ impl RewardCurve {
         Self { marker, floor, limit, totals }
     }
 
-    // Insert a single earned amount into the descending prefix without retaining IDs.
     fn insert(&mut self, earned: u64) {
         if earned <= self.floor {
             return;
@@ -6141,8 +5899,6 @@ impl RewardCurve {
         if self.totals.get(position) != Some(&(sum + earned)) {
             return;
         }
-        // A full prefix may have omitted ties. After removing one copy, never
-        // claim completeness below the old last payout without a fresh search.
         if self.totals.len() == self.limit {
             let last = self.totals[self.limit - 1];
             let previous = if self.limit == 1 { 0 } else { self.totals[self.limit - 2] };
@@ -6155,14 +5911,10 @@ impl RewardCurve {
     }
 
     fn covers(&self, floor: u64, limit: usize) -> bool {
-        // A full requested prefix already contains the best rewards at any lower cost.
-        // Otherwise we need proof the previous search exhausted this price range.
         limit <= self.totals.len() || (self.totals.len() < self.limit && floor >= self.floor)
     }
 }
 
-// ExactMarker tracks one maker's deltas. Other makers can reuse their
-// prefixes only within the very same ledger revision.
 #[derive(Default)]
 struct MarketCurves {
     misses: u8,
@@ -6186,15 +5938,12 @@ impl MarketCurves {
             self.misses = 0;
             revision.clone_into(&mut self.revision);
         } else if self.rows.len() == 8 {
-            // Rotating nine makers would evict every prefix before its next use.
-            // Keep the last slot transient and age the rest every fourth miss.
             self.misses = (self.misses + 1) % 4;
             self.rows.remove(if self.misses == 0 { 0 } else { 7 });
         }
         let (name, mut prior) = old.map_or_else(|| (who.into(), None), |(name, c)| (name, Some(c)));
         let marker = ledger.exact_marker(who);
         let mut search_limit = limit;
-        // Only the market curve can apply changes without knowing individual IDs.
         if let Some(curve) = prior.as_mut()
             && curve.marker != marker
             && let Some(changes) = ledger.exact_changes_since(&curve.marker)
@@ -6207,7 +5956,6 @@ impl MarketCurves {
                 }
             }
             if covered && !curve.covers(floor, limit) {
-                // Only pay for a small reserve after exits actually exhaust the known prefix.
                 search_limit += 16;
             }
             curve.marker = marker.clone();
@@ -6217,7 +5965,6 @@ impl MarketCurves {
         let curve = if let Some(c) = prior.filter(|c| c.covers(floor, limit)) {
             c
         } else {
-            // Keep coverage for earlier slots when another asks for a cheaper or longer prefix.
             let (low, n) = bounds.map_or((floor, search_limit), |(f, n)| (floor.min(f), search_limit.max(n)));
             RewardCurve::new(marker, low, n, ledger.exact_rewards(who, low, n).collect())
         };
@@ -6233,7 +5980,6 @@ fn reuse_costs(
     session: &mut Session,
     market: &mut MarketCurves,
 ) -> Result<Value, String> {
-    // An explicit curve must cover all positive rewards, even after a high-cost query.
     let costs = args["costs"].take();
     let who = args["who"].as_str().unwrap();
     lines::events::name(who, lines::events::LONG_NAME)?;
@@ -6281,8 +6027,6 @@ fn reuse_costs(
     Ok(result)
 }
 
-// Aligned inputs are nonempty. Keep the earliest maximum, including
-// the best rejected preview when no terms qualify.
 fn compare_costs(
     result: Option<&mut Value>,
     mut costs: Vec<Value>,
@@ -6321,8 +6065,6 @@ fn compare_costs(
     selected
 }
 
-// Bound geometric growth by the estimated bytes left in this batch. Mixed widths
-// can outgrow the estimate, so always allow at least the next complete record.
 fn reserve_record(text: &mut String, bytes: usize, index: usize, total: usize) {
     if text.capacity() - text.len() < bytes {
         let average = (text.len() + bytes).div_ceil(index + 1);
@@ -6331,8 +6073,6 @@ fn reserve_record(text: &mut String, bytes: usize, index: usize, total: usize) {
     }
 }
 
-// All policies select prefixes of the same ranked stream. Keep one overflow
-// row so the selected preview can still report its next event byte budget.
 fn policy_orders<'a>(
     orders: impl Iterator<Item = ExactOrder<'a>>,
     ledger: &deals::Ledger,
@@ -6371,8 +6111,6 @@ fn policy_orders<'a>(
     Ok((ranked, totals))
 }
 
-// At any fixed scope and byte budget a cheaper profitable prefix has
-// strictly greater margin. Equal costs prefer the earliest eligible input.
 type Terms = (usize, u64, u64);
 struct SavedPolicy {
     token: String,
@@ -6400,8 +6138,6 @@ impl SavedPolicy {
             .collect();
         let first = choices[0];
         choices.sort_unstable_by_key(|&(i, unit, _)| (unit, i));
-        // A higher or equal floor can never beat a prior cheaper term
-        // or an earlier term with the same cost.
         let mut low = u64::MAX;
         choices.retain(|&(_, _, minimum)| {
             if minimum >= low {
@@ -6460,8 +6196,6 @@ fn exact_plan(
     session: &mut Session,
     peers: (&[Session], &[Session]),
 ) -> Result<Value, String> {
-    // Shared plans always prepare packed, delegated tickets. Keep these
-    // internal flags out of the per-slot JSON objects.
     let grouped = matches!(view, ExactView::Shared { .. });
     let review = match &view {
         ExactView::Shared { review, .. } => *review,
@@ -6511,7 +6245,6 @@ fn exact_plan(
     let mut candidates = args.get_mut("candidates").map(Value::take);
     let commit = args["commit_revision"].as_str();
     let watch = args["watch"].as_str();
-    // Only reuse whole-market selections. Never replay cursor consumption or a save.
     let range = args["range_ids"] == true;
     let whole = prepare
         && (args["summary"] == true || range)
@@ -6534,7 +6267,6 @@ fn exact_plan(
         return Err("ledger_changed: reconcile before submitting another batch".into());
     }
     let budget = args["max_event_bytes"].as_u64().map(|v| v as usize);
-    // At least one byte each for target and source. Include one overflow row.
     let rank_limit = budget.map_or(limit, |bytes| limit.min(bytes / ("reuse   \n".len() + who.len() + 2) + 1));
     let pending = || peers.0.iter().chain(peers.1).filter_map(|s| s.pending.as_ref());
     if reuse_range {
@@ -6626,8 +6358,6 @@ fn exact_plan(
             };
             return Ok(prepare_summary(batch.events.clone(), summary, end, terms));
         }
-        // A declined preview owns no events. It can rule work out but
-        // never supply a ticket, even if a lower minimum now qualifies.
         for summary in declined.iter().chain(peers.0.iter().chain(peers.1).filter_map(|s| s.declined.as_ref())) {
             if summary.covers(rank_limit, budget)
                 && summary.revision == revision
@@ -6635,14 +6365,12 @@ fn exact_plan(
             {
                 let result = summary.render(who, ledger.day, terms, saved.is_some());
                 if result["eligible"] == true {
-                    // All matching summaries agree. Rank once to obtain the events.
                     break;
                 }
                 session.declined = Some(summary.clone());
                 return Ok(result);
             }
         }
-        // Back off when many nearby batches could not share their tail.
         if rising >= 2
             && rising.is_power_of_two()
             && saved.is_none()
@@ -6671,14 +6399,12 @@ fn exact_plan(
             resume = Some(token.clone());
             Some(keep_arrivals(&mut session.retained, Arrivals::watched(group, token)))
         } else {
-            // Never fall through to the market-wide scan on an empty change set.
             candidates = Some(Value::Array(Vec::new()));
             None
         };
         poll = Some(delta);
         set
     } else if let Some(since) = args["since"].as_str() {
-        // Unbudgeted polls fit 512 events even with three 500-byte names. Larger polls retain the tail.
         let (added, _) = ledger
             .offer_changes(Some(since), &revision)
             .ok_or("offer_watch_expired: restart offer_changes without since and rebuild from offers")?;
@@ -6697,7 +6423,6 @@ fn exact_plan(
         Some(retained_set(&mut session.retained, token)?)
     } else if args["retain"] == true {
         use sha2::{Digest, Sha256};
-        // Hash the canonical, space-delimited set while moving IDs out of the request.
         let mut key = Sha256::new();
         key.update(format!("candidates {revision} {who}"));
         let (prefix, ids) = match candidates.take().unwrap() {
@@ -6732,7 +6457,6 @@ fn exact_plan(
     };
     let from_events = group_ranges || (range && (prepare || commit.is_some()));
     let packed = grouped || args["packed"] == true;
-    // Only a literal candidate prefix is guaranteed to apply to every selected ID.
     let prefix = if packed {
         retained
             .as_ref()
@@ -6753,7 +6477,6 @@ fn exact_plan(
         (added.len(), Box::new(ranked.map(ExactOrder::candidate)))
     } else if let Some((prefix, width, numbers)) = candidates.as_ref().and_then(job_range) {
         let count = numbers.len();
-        // Keep the logical scan count and run the normal eligibility and tie checks.
         let selected = selected_numbers(numbers, active, candidates.as_ref().unwrap());
         let indexed = selected.map(|n| (n as usize, (n, width)));
         let ranked = rank_arrivals(ranking, ledger, who, terms, (prefix, true), indexed, move |n| (n as u32, width));
@@ -6786,8 +6509,6 @@ fn exact_plan(
     let orders: Box<dyn Iterator<Item = ExactOrder>> = if saved.is_some() || policies.is_some() {
         let minima = &args["min_margin"];
         let only = saved.is_some() || args["winner_only"] == true;
-        // A first term at the cheapest cost wins even when empty if it
-        // dominates all other terms. Empty sets always tie at zero.
         let fixed = saved.as_ref().is_some_and(|p| p.choices.len() == 1 && p.choices[0].0 == 0);
         if fixed || (only && policies.as_ref().is_some_and(|u| u[0] == floor && minima[0] == 0)) {
             selection = Some(0);
@@ -6834,7 +6555,6 @@ fn exact_plan(
                 let id = key.resolve(&mut buffer);
                 let claim = proof_job(ledger, id, who)?;
                 let reward = claim.reward.split_fee().1.earned;
-                // The same unit cost applies to the entire descending reward order.
                 if reward <= floor {
                     break;
                 }
@@ -6844,8 +6564,6 @@ fn exact_plan(
         };
         let line_bytes = "reuse   \n".len() + id.len() + who.len() + source.len();
         if let Some(max) = budget {
-            // All prices select prefixes of the same order. Lower comparison prices
-            // can still reach rows that the selected unit cost excludes.
             if ranked_bytes + line_bytes > max {
                 if reward > unit {
                     next_event_bytes = Some(line_bytes);
@@ -6856,7 +6574,6 @@ fn exact_plan(
         }
         if costs.is_some() {
             totals.push(totals.last().copied().unwrap_or(0u64) + reward);
-            // The remaining lower rewards may be useful at another price only.
             if reward <= unit {
                 continue;
             }
@@ -6869,7 +6586,6 @@ fn exact_plan(
         }
         earned += reward;
         last_reward = reward;
-        // Without an explicit budget, preserve all-or-nothing overflow rejection.
         event_bytes += line_bytes;
         if event_bytes > LIMIT {
             return Err(format!("Reuse events exceed 1 MiB. Nothing published. Preview again with limit {}.", i));
@@ -6889,7 +6605,6 @@ fn exact_plan(
         }
         if compact || packed || range {
             if !from_events {
-                // Events and ticket hashes above always use full names.
                 let suffix = &id[prefix.len()..];
                 reserve_record(&mut id_text, suffix.len() + 1, i, total);
                 if i != 0 {
@@ -6905,7 +6620,6 @@ fn exact_plan(
                 if first == source.as_ref() {
                     continue;
                 }
-                // Materialize earlier sources only when a different source appears.
                 source_text.reserve_exact(i * (first.len() + 1));
                 for _ in 0..i {
                     source_text.push_str(first);
@@ -7042,11 +6756,9 @@ fn exact_plan(
         if let ExactView::Shared { jobs, .. } = view {
             *jobs += count;
         }
-        // Bind the ticket to the exact ordered events and the reviewed economic terms.
         let hash = deals::hash(events.as_bytes());
         let ticket = exact_ticket(&revision, unit, minimum, &hash, session.slot, groupable);
         debug_assert_eq!(events.len(), event_bytes);
-        // Share only identical event representations, keeping economic terms local.
         let range = stored_range.or_else(|| {
             compress.then(|| {
                 events = String::new();
@@ -7086,8 +6798,6 @@ fn exact_plan(
                 "No eligible batch: {count} orders, margin {margin}, minimum {minimum}. Nothing published."
             ));
         }
-        // The selection and amounts belong to exactly this revision. Every reuse
-        // event is still validated by Deals under the writer lock.
         debug_assert_eq!(events.len(), event_bytes);
         let ExactView::Single(m) = view else { return Err("Shared previews cannot publish".into()) };
         publish_exact(m, &mut result, &revision, who, &events, (cost as i64, settlement), args)?;
@@ -7120,7 +6830,6 @@ fn want_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
     let mut total = 0;
     let mut any_dot = false;
     for (index, group) in groups.iter().enumerate() {
-        // Borrow each column entry directly so shared rules are never expanded into per-ID objects.
         let ids = if columns { std::slice::from_ref(group) } else { group["ids"].as_array().unwrap().as_slice() };
         let field = |key: &str| {
             if !columns {
@@ -7147,7 +6856,6 @@ fn want_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
                 return Err(format!("{by} is new here, and {other} isn't: nothing was added"));
             }
         }
-        // A shared rule is the only rule in this batch. Avoid hashing its text once per ID.
         let key = if shared_rule.is_some() { "" } else { rules };
         let (proof, accepts_dot) = match checks.entry(key) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -7199,7 +6907,6 @@ fn want_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
     result["payer"] = json!(who);
     if commit.is_some() {
         drop((checks, seen, makers));
-        // Recheck the revision under the writer lock and validate every event before append.
         let next = m.deals.add_at(&events, &revision)?;
         result["status"] = json!("offered");
         result["next_revision"] = Value::String(next);
@@ -7217,7 +6924,6 @@ fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
     let reuse = args["reuse"] == true;
     let mut events = String::new();
     let content = args["text"].as_str().map(market::hex);
-    // This read only selects source IDs. Each event validates its source and target under the write lock.
     let snapshot = if reuse { Some(m.deals.read()?) } else { None };
     let mut sources = std::collections::BTreeMap::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -7280,7 +6986,6 @@ fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
     Ok(receipt)
 }
 
-// Consume sorted distinct offsets in maximal, non-overlapping arithmetic runs.
 fn phase_runs(mut positions: &[usize]) -> impl Iterator<Item = [usize; 3]> + '_ {
     std::iter::from_fn(move || {
         let first = *positions.first()?;
@@ -7310,7 +7015,6 @@ fn pack_phase_ids(group: deals::PhaseIds) -> Value {
             let base = first.parse::<i64>().unwrap();
             let number = |rank: usize| base + step * rank as i64;
             let count = ranks.len();
-            // A conservative lower bound avoids expanding the full IDs to measure them.
             let budget = (prefix.len() + digits + 3) * count;
             if count >= 2 && budget > prefix.len() + digits + 48 {
                 let first = format!("{:0digits$}", number(ranks[0]));
@@ -7340,7 +7044,6 @@ fn pack_phase_ids(group: deals::PhaseIds) -> Value {
         }
         deals::PhaseIds::Names { prefix, tails } => (prefix, tails),
     };
-    // Sorted endpoints suffice. Leave at least one complete character in every suffix.
     if tails.len() > 1 && tails.iter().all(|s| !s.is_empty() && !s.contains(' ')) {
         let first = &tails[0];
         let shared = first.bytes().zip(tails.last().unwrap().bytes()).take_while(|(a, b)| a == b).count();
@@ -7385,7 +7088,6 @@ fn by_id_packed_prefix_preserves_utf8_and_short_groups() {
 
 fn change_runs(positions: Vec<usize>, width: usize, copies: usize, bitmap: bool) -> Value {
     let n = positions.len();
-    // Sparse single blocks stay flat. Count before allocating any triples.
     let limit = if copies == 1 { n / 8 } else { n / copies };
     let runs = phase_runs(&positions).take(limit + 1).count();
     if copies > 1
@@ -7397,8 +7099,6 @@ fn change_runs(positions: Vec<usize>, width: usize, copies: usize, bitmap: bool)
     }
     let flat = copies == 1 && runs > limit;
     if bitmap && n != 0 {
-        // Bound a bitmap by the first and last set bits, not the full watch.
-        // Skip building a JSON array when even its minimum size exceeds the bitmap.
         let start = positions[0];
         let last = positions[n - 1] + (copies - 1) * width;
         let bytes = (last - start) / 8 + 1;
@@ -7407,7 +7107,6 @@ fn change_runs(positions: Vec<usize>, width: usize, copies: usize, bitmap: bool)
         let smaller = if flat {
             size < 2 * n + 1 || (size < 6 * n + 1 && size < 1 + positions.iter().map(|&i| digits(i) + 1).sum::<usize>())
         } else {
-            // [0,1,1] plus its separator takes at least eight bytes per triple.
             size < 8 * n.min(runs * copies) + 10
         };
         if smaller {
@@ -7426,8 +7125,6 @@ fn change_runs(positions: Vec<usize>, width: usize, copies: usize, bitmap: bool)
     if flat {
         return Value::from(positions);
     }
-    // Pick the smaller representation: each offset across blocks or each
-    // arithmetic run inside each block. Both describe the original indices.
     let triples = if runs > limit {
         positions.into_iter().map(|i| [i, width, copies]).collect::<Vec<_>>()
     } else {
@@ -7439,7 +7136,6 @@ fn change_runs(positions: Vec<usize>, width: usize, copies: usize, bitmap: bool)
 }
 
 fn change_ranges(positions: Vec<usize>) -> Value {
-    // Keep scattered positions flat. Check density before allocating any JSON pairs.
     let runs = || positions.chunk_by(|a, b| *a + 1 == *b);
     if positions.len() < 16 || runs().nth(positions.len() / 4).is_some() {
         return Value::from(positions);
@@ -7471,7 +7167,6 @@ impl PhaseCodes {
     fn new(capacity: usize) -> Self {
         Self { labels: Vec::new(), legend: json!({}), codes: String::with_capacity(capacity) }
     }
-    // Phase and earnings labels fit in A–Z. Assign codes in first-seen order.
     fn push(&mut self, label: Option<&'static str>) {
         let Self { labels, legend, codes } = self;
         let index = labels.iter().position(|&l| l == label).unwrap_or_else(|| {
@@ -7508,7 +7203,6 @@ fn indexed(
     mut query: impl FnMut(usize, &str) -> Result<Value, String>,
 ) -> Result<Value, String> {
     let mut rows = Vec::new();
-    // For a nonempty array, the closing bracket takes the place of the final comma.
     let mut bytes = 1;
     let mut result = json!({});
     if budget.is_some() {
@@ -7528,7 +7222,6 @@ fn indexed(
                 break;
             }
         } else if bytes > LIMIT + 1 {
-            // Preserve the original unpaged limit, which excludes the opening bracket.
             return Err("Combined items exceed 1 MiB. Request fewer IDs or use a single lookup.".into());
         }
         rows.push(row);
@@ -7583,8 +7276,6 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-// A router serves one market. Only advisory, actor-independent results
-// are shared. Buying still replans and checks the reviewed quote.
 type PackedQuote = Result<Box<str>, Box<str>>;
 
 #[derive(Default)]
@@ -7599,8 +7290,6 @@ fn watch_token(key: &str) -> bool {
     key.len() == 64 && key.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-// All members consume the same batch ends together. Their local orders and
-// costs never enter the router, so a bundle needs no per-slot row storage.
 struct EarningsBundle {
     slots: [u64; 4],
     dirty: [u64; 4],
@@ -7608,15 +7297,12 @@ struct EarningsBundle {
 }
 
 impl EarningsBundle {
-    // Validated cursors are 64 ASCII hex digits. The first byte only selects a
-    // chain; compare the full token and unlink each match to reject repeats.
     fn select(groups: &[Self], keys: &str, selected: &mut [usize]) -> Option<()> {
         if selected.len() == 1 {
             selected[0] = groups.iter().position(|g| g.token == keys)?;
             return Some(());
         }
         let bucket = |s: &str| usize::from_str_radix(s.get(..2)?, 16).ok();
-        // The first half holds bucket heads, the second each group's successor.
         let mut links = [u16::MAX; 512];
         for (i, g) in groups.iter().enumerate() {
             links[256 + i] = std::mem::replace(&mut links[bucket(&g.token)?], i as u16);
@@ -7697,12 +7383,10 @@ struct EarningsWatch {
     dirty: [u64; 4],
     slot: Option<u8>,
     token: [u8; 64],
-    // Original ticket order, with each ticket's tracked part and fixed cost.
     rows: WatchRows,
 }
 
 impl EarningsWatch {
-    // deals::hash always produces 64 ASCII hex digits.
     fn token(&self) -> &str {
         std::str::from_utf8(&self.token).unwrap()
     }
@@ -7722,8 +7406,6 @@ impl EarningsWatch {
     }
 }
 
-// Validate every slot and cursor before refreshing or consuming any watch.
-// Each part appears once, even if all 256 slots have different ticket costs.
 fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &mut Value) -> Result<Value, String> {
     use std::fmt::Write;
     let release = args["release"] == true;
@@ -7736,7 +7418,6 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &mut Value) -> 
         Value::String(mut text) => {
             let selected = &mut indices[..(text.len() + 1) / 65];
             EarningsBundle::select(&receipt.bundles, &text, selected).ok_or(expired)?;
-            // Every replacement token occupies exactly as many bytes as its input.
             text.clear();
             keys = Some(text);
             selected
@@ -7791,7 +7472,6 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &mut Value) -> 
     }
     if let Some(mut next) = keys {
         result["watches"] = if release {
-            // Retire highest indices first so swap_remove cannot move an unprocessed group.
             selected.sort_unstable();
             for &i in selected.iter().rev() {
                 receipt.bundles.swap_remove(i);
@@ -7856,7 +7536,6 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &mut Value) -> 
         slots.push(Value::Array(vec![watch.slot.unwrap().into(), next, positions]));
     }
     if release {
-        // Validation replaced each selected slot's index with the sentinel.
         receipt.watches.retain(|w| by_slot[usize::from(w.slot.unwrap())] != usize::MAX);
         cache.finish_earnings_release(ledger);
     }
@@ -7864,8 +7543,6 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &mut Value) -> 
     Ok(result)
 }
 
-// Parse canonical ASCII decimals directly. A zero consumes exactly one byte,
-// so the delimiter check also rejects leading zeros.
 fn visit_cost_text(text: &str, paired: bool, mut emit: impl FnMut(usize, i64)) -> Option<usize> {
     fn number(input: &mut &[u8]) -> Option<u64> {
         let (&first, rest) = input.split_first()?;
@@ -7880,7 +7557,6 @@ fn visit_cost_text(text: &str, paired: bool, mut emit: impl FnMut(usize, i64)) -
                 if digit > 9 {
                     break;
                 }
-                // The preceding value is bounded by MAX_BATCH_COST.
                 value = value * 10 + u64::from(digit);
                 if value > MAX_BATCH_COST {
                     return None;
@@ -7933,8 +7609,6 @@ fn visit_cost_patch(patch: &Value, mut emit: impl FnMut(usize, i64)) -> Option<(
     Some(())
 }
 
-// A bounded window covers interleaved tables without hashing or retaining
-// request data. Only entire, byte-identical strings are independent of rotation.
 fn prior_table<'a>(
     tables: &mut [Option<(&'a str, usize)>; 16],
     position: usize,
@@ -7989,16 +7663,12 @@ fn full_cost_table(rows: WatchRows, n: usize, text: &str, index: Option<usize>) 
     Ok(rows.with_costs(n, |i| values[i]))
 }
 
-// A fork shares the caller's last delivered snapshot. Pending parts belong
-// to every copy until its own next poll, even if the source polls first.
 fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, args: &Value) -> Result<Value, String> {
     let expired = "earnings_watch_expired: repeat earnings with the original IDs and costs";
     let receipt = cache.receipt.as_mut().ok_or(expired)?;
     let source =
         receipt.watches.iter().find(|w| w.slot == Some(slot as u8) && args["watch"] == w.token()).ok_or(expired)?;
     let mut busy = [false; 256];
-    // Different first parts cannot share rows. Keep one candidate per first
-    // part and compare at most one full list per target, even for long prefixes.
     let mut shared = [const { None }; 256];
     for w in &receipt.watches {
         busy[usize::from(w.slot.unwrap())] = true;
@@ -8030,11 +7700,8 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
         return Ok(json!({"watches":token}));
     }
     let targets = args["targets"].as_array().unwrap();
-    // Each rotation fixes the entire part order for this source. Only reuse
-    // a validated target when its complete cost input also matches.
     let mut previous = [usize::MAX; 256];
     let mut tables = [None; 16];
-    // Target positions and output positions differ when a table expands to multiple slots.
     let mut offsets = [0u8; 255];
     let count = targets.iter().map(|t| t["slots"].as_str().map_or(1, |s| s.split(' ').count())).sum();
     let mut pending: Vec<EarningsWatch> = Vec::with_capacity(count);
@@ -8050,7 +7717,6 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
         item["watch"] = token.into();
         watches.push(item);
     };
-    // Reuse the serialized token input across targets, including large cost tables.
     let mut input = Vec::new();
     for (position, target) in targets.iter().enumerate() {
         offsets[position] = pending.len() as u8;
@@ -8146,11 +7812,9 @@ enum WatchRows {
     Run { first: u8, step: u8, cost: i64, delta: i64, start: u8 },
     Exact(Rc<[u64]>, u8),
     Priced { rows: Rc<[u64]>, origin: u8, start: u8, cost: i64, delta: i64 },
-    // Local cost start and additional part rotation, respectively.
     Sparse(Rc<SparseCosts>, u8, u8),
 }
 
-// Keep one layer of overrides, even when forking a previously patched watch.
 struct SparseCosts {
     base: WatchRows,
     mask: [u64; 4],
@@ -8165,7 +7829,6 @@ impl SparseCosts {
         if self.mask[word] & bit == 0 {
             return default;
         }
-        // Count overrides before this row, including partial final words.
         let earlier: u32 = self.mask[..word].iter().map(|w| w.count_ones()).sum();
         let rank = earlier + (self.mask[word] & (bit - 1)).count_ones();
         let start = rank as usize * self.width;
@@ -8176,7 +7839,6 @@ impl SparseCosts {
 }
 
 impl WatchRows {
-    // Keep the cost paired with its part even across nested forks and wraparound.
     fn rotated(&self, rotate: usize, n: usize) -> Self {
         let mut rows = self.clone();
         let (Self::Run { start, .. } | Self::Exact(_, start) | Self::Sparse(_, start, _) | Self::Priced { start, .. }) =
@@ -8185,8 +7847,6 @@ impl WatchRows {
         rows
     }
 
-    // Full replacement tables keep their local prices when only the part
-    // order changes. Inherited patches must never take this path.
     fn shift_parts(&self, shift: usize, n: usize) -> Self {
         match self {
             Self::Sparse(data, start, old) => {
@@ -8207,8 +7867,6 @@ impl WatchRows {
         }
     }
 
-    // A replacement schedule starts at local row zero. Later inherited shifts
-    // rotate both the new schedule and the original part order.
     fn priced(self, n: usize, cost: i64, delta: i64) -> Self {
         match self {
             Self::Run { step, .. } => Self::Run { first: self.at(0, n).0 as u8, step, cost, delta, start: 0 },
@@ -8281,8 +7939,6 @@ impl WatchRows {
 
     fn indexed_costs(self, costs: &[i64]) -> Self {
         let n = costs.len();
-        // Compare actual payload sizes. A zero override still sets a bit,
-        // even when the entire payload needs zero bytes.
         let candidate = |cost: i64, delta: i64| {
             let mut mask = [0u64; 4];
             let mut count = 0;
@@ -8297,8 +7953,6 @@ impl WatchRows {
             let width = 8 - bits.leading_zeros() as usize / 8;
             (count * width, width, mask, cost, delta)
         };
-        // Skip implausible lines cheaply. The probe selects a representation
-        // only; candidate still checks every cost, including the sample rows.
         let mut best = candidate(0, 0);
         for (j, step) in [(0, 1), (n / 2, 1), (n - 3, 1), (1, 2), (0, 2)] {
             let delta = (costs[j + step] - costs[j]) / step as i64;
@@ -8336,8 +7990,6 @@ impl WatchRows {
         }
     }
 
-    // The first local row determines the only possible offset. Two validated
-    // modular permutations with equal steps need no further comparison.
     fn offset(&self, base: &[u8], base_rows: Option<&Self>) -> Option<usize> {
         let n = base.len();
         let first = usize::from(base[self.part(0, n)]);
@@ -8355,8 +8007,6 @@ impl WatchRows {
         (1..n).all(|i| usize::from(base[self.part(i, n)]) == (first + i) % n).then_some(offset)
     }
 
-    // Invert the validated ledger-to-ticket permutation before checking the
-    // whole sequence. A matching prefix alone cannot authorize a different cost.
     fn new(batches: &[Value], order: &[usize]) -> Self {
         let n = batches.len();
         let mut parts = [0u8; 256];
@@ -8380,8 +8030,6 @@ impl WatchRows {
         if (0..n).all(|i| run.at(i, n) == row(i)) {
             return run;
         }
-        // A validated nonnegative batch cost uses at most 45 bits. The low
-        // byte holds any part index, including index 255.
         Self::Exact(
             (0..n)
                 .map(|i| {
@@ -8417,8 +8065,6 @@ impl WatchRows {
     }
 }
 
-// A single surviving slot should not keep an entire burst allocated.
-// Shrink geometrically so draining one slot at a time stays amortized linear.
 fn trim_watches(watches: &mut Vec<EarningsWatch>) {
     if watches.len() * 4 <= watches.capacity() {
         watches.shrink_to_fit();
@@ -8463,8 +8109,6 @@ struct Quotes {
     deals: String,
     entries: std::collections::VecDeque<(Box<str>, PackedQuote, u64)>,
     bytes: usize,
-    // Checked aliases are [entry index, byte length, name]. Discard them
-    // whenever an eviction shifts the indices or either revision changes.
     aliases: Vec<u8>,
 }
 
@@ -8497,8 +8141,6 @@ impl Quotes {
             if let Some(q) = self.alias(id) {
                 return Ok(q.response(id));
             }
-            // This tag only shortlists candidates. Recheck the full statements
-            // and order history before using any saved plan, even on a collision.
             let mut tag = 0;
             let shared = doc.get(id, |n, _| {
                 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -8568,7 +8210,6 @@ impl Session {
 fn phase_alerts(m: &mut Market, sessions: &[Session], args: &Value, cache: &mut RouterCache) -> Result<Value, String> {
     let (ledger, revision) = m.deals.read_versioned()?;
     let ready = sessions.iter().enumerate().filter(|(_, session)| session.ready);
-    // Initialize invalidates a watch before watch_view removes it from the ledger.
     let group = |alerts: [Option<bool>; 256], ledger_watch: bool| {
         let mut pending = Vec::new();
         let mut inactive = Vec::new();
@@ -8666,7 +8307,8 @@ fn reply(
         "review_reward" | "reward_demand" => sponsor,
         _ => !t.3 || (actor.is_some() && !sponsor),
     });
-    let result = match method.unwrap() {
+    let linked = params["_meta"][navigation::KEY] == true;
+    let mut result = match method.unwrap() {
         "initialize" => {
             let all = params["_meta"].get(SLOTS);
             if let Some(count) = all {
@@ -8676,7 +8318,6 @@ fn reply(
                 if sessions.iter().any(|s| s.ready) {
                     return Some(error(id, -32602, "initializeSlots requires all slots to be unused"));
                 }
-                // Unused slots are pristine. Never reset a live ticket or watch in bulk.
                 for session in sessions.iter_mut() {
                     session.ready = true;
                     session.reset_watches = true;
@@ -8780,8 +8421,6 @@ fn reply(
                     result
                 }
                 Ok(value) => {
-                    // Only explicitly saved identical terms share storage. Tickets,
-                    // watches and the decision to reuse stay local to each slot.
                     if multiplex && tool.0 == "reuse_exact" && args["save_policy"] == true {
                         let other = sessions
                             .iter()
@@ -8809,22 +8448,32 @@ fn reply(
         }
         _ => return Some(error(id, -32601, "Method not found")),
     };
+    let route = multiplex.then_some(slot);
+    match method {
+        Some("initialize") => result["capabilities"]["experimental"][navigation::KEY] = navigation::entry(route),
+        Some("tools/list") if linked => navigation::forms(&mut result, route),
+        Some("tools/call") if linked => navigation::transitions(
+            &mut result,
+            params["name"].as_str().unwrap(),
+            &sessions[slot],
+            route,
+            actor,
+            sponsor,
+        ),
+        _ => {}
+    }
     let mut response = json!({"jsonrpc":"2.0","id":id});
     response["result"] = result;
     Some(response)
 }
 
-// Flush each complete JSON line so clients can wait for one reply at a time.
 fn write_reply(output: &mut impl Write, response: &Value) -> io::Result<()> {
-    // Keep the transport buffer only while sending this response.
     let mut output = io::BufWriter::with_capacity(8192, output);
     serde_json::to_writer(&mut output, response)?;
     output.write_all(b"\n")?;
     output.flush()
 }
 
-// Keep scratch space for similar requests. Return oversized capacity before
-// building a small reply, even when the previous request was below 64 KiB.
 fn recycle_input(line: &mut Vec<u8>, previous_large: &mut bool) {
     let large = line.len() > 64 * 1024;
     let capacity = line.capacity();
@@ -8857,7 +8506,6 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
     m.needs = m.needs.with_sync();
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
-    // One trusted router owns the pipe and the process-wide authority.
     let mut sessions: Vec<_> =
         (0..count).map(|i| Session { slot: (count > 1).then_some(i as u8), ..Session::default() }).collect();
     let mut line = Vec::new();
@@ -11811,7 +11459,6 @@ fn earnings_group_rejects_faults_at_every_position_without_consuming_changes() {
             "cost":[{"count":128,"cost":7},{"count":128,"cost":3}]});
         let source = reply(&mut market, None, false, &mut sessions, &mut cache, request("earnings", args))
             .unwrap()["result"]["structuredContent"]["watch"].take();
-        // Multiplication by 128 permutes all 255 targets, independently of registration order.
         let slots: Vec<_> = (0..255).map(|i| (i * 128) % 255 + 1).collect();
         let old: Vec<_> = (1..=255)
             .map(|slot| {
@@ -12083,7 +11730,6 @@ fn overlapping_earnings_recover_lost_replies_and_reject_reused_batch_ends() {
             let (ledger, current) = self.market.deals.read_versioned().unwrap();
             assert_eq!(revision, &current);
             let args = &self.args[slot];
-            // Read every claim without consulting the watched range or its dirty masks.
             let full =
                 batch_earnings(ledger, "m", &args["ids"], args["cost"].as_array().unwrap().clone(), true).unwrap();
             assert_eq!(self.rows[slot], full["rows"], "keyed={} slot={slot} revision={current}", self.keyed);
@@ -12209,7 +11855,6 @@ fn overlapping_earnings_recover_lost_replies_and_reject_reused_batch_ends() {
             t.expired(&[0, 3, 2]);
             t.open(2);
             if lose {
-                // Discard the response, including the new tokens. Slot 1 remains independent.
                 assert_eq!(t.group(&[3, 2, 0], false)["structuredContent"]["slots"].as_array().unwrap().len(), 3);
                 for i in [3, 2, 0] {
                     t.expired(&[1, i]);
@@ -12225,7 +11870,6 @@ fn overlapping_earnings_recover_lost_replies_and_reject_reused_batch_ends() {
                 t.open(i);
             }
             edit(32);
-            // Three batch ends survive, but 32..64 changed ownership.
             t.args[0] = args(0, [0, 32, 128, 192], [32, 96, 64, 64]);
             let mut stale = t.keys[0].clone();
             t.open(0);

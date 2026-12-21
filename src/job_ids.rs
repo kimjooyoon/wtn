@@ -1,8 +1,6 @@
-//! Job identifiers shared by the MCP server and Rust routers.
 use crate::id_word;
 use serde_json::Value;
 
-/// Borrow the parts of packed IDs. The individual words still require validation.
 pub fn compact_ids(value: &Value) -> Option<(&str, &str)> {
     match value {
         Value::String(text) => Some(("", text)),
@@ -13,7 +11,6 @@ pub fn compact_ids(value: &Value) -> Option<(&str, &str)> {
     }
 }
 
-/// Validated job numbers in their original order.
 pub enum JobNumbers<'a> {
     Range(std::iter::StepBy<std::ops::Range<u32>>),
     #[non_exhaustive]
@@ -26,7 +23,6 @@ pub enum JobNumbers<'a> {
 }
 
 impl JobNumbers<'_> {
-    /// Last remaining value, without expanding intervening numbers.
     pub fn maximum(&self) -> Option<u32> {
         match self {
             Self::Range(seq) => seq.clone().next_back(),
@@ -63,7 +59,6 @@ impl Iterator for JobNumbers<'_> {
 }
 impl ExactSizeIterator for JobNumbers<'_> {}
 
-/// Validate an arithmetic range or a positive gap list including its width and ID limits.
 pub fn job_range(value: &Value) -> Option<(&str, usize, JobNumbers<'_>)> {
     let fields = value.as_object()?;
     let first = fields.get("first")?.as_str()?;
@@ -114,7 +109,6 @@ pub fn job_range(value: &Value) -> Option<(&str, usize, JobNumbers<'_>)> {
     Some((prefix, first.len(), JobNumbers::Range((start..last as u32 + 1).step_by(step as usize))))
 }
 
-/// Append one validated job number, preserving leading zeros.
 pub fn push_job_number(out: &mut impl std::fmt::Write, n: u32, width: usize) {
     out.write_str(digits(n, width, &mut [b'0'; 10])).unwrap();
 }
@@ -162,9 +156,6 @@ impl<'a> Words<'a> {
     }
 }
 
-/// Compare nonempty, ordered MCP ID lists (arrays, packed text, ranges or gaps).
-/// Invalid encodings fail closed. This checks equality only, including repeated
-/// positions. Verify the intended order, sources and economic terms independently.
 pub fn same_job_ids(expected: &Value, actual: &Value) -> bool {
     let (Some((mut a, mut left)), Some((mut b, mut right))) = (Words::parse(expected), Words::parse(actual)) else {
         return false;
@@ -174,7 +165,6 @@ pub fn same_job_ids(expected: &Value, actual: &Value) -> bool {
         std::mem::swap(&mut left, &mut right);
     }
     let Some(extra) = b.strip_prefix(a) else { return false };
-    // Equal width, endpoints and length determine the entire arithmetic progression.
     if extra.is_empty()
         && let (Words::Numbers(w, JobNumbers::Range(x)), Words::Numbers(v, JobNumbers::Range(y))) = (&left, &right)
     {

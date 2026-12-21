@@ -1,5 +1,3 @@
-//! macOS retains large freed replay buffers long after a checkpoint.
-//! Give those allocations their own anonymous mapping in the two executables.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ptr;
 
@@ -14,9 +12,6 @@ fn mapped(layout: Layout) -> bool {
     layout.size() >= LARGE && layout.align() <= 4096
 }
 
-// SAFETY: mmap returns fresh, zeroed storage aligned to at least 4096 bytes on
-// macOS. The layout alone determines the matching release, including on resize.
-// A failed mapping must not fall back to System, which would need a different free.
 unsafe impl GlobalAlloc for Pages {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if !mapped(layout) {
@@ -41,14 +36,12 @@ unsafe impl GlobalAlloc for Pages {
     }
 
     unsafe fn realloc(&self, p: *mut u8, old: Layout, size: usize) -> *mut u8 {
-        // SAFETY: GlobalAlloc requires a valid new size with the old alignment.
         let new = unsafe { Layout::from_size_align_unchecked(size, old.align()) };
         if !mapped(old) && !mapped(new) {
             return unsafe { System.realloc(p, old, size) };
         }
         let next = unsafe { self.alloc(new) };
         if !next.is_null() {
-            // Both allocations are live and disjoint. On failure the old one stays live.
             unsafe {
                 ptr::copy_nonoverlapping(p, next, size.min(old.size()));
                 self.dealloc(p, old);
