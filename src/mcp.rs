@@ -6161,12 +6161,77 @@ impl RewardCurve {
     }
 }
 
+// ExactMarker tracks one maker's deltas. Other makers can reuse their
+// prefixes only within the very same ledger revision.
+#[derive(Default)]
+struct MarketCurves {
+    misses: u8,
+    revision: String,
+    rows: Vec<(Box<str>, RewardCurve)>,
+}
+
+impl MarketCurves {
+    fn get(&mut self, ledger: &deals::Ledger, revision: &str, who: &str, floor: u64, limit: usize) -> &RewardCurve {
+        let same = self.revision == revision;
+        let pos = self.rows.iter().position(|(name, _)| name.as_ref() == who);
+        if same
+            && let Some(i) = pos
+            && self.rows[i].1.covers(floor, limit)
+        {
+            return &self.rows[i].1;
+        }
+        let old = pos.map(|i| self.rows.remove(i));
+        if !same {
+            self.rows.clear();
+            self.misses = 0;
+            revision.clone_into(&mut self.revision);
+        } else if self.rows.len() == 8 {
+            // Rotating nine makers would evict every prefix before its next use.
+            // Keep the last slot transient and age the rest every fourth miss.
+            self.misses = (self.misses + 1) % 4;
+            self.rows.remove(if self.misses == 0 { 0 } else { 7 });
+        }
+        let (name, mut prior) = old.map_or_else(|| (who.into(), None), |(name, c)| (name, Some(c)));
+        let marker = ledger.exact_marker(who);
+        let mut search_limit = limit;
+        // Only the market curve can apply changes without knowing individual IDs.
+        if let Some(curve) = prior.as_mut()
+            && curve.marker != marker
+            && let Some(changes) = ledger.exact_changes_since(&curve.marker)
+        {
+            let covered = curve.covers(floor, limit);
+            for change in changes {
+                match change {
+                    deals::ExactChange::Added(v) => curve.insert(u64::from(v)),
+                    deals::ExactChange::Removed(v) => curve.remove(u64::from(v)),
+                }
+            }
+            if covered && !curve.covers(floor, limit) {
+                // Only pay for a small reserve after exits actually exhaust the known prefix.
+                search_limit += 16;
+            }
+            curve.marker = marker.clone();
+        }
+        let prior = prior.filter(|c| same || c.marker == marker);
+        let bounds = prior.as_ref().map(|c| (c.floor, c.limit));
+        let curve = if let Some(c) = prior.filter(|c| c.covers(floor, limit)) {
+            c
+        } else {
+            // Keep coverage for earlier slots when another asks for a cheaper or longer prefix.
+            let (low, n) = bounds.map_or((floor, search_limit), |(f, n)| (floor.min(f), search_limit.max(n)));
+            RewardCurve::new(marker, low, n, ledger.exact_rewards(who, low, n).collect())
+        };
+        self.rows.push((name, curve));
+        &self.rows.last().unwrap().1
+    }
+}
+
 fn reuse_costs(
     m: &mut Market,
     actor: Option<&str>,
     args: &mut Value,
     session: &mut Session,
-    market: &mut Option<RewardCurve>,
+    market: &mut MarketCurves,
 ) -> Result<Value, String> {
     // An explicit curve must cover all positive rewards, even after a high-cost query.
     let costs = args["costs"].take();
@@ -6196,33 +6261,7 @@ fn reuse_costs(
         }
         set.curve.as_deref().unwrap()
     } else {
-        let marker = ledger.exact_marker(who);
-        let mut search_limit = limit;
-        // Only the market curve can apply changes without knowing individual IDs.
-        if let Some(curve) = market.as_mut()
-            && curve.marker != marker
-            && let Some(changes) = ledger.exact_changes_since(&curve.marker)
-        {
-            let covered = curve.covers(floor, limit);
-            for change in changes {
-                match change {
-                    deals::ExactChange::Added(v) => curve.insert(u64::from(v)),
-                    deals::ExactChange::Removed(v) => curve.remove(u64::from(v)),
-                }
-            }
-            if covered && !curve.covers(floor, limit) {
-                // Only pay for a small reserve after exits actually exhaust the known prefix.
-                search_limit += 16;
-            }
-            curve.marker = marker.clone();
-        }
-        let prior = market.as_ref().filter(|c| c.marker == marker);
-        if !prior.is_some_and(|c| c.covers(floor, limit)) {
-            // Keep coverage for earlier slots when another asks for a cheaper or longer prefix.
-            let (low, n) = prior.map_or((floor, search_limit), |c| (floor.min(c.floor), search_limit.max(c.limit)));
-            *market = Some(RewardCurve::new(marker, low, n, ledger.exact_rewards(who, low, n).collect()));
-        }
-        market.as_ref().unwrap()
+        market.get(ledger, &revision, who, floor, limit)
     };
     let totals = &curve.totals;
     let totals = &totals[..limit.min(totals.len())];
@@ -7553,7 +7592,7 @@ struct RouterCache {
     quotes: Quotes,
     receipt: Option<RangeReceipt>,
     watch_generation: u64,
-    market_curve: Option<RewardCurve>,
+    market_curve: MarketCurves,
 }
 
 fn watch_token(key: &str) -> bool {
@@ -9144,6 +9183,41 @@ fn retained_rank_keeps_the_last_position_and_rebuilds_after_cancellation() {
     let mut ranked = arrivals.rank(&ledger, "two", "m");
     assert_eq!(ranked.next().unwrap().resolve(&mut lines::Name::default()).as_str(), "j0000");
     assert_eq!(ranked.count(), 1022);
+}
+
+#[test]
+fn maker_prices_reuse_only_matching_revisions_and_bound_history() {
+    let mut ledger = deals::Ledger::default();
+    let hash = format!("sha256-{}", deals::hash(b"x"));
+    ledger.add(0, "deposit p 500").unwrap();
+    ledger.add(0, &format!("offer src p 10 {hash}")).unwrap();
+    ledger.add(0, "prove src m 78").unwrap();
+    ledger.add(0, &format!("offer a p 20 {hash}")).unwrap();
+    ledger.add(0, &format!("offer b p 30 m {hash}")).unwrap();
+    ledger.settle();
+    let mut curves = MarketCurves::default();
+    let first = curves.get(&ledger, "one", "m", 20, 1).marker.clone();
+    for i in 1..8 {
+        assert!(curves.get(&ledger, "one", &format!("r{i}"), 0, 512).totals.is_empty());
+    }
+    assert_eq!(curves.get(&ledger, "one", "m", 20, 1).marker, first);
+    assert_eq!(curves.get(&ledger, "one", "m", 0, 512).totals, [28, 47]);
+    let saved = curves.get(&ledger, "one", "r1", 0, 512).marker.clone();
+    assert!(curves.get(&ledger, "one", "r8", 0, 512).totals.is_empty());
+    assert_eq!(curves.get(&ledger, "one", "r1", 0, 512).marker, saved);
+    for i in 9..24 {
+        assert!(curves.get(&ledger, "one", &format!("r{i}"), 0, 512).totals.is_empty());
+        assert_eq!(curves.rows.len(), 8);
+    }
+    assert_eq!(curves.get(&ledger, "one", "m", 0, 512).totals, [28, 47]);
+    assert!(curves.get(&ledger, "one", "other", 0, 512).totals.is_empty());
+    ledger.add(0, "cancel b p").unwrap();
+    ledger.settle();
+    assert_eq!(curves.get(&ledger, "two", "m", 0, 512).totals, [19]);
+    assert_eq!(curves.rows.len(), 1);
+    ledger.add(0, "cancel a p").unwrap();
+    ledger.settle();
+    assert!(curves.get(&ledger, "three", "m", 0, 512).totals.is_empty());
 }
 
 #[test]
