@@ -962,7 +962,7 @@ impl Tool {
                 let range = forms.last().unwrap().clone();
                 forms.push(json!({"type":"object","required":["ranges"],"additionalProperties":false,
                     "properties":{"ranges":{"type":"array","minItems":1,"maxItems":256,"items":range}},
-                    "description":"One range per cost batch, in order. Same prefix, disjoint numeric bounds, matching counts, at most 32768 IDs total."}));
+                    "description":"One range per cost batch, in order. Same prefix, matching counts, at most 32768 IDs total. Use disjoint numeric bounds or one common step with no shared numbers."}));
             }
             forms.push(json!({
                 "type":"object","required":["prefix","first","gaps"],"additionalProperties":false,
@@ -1803,16 +1803,28 @@ fn disjoint_candidates(plans: &[Value]) -> bool {
 fn disjoint_ranges<'a>(ranges: impl ExactSizeIterator<Item = &'a Value>) -> bool {
     let mut prefix = None;
     let mut bounds = Vec::with_capacity(ranges.len());
+    let mut common = None;
     for range in ranges {
         let Some((name, _, mut numbers)) = job_range(range) else { return false };
         if *prefix.get_or_insert(name) != name {
             return false;
         }
         let last = numbers.maximum().unwrap();
-        bounds.push((numbers.next().unwrap(), last));
+        let first = numbers.next().unwrap();
+        let step = range["step"].as_u64().unwrap_or(1) as u32;
+        if *common.get_or_insert(step) != step {
+            common = Some(1);
+        }
+        bounds.push((first, last));
     }
     bounds.sort_unstable();
-    bounds.windows(2).all(|pair| pair[0].1 < pair[1].0)
+    if bounds.windows(2).all(|pair| pair[0].1 < pair[1].0) {
+        return true;
+    }
+    // With a shared stride, only intervals in the same residue class can collide.
+    let Some(step @ 2..) = common else { return false };
+    bounds.sort_unstable_by_key(|&(start, _)| (start % step, start));
+    bounds.windows(2).all(|p| p[0].0 % step != p[1].0 % step || p[0].1 < p[1].0)
 }
 
 // Each plan selects a subset of its individually validated, distinct candidates.
@@ -10033,7 +10045,7 @@ fn disjoint_candidates_require_a_common_prefix_and_nonintersecting_bounds() {
 }
 
 #[test]
-fn reconciliation_ranges_keep_ticket_order_and_fall_back_for_interleaving() {
+fn reconciliation_ranges_keep_ticket_order_across_interleaved_lanes() {
     let events = |start: usize, step: usize| {
         (0..32).map(|i| format!("reuse 일{:04} m src\n", start + i * step)).collect::<String>()
     };
@@ -10043,8 +10055,39 @@ fn reconciliation_ranges_keep_ticket_order_and_fall_back_for_interleaving() {
     assert_eq!(ranges["ranges"][1], json!({"prefix":"일","first":"0000","count":32}));
     assert_eq!(verification_ids(&[&a, &b], false), joined_ids(published_ids(&a).chain(published_ids(&b))));
     let c = events(101, 2);
-    assert_eq!(verification_ids(&[&a, &c], true), verification_ids(&[&a, &c], false));
+    let lanes = verification_ids(&[&c, &a], true);
+    assert_eq!(lanes["ranges"][0]["first"], "0101");
+    assert_eq!(lanes["ranges"][1]["first"], "0100");
+    assert_eq!(verification_ids(&[&a, &events(162, 2)], true), verification_ids(&[&a, &events(162, 2)], false));
     assert!(verification_ids(&[&a, "reuse x m src\n"], true).is_string());
+}
+
+#[test]
+fn strided_ranges_match_expanded_numbers_and_reject_hidden_collisions() {
+    let lane = |start: u32, step: u32, count: u32| json!({"prefix":"j","first":start.to_string(),"count":count,"step":step,"grow":true});
+    for step in 2..=12 {
+        for offset in 0..=4 * step {
+            let a = lane(8, step, 5);
+            let b = lane(8 + offset, step, 3);
+            let expanded = |r| job_range(r).unwrap().2.collect::<Vec<_>>();
+            let left = expanded(&a);
+            let right = expanded(&b);
+            assert_eq!(disjoint_ranges([&b, &a].into_iter()), left.iter().all(|n| !right.contains(n)));
+        }
+    }
+    let a = lane(9, 3, 4);
+    let b = lane(10, 3, 4);
+    let c = lane(21, 3, 2);
+    assert!(disjoint_ranges([&c, &b, &a].into_iter()));
+    assert!(!disjoint_ranges([&a, &b, &lane(18, 3, 2)].into_iter()));
+    assert!(!disjoint_ranges([&a, &b, &lane(11, 2, 4)].into_iter()));
+    assert!(!disjoint_ranges([&a, &b, &json!({"prefix":"j","first":"11","gaps":"1 4"})].into_iter()));
+    let ledger = deals::Ledger::default();
+    let costs = || vec![json!({"count":4,"cost":1}), json!({"count":4,"cost":2})];
+    for summary in [true, false] {
+        let read = |ids: Value| batch_earnings(&ledger, "m", &ids, costs(), summary).unwrap();
+        assert_eq!(read(json!({"ranges":[b,a]})), read(json!("j10 j13 j16 j19 j9 j12 j15 j18")));
+    }
 }
 
 #[test]
