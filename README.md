@@ -48,7 +48,7 @@ Start a local stdio server with `wtn /absolute/path/to/market mcp`. In clients u
 }
 ```
 
-Discover tools with `tools/list`. Start with `work` and `{"who":"mina","limit":10}` (1–50). Read `items` in descending gross reward order. Each job is affordable on its own. Check `bond`, conditional `net` including its `net_free` portion, and the payer’s unresolved dispute count `payer_undecided`. If `more` is true, raise the limit or page through raw `offers`.
+Discover tools with `tools/list`. Set `params._meta["io.github.kimjooyoon/toolNames"]` to true on `initialize` for available names in `result._meta` under the same key. On `tools/list` use that key with a nonempty array of distinct available names for just those schemas in request order. Invalid selections fail as a whole. Omit the key for the full list. Start with `work` and `{"who":"mina","limit":10}` (1–50). Read `items` in descending gross reward order. Each job is affordable on its own. Check `bond`, conditional `net` including its `net_free` portion, and the payer’s unresolved dispute count `payer_undecided`. If `more` is true, raise the limit or page through raw `offers`.
 
 For `settlement=proof`, look up the proof in `rules` for text checks. A null rule denotes a program without text rules. A sha256 proof uses the content digest directly. Call `preview` with `{"id":"job","who":"mina","text":"hello"}`. On `matches=true`, an authorized agent can publish the same text with `give` using only `id` and `text`. Preview writes nothing and reserves nothing. A competing delivery can still win. Judged jobs lock a bond and may be disputed. They have no automatic preview.
 

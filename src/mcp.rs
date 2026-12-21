@@ -965,7 +965,8 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         let mut schema = json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","properties":props,"required":self.2.iter().filter(|p| !matches!(p.1,Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|Policy|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
+            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|Policy|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
+        schema["inputSchema"]["properties"] = props;
         if self.0 == "reuse_exact" {
             let input = &mut schema["inputSchema"];
             let terms = input["required"].take();
@@ -7246,6 +7247,7 @@ fn reply(
         index as usize
     };
     let session = &mut sessions[slot];
+    const NAMES: &str = "io.github.kimjooyoon/toolNames";
     let tools = TOOLS.iter().filter(|t| match t.0 {
         "phase_alerts" => multiplex,
         "prepare_group" | "commit_group" => multiplex && actor.is_some() && !sponsor,
@@ -7255,13 +7257,35 @@ fn reply(
     let result = match method.unwrap() {
         "initialize" => {
             *session = Session { ready: true, slot: session.slot, reset_watches: true, ..Session::default() };
-            json!({"protocolVersion":VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"wtn","version":env!("CARGO_PKG_VERSION")}})
+            let mut result = json!({"protocolVersion":VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"wtn","version":env!("CARGO_PKG_VERSION")}});
+            if params["_meta"][NAMES] == true {
+                result["_meta"][NAMES] = Value::Array(tools.map(|t| Value::from(t.0)).collect());
+            }
+            result
         }
         "ping" => json!({}),
         _ if !session.ready => return Some(error(id, -32002, "Initialize first")),
         "tools/list" => {
             let mut result = json!({});
-            result["tools"] = Value::Array(tools.map(|t| t.schema(actor)).collect());
+            result["tools"] = Value::Array(if let Some(names) = params["_meta"].get(NAMES) {
+                let invalid = || error(id, -32602, "Expected a nonempty array of distinct available tool names");
+                let Some(names) = names.as_array().filter(|v| !v.is_empty() && v.len() <= TOOLS.len()) else {
+                    return Some(invalid());
+                };
+                let mut selected = Vec::with_capacity(names.len());
+                for (i, name) in names.iter().enumerate() {
+                    let Some(tool) = tools.clone().find(|t| name.as_str() == Some(t.0)) else {
+                        return Some(invalid());
+                    };
+                    if names[..i].contains(name) {
+                        return Some(invalid());
+                    }
+                    selected.push(tool);
+                }
+                selected.into_iter().map(|t| t.schema(actor)).collect()
+            } else {
+                tools.map(|t| t.schema(actor)).collect()
+            });
             result
         }
         "tools/call" => {
@@ -7450,6 +7474,56 @@ fn oversized_group_returns_an_error_instead_of_partial_results() {
         Ok(Value::String("x".repeat(LIMIT / 2)))
     });
     assert!(result.unwrap_err().contains("1 MiB"));
+}
+
+#[test]
+fn discovery_uses_the_same_authority_and_limits_as_tool_calls() {
+    let mut market = Market::connect(".");
+    let mut cache = RouterCache::default();
+    for (actor, sponsor) in [(None, false), (Some("m"), false), (Some("p"), true)] {
+        for count in [1, 2] {
+            let mut sessions: Vec<_> = (0..count).map(|_| Session::default()).collect();
+            let mut ask = |method: &str, names: Option<Value>| {
+                let mut meta = json!({"io.github.kimjooyoon/session":0});
+                if let Some(names) = names {
+                    meta["io.github.kimjooyoon/toolNames"] = names;
+                }
+                let request = json!({"jsonrpc":"2.0","method":method,"id":"x","params":{"_meta":meta}});
+                reply(&mut market, actor, sponsor, &mut sessions, &mut cache, request).unwrap()
+            };
+            assert_eq!(ask("tools/list", Some(json!(["work"])))["error"]["code"], -32002);
+            let init = ask("initialize", Some(json!(true)));
+            let full = ask("tools/list", None);
+            let tools = full["result"]["tools"].as_array().unwrap();
+            let names: Vec<_> = tools.iter().map(|t| &t["name"]).collect();
+            assert_eq!(init["result"]["_meta"]["io.github.kimjooyoon/toolNames"], json!(names));
+            let reverse = names.into_iter().rev().collect::<Vec<_>>();
+            let selected = ask("tools/list", Some(json!(reverse)));
+            assert!(selected["result"]["tools"].as_array().unwrap().iter().eq(tools.iter().rev()));
+            for bad in [
+                json!(null),
+                json!(true),
+                json!([]),
+                json!(["work", 1]),
+                json!(["work", "work"]),
+                json!(["work", "unknown"]),
+                json!(vec!["work"; TOOLS.len() + 1]),
+            ] {
+                assert_eq!(ask("tools/list", Some(bad))["error"]["code"], -32602);
+            }
+            for name in ["prepare_group", "commit_exact", "review_reward", "phase_alerts"] {
+                let out = ask("tools/list", Some(json!(["work", name])));
+                if let Some(tool) = tools.iter().find(|t| t["name"] == name) {
+                    assert_eq!(out["result"]["tools"][1], *tool);
+                } else {
+                    assert_eq!(out["error"]["code"], -32602);
+                    assert!(out.get("result").is_none());
+                }
+            }
+            assert_eq!(ask("tools/list", None), full);
+            assert!(ask("initialize", None)["result"].get("_meta").is_none());
+        }
+    }
 }
 
 #[test]
