@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::ControlFlow;
 use std::os::unix::process::parent_id;
 use std::thread::sleep;
@@ -15,6 +15,8 @@ const SAVED: Duration = Duration::from_secs(10);
 const PAUSE: Duration = Duration::from_millis(5);
 
 const LOOKED_AT: usize = 1000;
+const DRAIN_LINES: usize = 1000 * SHOWN;
+const DRAIN_BYTES: usize = 2 * 1024 * 1024;
 
 fn deed(line: &str) -> Option<&str> {
     let line = if line.starts_with("# add ") || line.starts_with("# give ") { &line[2..] } else { line };
@@ -28,11 +30,18 @@ fn history_keys(note: &str) -> Vec<&str> {
     keys
 }
 
-fn unseen(actions: &mut Actions<'_>, who: &str, told: &mut Vec<&str>, limit: usize) -> Vec<String> {
+fn unseen(
+    actions: &mut Actions<'_>,
+    who: &str,
+    told: &mut Vec<&str>,
+    mut limit: usize,
+    mut pack: Option<&mut Packed>,
+) -> Vec<String> {
     let mut live = vec![false; told.len()];
     let mut remaining = told.len();
-    let mut new = Vec::new();
-    let mut earlier = HashSet::new();
+    let mut new = Vec::<String>::new();
+    let mut earlier = lines::Table::default();
+    let mut bytes = 0;
     let _ = actions.for_agent(who, LOOKED_AT, Some(told), |action| {
         for line in action.lines() {
             let Some(key) = deed(line) else { continue };
@@ -40,10 +49,22 @@ fn unseen(actions: &mut Actions<'_>, who: &str, told: &mut Vec<&str>, limit: usi
                 if !std::mem::replace(&mut live[i], true) {
                     remaining -= 1;
                 }
-            } else if new.len() < limit && !earlier.contains(key) {
-                new.push(line.to_owned());
+            } else if new.len() < limit && earlier.find(key, |i| deed(&new[i as usize]) == Some(key)).is_none() {
+                bytes += line.len() + 1;
+                if let Some(out) = &mut pack {
+                    out.push(line);
+                    new.push(key.to_owned());
+                } else {
+                    new.push(line.to_owned());
+                }
                 if new.len() < limit && new.len().is_multiple_of(SHOWN) {
-                    earlier.extend(new[new.len() - SHOWN..].iter().filter_map(|s| deed(s).map(str::to_owned)));
+                    if limit == DRAIN_LINES && bytes >= DRAIN_BYTES {
+                        limit = new.len();
+                    } else {
+                        for row in &new[new.len() - SHOWN..] {
+                            earlier.push(deed(row).unwrap());
+                        }
+                    }
                 }
             }
         }
@@ -154,7 +175,78 @@ fn merge_page(public: &[(u64, String)], assigned: &[(u64, String)], limit: usize
     (parts("", lines.into_iter()), parts("", keys.into_iter()))
 }
 
+fn record_page<'a>(told: &mut Vec<&'a str>, new: &'a [String]) {
+    if new.is_empty() {
+        return;
+    }
+    let previous = (new.len() - 1) / SHOWN * SHOWN;
+    if previous != 0 {
+        told.extend(new[..previous].iter().filter_map(|s| deed(s)));
+        told.sort_unstable();
+        told.dedup();
+    }
+    told.extend(new[previous..].iter().filter_map(|line| deed(line)));
+}
+
+#[derive(Default)]
+struct Packed {
+    rows: Vec<serde_json::Value>,
+    prefix: &'static str,
+    suffix: String,
+    ids: Vec<lines::Name>,
+}
+
+impl Packed {
+    fn push(&mut self, line: &str) {
+        for prefix in ["# give ", "# add prove ", "read ", "buy ", "why "] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                let (id, suffix) = rest.split_at(rest.find(' ').unwrap_or(rest.len()));
+                if prefix != self.prefix || suffix != self.suffix {
+                    self.flush();
+                    self.prefix = prefix;
+                    suffix.clone_into(&mut self.suffix);
+                }
+                self.ids.push(id.into());
+                return;
+            }
+        }
+        self.flush();
+        self.rows.push(line.into());
+    }
+
+    fn flush(&mut self) {
+        match self.ids.as_slice() {
+            [] => return,
+            [id] => self.rows.push(format!("{}{id}{}", self.prefix, self.suffix).into()),
+            ids => {
+                let ids = wtn::ordered_range(ids.iter().map(|id| id.as_str()))
+                    .unwrap_or_else(|| serde_json::Value::Array(ids.iter().map(|id| id.as_str().into()).collect()));
+                self.rows.push(serde_json::Value::Array(vec![self.prefix.into(), ids, self.suffix.as_str().into()]));
+            }
+        }
+        self.ids.clear();
+    }
+}
+
 impl Market {
+    pub fn drain(&mut self, who: &str) -> Result<String, String> {
+        if !wtn::id_word(who) {
+            return Err("poll-drain requires one name".into());
+        }
+        let remembered = self.deals.remembered(who);
+        let mut told = history_keys(&remembered);
+        let mut actions = Actions::new(self.deals.read()?, self.needs.ready(["gaps"])?);
+        let mut pack = Packed::default();
+        let new = unseen(&mut actions, who, &mut told, DRAIN_LINES, Some(&mut pack));
+        pack.flush();
+        let answer = serde_json::to_string(&pack.rows).map_err(|e| e.to_string())?;
+        if !new.is_empty() || told.len() != remembered.lines().count() {
+            record_page(&mut told, &new);
+            self.deals.remember(who, &told.join("\n"));
+        }
+        Ok(answer)
+    }
+
     pub fn poll(&mut self, tool: &str, argument: &str) -> Result<String, String> {
         let grouped = tool != "poll";
         let indexed = tool == "poll-index";
@@ -226,15 +318,9 @@ impl Market {
                 };
                 let remembered = remembered.unwrap_or_else(|| template.join(who));
                 let mut told = history_keys(&remembered);
-                let new = unseen(&mut actions, who, &mut told, limit);
+                let new = unseen(&mut actions, who, &mut told, limit, None);
                 if !new.is_empty() {
-                    let previous = (new.len() - 1) / SHOWN * SHOWN;
-                    if previous != 0 {
-                        told.extend(new[..previous].iter().filter_map(|s| deed(s)));
-                        told.sort_unstable();
-                        told.dedup();
-                    }
-                    told.extend(new[previous..].iter().filter_map(|line| deed(line)));
+                    record_page(&mut told, &new);
                     if let Some(ready) = &mut ready {
                         ready.serialize_entry(who, &new.join("\n")).map_err(|e| e.to_string())?;
                     } else if indexed {
@@ -309,7 +395,8 @@ impl Market {
             if who.is_empty() {
                 return Err("next needs a name".into());
             }
-            let new = unseen(&mut Actions::new(self.deals.read()?, self.needs.ready(["gaps"])?), who, &mut told, SHOWN);
+            let new =
+                unseen(&mut Actions::new(self.deals.read()?, self.needs.ready(["gaps"])?), who, &mut told, SHOWN, None);
             rested = rested.max(start.checked_sub(SAVED).unwrap_or(start)) + (start.elapsed() * REST).min(LONGEST);
             if !new.is_empty() {
                 self.tell(who, told.into_iter().chain(new.iter().map(String::as_str)));
@@ -334,4 +421,23 @@ impl Market {
             }
         }
     }
+}
+
+#[test]
+fn drain_preserves_literals_duplicates_and_conditions() {
+    let mut pack = Packed::default();
+    for line in [
+        "# give 가나다 ann TEXT # 설명",
+        "# give 가나다 ann TEXT # 설명",
+        "# give t ann TEXT # 설명",
+        "add cancel x",
+        "read foo",
+    ] {
+        pack.push(line);
+    }
+    pack.flush();
+    assert_eq!(
+        serde_json::Value::Array(pack.rows),
+        serde_json::json!([["# give ", ["가나다", "가나다", "t"], " ann TEXT # 설명"], "add cancel x", "read foo"])
+    );
 }

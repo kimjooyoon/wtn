@@ -2351,3 +2351,51 @@ fn parallel_poll_histories_survive_reopen_and_mode_changes() {
         }
     }
 }
+
+#[test]
+fn drain_shares_history_and_preserves_recipient_order() {
+    let a = Folder::new("drain-pages");
+    let b = Folder::new("drain-range");
+    let needs = "need n by payer wants x \"requested\"\n";
+    let mut ledger = String::from("deposit payer 100000\ndeposit eve 100000\noffer private payer 5 bob\n");
+    for i in 0..1051 {
+        ledger.push_str(&format!("offer n.j{i:04} payer 5 eve\n"));
+    }
+    let mut pages = a.market(needs, &ledger);
+    let mut drain = b.market(needs, &ledger);
+    for bad in ["", "eve bob", "eve eve"] {
+        assert!(drain.ask("poll-drain", bad).is_err());
+    }
+    assert!(drain.deals.remembered("eve").is_empty());
+    let mut expected = Vec::new();
+    for _ in 0..2 {
+        let groups: Vec<(Vec<String>, Vec<String>)> =
+            serde_json::from_str(&pages.ask("poll-pages", "50 eve").unwrap()).unwrap();
+        for (parts, names) in groups {
+            assert_eq!(names, ["eve"]);
+            expected.extend(parts.join("eve").lines().map(str::to_owned));
+        }
+    }
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&drain.ask("poll-drain", "eve").unwrap()).unwrap();
+    let mut actual = Vec::new();
+    assert!(rows.iter().any(|row| row[1].is_object()));
+    for row in rows {
+        if let Some(line) = row.as_str() {
+            actual.push(line.to_owned());
+            continue;
+        }
+        let prefix = row[0].as_str().unwrap();
+        let suffix = row[2].as_str().unwrap();
+        if let Some(ids) = row[1].as_array() {
+            actual.extend(ids.iter().map(|id| format!("{prefix}{}{suffix}", id.as_str().unwrap())));
+        } else {
+            let (base, width, numbers) = wtn::job_ids::job_range(&row[1]).unwrap();
+            actual.extend(numbers.map(|n| format!("{prefix}{base}{n:0width$}{suffix}")));
+        }
+    }
+    assert!(actual.len() > 1000 && actual.iter().all(|line| !line.contains("private")));
+    assert_eq!(actual, expected);
+    assert_eq!(pages.deals.remembered("eve"), drain.deals.remembered("eve"));
+    assert_eq!(drain.ask("poll-drain", "eve").unwrap(), "[]");
+    assert!(drain.deals.remembered("bob").is_empty());
+}
