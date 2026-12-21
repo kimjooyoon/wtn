@@ -8,6 +8,24 @@ pub fn usage(ledger: &deals::Ledger, payer: &str) -> serde_json::Value {
 use serde::Serialize;
 use serde_json::{Value, json};
 
+/// Price a `reuse_costs` curve without allocating. Pass the returned cumulative
+/// totals in order, optionally truncated to a smaller job limit. Adjacent
+/// differences from zero must be positive and nonincreasing. Returns the
+/// count and total earned before costs for rewards strictly above `unit`.
+pub fn profitable_prefix(totals: &[u64], unit: u64) -> (usize, u64) {
+    let sum = |count: usize| if count == 0 { 0 } else { totals[count - 1] };
+    let (mut low, mut high) = (0, totals.len());
+    while low < high {
+        let mid = (low + high) / 2;
+        if totals[mid] - sum(mid) > unit {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    (low, sum(low))
+}
+
 /// Whether a string is one nonempty MCP identifier word, before length and ledger checks.
 pub fn id_word(s: &str) -> bool {
     !s.is_empty() && !s.contains(['#', '"']) && !s.chars().any(|c| c.is_whitespace() || c.is_control())

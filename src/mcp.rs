@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
 use std::rc::Rc;
-use wtn::{id_word as name, ordered_range};
+use wtn::{id_word as name, ordered_range, profitable_prefix};
 
 const VERSION: &str = "2025-11-25";
 const LIMIT: usize = 1024 * 1024;
@@ -620,7 +620,7 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "reuse_costs",
-        "Compare exact reuse for one maker at one ledger revision. Parallel counts, earned, margins and eligible arrays follow costs in input order. Optional resume restricts to that maker's retained arrivals. No IDs, ticket, reservation or payment. Preview the chosen cost with reuse_exact before acting.",
+        "Compare exact reuse for one maker at one ledger revision. Parallel counts, earned, margins and eligible arrays follow costs in input order. Send costs=\"curve\" instead for cumulative earned totals to price any cost locally at this revision. Optional resume restricts to that maker's retained arrivals. No IDs, ticket, reservation or payment. Preview the chosen cost with reuse_exact before acting.",
         &[
             ("who", Name),
             ("costs", Costs),
@@ -925,6 +925,11 @@ impl Tool {
                 "description":"Use a demand proof ID. Select all matching offers at this read, including new arrivals."
             }));
         }
+        if self.0 == "reuse_costs" {
+            let list = props["costs"].take();
+            props["costs"] = json!({"oneOf":[list, {"const":"curve",
+                "description":"totals[i] sums the first i+1 positive earned rewards in descending order. Take rewards strictly above unit cost. Subtract count times cost and check a nonempty count and min_margin."}]});
+        }
         if self.0 == "offer_changes" {
             props["costs"]["description"] = json!(
                 "Requires who and since. For cost i take the first comparison.counts[i] rows of comparison.orders [source, id, earned, assigned]. Only unit_cost controls reuse."
@@ -1094,6 +1099,7 @@ impl Tool {
                     Name => v.as_str().is_some_and(name),
                     Cursor => args.get(field).is_none() || v.as_str().is_some_and(|s| !s.is_empty()),
                     Text => v.as_str().is_some_and(|s| !s.is_empty()),
+                    Costs if v == "curve" => true,
                     CompareCosts if args.get(field).is_none() => true,
                     Costs | CompareCosts => v.as_array().is_some_and(|a| {
                         (1..=256).contains(&a.len()) && a.iter().all(|x| x.as_u64().is_some_and(|n| n <= MAX_COST))
@@ -5644,22 +5650,6 @@ fn retained_set<'a>(retained: &'a mut Option<Arrivals>, token: &str) -> Result<&
         .ok_or_else(|| "arrivals_expired: reconcile outstanding offers before restarting the watch".into())
 }
 
-// The difference between adjacent cumulative totals is one descending reward.
-// Find the first reward that does not strictly cover the uniform cost.
-fn profitable_prefix(totals: &[u64], unit: u64) -> (usize, u64) {
-    let sum = |count: usize| if count == 0 { 0 } else { totals[count - 1] };
-    let (mut low, mut high) = (0, totals.len());
-    while low < high {
-        let mid = (low + high) / 2;
-        if totals[mid] - sum(mid) > unit {
-            low = mid + 1;
-        } else {
-            high = mid;
-        }
-    }
-    (low, sum(low))
-}
-
 // One descending prefix per session. No order IDs, sources or prepared events.
 struct RewardCurve {
     marker: deals::ExactMarker,
@@ -5714,11 +5704,11 @@ impl RewardCurve {
 }
 
 fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &mut Session) -> Result<Value, String> {
-    // Tool validation guarantees a nonempty array. Replace each consumed cost with its count.
-    let Value::Array(costs) = args["costs"].take() else { unreachable!() };
+    // An explicit curve must cover all positive rewards, even after a high-cost query.
+    let costs = args["costs"].take();
     let who = args["who"].as_str().unwrap();
     lines::events::name(who, lines::events::LONG_NAME)?;
-    let floor = costs.iter().map(|n| n.as_u64().unwrap()).min().unwrap();
+    let floor = costs.as_array().and_then(|list| list.iter().filter_map(Value::as_u64).min()).unwrap_or(0);
     let limit = args["limit"].as_u64().unwrap_or(10) as usize;
     let minimum = args["min_margin"].as_u64().unwrap_or(0);
     let (ledger, revision) = m.deals.read_versioned()?;
@@ -5789,7 +5779,11 @@ fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &
     let totals = &session.curve.as_ref().unwrap().totals;
     let totals = &totals[..limit.min(totals.len())];
     let mut result = json!({"who":who,"revision":revision,"day":ledger.day,"limit":limit,"min_margin":minimum});
-    compare_costs(Some(&mut result), costs, totals, |_| minimum);
+    if let Value::Array(costs) = costs {
+        compare_costs(Some(&mut result), costs, totals, |_| minimum);
+    } else {
+        result["totals"] = json!(totals);
+    }
     Ok(result)
 }
 

@@ -2598,6 +2598,58 @@ fn mixed_width_exact_previews_keep_the_same_events_in_both_encodings() {
 }
 
 #[test]
+fn reuse_curve_prices_every_prefix_without_replacing_a_ticket() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-curve-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    let mut data =
+        format!("deposit p 500000\noffer src p 10 {proof}\nprove src m 78\noffer hidden p 1000 rival {proof}\n");
+    for i in 0..540 {
+        data.push_str(&format!("offer j{i:03} p {} {proof}\n", 2 + i / 3));
+    }
+    fs::write(&path, &data).unwrap();
+    let curve = ("reuse_costs", json!({"who":"m","costs":"curve","limit":512}));
+    let quotes = |limit| ("reuse_costs", json!({"who":"m","costs":(0..256).collect::<Vec<_>>(),"limit":limit}));
+    let preview = ("reuse_exact", json!({"unit_cost":0,"min_margin":1,"limit":1,"prepare":true}));
+    let actor = &["--as", "m"];
+    let first = session(&dir.0, actor, vec![preview.clone()]);
+    let ticket = &first[0]["result"]["structuredContent"]["ticket"];
+    let mut calls = vec![preview, ("reuse_costs", json!({"who":"m","costs":[999]})), curve.clone()];
+    let limits = [1, 2, 3, 64, 511, 512];
+    calls.extend(limits.map(quotes));
+    calls.push(("commit_exact", json!({"ticket":ticket})));
+    calls.push(curve.clone());
+    let replies = session(&dir.0, actor, calls);
+    let get = |i: usize| &replies[i]["result"]["structuredContent"];
+    let totals: Vec<u64> = serde_json::from_value(get(2)["totals"].clone()).unwrap();
+    assert_eq!(totals.len(), 512);
+    assert_eq!(totals[0], 171);
+    for (i, limit) in limits.into_iter().enumerate() {
+        let quote = get(i + 3);
+        assert_eq!(get(2)["revision"], quote["revision"]);
+        for unit in 0..256 {
+            let (count, earned) = wtn::profitable_prefix(&totals[..limit], unit as u64);
+            assert_eq!(quote["counts"][unit], count);
+            assert_eq!(quote["earned"][unit], earned);
+        }
+    }
+    assert_eq!(get(9)["status"], "paid");
+    assert_ne!(get(10)["revision"], get(2)["revision"]);
+    assert_ne!(get(10)["totals"], get(2)["totals"]);
+    let invalid = session(
+        &dir.0,
+        actor,
+        vec![
+            ("reuse_costs", json!({"who":"m","costs":"Curve"})),
+            ("reuse_costs", json!({"who":"m","costs":"curve","limit":513})),
+            ("reuse_exact", json!({"unit_cost":1,"min_margin":0,"costs":"curve"})),
+        ],
+    );
+    assert!(invalid.iter().all(|v| v["error"]["code"] == -32602));
+}
+
+#[test]
 fn reuse_costs_matches_previews_and_leaves_the_prepared_ticket_intact() {
     let dir = Sandbox(std::env::temp_dir().join(format!("wtn-compare-costs-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
