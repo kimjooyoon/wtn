@@ -1767,11 +1767,9 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
             return Err(format!("slot {slot}: private ticket pending"));
         }
         let mut temp = Session { slot: session.slot, ..Session::default() };
-        item["prepare"] = Value::Bool(true);
-        item["groupable"] = Value::Bool(true);
-        item["packed"] = Value::Bool(true);
-        let mut plan = exact_plan(ExactView::Shared(ledger, &revision), who, &mut item, &mut temp, (&[], &[]))
-            .map_err(|e| format!("slot {slot}: {e}"))?;
+        let view = ExactView::Shared { ledger, revision: &revision, compact };
+        let mut plan =
+            exact_plan(view, who, &mut item, &mut temp, (&[], &[])).map_err(|e| format!("slot {slot}: {e}"))?;
         let batch = temp.pending.ok_or_else(|| format!("slot {slot}: no eligible batch"))?;
         bytes += batch.end;
         jobs += batch.events.text.lines().count();
@@ -1779,11 +1777,8 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
             return Err("Group exceeds 32768 jobs or 1048576 event bytes".into());
         }
         staged.push((slot, batch));
-        plan["slot"] = json!(slot);
-        // Drop each preview map as soon as its values move into the row.
-        if compact {
-            let fields = plan.as_object_mut().unwrap();
-            plan = Value::Array(columns().map(|key| fields.remove(key).unwrap_or(Value::Null)).collect());
+        if !compact {
+            plan["slot"] = slot.into();
         }
         results.push(plan);
     }
@@ -5385,10 +5380,14 @@ struct BatchTotals {
 }
 
 impl BatchTotals {
-    fn preview(&self, who: &str, revision: &str, day: u64, unit: u64, minimum: u64) -> (Value, u64, u64, bool) {
+    fn terms(&self, unit: u64, minimum: u64) -> (u64, u64, bool) {
         let cost = unit * self.count as u64;
         let margin = self.earned - cost;
-        let eligible = self.count > 0 && margin >= minimum;
+        (cost, margin, self.count > 0 && margin >= minimum)
+    }
+
+    fn preview(&self, who: &str, revision: &str, day: u64, unit: u64, minimum: u64) -> (Value, u64, u64, bool) {
+        let (cost, margin, eligible) = self.terms(unit, minimum);
         let net = self.gross - self.fee;
         let mut result = json!({"status":"preview","revision":revision,"who":who,"day":day,"scanned":self.scanned,
             "gross":self.gross,"fee":self.fee,"net":net,"earned":self.earned,
@@ -5795,7 +5794,7 @@ fn reuse_exact(
 
 enum ExactView<'a> {
     Single(&'a mut Market),
-    Shared(&'a deals::Ledger, &'a str),
+    Shared { ledger: &'a deals::Ledger, revision: &'a str, compact: bool },
 }
 
 fn exact_plan(
@@ -5805,8 +5804,13 @@ fn exact_plan(
     session: &mut Session,
     peers: (&[Session], &[Session]),
 ) -> Result<Value, String> {
-    let groupable = args["groupable"] == true;
-    if groupable && (session.slot.is_none() || args["prepare"] != true) {
+    // Shared plans always prepare packed, delegated tickets. Keep these
+    // internal flags out of the per-slot JSON objects.
+    let grouped = matches!(view, ExactView::Shared { .. });
+    let row = matches!(view, ExactView::Shared { compact: true, .. });
+    let prepare = grouped || args["prepare"] == true;
+    let groupable = grouped || args["groupable"] == true;
+    if groupable && (session.slot.is_none() || !prepare) {
         return Err("groupable requires --sessions and prepare:true".into());
     }
     let saved = if let Some(token) = args["policy"].as_str() {
@@ -5841,7 +5845,6 @@ fn exact_plan(
     let floor = costs.iter().flatten().fold(unit, |low, c| low.min(c.as_u64().unwrap()));
     let mut candidates = args.get_mut("candidates").map(Value::take);
     let commit = args["commit_revision"].as_str();
-    let prepare = args["prepare"] == true;
     let watch = args["watch"].as_str();
     // Only reuse whole-market selections. Never replay cursor consumption or a save.
     let range = args["range_ids"] == true;
@@ -5859,7 +5862,7 @@ fn exact_plan(
         if prepare && watch.is_none() { (session.pending.take(), session.declined.take()) } else { (None, None) };
     let (ledger, revision) = match &mut view {
         ExactView::Single(m) => session.watch_view(m)?,
-        ExactView::Shared(ledger, revision) => (*ledger, (*revision).to_owned()),
+        ExactView::Shared { ledger, revision, .. } => (*ledger, (*revision).to_owned()),
     };
     if commit.or_else(|| args["if_revision"].as_str()).is_some_and(|r| r != revision) {
         return Err("ledger_changed: reconcile before submitting another batch".into());
@@ -6060,7 +6063,7 @@ fn exact_plan(
         None
     };
     let from_events = range && (prepare || commit.is_some());
-    let packed = args["packed"] == true;
+    let packed = grouped || args["packed"] == true;
     // Only a literal candidate prefix is guaranteed to apply to every selected ID.
     let prefix = if packed {
         retained
@@ -6245,8 +6248,24 @@ fn exact_plan(
     }
     let facts =
         BatchTotals { count, scanned, gross, fee, earned, event_bytes: budget.map(|_| event_bytes), next_event_bytes };
-    let (mut result, cost, margin, eligible) = facts.preview(who, &revision, day, unit, minimum);
-    if summary {
+    let (mut result, cost, margin, eligible) = if row {
+        let (cost, margin, eligible) = facts.terms(unit, minimum);
+        let amounts = Earnings { gross, earned, free: gross - fee - earned };
+        // Reserve the last cell for the ticket created by the common preparation path.
+        let mut fields = Vec::with_capacity(Earnings::COLUMNS.len() + 7);
+        fields.extend(amounts.amounts(cost as i64));
+        (Value::Array(fields), cost, margin, eligible)
+    } else {
+        facts.preview(who, &revision, day, unit, minimum)
+    };
+    if let Value::Array(fields) = &mut result {
+        fields.extend([scanned.into(), session.slot.unwrap().into(), prefix.into(), id_text.into()]);
+        if let Some(source) = shared {
+            fields.extend([source.into_string().into(), Value::Null]);
+        } else {
+            fields.extend([Value::Null, source_text.into()]);
+        }
+    } else if summary {
         result["count"] = json!(count);
     } else if packed || range {
         if packed {
@@ -6334,7 +6353,11 @@ fn exact_plan(
             .find(|b| b.events.hash == hash && b.events.range == range && b.events.text == events)
             .map(|b| b.events.clone())
             .unwrap_or_else(|| Rc::new(BatchEvents { text: events, range, hash, prefixes }));
-        result["ticket"] = json!(ticket);
+        if let Value::Array(fields) = &mut result {
+            fields.push(Value::String(ticket.clone()));
+        } else {
+            result["ticket"] = Value::String(ticket.clone());
+        }
         session.pending = Some(Prepared {
             groupable,
             group: None,
