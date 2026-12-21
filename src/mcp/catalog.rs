@@ -38,19 +38,59 @@ fn begin<'a, W: Write>(output: &'a mut W, id: &Value) -> io::Result<io::BufWrite
     Ok(out)
 }
 
-struct Entry {
-    schema: Box<[u8]>,
-    meta: Option<(Option<usize>, Vec<u8>)>,
+enum Part {
+    Json(Box<[u8]>),
+    Session,
+    Name,
+}
+
+#[derive(Default)]
+struct Links(Vec<Part>);
+
+impl Links {
+    fn write(
+        &mut self,
+        out: &mut impl Write,
+        field: &[u8],
+        name: &'static str,
+        build: impl FnOnce() -> Value,
+    ) -> io::Result<()> {
+        if self.0.is_empty() {
+            let json = build().to_string();
+            let slot = format!(r#","{}":0"#, navigation::SLOT);
+            for (i, segment) in json.split(&slot).enumerate() {
+                if i > 0 {
+                    self.0.push(Part::Session);
+                }
+                for (j, text) in segment.split(r"\u0001").enumerate() {
+                    if j > 0 {
+                        self.0.push(Part::Name);
+                    }
+                    self.0.push(Part::Json(text.as_bytes().into()));
+                }
+            }
+        }
+        for part in &self.0 {
+            out.write_all(match part {
+                Part::Json(bytes) => bytes,
+                Part::Session => field,
+                Part::Name => name.as_bytes(),
+            })?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct Catalog<'a> {
     actor: Option<&'a str>,
-    entries: BTreeMap<&'static str, Entry>,
+    entries: BTreeMap<&'static str, Box<[u8]>>,
+    list: Links,
+    forms: [Links; 2],
 }
 
 impl<'a> Catalog<'a> {
     pub(super) fn new(actor: Option<&'a str>) -> Self {
-        Self { actor, entries: BTreeMap::new() }
+        Self { actor, entries: BTreeMap::new(), list: Links::default(), forms: Default::default() }
     }
     pub(super) fn write(&mut self, output: &mut impl Write, response: Response) -> io::Result<()> {
         let (id, tools, linked, route) = match response {
@@ -76,9 +116,13 @@ impl<'a> Catalog<'a> {
             Response::List { id, tools, linked, route } => (id, tools, linked, route),
         };
         let mut out = begin(output, &id)?;
+        let mut field = Vec::new();
         if linked {
+            if let Some(slot) = route {
+                write!(field, r#","{}":{slot}"#, navigation::SLOT)?;
+            }
             out.write_all(br#""_meta":"#)?;
-            serde_json::to_writer(&mut out, &navigation::list_meta(route))?;
+            self.list.write(&mut out, &field, "", || navigation::list_meta(Some(0)))?;
             out.write_all(b",")?;
         }
         out.write_all(br#""tools":["#)?;
@@ -86,23 +130,18 @@ impl<'a> Catalog<'a> {
             if index > 0 {
                 out.write_all(b",")?;
             }
-            let entry = self.entries.entry(t.0).or_insert_with(|| Entry {
-                schema: serde_json::to_vec(&t.schema(self.actor)).unwrap().into_boxed_slice(),
-                meta: None,
+            let schema = self.entries.entry(t.0).or_insert_with(|| {
+                assert!(t.0.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+                serde_json::to_vec(&t.schema(self.actor)).unwrap().into_boxed_slice()
             });
             if linked {
-                let (slot, meta) = entry.meta.get_or_insert_with(|| (route, Vec::new()));
-                if *slot != route || meta.is_empty() {
-                    meta.clear();
-                    serde_json::to_writer(&mut *meta, &navigation::tool_meta(t.0, !t.3, route))?;
-                    *slot = route;
-                }
                 out.write_all(br#"{"_meta":"#)?;
-                out.write_all(meta)?;
+                self.forms[usize::from(t.3)]
+                    .write(&mut out, &field, t.0, || navigation::tool_meta("\x01", !t.3, Some(0)))?;
                 out.write_all(b",")?;
-                out.write_all(&entry.schema[1..])?;
+                out.write_all(&schema[1..])?;
             } else {
-                out.write_all(&entry.schema)?;
+                out.write_all(schema)?;
             }
         }
         out.write_all(b"]}}\n")?;
@@ -120,6 +159,10 @@ fn cached_schemas_preserve_wire_bytes_and_isolate_routes() {
         (json!(null), false, None),
         (json!(23), true, None),
         (json!(0), true, Some(0)),
+        (json!(1), true, Some(9)),
+        (json!(2), true, Some(10)),
+        (json!(3), true, Some(99)),
+        (json!(4), true, Some(100)),
         (json!(-3), true, Some(255)),
     ] {
         let tools: Vec<_> = TOOLS.iter().rev().collect();

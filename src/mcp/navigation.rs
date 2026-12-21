@@ -1,7 +1,7 @@
 use super::{Session, Value, json};
 
 pub(super) const KEY: &str = "io.github.kimjooyoon/links";
-const SLOT: &str = "io.github.kimjooyoon/session";
+pub(super) const SLOT: &str = "io.github.kimjooyoon/session";
 const NAMES: &str = "io.github.kimjooyoon/toolNames";
 
 fn metadata(slot: Option<usize>) -> Value {
