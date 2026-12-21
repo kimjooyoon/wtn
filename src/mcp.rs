@@ -597,6 +597,12 @@ const TOOLS: &[Tool] = &[
         "Publish 2–256 reviewed groupable tickets from this trusted router at one revision in ticket order. Disjoint jobs only. Up to 32768 jobs and 1048576 event bytes total. Returns results with earnings per ticket. On verify_ids reconcile without resubmitting.",
         &[
             ("tickets", Tickets),
+            (
+                "range_ids",
+                Flag(
+                    "On uncertain writes allow verify_ids.ranges in ticket order when disjoint. Otherwise verify_ids remains a string. Pass verify_ids and verify_costs to earnings without resubmitting.",
+                ),
+            ),
             OBSERVE_ON_ERROR,
             (
                 "compact",
@@ -952,6 +958,12 @@ impl Tool {
                     "grow":{"type":"boolean","default":false}},
                 "description":"prefix + (first + i*step), i from 0. Width of first, grow allows up to 9 digits. Max 500 bytes per ID. Codes in order."
             }));
+            if self.0 == "earnings" {
+                let range = forms.last().unwrap().clone();
+                forms.push(json!({"type":"object","required":["ranges"],"additionalProperties":false,
+                    "properties":{"ranges":{"type":"array","minItems":1,"maxItems":256,"items":range}},
+                    "description":"One range per cost batch, in order. Same prefix, disjoint numeric bounds, matching counts, at most 32768 IDs total."}));
+            }
             forms.push(json!({
                 "type":"object","required":["prefix","first","gaps"],"additionalProperties":false,
                 "properties":{"prefix":{"type":"string"},"first":{"type":"string","pattern":"^[0-9]{1,9}$"},
@@ -1167,6 +1179,9 @@ impl Tool {
                             && v["proof"].as_str().and_then(|p| p.strip_prefix("check-")).is_some_and(|p| {
                                 p.len() == 64 && p.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
                             })
+                    }
+                    CompactIds(_) if self.0 == "earnings" && v.get("ranges").is_some() => {
+                        v.as_object().is_some_and(|o| o.len() == 1) && v["ranges"].is_array() && args["cost"].is_array()
                     }
                     CompactIds(_) if v.get("first").is_some() => {
                         matches!(self.0, "earnings" | "draft_plan" | "phases" | "watch_phases")
@@ -1767,10 +1782,14 @@ fn snapshot<'a>(m: &'a mut Market, expected: &str, revision: &mut Option<String>
 // even across a change in padding. Disjoint candidate bounds therefore
 // prove disjoint selections before ranking or materializing a single job.
 fn disjoint_candidates(plans: &[Value]) -> bool {
+    disjoint_ranges(plans.iter().map(|plan| &plan["candidates"]))
+}
+
+fn disjoint_ranges<'a>(ranges: impl ExactSizeIterator<Item = &'a Value>) -> bool {
     let mut prefix = None;
-    let mut bounds = Vec::with_capacity(plans.len());
-    for plan in plans {
-        let Some((name, _, mut numbers)) = job_range(&plan["candidates"]) else { return false };
+    let mut bounds = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let Some((name, _, mut numbers)) = job_range(range) else { return false };
         if *prefix.get_or_insert(name) != name {
             return false;
         }
@@ -2208,9 +2227,8 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Valu
     let (next, day) = match write {
         Ok(pair) => pair,
         Err(error) => {
-            let mut result = uncertain_receipt(error, &revision, who, cost, || {
-                joined_ids(parts.iter().flat_map(|text| published_ids(text)))
-            })?;
+            let mut result =
+                uncertain_receipt(error, &revision, who, cost, || verification_ids(&parts, args["range_ids"] == true))?;
             result["verify_costs"] =
                 Value::Array(slots.iter().map(|&(_, cost, count)| json!({"count":count,"cost":cost})).collect());
             result["tickets"] = Value::Array(
@@ -2358,6 +2376,19 @@ fn observe_uncertain(m: &mut Market, result: &Value) -> Result<Value, String> {
     };
     observed["revision"] = revision.into();
     Ok(observed)
+}
+
+// Preserve ticket order. Only the temporary numeric bounds are sorted.
+fn verification_ids(parts: &[&str], range_ids: bool) -> Value {
+    if range_ids
+        && let Some(ranges) = parts.iter().map(|part| ordered_range(published_ids(part))).collect::<Option<Vec<_>>>()
+        && disjoint_ranges(ranges.iter())
+    {
+        let mut ids = json!({});
+        ids["ranges"] = Value::Array(ranges);
+        return ids;
+    }
+    joined_ids(parts.iter().flat_map(|text| published_ids(text)))
 }
 
 fn joined_ids<'a>(names: impl Iterator<Item = &'a str>) -> Value {
@@ -2713,15 +2744,34 @@ fn batch_earnings(
     summary: bool,
 ) -> Result<Value, String> {
     // Distinctness checks may sort. Partition only the original input stream.
-    drop(distinct_job_ids(ids)?);
-    let (prefix, mut jobs) = compact_jobs(ids).unwrap_or_else(|| {
-        let values = ids.as_array().unwrap();
-        ("", JobIds::Borrowed(Box::new(values.iter().filter_map(Value::as_str))))
-    });
+    let ranges = ids.get("ranges").and_then(Value::as_array);
+    let (prefix, mut jobs) = if let Some(ranges) = ranges {
+        if ranges.len() != batches.len()
+            || ranges.is_empty()
+            || ranges.len() > 256
+            || !disjoint_ranges(ranges.iter())
+            || ranges.iter().zip(&batches).any(|(r, b)| r["count"] != b["count"])
+            || ranges.iter().map(|r| r["count"].as_u64().unwrap()).sum::<u64>() > 32768
+        {
+            return Err("Expected disjoint ranges with one prefix and matching batch counts, up to 32768 IDs".into());
+        }
+        compact_jobs(&ranges[0]).unwrap()
+    } else {
+        drop(distinct_job_ids(ids)?);
+        compact_jobs(ids).unwrap_or_else(|| {
+            let values = ids.as_array().unwrap();
+            ("", JobIds::Borrowed(Box::new(values.iter().filter_map(Value::as_str))))
+        })
+    };
     let mut buffer = prefix.to_owned();
     let mut read = ledger.claim_views();
     // Replace each consumed input with its row. No partial result escapes on failure.
-    for batch in &mut batches {
+    for (i, batch) in batches.iter_mut().enumerate() {
+        if let Some(ranges) = ranges
+            && i > 0
+        {
+            jobs = compact_jobs(&ranges[i]).unwrap().1;
+        }
         let count = batch["count"].as_u64().unwrap() as usize;
         let cost = batch["cost"].as_i64().unwrap();
         *batch = Value::Null;
@@ -9924,4 +9974,50 @@ fn disjoint_candidates_require_a_common_prefix_and_nonintersecting_bounds() {
     assert!(!disjoint_candidates(&[plan("j", "9", 2), plan("j", "10", 1)]));
     assert!(!disjoint_candidates(&[plan("j", "1", 0)]));
     assert!(!disjoint_candidates(&[json!({"candidates":["j1"]})]));
+}
+
+#[test]
+fn reconciliation_ranges_keep_ticket_order_and_fall_back_for_interleaving() {
+    let events = |start: usize, step: usize| {
+        (0..32).map(|i| format!("reuse 일{:04} m src\n", start + i * step)).collect::<String>()
+    };
+    let (a, b) = (events(100, 2), events(0, 1));
+    let ranges = verification_ids(&[&a, &b], true);
+    assert_eq!(ranges["ranges"][0], json!({"prefix":"일","first":"0100","step":2,"count":32}));
+    assert_eq!(ranges["ranges"][1], json!({"prefix":"일","first":"0000","count":32}));
+    assert_eq!(verification_ids(&[&a, &b], false), joined_ids(published_ids(&a).chain(published_ids(&b))));
+    let c = events(101, 2);
+    assert_eq!(verification_ids(&[&a, &c], true), verification_ids(&[&a, &c], false));
+    assert!(verification_ids(&[&a, "reuse x m src\n"], true).is_string());
+}
+
+#[test]
+fn reconciliation_ranges_match_flat_rows_and_reject_misaligned_batches() {
+    let ledger = deals::Ledger::default();
+    let costs = || vec![json!({"count":3,"cost":7}), json!({"count":2,"cost":11})];
+    let a = json!({"prefix":"j","first":"99","count":3,"grow":true});
+    let b = json!({"prefix":"j","first":"002","step":3,"count":2});
+    let ids = json!({"ranges":[a,b]});
+    for summary in [true, false] {
+        assert_eq!(
+            batch_earnings(&ledger, "m", &ids, costs(), summary).unwrap(),
+            batch_earnings(&ledger, "m", &json!("j99 j100 j101 j002 j005"), costs(), summary).unwrap()
+        );
+    }
+    for ranges in [
+        json!([]),
+        json!([a]),
+        json!([b, a]),
+        json!([a,{"prefix":"j","first":"100","count":2}]),
+        json!([a,{"prefix":"j1","first":"00","count":2}]),
+        json!([a,{"prefix":"j","first":"1","gaps":"3"}]),
+    ] {
+        assert!(batch_earnings(&ledger, "m", &json!({"ranges":ranges}), costs(), true).is_err());
+    }
+    let large =
+        json!({"ranges":[{"prefix":"a","first":"00000","count":32768},{"prefix":"a","first":"32768","count":1}]});
+    assert!(
+        batch_earnings(&ledger, "m", &large, vec![json!({"count":32768,"cost":1}), json!({"count":1,"cost":1})], true)
+            .is_err()
+    );
 }
