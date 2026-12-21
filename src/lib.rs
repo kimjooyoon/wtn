@@ -1,5 +1,8 @@
 //! Market activity shared by local agents and validating nodes.
 
+pub mod job_ids;
+pub use job_ids::same_job_ids;
+
 /// Settled work for one payer. Named transfers and zero-value settlements never count as purchases.
 pub fn usage(ledger: &deals::Ledger, payer: &str) -> serde_json::Value {
     ledger.usage(payer)
@@ -28,7 +31,10 @@ pub fn profitable_prefix(totals: &[u64], unit: u64) -> (usize, u64) {
 
 /// Whether a string is one nonempty MCP identifier word, before length and ledger checks.
 pub fn id_word(s: &str) -> bool {
-    !s.is_empty() && !s.contains(['#', '"']) && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+    if s.is_ascii() {
+        return !s.is_empty() && s.bytes().all(|b| (b'!'..=b'~').contains(&b) && !matches!(b, b'#' | b'"'));
+    }
+    !s.contains(['#', '"']) && !s.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// Encode a sufficiently long ascending arithmetic sequence of job IDs without
@@ -141,5 +147,16 @@ fn candidates_keep_every_gap_when_the_last_step_changes() {
         assert!(ordered_range(ids.iter().map(String::as_str)).is_none());
         ids[1023] = ids[1022].clone();
         assert_eq!(serde_json::to_value(Candidates(&ids)).unwrap(), json!(ids));
+    }
+}
+
+#[test]
+fn id_words_keep_the_same_character_rules() {
+    assert!(!id_word(""));
+    for c in (0..=255).filter_map(char::from_u32).chain(['한', '🦀', '\u{2003}', '\u{2028}', '\u{3000}']) {
+        let valid = !matches!(c, '#' | '"') && !c.is_whitespace() && !c.is_control();
+        for word in [c.to_string(), format!("job{c}7"), format!("주문{c}7")] {
+            assert_eq!(id_word(&word), valid);
+        }
     }
 }

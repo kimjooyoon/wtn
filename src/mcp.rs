@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
 use std::rc::Rc;
+use wtn::job_ids::{JobNumbers, compact_ids, job_range, push_job_number};
 use wtn::{id_word as name, ordered_range, profitable_prefix};
 
 const VERSION: &str = "2025-11-25";
@@ -745,16 +746,6 @@ const TOOLS: &[Tool] = &[
 ];
 
 // Keep order and repetitions intact for positional replies.
-fn compact_ids(value: &Value) -> Option<(&str, &str)> {
-    match value {
-        Value::String(text) => Some(("", text)),
-        Value::Object(fields) if fields.len() == 2 => {
-            Some((fields.get("prefix")?.as_str()?, fields.get("suffixes")?.as_str()?))
-        }
-        _ => None,
-    }
-}
-
 // Both encodings must produce the same order for reward ties and resume tokens.
 fn normalize_candidates(value: &mut Value, retain: bool) -> bool {
     // Reuse canonical lexical ordering for tickets even across digit boundaries.
@@ -765,7 +756,7 @@ fn normalize_candidates(value: &mut Value, retain: bool) -> bool {
         }
         // Fixed-width progressions already follow the lexical tie order. Keep
         // the descriptor until ranking unless the session needs owned suffixes.
-        if !retain && numbers.maximum() < 10u32.pow(width as u32) {
+        if !retain && numbers.maximum().unwrap() < 10u32.pow(width as u32) {
             return true;
         }
         let expected = numbers.len() * (width + 1) - 1;
@@ -1854,7 +1845,7 @@ fn selected_numbers<'a>(
 ) -> impl Iterator<Item = u32> + use<'a> {
     let mut subset = active.map(|ids_in_market| {
         let first = ids["first"].as_str().unwrap().parse::<u32>().unwrap();
-        let last = numbers.maximum();
+        let last = numbers.maximum().unwrap();
         let step = ids["step"].as_u64().unwrap_or(1) as u32;
         let start = ids_in_market.partition_point(|&n| n < first);
         let end = ids_in_market.partition_point(|&n| n <= last);
@@ -3494,101 +3485,6 @@ fn id_parts(ids: &Value) -> (&str, Vec<&str>) {
     }
 }
 
-// Read validated gap lists without materializing an array of IDs. Only a
-// persistent watch collects the numbers, for indexed future updates.
-enum JobNumbers<'a> {
-    Range(std::iter::StepBy<std::ops::Range<u32>>),
-    Gaps { value: u32, rest: std::str::Split<'a, char>, left: usize, last: u32 },
-}
-
-impl JobNumbers<'_> {
-    // Called only on complete, nonempty descriptors after validation.
-    fn maximum(&self) -> u32 {
-        match self {
-            Self::Range(seq) => seq.clone().next_back().unwrap(),
-            Self::Gaps { last, .. } => *last,
-        }
-    }
-}
-
-impl Iterator for JobNumbers<'_> {
-    type Item = u32;
-    fn next(&mut self) -> Option<u32> {
-        match self {
-            Self::Range(seq) => seq.next(),
-            Self::Gaps { value, rest, left, .. } => {
-                if *left == 0 {
-                    return None;
-                }
-                let current = *value;
-                *left -= 1;
-                if *left > 0 {
-                    *value += rest.next()?.parse::<u32>().ok()?;
-                }
-                Some(current)
-            }
-        }
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = match self {
-            Self::Range(seq) => seq.len(),
-            Self::Gaps { left, .. } => *left,
-        };
-        (n, Some(n))
-    }
-}
-impl ExactSizeIterator for JobNumbers<'_> {}
-
-fn job_range(value: &Value) -> Option<(&str, usize, JobNumbers<'_>)> {
-    let fields = value.as_object()?;
-    let first = fields.get("first")?.as_str()?;
-    let prefix = fields.get("prefix")?.as_str()?;
-    if !(1..=9).contains(&first.len())
-        || !first.bytes().all(|b| b.is_ascii_digit())
-        || prefix.len() + first.len() > lines::events::LONG_NAME
-        || (!prefix.is_empty() && !name(prefix))
-    {
-        return None;
-    }
-    let start = first.parse::<u32>().ok()?;
-    let available = (lines::events::LONG_NAME - prefix.len()).min(9);
-    if let Some(gaps) = fields.get("gaps") {
-        if fields.len() != 3 {
-            return None;
-        }
-        let rest = gaps.as_str()?.split(' ');
-        let mut left = 1;
-        let mut last = start;
-        let bound = 10u32.pow(available as u32);
-        for gap in rest.clone() {
-            if left >= 32768 || gap.len() > 9 || !matches!(gap.as_bytes().first(), Some(b'1'..=b'9')) {
-                return None;
-            }
-            last += gap.parse::<u32>().ok()?;
-            if last >= bound {
-                return None;
-            }
-            left += 1;
-        }
-        return Some((prefix, first.len(), JobNumbers::Gaps { value: start, rest, left, last }));
-    }
-    let count = fields.get("count")?.as_u64()?;
-    if fields.len() != 3 + usize::from(fields.contains_key("step")) + usize::from(fields.contains_key("grow")) {
-        return None;
-    }
-    let step = fields.get("step").map_or(Some(1), Value::as_u64)?;
-    let grow = fields.get("grow").map_or(Some(false), Value::as_bool)?;
-    if !(1..=32768).contains(&count) || !(1..=999_999_999).contains(&step) {
-        return None;
-    }
-    let last = u64::from(start) + (count - 1) * step;
-    let width = if grow { available } else { first.len() };
-    if last >= 10u64.pow(width as u32) {
-        return None;
-    }
-    Some((prefix, first.len(), JobNumbers::Range((start..last as u32 + 1).step_by(step as usize))))
-}
-
 fn compact_jobs(value: &Value) -> Option<(&str, JobIds<'_>)> {
     if let Some((prefix, text)) = compact_ids(value) {
         return Some((prefix, JobIds::Borrowed(Box::new(text.split(' ')))));
@@ -3602,18 +3498,6 @@ const JOB_WORDS: usize = 1024;
 enum JobIds<'a> {
     Borrowed(Box<dyn Iterator<Item = &'a str> + 'a>),
     Sequence { id: String, start: usize, width: usize, numbers: JobNumbers<'a>, present: Option<Box<[u64]>> },
-}
-
-// Range fields use at most nine decimal digits, including the minimum width.
-fn push_job_number(out: &mut impl std::fmt::Write, mut n: u32, width: usize) {
-    let mut digits = [b'0'; 10];
-    let mut start = digits.len();
-    while n != 0 {
-        start -= 1;
-        digits[start] += (n % 10) as u8;
-        n /= 10;
-    }
-    out.write_str(std::str::from_utf8(&digits[start.min(digits.len() - width)..]).unwrap()).unwrap();
 }
 
 impl JobIds<'_> {
