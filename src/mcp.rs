@@ -7564,6 +7564,7 @@ fn window_order(items: &[Value], size: u64, sort: bool) -> Box<[[u16; 4]]> {
 }
 
 struct PhasePage {
+    stable_from: usize,
     marker: Option<deals::PhaseMarker>,
     version: String,
     ids: Value,
@@ -7599,13 +7600,39 @@ impl PhaseWindow {
         Some(Self { offset: offset as usize, count: count as usize, stride: stride as usize })
     }
 
-    fn bits<'a>(&self, bits: &'a [u64]) -> impl Iterator<Item = u8> + use<'a> {
-        (self.offset..).step_by(self.stride).take(self.count).map(move |i| ((bits[i / 64] >> (i % 64)) & 1) as u8)
+    fn bits<'a>(&self, bits: &'a PhaseBits) -> impl Iterator<Item = u8> + use<'a> {
+        (self.offset..).step_by(self.stride).take(self.count).map(move |i| bits.get(i))
     }
 }
+struct PhaseBits {
+    low: Vec<u64>,
+    high: Vec<u64>,
+}
+
+impl PhaseBits {
+    fn get(&self, at: usize) -> u8 {
+        let shift = at % 64;
+        let low = (self.low[at / 64] >> shift) & 1;
+        let high = self.high.get(at / 64).map_or(0, |word| (word >> shift) & 1);
+        (low | high << 1) as u8
+    }
+    fn set(&mut self, at: usize, code: u8) {
+        let shift = at % 64;
+        let mask = !(1u64 << shift);
+        let word = &mut self.low[at / 64];
+        *word = (*word & mask) | (u64::from(code & 1) << shift);
+        if code >= 2 && self.high.is_empty() {
+            self.high.resize(self.low.len(), 0);
+        }
+        if let Some(word) = self.high.get_mut(at / 64) {
+            *word = (*word & mask) | (u64::from(code >> 1) << shift);
+        }
+    }
+}
+
 enum PhaseData {
     Runs(Vec<(u16, u8)>),
-    Bits(Vec<u64>),
+    Bits(PhaseBits),
     Text(String),
 }
 
@@ -7623,10 +7650,10 @@ impl PhaseData {
                     runs.push(((at + 1) as u16, code));
                     return;
                 }
-                let mut data = if code > 1 || runs.iter().any(|&(_, c)| c > 1) {
+                let mut data = if code > 3 || runs.iter().any(|&(_, c)| c > 3) {
                     Self::Text(String::with_capacity(size))
                 } else {
-                    Self::Bits(vec![0; size.div_ceil(64)])
+                    Self::Bits(PhaseBits { low: vec![0; size.div_ceil(64)], high: Vec::new() })
                 };
                 let mut start = 0;
                 for &(end, c) in runs.iter() {
@@ -7638,11 +7665,11 @@ impl PhaseData {
                 *self = data;
                 self.push(at, code, size);
             }
-            Self::Bits(bits) if code <= 1 => bits[at / 64] |= u64::from(code) << (at % 64),
+            Self::Bits(bits) if code <= 3 => bits.set(at, code),
             Self::Bits(bits) => {
                 let mut text = String::with_capacity(size);
                 for i in 0..at {
-                    text.push(char::from(b'A' + ((bits[i / 64] >> (i % 64)) & 1) as u8));
+                    text.push(char::from(b'A' + bits.get(i)));
                 }
                 text.push(char::from(b'A' + code));
                 *self = Self::Text(text);
@@ -7653,6 +7680,64 @@ impl PhaseData {
 }
 
 impl PhasePage {
+    fn patch_dense(&mut self, changes: &[usize], mut label: impl FnMut(usize) -> Option<&'static str>) -> bool {
+        if matches!(self.data, PhaseData::Runs(_)) {
+            return false;
+        }
+        let mut codes = Vec::with_capacity(changes.len());
+        for &i in changes {
+            let next = label(i);
+            let Some(code) = self.counts.iter().position(|&(l, _)| l == next) else { return false };
+            codes.push(code as u8);
+        }
+        if changes.first().is_some_and(|&i| i < self.stable_from) {
+            let mut next = 0;
+            let mut edits = changes.iter().copied().zip(codes.iter().copied()).peekable();
+            for i in 0..self.ids["count"].as_u64().unwrap() as usize {
+                let code = if let Some((_, code)) = edits.next_if(|&(at, _)| at == i) {
+                    code
+                } else {
+                    match &self.data {
+                        PhaseData::Bits(bits) => bits.get(i),
+                        PhaseData::Text(text) => text.as_bytes()[i] - b'A',
+                        PhaseData::Runs(_) => unreachable!(),
+                    }
+                };
+                if usize::from(code) > next {
+                    return false;
+                }
+                if usize::from(code) == next {
+                    next += 1;
+                    if next == self.counts.len() {
+                        self.stable_from = i + 1;
+                        break;
+                    }
+                }
+            }
+            if next != self.counts.len() {
+                return false;
+            }
+        }
+        for (&i, code) in changes.iter().zip(codes) {
+            let previous = match &mut self.data {
+                PhaseData::Bits(bits) => {
+                    let old = bits.get(i);
+                    bits.set(i, code);
+                    old
+                }
+                PhaseData::Text(text) => {
+                    let old = text.as_bytes()[i] - b'A';
+                    text.replace_range(i..i + 1, char::from(b'A' + code).encode_utf8(&mut [0; 4]));
+                    old
+                }
+                PhaseData::Runs(_) => unreachable!(),
+            };
+            self.counts[usize::from(previous)].1 -= 1;
+            self.counts[usize::from(code)].1 += 1;
+        }
+        true
+    }
+
     fn refresh_range(
         cache: &mut Option<Box<Self>>,
         ledger: &deals::Ledger,
@@ -7679,7 +7764,7 @@ impl PhasePage {
             && let Some(marker) = &old.marker
             && let Some(changes) = ledger.phase_range_changes(marker, prefix, width, numbers.clone())
         {
-            if changes.is_empty() {
+            if changes.is_empty() || old.patch_dense(&changes, |i| lookup(numbers.clone().nth(i).unwrap())) {
                 old.version.clear();
                 old.version.push_str(version);
                 old.marker = Some(ledger.phase_marker());
@@ -7714,11 +7799,12 @@ impl PhasePage {
     }
 
     fn empty(version: String, ids: Value) -> Self {
-        Self { marker: None, version, ids, data: PhaseData::Runs(Vec::new()), counts: Vec::new() }
+        Self { stable_from: 0, marker: None, version, ids, data: PhaseData::Runs(Vec::new()), counts: Vec::new() }
     }
 
     fn append(&mut self, start: usize, end: usize, label: Option<&'static str>, size: usize) {
         let index = self.counts.iter().position(|&(l, _)| l == label).unwrap_or_else(|| {
+            self.stable_from = start + 1;
             self.counts.push((label, 0));
             self.counts.len() - 1
         });
@@ -7811,6 +7897,12 @@ impl PhasePage {
     }
 
     fn tally(&self, w: PhaseWindow, values: &mut [usize]) {
+        if w.offset == 0 && w.stride == 1 && w.count == self.ids["count"].as_u64().unwrap() as usize {
+            for (value, &(_, count)) in values.iter_mut().zip(&self.counts) {
+                *value = count;
+            }
+            return;
+        }
         values.fill(0);
         if let PhaseData::Bits(bits) = &self.data
             && w.stride <= 2
@@ -7818,13 +7910,27 @@ impl PhasePage {
             let end = w.offset + (w.count - 1) * w.stride;
             let mask = if w.stride == 1 { u64::MAX } else { (u64::MAX / 3) << (w.offset % 2) };
             let mut ones = 0;
-            for (i, &word) in bits.iter().enumerate().take(end / 64 + 1).skip(w.offset / 64) {
+            let mut twos = 0;
+            let mut threes = 0;
+            for (i, &word) in bits.low.iter().enumerate().take(end / 64 + 1).skip(w.offset / 64) {
                 let lo = w.offset.saturating_sub(i * 64);
                 let hi = (end - i * 64).min(63);
-                ones += (word & mask & (u64::MAX << lo) & (u64::MAX >> (63 - hi))).count_ones() as usize;
+                let valid = mask & (u64::MAX << lo) & (u64::MAX >> (63 - hi));
+                let low = word & valid;
+                ones += low.count_ones() as usize;
+                if let Some(high) = bits.high.get(i) {
+                    twos += (high & valid).count_ones() as usize;
+                    threes += (high & low).count_ones() as usize;
+                }
             }
-            values[0] = w.count - ones;
-            values[1] = ones;
+            values[0] = w.count - (ones - threes) - twos;
+            values[1] = ones - threes;
+            if values.len() > 2 {
+                values[2] = twos - threes;
+            }
+            if values.len() > 3 {
+                values[3] = threes;
+            }
         } else {
             self.visit(w, |c, n| values[usize::from(c)] += n);
         }
@@ -7903,11 +8009,17 @@ impl PhasePage {
             });
             let mut encoded = PhaseCodes::new(w.count);
             if let PhaseData::Bits(bits) = &self.data {
-                let first = w.bits(bits).next().unwrap();
-                encoded.code(self.counts[usize::from(first)].0);
-                encoded.codes.extend(w.bits(bits).map(|bit| char::from(b'A' + (bit ^ first))));
-                if encoded.codes.contains('B') {
-                    encoded.code(self.counts[usize::from(first ^ 1)].0);
+                if window.is_none() {
+                    for &(label, _) in &self.counts {
+                        encoded.code(label);
+                    }
+                    encoded.codes.extend(w.bits(bits).map(|code| char::from(b'A' + code)));
+                } else {
+                    let mut table = [None; 4];
+                    for code in w.bits(bits).map(usize::from) {
+                        let c = *table[code].get_or_insert_with(|| encoded.code(self.counts[code].0));
+                        encoded.codes.push(c);
+                    }
                 }
             } else {
                 self.visit(w, |c, n| encoded.push_run(self.counts[usize::from(c)].0, n));
@@ -13296,8 +13408,14 @@ fn incremental_phase_pages_match_reloads_across_storage_modes() {
         assert_eq!(page.version, version);
         match page.data {
             PhaseData::Runs(_) => 0,
-            PhaseData::Bits(_) => 1,
-            PhaseData::Text(_) => 2,
+            PhaseData::Bits(ref bits) => {
+                if bits.high.is_empty() {
+                    1
+                } else {
+                    2
+                }
+            }
+            PhaseData::Text(_) => 3,
         }
     };
     assert_eq!(check(&ledger, "initial"), 0);
@@ -13431,7 +13549,7 @@ fn phase_windows_match_direct_reads_and_reject_unaligned_ids() {
         let page = PhasePage::new("v".into(), base.clone(), (0..32768).map(label));
         let storage = match &page.data {
             PhaseData::Runs(runs) => std::mem::size_of_val(&runs[..]),
-            PhaseData::Bits(bits) => std::mem::size_of_val(&bits[..]),
+            PhaseData::Bits(bits) => (bits.low.len() + bits.high.len()) * 8,
             PhaseData::Text(text) => text.len(),
         };
         assert!(storage <= 32768);
@@ -13474,6 +13592,71 @@ fn phase_windows_match_direct_reads_and_reject_unaligned_ids() {
 }
 
 #[test]
+fn dense_patches_preserve_column_order_and_word_boundaries() {
+    let labels = [None, Some("given"), Some("paid"), Some("open"), Some("offered")];
+    for kinds in 2..=labels.len() {
+        for size in [257usize, 32768] {
+            let ids = json!({"count":size});
+            let mut expected: Vec<_> = (0..size).map(|i| labels[i % kinds]).collect();
+            let mut page = PhasePage::new("v".into(), ids.clone(), expected.iter().copied());
+            assert_eq!(page.stable_from, kinds);
+            let storage = |p: &PhasePage| match &p.data {
+                PhaseData::Bits(b) => (b.low.as_ptr().cast::<u8>(), (b.low.len() + b.high.len()) * 8),
+                PhaseData::Text(t) => (t.as_ptr(), t.len()),
+                _ => panic!(),
+            };
+            let before = storage(&page);
+            assert_eq!(
+                before.1,
+                match kinds {
+                    2 => size.div_ceil(64) * 8,
+                    3 | 4 => size.div_ceil(64) * 16,
+                    _ => size,
+                }
+            );
+            let original = page.render(0, 1, false, None);
+            assert!(!page.patch_dense(&[0], |_| labels[1]));
+            let remove: Vec<_> = (kinds - 1..size).step_by(kinds).collect();
+            assert!(!page.patch_dense(&remove, |_| None));
+            assert!(page.patch_dense(&[kinds - 1], |_| None));
+            assert_eq!(page.stable_from, 2 * kinds);
+            assert!(page.patch_dense(&[kinds - 1], |_| labels[kinds - 1]));
+            assert_eq!(page.stable_from, kinds);
+            assert!(!page.patch_dense(&[63, 64], |i| if i == 63 { labels[(i + 1) % kinds] } else { Some("new") }));
+            assert_eq!(page.render(0, 1, false, None), original);
+            let changes = [kinds, 63, 64, 65, 127, 128, size - 1];
+            for shift in 0..kinds {
+                for &i in &changes {
+                    expected[i] = labels[(i + shift) % kinds];
+                }
+                assert!(page.patch_dense(&changes, |i| expected[i]));
+                assert_eq!(storage(&page), before);
+                let full = PhasePage::new("v".into(), ids.clone(), expected.iter().copied());
+                assert_eq!(page.counts, full.counts);
+                assert_eq!(page.render(0, 1, false, None), full.render(0, 1, false, None));
+                for stride in [1, 2, 3, 64] {
+                    for offset in [0, 1, 62, 63, 64, 65, 127, size - 1] {
+                        let count = (size - offset).div_ceil(stride);
+                        let w = PhaseWindow { offset, stride, count };
+                        let labels = expected.iter().copied().skip(offset).step_by(stride);
+                        let direct = phase_codes(labels.clone());
+                        assert_eq!(
+                            page.render(0, 1, false, Some(w)),
+                            json!({"day":0,"codes":direct.codes,"legend":direct.legend})
+                        );
+                        let mut values = vec![0; kinds];
+                        page.tally(w, &mut values);
+                        for (i, (label, _)) in page.counts.iter().enumerate() {
+                            assert_eq!(values[i], labels.clone().filter(|l| l == label).count());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn phase_bits_match_word_edges_partial_tails_and_late_third_labels() {
     for size in [256usize, 257, 319, 320, 321, 32767, 32768] {
         let ids = json!({"prefix":"j","first":"00000","count":size});
@@ -13490,9 +13673,11 @@ fn phase_bits_match_word_edges_partial_tails_and_late_third_labels() {
             let page = PhasePage::new("v".into(), ids.clone(), (0..size).map(label));
             if third == size {
                 let PhaseData::Bits(bits) = &page.data else { panic!() };
-                assert_eq!(bits.len(), size.div_ceil(64));
+                assert_eq!(bits.low.len(), size.div_ceil(64));
+                assert!(bits.high.is_empty());
             } else {
-                assert!(matches!(page.data, PhaseData::Text(_)));
+                let PhaseData::Bits(bits) = &page.data else { panic!() };
+                assert_eq!(bits.high.len(), size.div_ceil(64));
             }
             let direct = phase_codes((0..size).map(label));
             assert_eq!(page.render(1, 1, false, None), json!({"day":1,"codes":direct.codes,"legend":direct.legend}));
