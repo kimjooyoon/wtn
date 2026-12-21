@@ -949,7 +949,9 @@ impl Tool {
                         "prefixItems":[{"type":"integer","minimum":0,"maximum":255},cost]}},
                         {"type":"string","pattern":"^(0|[1-9][0-9]{0,2}):(0|[1-9][0-9]{0,13})( (0|[1-9][0-9]{0,2}):(0|[1-9][0-9]{0,13})){0,255}$",
                         "description":"Strictly increasing zero-based row:cost pairs with the same bounds as array patches."}]});
-                    json!({"type":"array","minItems":1,"maxItems":255,"items":{
+                    json!({"type":["array","string"],"minLength":1,"maxLength":1019,
+                        "description":"For synchronized keyed polling, a string of ascending distinct slots or inclusive ranges such as 1-3 7 returns one watches token. Keep row order and costs locally. A member reset invalidates the entire group. Arrays return individual watches.",
+                        "minItems":1,"maxItems":255,"items":{
                         "type":"object","additionalProperties":false,
                         "oneOf":[{"required":["slot"],"not":{"required":["slots"]}},
                                  {"required":["slots","costs"],"properties":{"slot":false,"rotate":false,"costs":{"type":"string"}}}],
@@ -965,7 +967,9 @@ impl Tool {
                               {"type":"object","additionalProperties":false,"required":["patch"],
                                "properties":{"patch":patch}}]}}}})
                 }
-                EarningsWatches => json!({"type":"array","minItems":1,"maxItems":256,"items":{
+                EarningsWatches => json!({"type":["array","string"],"pattern":"^[0-9a-f]{64}$",
+                    "description":"Pass a shared fork token with keyed:true. Save watches from each reply, null on release. No slots array for shared tokens.",
+                    "minItems":1,"maxItems":256,"items":{
                     "type":"object","additionalProperties":false,"required":["slot","watch"],
                     "properties":{"slot":{"type":"integer","minimum":0,"maximum":255},"watch":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}}),
                 Tickets => {
@@ -1285,6 +1289,8 @@ impl Tool {
                                     && name(id)
                             })
                     }),
+                    EarningsTargets if v.is_string() => v.as_str().and_then(bundle_slots).is_some(),
+                    EarningsWatches if v.is_string() => args["keyed"] == true && v.as_str().is_some_and(watch_token),
                     EarningsWatches | EarningsTargets => v.as_array().is_some_and(|items| {
                         let fork = matches!(kind, EarningsTargets);
                         let limit = if fork { 255 } else { 256 };
@@ -1312,12 +1318,7 @@ impl Tool {
                                         )
                                     } else {
                                         item.as_object().is_some_and(|o| o.len() == 2)
-                                            && item["watch"].as_str().is_some_and(|key| {
-                                                key.len() == 64
-                                                    && key
-                                                        .bytes()
-                                                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-                                            })
+                                            && item["watch"].as_str().is_some_and(watch_token)
                                     }
                             })
                     }),
@@ -2696,6 +2697,7 @@ fn contiguous_batches(ids: &Value, batches: &[Value], min: usize) -> Option<(Val
 struct RangeReceipt {
     marker: deals::ClaimMarker,
     watches: Vec<EarningsWatch>,
+    bundles: Vec<EarningsBundle>,
     lane_start: Option<u32>,
     ids: Value,
     who: String,
@@ -2763,6 +2765,7 @@ impl RangeReceipt {
         }
         if let Some(last) = current.filter(|_| lane_start.is_none()) {
             last.watches.clear();
+            last.bundles.clear();
             last.repartition(ledger, parts, prefix, width);
             return Ok(last.result(ledger.day, cost));
         }
@@ -2781,7 +2784,15 @@ impl RangeReceipt {
                 part.counts.add(part.amounts.record(read(&id), who));
             }
         }
-        let receipt = Self { marker, watches: Vec::new(), lane_start, ids: ids.clone(), who: who.into(), parts };
+        let receipt = Self {
+            marker,
+            watches: Vec::new(),
+            bundles: Vec::new(),
+            lane_start,
+            ids: ids.clone(),
+            who: who.into(),
+            parts,
+        };
         let result = receipt.result(ledger.day, cost);
         *slot = Some(receipt);
         Ok(result)
@@ -2855,8 +2866,10 @@ impl RangeReceipt {
         })?;
         // Fan out once per refresh, even when thousands of claims changed.
         if dirty != [0; 4] {
-            for w in &mut self.watches {
-                for (dest, bits) in w.dirty.iter_mut().zip(dirty) {
+            let masks =
+                self.watches.iter_mut().map(|w| &mut w.dirty).chain(self.bundles.iter_mut().map(|g| &mut g.dirty));
+            for mask in masks {
+                for (dest, bits) in mask.iter_mut().zip(dirty) {
                     *dest |= bits;
                 }
             }
@@ -7530,6 +7543,57 @@ struct RouterCache {
     market_curve: Option<RewardCurve>,
 }
 
+fn watch_token(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+// All members consume the same batch ends together. Their local orders and
+// costs never enter the router, so a bundle needs no per-slot row storage.
+struct EarningsBundle {
+    slots: [u64; 4],
+    dirty: [u64; 4],
+    token: String,
+}
+
+fn bundle_slots(text: &str) -> Option<[u64; 4]> {
+    let mut mask = [0u64; 4];
+    let mut next = 0;
+    for field in text.split(' ') {
+        let (a, b) = field.split_once('-').unwrap_or((field, field));
+        let first = slot_index(a)?;
+        let last = slot_index(b)?;
+        if first < next || last < first {
+            return None;
+        }
+        for i in first..=last {
+            mask[i / 64] |= 1 << (i % 64);
+        }
+        next = last + 1;
+    }
+    (mask != [u64::MAX; 4]).then_some(mask)
+}
+
+fn members(mask: [u64; 4]) -> impl Iterator<Item = usize> {
+    mask.into_iter().enumerate().flat_map(|(word, mut bits)| {
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let i = word * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            Some(i)
+        })
+    })
+}
+
+impl RangeReceipt {
+    fn invalidate_bundle(&mut self, slot: Option<u8>) {
+        if let Some(i) = slot.map(usize::from) {
+            self.bundles.retain(|g| g.slots[i / 64] & (1 << (i % 64)) == 0);
+        }
+    }
+}
+
 struct EarningsWatch {
     dirty: [u64; 4],
     slot: Option<u8>,
@@ -7563,10 +7627,15 @@ impl EarningsWatch {
 // Each part appears once, even if all 256 slots have different ticket costs.
 fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Result<Value, String> {
     use std::fmt::Write;
-    let inputs = args["watches"].as_array().unwrap();
+    let inputs = args["watches"].as_array().map_or(&[][..], Vec::as_slice);
     let release = args["release"] == true;
     let expired = "earnings_watch_expired: repeat earnings with the original IDs and costs";
     let receipt = cache.receipt.as_mut().ok_or(expired)?;
+    let bundle = if let Some(key) = args["watches"].as_str() {
+        Some(receipt.bundles.iter().position(|g| g.token == key).ok_or(expired)?)
+    } else {
+        None
+    };
     let mut by_slot = [usize::MAX; 256];
     for (i, w) in receipt.watches.iter().enumerate() {
         if let Some(slot) = w.slot {
@@ -7587,7 +7656,7 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Resu
         cache.receipt = None;
         return Err(expired.into());
     }
-    let mut dirty = [0u64; 4];
+    let mut dirty = bundle.map_or([0; 4], |i| receipt.bundles[i].dirty);
     for &i in &selected {
         for (bits, more) in dirty.iter_mut().zip(receipt.watches[i].dirty) {
             *bits |= more;
@@ -7604,8 +7673,26 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Resu
         .collect();
     let mut slots = Vec::with_capacity(selected.len());
     let n = receipt.parts.len();
-    let ends =
-        (args["keyed"] == true).then(|| Value::Array(parts.iter().map(|&i| receipt.parts[i].last.into()).collect()));
+    let keyed = args["keyed"] == true;
+    let mut result =
+        json!({"revision":revision,"day":ledger.day,"columns":["gross","fee","net","free","earned","count","counts"]});
+    result["rows"] = Value::Array(rows);
+    if keyed {
+        result["batch_ends"] = Value::Array(parts.iter().map(|&i| receipt.parts[i].last.into()).collect());
+    }
+    if let Some(i) = bundle {
+        result["watches"] = if release {
+            receipt.bundles.swap_remove(i);
+            cache.finish_earnings_release(ledger);
+            Value::Null
+        } else {
+            let group = &mut receipt.bundles[i];
+            group.dirty = [0; 4];
+            group.token = deals::hash(format!("bundle:{}:{revision}", group.token).as_bytes());
+            Value::String(group.token.clone())
+        };
+        return Ok(result);
+    }
     let compact = args["compact"] == true && parts.len() > 1 && selected.len() > 1;
     let mut base = [0u8; 256];
     let first = &receipt.watches[selected[0]];
@@ -7613,7 +7700,7 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Resu
     let first_rows = compact.then(|| first.rows.clone());
     for i in selected {
         let watch = &mut receipt.watches[i];
-        if ends.is_some() {
+        if keyed {
             slots.push(Value::Array(vec![watch.slot.unwrap().into(), watch.next_token(&revision, release)]));
             continue;
         }
@@ -7654,13 +7741,7 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Resu
         receipt.watches.retain(|w| by_slot[usize::from(w.slot.unwrap())] != usize::MAX);
         cache.finish_earnings_release(ledger);
     }
-    let mut result =
-        json!({"revision":revision,"day":ledger.day,"columns":["gross","fee","net","free","earned","count","counts"]});
-    result["rows"] = Value::Array(rows);
     result["slots"] = Value::Array(slots);
-    if let Some(ends) = ends {
-        result["batch_ends"] = ends;
-    }
     Ok(result)
 }
 
@@ -7763,16 +7844,17 @@ fn valid_earnings_target(item: &Value, known_table: bool) -> bool {
         })
 }
 
-fn slot_pairs(text: &str) -> impl Iterator<Item = Option<(usize, usize)>> + '_ {
-    fn index(s: &str) -> Option<usize> {
-        if s.len() > 3 || s.starts_with('+') || (s.len() > 1 && s.starts_with('0')) {
-            return None;
-        }
-        s.parse::<u8>().ok().map(usize::from)
+fn slot_index(s: &str) -> Option<usize> {
+    if s.len() > 3 || s.starts_with('+') || (s.len() > 1 && s.starts_with('0')) {
+        return None;
     }
+    s.parse::<u8>().ok().map(usize::from)
+}
+
+fn slot_pairs(text: &str) -> impl Iterator<Item = Option<(usize, usize)>> + '_ {
     text.split(' ').map(|pair| {
         let (slot, rotate) = pair.split_once(':')?;
-        Some((index(slot)?, index(rotate)?))
+        Some((slot_index(slot)?, slot_index(rotate)?))
     })
 }
 
@@ -7807,6 +7889,27 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
     }
     let n = receipt.parts.len();
     let generation = cache.watch_generation.checked_add(1).ok_or(expired)?;
+    for g in &receipt.bundles {
+        for i in members(g.slots) {
+            busy[i] = true;
+        }
+    }
+    let ready = |index: usize| {
+        if busy[index] || !sessions.get(index).is_some_and(|s| s.ready) {
+            return Err(format!("slot {index}: need an initialized slot without an earnings watch"));
+        }
+        Ok(())
+    };
+    if let Some(text) = args["targets"].as_str() {
+        let slots = bundle_slots(text).ok_or(expired)?;
+        for i in members(slots) {
+            ready(i)?;
+        }
+        let token = deals::hash(format!("bundle:{}:{generation}:{text}", source.token()).as_bytes());
+        receipt.bundles.push(EarningsBundle { slots, dirty: source.dirty, token: token.clone() });
+        cache.watch_generation = generation;
+        return Ok(json!({"watches":token}));
+    }
     let targets = args["targets"].as_array().unwrap();
     // Each rotation fixes the entire part order for this source. Only reuse
     // a validated target when its complete cost input also matches.
@@ -7817,12 +7920,6 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
     let count = targets.iter().map(|t| t["slots"].as_str().map_or(1, |s| s.split(' ').count())).sum();
     let mut pending: Vec<EarningsWatch> = Vec::with_capacity(count);
     let mut watches = Vec::with_capacity(count);
-    let ready = |index: usize| {
-        if busy[index] || !sessions.get(index).is_some_and(|s| s.ready) {
-            return Err(format!("slot {index}: need an initialized slot without an earnings watch"));
-        }
-        Ok(())
-    };
     let mut add = |pending: &mut Vec<EarningsWatch>, index: usize, rows: WatchRows, token: String| {
         pending.push(EarningsWatch {
             slot: Some(index as u8),
@@ -8201,7 +8298,7 @@ fn trim_watches(watches: &mut Vec<EarningsWatch>) {
 impl RouterCache {
     fn finish_earnings_release(&mut self, ledger: &deals::Ledger) {
         let receipt = self.receipt.as_mut().unwrap();
-        if receipt.watches.is_empty() {
+        if receipt.watches.is_empty() && receipt.bundles.is_empty() {
             ledger.release_claims(self.receipt.take().unwrap().marker);
         } else {
             trim_watches(&mut receipt.watches);
@@ -8211,7 +8308,9 @@ impl RouterCache {
     fn start_earnings(&mut self, watch: Option<EarningsWatch>, result: &mut Value) {
         if let Some(mut w) = watch {
             result["watch"] = Value::String(w.token().to_owned());
-            let watches = &mut self.receipt.as_mut().unwrap().watches;
+            let receipt = self.receipt.as_mut().unwrap();
+            receipt.invalidate_bundle(w.slot);
+            let watches = &mut receipt.watches;
             watches.retain(|old| old.slot != w.slot);
             if let WatchRows::Exact(rows, _) = &mut w.rows {
                 for old in watches.iter() {
@@ -8360,8 +8459,13 @@ fn phase_alerts(m: &mut Market, sessions: &[Session], args: &Value, cache: &mut 
     }
     if args["with_earnings"] == true {
         let mut alerts = [None; 256];
-        if let Some(receipt) = cache.receipt.as_mut().filter(|r| !r.watches.is_empty()) {
+        if let Some(receipt) = cache.receipt.as_mut().filter(|r| !r.watches.is_empty() || !r.bundles.is_empty()) {
             if receipt.refresh(ledger).is_some() {
+                for g in &receipt.bundles {
+                    for i in members(g.slots) {
+                        alerts[i] = Some(g.dirty != [0; 4]);
+                    }
+                }
                 for watch in &receipt.watches {
                     if let Some(slot) = watch.slot {
                         alerts[usize::from(slot)] = Some(watch.dirty != [0; 4]);
@@ -8450,6 +8554,7 @@ fn reply(
             } else {
                 let session = &mut sessions[slot];
                 if let Some(receipt) = &mut cache.receipt {
+                    receipt.invalidate_bundle(session.slot);
                     receipt.watches.retain(|w| w.slot != session.slot);
                     trim_watches(&mut receipt.watches);
                 }
@@ -11466,6 +11571,72 @@ fn earnings_fork_cost_strings_are_bounded_canonical_decimal_lists() {
     let full = vec![MAX_BATCH_COST.to_string(); 256].join(" ");
     assert!(accepts(&full));
     assert!(!accepts(&format!("{full} 0")));
+}
+
+#[test]
+fn earnings_bundle_slot_ranges_are_bounded_and_distinct() {
+    for bad in [
+        "", "0-255", "1-0", "1-3 3", "2 1", "1 1", "256", "0-256", "-1", "1-", " 1", "1 ", "01", "0-01", "1  2", "+1",
+        "１", "1-2-3",
+    ] {
+        assert!(bundle_slots(bad).is_none(), "{bad}");
+    }
+    assert_eq!(
+        members(bundle_slots("0 62-65 127 128 255").unwrap()).collect::<Vec<_>>(),
+        [0, 62, 63, 64, 65, 127, 128, 255]
+    );
+    for omitted in 0..=255 {
+        let text = (0..=255).filter(|&i| i != omitted).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
+        assert!(members(bundle_slots(&text).unwrap()).eq((0..=255).filter(|&i| i != omitted)));
+    }
+}
+
+#[test]
+fn earnings_shared_cursor_rejects_stale_tokens_and_survives_source_release() {
+    let dir = std::env::temp_dir().join(format!("wtn-earnings-bundle-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let text = "deposit p 200\n";
+    std::fs::write(&path, text).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions = [0, 1, 2, 3].map(|slot| Session { slot: Some(slot), ready: slot != 3, ..Session::default() });
+    let mut cache = RouterCache::default();
+    let mut ask = |slot: usize, name: &str, args: Value| {
+        let req = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":name,"arguments":args,"_meta":{"io.github.kimjooyoon/session":slot}}});
+        reply(&mut market, None, false, &mut sessions, &mut cache, req).unwrap()
+    };
+    let args = json!({"who":"m","summary":true,"revision":"latest","watch":true,
+        "ids":{"ranges":[{"prefix":"j","first":"001","count":128,"step":2},{"prefix":"j","first":"000","count":128,"step":2}]},
+        "cost":[{"count":128,"cost":7},{"count":128,"cost":3}]});
+    let source = ask(0, "earnings", args)["result"]["structuredContent"]["watch"].take();
+    std::fs::write(&path, format!("{text}offer j001 p 10\n")).unwrap();
+    let fork = |targets: Value| json!({"watch":source,"targets":targets});
+    assert_eq!(ask(0, "earnings_fork", fork(json!("1-3")))["result"]["isError"], true);
+    let key = ask(0, "earnings_fork", fork(json!("1-2")))["result"]["structuredContent"]["watches"].take();
+    assert!(key.is_string());
+    assert_eq!(ask(0, "earnings_fork", fork(json!([{"slot":2}])))["result"]["isError"], true);
+    assert_eq!(ask(1, "earnings_changes", json!({"watch":key}))["result"]["isError"], true);
+    assert_eq!(ask(0, "earnings_group", json!({"watches":key}))["error"]["code"], -32602);
+    let release = ask(0, "earnings_changes", json!({"watch":source,"release":true}));
+    assert_eq!(release["result"]["structuredContent"]["changes"][0][1][5], 7);
+    let alerts = json!({"with_earnings":true});
+    assert_eq!(
+        ask(0, "phase_alerts", alerts.clone())["result"]["structuredContent"]["earnings"]["pending"],
+        json!([1, 2])
+    );
+    let poll = |key: &Value, release: bool| json!({"watches":key,"keyed":true,"release":release});
+    let first = ask(0, "earnings_group", poll(&key, false))["result"]["structuredContent"].take();
+    assert_eq!(first["batch_ends"], json!([255]));
+    assert_eq!(first["rows"].as_array().unwrap().len(), 1);
+    assert!(first.get("slots").is_none());
+    assert_ne!(first["watches"], key);
+    assert_eq!(ask(0, "earnings_group", poll(&key, true))["result"]["isError"], true);
+    let last = ask(0, "earnings_group", poll(&first["watches"], true))["result"]["structuredContent"].take();
+    assert_eq!(last["rows"], json!([]));
+    assert_eq!(last["watches"], Value::Null);
+    assert_eq!(ask(0, "earnings_group", poll(&first["watches"], false))["result"]["isError"], true);
+    assert!(cache.receipt.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
