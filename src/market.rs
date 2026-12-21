@@ -431,6 +431,7 @@ impl<'a> Actions<'a> {
     ) -> ControlFlow<()> {
         let (deals, needs) = (self.deals, self.needs);
         let todo = deals::todo(deals, who);
+        let mut prior = Inputs::default();
         let line = |(event, why): (String, String)| -> Vec<String> {
             let id = event.split(' ').nth(1).unwrap_or_default();
             let need = parts(id).0;
@@ -440,9 +441,14 @@ impl<'a> Actions<'a> {
                 Some(part) => format!("why {need} # what is wanted in the end; {} gives {part} for it", claim.by),
                 None => format!("why {need} # what is wanted"),
             });
-            let resolve = || if claim.phase == Phase::Offered { inputs(needs, deals, id, &claim) } else { Vec::new() };
-            if let Some(done) = event.strip_prefix("claim ") {
-                let inputs = resolve();
+            let done = event.strip_prefix("claim ");
+            let early = who == claim.payer && deals.day < Ledger::due(&claim);
+            let inputs = if claim.phase == Phase::Offered && (done.is_some() || early) {
+                prior.resolve(needs, deals, id, &claim)
+            } else {
+                &[]
+            };
+            if let Some(done) = done {
                 let inputs = inputs.iter().filter_map(|(thing, input)| Some((thing, input.as_ref()?)));
                 if let Some((thing, (from, input))) =
                     inputs.clone().find(|(_, (_, input))| input.phase == Phase::Offered)
@@ -470,10 +476,10 @@ impl<'a> Actions<'a> {
                     .chain([format!("# give {done} TEXT # {}", asked(why))])
                     .collect();
             }
-            let is_late = |(_, input): &(_, Option<(String, Source)>)| {
+            let is_late = |(_, input): &Input| {
                 input.as_ref().is_some_and(|(_, input)| input.phase != Phase::Offered && deals.day > input.since)
             };
-            if who == claim.payer && deals.day < Ledger::due(&claim) && !resolve().iter().all(is_late) {
+            if early && !inputs.iter().all(is_late) {
                 return Vec::new();
             }
             let given = Some(&claim).filter(|claim| claim.content.is_some() && !event.starts_with("refute "));
@@ -799,60 +805,79 @@ struct Source {
     since: u64,
 }
 
-fn inputs(document: &Document, deals: &Ledger, id: &str, claim: &Claim) -> Vec<(String, Option<(String, Source)>)> {
-    let (need, name) = parts(id);
-    document
-        .get(name, |product, _| {
-            if product.by != claim.by || product.takes.is_empty() {
-                return Vec::new();
-            }
-            let has = document.get(need, |need, _| owned(&need.has)).unwrap_or_default();
-            let mut pending = HashMap::new();
-            let mut result = Vec::with_capacity(product.takes.len());
-            for &thing in &product.takes {
-                if !has.iter().any(|s| s == thing) {
+type Input = (String, Option<(String, Source)>);
+
+#[derive(Default)]
+struct Inputs {
+    need: lines::Name,
+    payer: lines::Name,
+    rows: Vec<Input>,
+}
+
+impl Inputs {
+    fn resolve(&mut self, document: &Document, deals: &Ledger, id: &str, claim: &Claim) -> &[Input] {
+        let (need, name) = parts(id);
+        document
+            .get(name, |product, _| -> &[Input] {
+                if product.by != claim.by || product.takes.is_empty() {
+                    return &[];
+                }
+                let has = document.get(need, |need, _| owned(&need.has)).unwrap_or_default();
+                let required = product.takes.iter().copied().filter(|thing| !has.iter().any(|s| s == *thing));
+                if self.need == need
+                    && self.payer == claim.payer
+                    && self.rows.iter().map(|row| row.0.as_str()).eq(required.clone())
+                {
+                    return &self.rows;
+                }
+                self.need = need.into();
+                self.payer.clone_from(&claim.payer);
+                let result = &mut self.rows;
+                result.clear();
+                let mut pending = HashMap::new();
+                for thing in required {
                     if product.takes.len() > 1 {
                         pending.insert(thing, result.len());
                     }
                     result.push((thing.to_owned(), None));
                 }
-            }
-            if result.is_empty() {
-                return result;
-            }
-            for (from, other) in deals.called(need) {
-                if other.payer != claim.payer
-                    || !matches!(other.phase, Phase::Offered | Phase::Open | Phase::Disputed | Phase::Paid)
-                {
-                    continue;
+                if result.is_empty() {
+                    return result;
                 }
-                document.get(parts(&from).1, |provider, _| {
-                    if provider.by == other.by {
-                        for &thing in &provider.gives {
-                            let index = if product.takes.len() == 1 {
-                                (result[0].0 == thing).then_some(0)
-                            } else {
-                                pending.remove(thing)
-                            };
-                            if let Some(i) = index {
-                                let source = Source {
-                                    by: other.by.clone(),
-                                    phase: other.phase,
-                                    content: other.content,
-                                    since: other.since,
+                for (from, other) in deals.called(need) {
+                    if other.payer != claim.payer
+                        || !matches!(other.phase, Phase::Offered | Phase::Open | Phase::Disputed | Phase::Paid)
+                    {
+                        continue;
+                    }
+                    document.get(parts(&from).1, |provider, _| {
+                        if provider.by == other.by {
+                            for &thing in &provider.gives {
+                                let index = if product.takes.len() == 1 {
+                                    (result[0].0 == thing).then_some(0)
+                                } else {
+                                    pending.remove(thing)
                                 };
-                                result[i].1 = Some((from.clone(), source));
+                                if let Some(i) = index {
+                                    let source = Source {
+                                        by: other.by.clone(),
+                                        phase: other.phase,
+                                        content: other.content,
+                                        since: other.since,
+                                    };
+                                    result[i].1 = Some((from.clone(), source));
+                                }
                             }
                         }
+                    });
+                    if pending.is_empty() && result[0].1.is_some() {
+                        break;
                     }
-                });
-                if pending.is_empty() && result[0].1.is_some() {
-                    break;
                 }
-            }
-            result
-        })
-        .unwrap_or_default()
+                result
+            })
+            .unwrap_or_default()
+    }
 }
 
 fn part(document: &Document, id: &str, maker: &str) -> Option<String> {

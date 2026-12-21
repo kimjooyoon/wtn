@@ -834,6 +834,43 @@ fn who_calls_a_thing_by_another_name_is_told() {
 }
 
 #[test]
+fn repeated_inputs_follow_need_payer_order_and_fresh_ledger() {
+    let folder = Folder::new("shared-inputs");
+    let needs = "need n by ann wants result\nneed m by ann wants result\n\
+        product x by eve takes table chart gives result cost=5\n\
+        product y by eve takes chart table gives result cost=5\n\
+        product z by pal takes table chart gives result cost=5\n\
+        product a by bob gives table cost=5\nproduct b by mal gives chart cost=5\n";
+    let mut market = folder.market(needs, DEALS);
+    market
+        .ask(
+            "add",
+            "offer n.a ann 5 bob\noffer n.b ann 5 mal\noffer n.1.a pal 5 bob\n\
+        offer m.a ann 5 bob\noffer n.1.x ann 5 eve\noffer n.2.x ann 5 eve\n\
+        offer n.3.x pal 5 eve\noffer n.4.x ann 5 eve\noffer n.y ann 5 eve\n\
+        offer m.x ann 5 eve\noffer n.z ann 5 eve",
+        )
+        .unwrap();
+    let answer = market.ask("next", "eve").unwrap();
+    for (task, source) in
+        [("n.1.x", "n.a"), ("n.2.x", "n.a"), ("n.3.x", "n.1.a"), ("n.4.x", "n.a"), ("n.y", "n.b"), ("m.x", "m.a")]
+    {
+        assert!(
+            answer
+                .lines()
+                .any(|line| line.starts_with(&format!("# {task} has to wait:"))
+                    && line.ends_with(&format!("as {source}"))),
+            "{answer}"
+        );
+    }
+    assert!(answer.contains("# give n.z eve"), "{answer}");
+    market.ask("give", "n.a bob data").unwrap();
+    let fresh = market.ask("next", "eve").unwrap();
+    assert_eq!(fresh.matches("hasn't given chart yet, as n.b").count(), 4, "{fresh}");
+    assert!(fresh.contains("table yet, as n.1.a"), "{fresh}");
+}
+
+#[test]
 fn next_resolves_inputs_in_declared_order_from_the_first_eligible_claim() {
     let folder = Folder::new("input-order");
     let needs = "need n by ann wants summary has paper\n\
