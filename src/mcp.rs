@@ -474,6 +474,12 @@ const TOOLS: &[Tool] = &[
                     "Include earnings.pending and earnings.inactive slot numbers. Poll earnings_changes only for pending slots. Update day and revision for active slots with no pending rows.",
                 ),
             ),
+            (
+                "with_windows",
+                Flag(
+                    "Include windows.pending for retained phase queries at an older revision, even on unrelated edits. Poll those slots with their own ids.poll links. windows.inactive has initialized slots without a retained query.",
+                ),
+            ),
             ("with_activity", Flag("Include activity.pending and activity.inactive slot numbers for payer watches.")),
             (
                 "with_offers",
@@ -1707,7 +1713,7 @@ impl Tool {
                     {
                         return Ok(json!({"day":ledger.day,"revision":version,"poll":saved.token,"unchanged":true}));
                     }
-                    let ids = retained.map_or(&args["ids"], |p| &p.ids);
+                    let ids = retained.map_or(&args["ids"], |p| &p.plan.ids);
                     let Some((prefix, width, JobNumbers::Range(numbers))) = job_range(ids) else {
                         return Err("invalid phase range".into());
                     };
@@ -1736,7 +1742,7 @@ impl Tool {
                     let saved = page.as_ref().unwrap();
                     let order =
                         windows.map(|items| window_order(items, ids["count"].as_u64().unwrap(), keep || saved.slide()));
-                    let mut result = if let Some(plan) = retained.map(|p| &*p.order).or(order.as_deref()) {
+                    let mut result = if let Some(plan) = retained.map(|p| &*p.plan.order).or(order.as_deref()) {
                         saved.rows(ledger.day, repeat, plan)
                     } else {
                         saved.render(ledger.day, repeat, totals, window.flatten())
@@ -1748,13 +1754,19 @@ impl Tool {
                         result["poll"] = Value::String(token.clone());
                         result["revision"] = Value::String(version.clone());
                         if let Some(order) = order {
-                            session.window_poll = Some(Box::new(WindowPoll {
-                                ids: ids.clone(),
-                                order,
-                                repeat,
-                                revision: version,
-                                token,
-                            }));
+                            use std::hash::{DefaultHasher, Hash, Hasher};
+                            let mut hasher = DefaultHasher::new();
+                            order.as_flattened().hash(&mut hasher);
+                            let key = hasher.finish();
+                            let plan = peers
+                                .0
+                                .iter()
+                                .chain(peers.1)
+                                .filter_map(|s| s.window_poll.as_ref().map(|p| &p.plan))
+                                .find(|p| p.key == key && p.order == order && p.ids == *ids)
+                                .cloned()
+                                .unwrap_or_else(|| Rc::new(WindowPlan { key, ids: ids.clone(), order }));
+                            session.window_poll = Some(Box::new(WindowPoll { plan, repeat, revision: version, token }));
                         } else {
                             let poll = session.window_poll.as_mut().unwrap();
                             poll.token = token;
@@ -7490,9 +7502,14 @@ fn phase_codes(phases: impl Iterator<Item = Option<&'static str>>) -> PhaseCodes
     encoded
 }
 
-struct WindowPoll {
+struct WindowPlan {
+    key: u64,
     ids: Value,
     order: Box<[[u16; 4]]>,
+}
+
+struct WindowPoll {
+    plan: Rc<WindowPlan>,
     repeat: usize,
     revision: String,
     token: String,
@@ -8870,6 +8887,13 @@ fn phase_alerts(m: &mut Market, sessions: &[Session], args: &Value, cache: &mut 
         json!({"pending":pending,"inactive":inactive})
     };
     let mut result = group(ledger.phase_alerts(), true);
+    if args["with_windows"] == true {
+        let mut alerts = [None; 256];
+        for (i, s) in ready.clone() {
+            alerts[i] = s.window_poll.as_ref().map(|p| p.revision != revision);
+        }
+        result["windows"] = group(alerts, false);
+    }
     result["day"] = json!(ledger.day);
     result["revision"] = Value::String(revision);
     if args["with_activity"] == true {

@@ -30,7 +30,11 @@ pub(super) fn entry(slot: Option<usize>, choices: Value, linked: bool) -> Value 
             if name == "phase_alerts" && slot.is_none() {
                 continue;
             }
-            let args = if name == "offers" { json!({"revision":"snapshot"}) } else { json!({}) };
+            let args = match name {
+                "offers" => json!({"revision":"snapshot"}),
+                "phase_alerts" => json!({"with_windows":true}),
+                _ => json!({}),
+            };
             links[name] = read_link(slot, name, args, true);
         }
     }
@@ -439,6 +443,77 @@ mod tests {
         let init = json!({"method":"initialize","params":{"_meta":metadata(Some(1))}});
         assert!(call(&init).get("result").is_some());
         assert_eq!(call(latest)["result"]["isError"], true);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn window_alerts_follow_slot_revisions_without_consuming_polls() {
+        let dir = std::env::temp_dir().join(format!("wtn-window-alerts-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("market.deals");
+        let initial = "deposit p 100\noffer j000 p 10\n";
+        std::fs::write(&path, initial).unwrap();
+        let mut market = Market::connect(dir.to_str().unwrap());
+        let mut slots = [0, 1, 2, 3, 4].map(|i| Session {
+            slot: Some(i),
+            ready: i != 4,
+            reset_watches: true,
+            ..Session::default()
+        });
+        let mut cache = Default::default();
+        let mut call = |slots: &mut [Session], link: &Value| {
+            let req = json!({"jsonrpc":"2.0","id":1,"method":link["method"],"params":link["params"]});
+            super::super::reply(&mut market, None, false, slots, &mut cache, req).unwrap()
+        };
+        let start = |slot, prefix, repeat| {
+            read_link(
+                Some(slot),
+                "phases",
+                json!({"ids":{"prefix":prefix,"first":"000","count":256},"windows":[[0,256],[1,128,2]],"retain":true,"repeat":repeat}),
+                true,
+            )
+        };
+        let a = call(&mut slots, &start(0, "j", 1));
+        let b = call(&mut slots, &start(1, "j", 2));
+        let c = call(&mut slots, &start(3, "k", 1));
+        let plan = |i: usize| &slots[i].window_poll.as_ref().unwrap().plan;
+        assert!(std::rc::Rc::ptr_eq(plan(0), plan(1)));
+        assert!(!std::rc::Rc::ptr_eq(plan(0), plan(3)));
+        let links = &a["result"]["_meta"][KEY]["_links"];
+        let init = entry(Some(0), json!({}), true);
+        let alerts = &init["_links"]["phase_alerts"];
+        assert!(links.get("alerts").is_none());
+        assert_eq!(alerts, &read_link(Some(0), "phase_alerts", json!({"with_windows":true}), true));
+        let idle = call(&mut slots, alerts);
+        assert_eq!(idle["result"]["structuredContent"]["windows"], json!({"pending":[],"inactive":[2]}));
+        assert_eq!(&idle["result"]["_meta"][KEY]["_links"]["poll"], alerts);
+        assert!(
+            call(&mut slots, &read_link(Some(1), "phase_alerts", json!({}), true))["result"]["structuredContent"]
+                .get("windows")
+                .is_none()
+        );
+        assert_eq!(
+            call(&mut slots, &read_link(Some(1), "phase_alerts", json!({"with_windows":1}), true))["error"]["code"],
+            -32602
+        );
+        std::fs::write(&path, format!("{initial}offer j001 p 10\n")).unwrap();
+        let changed = call(&mut slots, alerts);
+        assert_eq!(changed, call(&mut slots, alerts));
+        assert_eq!(changed["result"]["structuredContent"]["windows"], json!({"pending":[0,1,3],"inactive":[2]}));
+        assert_eq!(call(&mut slots, &links["poll"])["result"]["structuredContent"]["rows"][0], json!([2, 254]));
+        assert_eq!(call(&mut slots, alerts)["result"]["structuredContent"]["windows"]["pending"], json!([1, 3]));
+        let other = call(&mut slots, &b["result"]["_meta"][KEY]["_links"]["poll"]);
+        assert_eq!(other["result"]["structuredContent"]["rows"][0], json!([4, 508]));
+        assert_eq!(
+            other["result"]["structuredContent"]["revision"],
+            changed["result"]["structuredContent"]["revision"]
+        );
+        let unrelated = call(&mut slots, &c["result"]["_meta"][KEY]["_links"]["poll"]);
+        assert_eq!(unrelated["result"]["structuredContent"]["rows"], c["result"]["structuredContent"]["rows"]);
+        call(&mut slots, &json!({"method":"initialize","params":{"_meta":metadata(Some(1))}}));
+        assert_eq!(
+            call(&mut slots, alerts)["result"]["structuredContent"]["windows"],
+            json!({"pending":[],"inactive":[1,2]})
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
