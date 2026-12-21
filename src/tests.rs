@@ -1807,6 +1807,70 @@ fn poll_skips_gap_advice_across_batches_and_settles_new_products() {
 }
 
 #[test]
+fn poll_pages_matches_separate_pages_even_with_repeated_instructions() {
+    let a = Folder::new("separate-pages");
+    let b = Folder::new("combined-pages");
+    let needs = "need n by payer wants x \"requested\"\n";
+    let mut ledger = String::from("deposit payer 10000\ndeposit ann 1000\n");
+    for n in 0..53 {
+        ledger.push_str(&format!("offer n.job{n} payer 10 ann\n"));
+    }
+    let mut single = a.market(needs, &ledger);
+    let mut many = b.market(needs, &ledger);
+    for m in [&mut single, &mut many] {
+        for n in 0..65 {
+            m.ask("want", &format!("x{n} payer 5 starts hi")).unwrap();
+        }
+        m.ask("poll", "bob").unwrap();
+    }
+    let names = "ann bob bob eve";
+    let mut expected = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for _ in 0..2 {
+        let page: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&single.ask("poll", names).unwrap()).unwrap();
+        for (who, text) in page {
+            expected.entry(who).or_default().push(text);
+        }
+    }
+    assert_eq!(expected["ann"][0].matches("why n #").count(), 10);
+    assert!(!expected["ann"][1].contains("why n #"));
+    let groups: Vec<(Vec<String>, Vec<String>)> =
+        serde_json::from_str(&many.ask("poll-pages", "2 ann bob bob eve").unwrap()).unwrap();
+    for (parts, agents) in groups {
+        for who in agents {
+            assert_eq!(parts.join(&who), expected.remove(&who).unwrap().join("\n"));
+            assert_eq!(single.deals.remembered(&who), many.deals.remembered(&who));
+        }
+    }
+    assert!(expected.is_empty());
+    for (cmd, args) in [("poll", names), ("wait", "ann 0"), ("poll-groups", names)] {
+        assert_eq!(single.ask(cmd, args), many.ask(cmd, args));
+    }
+}
+
+#[test]
+fn poll_pages_checks_bounds_before_delivery() {
+    let folder = Folder::new("bounded-pages");
+    let mut ledger = String::from("deposit payer 10000000\n");
+    let hash = deals::hash(b"x");
+    for i in 0..1001 {
+        ledger.push_str(&format!("offer j{i:04} payer {} sha256-{hash}\n", 2000 - i));
+    }
+    let mut m = folder.market("", &ledger);
+    for bad in ["", "1", "0 ann", "51 ann", "-1 ann", "1.2 ann", "100000000000000000000 ann"] {
+        assert!(m.ask("poll-pages", bad).is_err());
+    }
+    assert!(m.deals.remembered("ann").is_empty());
+    let groups: Vec<(Vec<String>, Vec<String>)> =
+        serde_json::from_str(&m.ask("poll-pages", "50 ann").unwrap()).unwrap();
+    assert_eq!(groups[0].0.join("ann").lines().count(), 1000);
+    assert_eq!(m.ask("poll-pages", "1 ann").unwrap(), "[]");
+    m.ask("add", "cancel j0000 payer").unwrap();
+    assert!(m.ask("wait", "ann 0").unwrap().contains("j1000"));
+    assert!(!m.deals.remembered("ann").contains("j0000"));
+}
+
+#[test]
 fn full_notification_pages_retain_late_deeds_and_forget_removed_ones() {
     let folder = Folder::new("poll-pages");
     let mut market = folder.market("", "deposit payer 1000000\n");

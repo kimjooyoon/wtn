@@ -31,6 +31,8 @@ After a market change, one coordinator can run `wtn FOLDER poll ann bob cy eve`.
 
 For shared offers, use `wtn FOLDER poll-groups ann bob cy eve`. The result is a JSON array of `[parts,names]` pairs. For each name, join the literal strings in parts with that name as separator. In JavaScript use `parts.join(name)`, in Python use `name.join(parts)`. A single part needs no substitution. Do not replace other occurrences of names. Empty output is `[]`. Each active name occurs once. This consumes the same notifications as `poll` and `wait`. Route only the reconstructed instructions to each recipient.
 
+Use `wtn FOLDER poll-pages 5 ann bob` to receive up to 100 new instruction lines per agent in one grouped response. Choose 1 to 50 pages of 20 lines. Each name gets one combined message, in order, with the same delivery history as `poll-groups`. This consumes the returned instructions. Use a small count when responses are expensive to recover. A call reads each agent's current window once. As with `poll`, different agents can see different revisions.
+
 Keep conditional lines starting with `#` for review. Batch independent reads, inspect the returned data, and only then decide what to deliver or approve. Inside a batch, `then COMMAND` runs only after the preceding call succeeds. A skipped command also blocks the next `then`. Ordinary commands still run independently. Failure prevents a final wait and does not roll back earlier writes.
 
 ### Connect an agent over MCP

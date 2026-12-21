@@ -4,7 +4,7 @@
 //! waits for it costs nothing, and its end is what wakes the agent. So an agent costs as much as what happens, and not
 //! as much as the time that passes (Gavrilov, arXiv:2612.25264).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::ControlFlow;
 use std::os::unix::process::parent_id;
 use std::thread::sleep;
@@ -35,19 +35,25 @@ fn deed(line: &str) -> Option<&str> {
 
 // Only discard a remembered deed after checking the entire window. Once
 // every old deed is accounted for and the page is full, the rest cannot affect it.
-fn unseen(actions: &mut Actions<'_>, who: &str, told: &mut BTreeSet<&str>) -> Vec<String> {
+fn unseen(actions: &mut Actions<'_>, who: &str, told: &mut BTreeSet<&str>, limit: usize) -> Vec<String> {
     let mut retained = BTreeSet::new();
     let mut new = Vec::new();
+    let mut earlier = HashSet::new();
     let _ = actions.for_agent(who, LOOKED_AT, told, |action| {
         for line in action.lines() {
             let Some(key) = deed(line) else { continue };
             if let Some(&old) = told.get(key) {
                 retained.insert(old);
-            } else if new.len() < SHOWN {
+            } else if new.len() < limit && !earlier.contains(key) {
                 new.push(line.to_owned());
+                // A separate poll would remember the completed page. Keep
+                // duplicates inside one page, but skip them on later pages.
+                if new.len() < limit && new.len().is_multiple_of(SHOWN) {
+                    earlier.extend(new[new.len() - SHOWN..].iter().filter_map(|s| deed(s).map(str::to_owned)));
+                }
             }
         }
-        if new.len() == SHOWN && retained.len() == told.len() {
+        if new.len() == limit && retained.len() == told.len() {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -84,8 +90,15 @@ fn parts<'a>(who: &str, lines: impl Iterator<Item = &'a str>) -> Vec<String> {
 }
 
 impl Market {
+    pub fn poll_pages(&mut self, argument: &str) -> Result<String, String> {
+        let usage = "poll-pages COUNT WHO ... requires 1 to 50 pages and at least one name";
+        let (count, names) = argument.split_once(char::is_whitespace).ok_or(usage)?;
+        let count = count.parse::<usize>().ok().filter(|n| (1..=LOOKED_AT / SHOWN).contains(n)).ok_or(usage)?;
+        self.poll(names, true, count * SHOWN)
+    }
+
     /// One coordinator checks its agents after a document change. A quiet agent costs no write.
-    pub fn poll(&mut self, names: &str, grouped: bool) -> Result<String, String> {
+    pub fn poll(&mut self, names: &str, grouped: bool, limit: usize) -> Result<String, String> {
         let names: BTreeSet<_> = names.split_whitespace().collect();
         if names.is_empty() {
             return Err("poll needs at least one name".into());
@@ -106,9 +119,11 @@ impl Market {
             let mut actions = Actions::new(self.deals.read()?, self.needs.ready(["gaps"])?);
             for (who, remembered) in notes {
                 let mut told = remembered.lines().collect();
-                let new = unseen(&mut actions, who, &mut told);
+                let new = unseen(&mut actions, who, &mut told, limit);
                 if !new.is_empty() {
-                    let note = told.into_iter().chain(new.iter().filter_map(|line| deed(line)));
+                    let previous = (new.len() - 1) / SHOWN * SHOWN;
+                    told.extend(new[..previous].iter().filter_map(|s| deed(s)));
+                    let note = told.into_iter().chain(new[previous..].iter().filter_map(|line| deed(line)));
                     if let Some(ready) = &mut ready {
                         ready.serialize_entry(who, &new.join("\n")).map_err(|e| e.to_string())?;
                         updates.push((who, note.collect::<Vec<_>>().join("\n")));
@@ -160,7 +175,7 @@ impl Market {
             if who.is_empty() {
                 return Err("next needs a name".into());
             }
-            let new = unseen(&mut Actions::new(self.deals.read()?, self.needs.ready(["gaps"])?), who, &mut told);
+            let new = unseen(&mut Actions::new(self.deals.read()?, self.needs.ready(["gaps"])?), who, &mut told, SHOWN);
             rested = rested.max(start.checked_sub(SAVED).unwrap_or(start)) + (start.elapsed() * REST).min(LONGEST);
             if !new.is_empty() {
                 self.tell(who, told.into_iter().chain(new.iter().map(String::as_str)));
