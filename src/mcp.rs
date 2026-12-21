@@ -2006,9 +2006,9 @@ struct RangeReceipt {
 
 struct ReceiptPart {
     last: u32,
-    count: usize,
+    count: u16,
     amounts: Earnings,
-    counts: std::collections::BTreeMap<&'static str, usize>,
+    counts: ClaimCounts,
 }
 
 impl RangeReceipt {
@@ -2027,7 +2027,7 @@ impl RangeReceipt {
             && last.ids == *ids
             && last.who == who
             && last.parts.len() == len
-            && last.parts.iter().enumerate().all(|(i, part)| part.count == size(i))
+            && last.parts.iter().enumerate().all(|(i, part)| usize::from(part.count) == size(i))
             && last.refresh(ledger).is_some()
         {
             return Ok(last.result(ledger.day, cost));
@@ -2047,11 +2047,11 @@ impl RangeReceipt {
         for count in (0..len).map(size) {
             let last = numbers.nth(count - 1).unwrap();
             let mut amounts = Earnings::default();
-            let mut counts = std::collections::BTreeMap::new();
+            let mut counts = ClaimCounts::default();
             for _ in 0..count {
-                *counts.entry(amounts.record(read(jobs.next().unwrap()), who)).or_default() += 1;
+                counts.add(amounts.record(read(jobs.next().unwrap()), who));
             }
-            parts.push(ReceiptPart { last, count, amounts, counts });
+            parts.push(ReceiptPart { last, count: count.try_into().unwrap(), amounts, counts });
         }
         let receipt = Self { marker, ids: ids.clone(), who: who.into(), parts };
         let result = receipt.result(ledger.day, cost);
@@ -2069,15 +2069,12 @@ impl RangeReceipt {
             let number = id.strip_prefix(prefix)?.parse::<u32>().ok()?;
             let index = self.parts.partition_point(|part| part.last < number);
             let part = self.parts.get_mut(index)?;
-            let old = before.map_or("missing", |(phase, by)| claim_label(phase, &by, &self.who));
+            let old = before.map_or(ClaimLabel::Missing, |(phase, by)| claim_label(phase, &by, &self.who));
             let new = part.amounts.record(read(&id), &self.who);
             if old != new {
-                let count = part.counts.get_mut(old)?;
-                *count -= 1;
-                if *count == 0 {
-                    part.counts.remove(old);
-                }
-                *part.counts.entry(new).or_default() += 1;
+                let count = &mut part.counts.0[old as usize];
+                *count = count.checked_sub(1)?;
+                part.counts.add(new);
             }
         }
         Some(())
@@ -2088,14 +2085,14 @@ impl RangeReceipt {
             for (batch, part) in batches.iter_mut().zip(&self.parts) {
                 let cost = batch["cost"].as_i64().unwrap();
                 *batch = Value::Null;
-                *batch = part.amounts.row(cost, [part.count.into(), json!(part.counts)]);
+                *batch = part.amounts.row(cost, [part.count.into(), part.counts.value()]);
             }
             return earnings_rows(&self.who, day, batches, true);
         }
         let part = &self.parts[0];
         let mut totals = part.amounts.totals(&self.who, day, cost.as_i64().unwrap());
         totals["count"] = part.count.into();
-        totals["counts"] = json!(part.counts);
+        totals["counts"] = part.counts.value();
         totals
     }
 }
@@ -2114,38 +2111,96 @@ fn receipt_columns(summary: bool) -> [&'static str; 2] {
     if summary { ["count", "counts"] } else { ["codes", "legend"] }
 }
 
-fn receipt_values(summary: bool, labels: impl Iterator<Item = &'static str>) -> [Value; 2] {
+fn receipt_values(summary: bool, labels: impl Iterator<Item = ClaimLabel>) -> [Value; 2] {
     if summary {
-        let mut counts = std::collections::BTreeMap::<_, usize>::new();
+        let mut counts = ClaimCounts::default();
+        let mut total = 0;
         for label in labels {
-            *counts.entry(label).or_default() += 1;
+            counts.add(label);
+            total += 1;
         }
-        [counts.values().sum::<usize>().into(), json!(counts)]
+        [total.into(), counts.value()]
     } else {
-        let encoded = phase_codes(labels.map(Some));
+        let encoded = phase_codes(labels.map(|label| Some(label.name())));
         [Value::String(encoded.codes), encoded.legend]
     }
 }
 
-fn receipt_labels(result: &mut Value, summary: bool, labels: impl Iterator<Item = &'static str>) {
+fn receipt_labels(result: &mut Value, summary: bool, labels: impl Iterator<Item = ClaimLabel>) {
     for (key, value) in receipt_columns(summary).into_iter().zip(receipt_values(summary, labels)) {
         result[key] = value;
     }
 }
 
-fn claim_label(phase: deals::Phase, by: &str, who: &str) -> &'static str {
+#[derive(Clone, Copy, PartialEq)]
+enum ClaimLabel {
+    Paid,
+    Missing,
+    Offered,
+    OtherMaker,
+    Open,
+    Disputed,
+    Refuted,
+    Lapsed,
+    Cancelled,
+    Ignored,
+    Transfer,
+    ZeroNet,
+}
+
+impl ClaimLabel {
+    const NAMES: [&'static str; Self::ZeroNet as usize + 1] = [
+        "paid",
+        "missing",
+        "offered",
+        "other_maker",
+        "open",
+        "disputed",
+        "refuted",
+        "lapsed",
+        "cancelled",
+        "ignored",
+        "transfer",
+        "zero_net",
+    ];
+
+    fn name(self) -> &'static str {
+        Self::NAMES[self as usize]
+    }
+}
+
+// At most 32,768 distinct jobs per receipt, including published payments.
+#[derive(Default)]
+struct ClaimCounts([u16; ClaimLabel::NAMES.len()]);
+
+impl ClaimCounts {
+    fn add(&mut self, label: ClaimLabel) {
+        self.0[label as usize] += 1;
+    }
+
+    fn value(&self) -> Value {
+        ClaimLabel::NAMES
+            .into_iter()
+            .zip(self.0)
+            .filter(|&(_, n)| n != 0)
+            .map(|(name, n)| (name.to_owned(), Value::from(n)))
+            .collect()
+    }
+}
+
+fn claim_label(phase: deals::Phase, by: &str, who: &str) -> ClaimLabel {
     use deals::Phase;
     match phase {
-        Phase::Given => "transfer",
-        _ if !by.is_empty() && by != who => "other_maker",
-        Phase::Paid => "paid",
-        Phase::Offered => "offered",
-        Phase::Open => "open",
-        Phase::Disputed => "disputed",
-        Phase::Refuted => "refuted",
-        Phase::Lapsed => "lapsed",
-        Phase::Cancelled => "cancelled",
-        Phase::Ignored => "ignored",
+        Phase::Given => ClaimLabel::Transfer,
+        _ if !by.is_empty() && by != who => ClaimLabel::OtherMaker,
+        Phase::Paid => ClaimLabel::Paid,
+        Phase::Offered => ClaimLabel::Offered,
+        Phase::Open => ClaimLabel::Open,
+        Phase::Disputed => ClaimLabel::Disputed,
+        Phase::Refuted => ClaimLabel::Refuted,
+        Phase::Lapsed => ClaimLabel::Lapsed,
+        Phase::Cancelled => ClaimLabel::Cancelled,
+        Phase::Ignored => ClaimLabel::Ignored,
     }
 }
 
@@ -2157,16 +2212,16 @@ struct Earnings {
 }
 
 impl Earnings {
-    fn record(&mut self, claim: Option<deals::ClaimView<'_>>, who: &str) -> &'static str {
-        let Some(c) = claim else { return "missing" };
+    fn record(&mut self, claim: Option<deals::ClaimView<'_>>, who: &str) -> ClaimLabel {
+        let Some(c) = claim else { return ClaimLabel::Missing };
         let label = claim_label(c.phase, c.by, who);
-        if label == "paid" {
+        if label == ClaimLabel::Paid {
             let net = c.payout().unwrap();
             self.gross += c.amount;
             self.earned += net.earned;
             self.free += net.free;
             if net.sum() == 0 {
-                return "zero_net";
+                return ClaimLabel::ZeroNet;
             }
         }
         label
@@ -2278,7 +2333,7 @@ fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64, summar
                 } else {
                     let mut groups = std::collections::BTreeMap::<&str, Vec<&str>>::new();
                     for id in value.as_array().unwrap().iter().filter_map(Value::as_str) {
-                        groups.entry(status(id)).or_default().push(id);
+                        groups.entry(status(id).name()).or_default().push(id);
                     }
                     result["ids_by_status"] = json!(groups);
                 }

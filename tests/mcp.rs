@@ -6352,3 +6352,29 @@ fn earnings_partitions_follow_edits_boundaries_new_costs_and_replacements() {
     assert_eq!(page(5)["rows"][0][8]["paid"], 2);
     assert_eq!(page(9)["rows"][0][8]["offered"], 1);
 }
+
+#[test]
+fn earnings_count_a_full_range_and_remove_the_last_empty_bucket() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-count-limit-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    fs::write(&path, "deposit p 100\n").unwrap();
+    let ids = json!({"prefix":"j","first":"00000","count":32768});
+    let cost = json!([{"count":1,"cost":0},{"count":32767,"cost":1}]);
+    let calls = [json!(0), cost.clone(), cost, json!(0)]
+        .into_iter()
+        .map(|cost| ("earnings", json!({"who":"m","ids":ids,"cost":cost,"summary":true,"revision":"latest"})))
+        .collect();
+    let replies = session_after(&dir.0, &[], calls, |i| {
+        if i == 1 {
+            let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(f, "offer j00000 p 10\noffer j32767 p 12").unwrap();
+        }
+    });
+    let row = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(row(0)["counts"], json!({"missing":32768}));
+    assert_eq!(row(1)["rows"][0][8], json!({"missing":1}));
+    assert_eq!(row(2)["rows"][0][8], json!({"offered":1}));
+    assert_eq!(row(2)["rows"][1][8], json!({"missing":32766,"offered":1}));
+    assert_eq!(row(3)["counts"], json!({"missing":32766,"offered":2}));
+}
