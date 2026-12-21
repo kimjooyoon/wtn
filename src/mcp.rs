@@ -13,7 +13,7 @@ use wtn::{MAX_BATCH_COST, id_word as name, ordered_range, profitable_prefix};
 const VERSION: &str = "2025-11-25";
 pub(super) const LIMIT: usize = 1024 * 1024;
 
-fn json_bytes(value: &Value) -> usize {
+fn json_bytes(value: &impl serde::Serialize) -> usize {
     struct Count(usize);
     impl Write for Count {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -2230,29 +2230,96 @@ struct ReceiptIds {
     revision: String,
     ids: Value,
     offsets: Box<[u32]>,
+    count: usize,
     bytes: usize,
 }
 
 impl ReceiptIds {
+    const BLOCK: usize = 128;
+
     fn new(slot: Option<u8>, revision: &str, mut ids: Value) -> Self {
-        if let Some(names) = ids.as_array() {
-            let mut text = String::new();
-            for name in names {
-                if !text.is_empty() {
-                    text.push(' ');
-                }
-                text.push_str(name.as_str().unwrap());
+        use sha2::{Digest, Sha256};
+        struct Binding(Sha256, usize);
+        impl Write for Binding {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.update(data);
+                self.1 += data.len();
+                Ok(data.len())
             }
-            text.shrink_to_fit();
-            ids = Value::String(text);
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
         }
-        let offsets = compact_ids(&ids).map_or_else(Box::<[u32]>::default, |(_, text)| {
-            std::iter::once(0).chain(text.match_indices(' ').map(|(i, _)| (i + 1) as u32)).collect()
-        });
-        let input = serde_json::to_vec(&("receipts", slot, revision, &ids)).unwrap();
-        let bytes = input.len() + std::mem::size_of_val(&*offsets);
-        Self { token: deals::hash(&input), revision: revision.to_owned(), ids, offsets, bytes }
+        if let Some(names) = ids.as_array() {
+            ids = joined_ids(names.iter().map(|v| v.as_str().unwrap()));
+            if let Value::String(text) = &mut ids {
+                text.shrink_to_fit();
+            }
+        }
+        let mut binding = Binding(Sha256::new(), 0);
+        serde_json::to_writer(&mut binding, &("receipts", slot, revision, &ids)).unwrap();
+        let token = lines::to_hex(&binding.0.finalize());
+        let mut bytes = binding.1;
+        let mut offsets = Vec::new();
+        let mut count = 0;
+        if let Some((prefix, text)) = compact_ids(&ids) {
+            if let Some(mut range) = ordered_range(text.split(' ')) {
+                if !prefix.is_empty() {
+                    range["prefix"] = format!("{prefix}{}", range["prefix"].as_str().unwrap()).into();
+                }
+                bytes = json_bytes(&("receipts", slot, revision, &range));
+                ids = range;
+            } else {
+                count = 1;
+                offsets.push(0);
+                for (i, _) in text.match_indices(' ') {
+                    if count % Self::BLOCK == 0 {
+                        offsets.push((i + 1) as u32);
+                    }
+                    count += 1;
+                }
+                bytes += std::mem::size_of_val(offsets.as_slice());
+            }
+        }
+        Self { token, revision: revision.to_owned(), ids, offsets: offsets.into_boxed_slice(), count, bytes }
     }
+
+    fn words(&self, start: usize) -> Result<impl Iterator<Item = &str>, String> {
+        if start >= self.count {
+            return Err("cursor outside receipt IDs".into());
+        }
+        let offset = self.offsets[start / Self::BLOCK] as usize;
+        let text = compact_ids(&self.ids).unwrap().1;
+        Ok(text[offset..].split(' ').skip(start % Self::BLOCK))
+    }
+}
+
+#[test]
+fn retained_receipt_blocks_preserve_bindings_and_positions() {
+    let names = (0..32768).map(|i| format!("주문-{:06}", i * 3)).collect::<Vec<_>>();
+    let text = names.join(" ");
+    let original = serde_json::to_vec(&("receipts", Some(2), "rev", &text)).unwrap();
+    let saved = ReceiptIds::new(Some(2), "rev", json!(names));
+    assert_eq!(saved.token, deals::hash(&original));
+    assert!(saved.bytes < 256 && saved.offsets.is_empty());
+    let (_, mut jobs) = compact_jobs(&saved.ids).unwrap();
+    for name in &names {
+        assert_eq!(jobs.next(), Some(name.as_str()));
+    }
+    assert!(jobs.next().is_none());
+    let prefixed = ReceiptIds::new(None, "rev", json!({"prefix":"x","suffixes":text}));
+    let (_, mut jobs) = compact_jobs(&prefixed.ids).unwrap();
+    for name in &names {
+        assert_eq!(jobs.next().unwrap(), format!("x{name}"));
+    }
+    let mut names = names;
+    names[32767] = names[0].clone();
+    let saved = ReceiptIds::new(None, "rev", json!(names));
+    assert_eq!(saved.offsets.len(), 256);
+    for i in [0, 1, 127, 128, 129, 255, 256, 32511, 32767] {
+        assert!(saved.words(i).unwrap().take(3).eq(names[i..].iter().take(3).map(String::as_str)));
+    }
+    assert!(saved.words(32768).is_err());
 }
 
 fn receipts(
@@ -2300,10 +2367,8 @@ fn receipts(
                     count
                 }
                 JobIds::Borrowed(words) if let Some(saved) = saved => {
-                    let offset = *saved.offsets.get(start).ok_or("cursor outside receipt IDs")?;
-                    let text = compact_ids(ids).unwrap().1;
-                    *words = Box::new(text[offset as usize..].split(' '));
-                    saved.offsets.len()
+                    *words = Box::new(saved.words(start)?);
+                    saved.count
                 }
                 JobIds::Borrowed(words) => {
                     if start > 0 {
