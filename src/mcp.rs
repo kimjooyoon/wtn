@@ -7560,6 +7560,53 @@ struct EarningsBundle {
     token: String,
 }
 
+impl EarningsBundle {
+    // Validated cursors are 64 ASCII hex digits. The first byte only selects a
+    // chain; compare the full token and unlink each match to reject repeats.
+    fn select(groups: &[Self], keys: &str, selected: &mut [usize]) -> Option<()> {
+        if selected.len() == 1 {
+            selected[0] = groups.iter().position(|g| g.token == keys)?;
+            return Some(());
+        }
+        let bucket = |s: &str| usize::from_str_radix(s.get(..2)?, 16).ok();
+        // The first half holds bucket heads, the second each group's successor.
+        let mut links = [u16::MAX; 512];
+        for (i, g) in groups.iter().enumerate() {
+            links[256 + i] = std::mem::replace(&mut links[bucket(&g.token)?], i as u16);
+        }
+        for (out, key) in selected.iter_mut().zip(keys.split(' ')) {
+            let mut link = bucket(key)?;
+            loop {
+                let i = usize::from(links[link]);
+                if groups.get(i)?.token == key {
+                    links[link] = links[256 + i];
+                    *out = i;
+                    break;
+                }
+                link = 256 + i;
+            }
+        }
+        Some(())
+    }
+
+    fn advance(&mut self, revision: &str) {
+        use sha2::{Digest, Sha256};
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = Sha256::new()
+            .chain_update(b"bundle:")
+            .chain_update(self.token.as_bytes())
+            .chain_update(b":")
+            .chain_update(revision.as_bytes())
+            .finalize();
+        self.token.clear();
+        for byte in digest {
+            self.token.push(HEX[usize::from(byte >> 4)] as char);
+            self.token.push(HEX[usize::from(byte & 15)] as char);
+        }
+        self.dirty = [0; 4];
+    }
+}
+
 fn bundle_slots(text: &str) -> Option<[u64; 4]> {
     let mut mask = [0u64; 4];
     let mut next = 0;
@@ -7630,43 +7677,41 @@ impl EarningsWatch {
 
 // Validate every slot and cursor before refreshing or consuming any watch.
 // Each part appears once, even if all 256 slots have different ticket costs.
-fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Result<Value, String> {
+fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &mut Value) -> Result<Value, String> {
     use std::fmt::Write;
-    let keys = args["watches"].as_str();
     let release = args["release"] == true;
     let expired = "earnings_watch_expired: repeat earnings with the original IDs and costs";
     let receipt = cache.receipt.as_mut().ok_or(expired)?;
     let mut by_slot = [usize::MAX; 256];
-    let mut selected = if let Some(keys) = keys {
-        if keys.len() == 64 {
-            vec![receipt.bundles.iter().position(|g| g.token == keys).ok_or(expired)?]
-        } else {
-            // Removing each lookup also rejects duplicate cursors before any refresh.
-            let mut available: std::collections::HashMap<_, _> =
-                receipt.bundles.iter().enumerate().map(|(i, g)| (g.token.as_str(), i)).collect();
-            let mut indices = Vec::with_capacity((keys.len() + 1) / 65);
-            for key in keys.split(' ') {
-                indices.push(available.remove(key).ok_or(expired)?);
-            }
-            indices
+    let mut indices = [0usize; 256];
+    let mut keys = None;
+    let selected = match args["watches"].take() {
+        Value::String(mut text) => {
+            let selected = &mut indices[..(text.len() + 1) / 65];
+            EarningsBundle::select(&receipt.bundles, &text, selected).ok_or(expired)?;
+            // Every replacement token occupies exactly as many bytes as its input.
+            text.clear();
+            keys = Some(text);
+            selected
         }
-    } else {
-        let inputs = args["watches"].as_array().unwrap();
-        for (i, w) in receipt.watches.iter().enumerate() {
-            if let Some(slot) = w.slot {
-                by_slot[usize::from(slot)] = i;
+        Value::Array(inputs) => {
+            for (i, w) in receipt.watches.iter().enumerate() {
+                if let Some(slot) = w.slot {
+                    by_slot[usize::from(slot)] = i;
+                }
             }
-        }
-        let mut indices = Vec::with_capacity(inputs.len());
-        for item in inputs {
-            let slot = item["slot"].as_u64().unwrap() as usize;
-            let index = std::mem::replace(&mut by_slot[slot], usize::MAX);
-            if !receipt.watches.get(index).is_some_and(|w| item["watch"] == w.token()) {
-                return Err(format!("slot {slot}: {expired}"));
+            let selected = &mut indices[..inputs.len()];
+            for (out, item) in selected.iter_mut().zip(inputs) {
+                let slot = item["slot"].as_u64().unwrap() as usize;
+                let index = std::mem::replace(&mut by_slot[slot], usize::MAX);
+                if !receipt.watches.get(index).is_some_and(|w| item["watch"] == w.token()) {
+                    return Err(format!("slot {slot}: {expired}"));
+                }
+                *out = index;
             }
-            indices.push(index);
+            selected
         }
-        indices
+        _ => unreachable!("validated watches"),
     };
     let (ledger, revision) = m.deals.read_versioned()?;
     if receipt.refresh(ledger).is_none() {
@@ -7674,7 +7719,7 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Resu
         return Err(expired.into());
     }
     let mut dirty = [0; 4];
-    for &i in &selected {
+    for &i in selected.iter() {
         let mask = if keys.is_some() { receipt.bundles[i].dirty } else { receipt.watches[i].dirty };
         for (bits, more) in dirty.iter_mut().zip(mask) {
             *bits |= more;
@@ -7697,21 +7742,19 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Resu
     if keyed {
         result["batch_ends"] = Value::Array(parts.iter().map(|&i| receipt.parts[i].last.into()).collect());
     }
-    if let Some(keys) = keys {
+    if let Some(mut next) = keys {
         result["watches"] = if release {
             // Retire highest indices first so swap_remove cannot move an unprocessed group.
             selected.sort_unstable();
-            for i in selected.into_iter().rev() {
+            for &i in selected.iter().rev() {
                 receipt.bundles.swap_remove(i);
             }
             cache.finish_earnings_release(ledger);
             Value::Null
         } else {
-            let mut next = String::with_capacity(keys.len());
-            for i in selected {
+            for &i in selected.iter() {
                 let group = &mut receipt.bundles[i];
-                group.dirty = [0; 4];
-                group.token = deals::hash(format!("bundle:{}:{revision}", group.token).as_bytes());
+                group.advance(&revision);
                 if !next.is_empty() {
                     next.push(' ');
                 }
@@ -7727,7 +7770,7 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Resu
     let first = &receipt.watches[selected[0]];
     let first_dirty = first.dirty;
     let first_rows = compact.then(|| first.rows.clone());
-    for i in selected {
+    for &i in selected.iter() {
         let watch = &mut receipt.watches[i];
         if keyed {
             slots.push(Value::Array(vec![watch.slot.unwrap().into(), watch.next_token(&revision, release)]));
@@ -11617,6 +11660,35 @@ fn earnings_bundle_slot_ranges_are_bounded_and_distinct() {
     for omitted in 0..=255 {
         let text = (0..=255).filter(|&i| i != omitted).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
         assert!(members(bundle_slots(&text).unwrap()).eq((0..=255).filter(|&i| i != omitted)));
+    }
+}
+
+#[test]
+fn earnings_bundle_selection_checks_colliding_tokens_and_duplicate_consumption() {
+    let groups = (0..256)
+        .map(|i| EarningsBundle { slots: [0; 4], dirty: [0; 4], token: format!("{i:064x}") })
+        .collect::<Vec<_>>();
+    let order = (0..256).map(|i| i * 73 % 256).collect::<Vec<_>>();
+    let keys = order.iter().map(|&i| groups[i].token.as_str()).collect::<Vec<_>>().join(" ");
+    let mut selected = [0; 256];
+    EarningsBundle::select(&groups, &keys, &mut selected).unwrap();
+    assert_eq!(selected.as_slice(), order);
+    for last in [groups[0].token.clone(), format!("{:064x}", 256)] {
+        let bad = format!("{} {last}", groups[0].token);
+        assert!(EarningsBundle::select(&groups, &bad, &mut selected[..2]).is_none());
+    }
+}
+
+#[test]
+fn earnings_bundle_advance_reuses_token_storage_and_matches_legacy_bytes() {
+    let mut group = EarningsBundle { slots: [1; 4], dirty: [1; 4], token: "f".repeat(64) };
+    let buffer = group.token.as_ptr();
+    for revision in ["0", "123:456", &"a".repeat(64), &"b".repeat(128)] {
+        let expected = deals::hash(format!("bundle:{}:{revision}", group.token).as_bytes());
+        group.advance(revision);
+        assert_eq!(group.token, expected);
+        assert_eq!(group.token.as_ptr(), buffer);
+        assert_eq!(group.dirty, [0; 4]);
     }
 }
 
