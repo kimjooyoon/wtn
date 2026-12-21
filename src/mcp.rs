@@ -68,6 +68,13 @@ const COST: Kind = Cost(MAX_COST);
 const MAX_BATCH_COST: u64 = 32_768_000_000_000;
 const BATCH_TOTAL: Kind = Cost(MAX_BATCH_COST);
 
+const RELEASE_EARNINGS: (&str, Kind) = (
+    "release",
+    Flag(
+        "Return final changes and end only the requested earnings watches. The next token is null. Other slot state is unchanged.",
+    ),
+);
+
 const OBSERVE_ON_ERROR: (&str, Kind) = (
     "observe_on_error",
     Flag(
@@ -413,13 +420,13 @@ const TOOLS: &[Tool] = &[
     Tool(
         "earnings_group",
         "Router only. Poll distinct slot watches at one revision. Returns slots in request order as [slot,nextWatch,positions]. Split nonempty positions on spaces. For shared rows[j], '-' skips, otherwise replace the indicated zero-based local row using columns, keeping its cost and recomputing margin=earned-cost. Save every nextWatch, day and revision together. On lost reply repeat full earnings.",
-        &[("watches", EarningsWatches)],
+        &[("watches", EarningsWatches), RELEASE_EARNINGS],
         false,
     ),
     Tool(
         "earnings_changes",
         "Poll from the same slot using the last earnings watch. Replace rows[i] for each [i,row] in changes (zero-based), update day and revision and save watch. On earnings_watch_expired or a lost response repeat the original earnings request.",
-        &[("watch", Name)],
+        &[("watch", Name), RELEASE_EARNINGS],
         false,
     ),
     Tool(
@@ -1345,8 +1352,13 @@ impl Tool {
                         }
                     }
                 }
-                watch.advance(&current);
-                let mut result = json!({"revision":current,"day":ledger.day,"watch":watch.token});
+                let release = args["release"] == true;
+                let next = watch.next_token(&current, release);
+                if release {
+                    cache.release_earnings(ledger, |w| w.slot == session.slot);
+                }
+                let mut result = json!({"revision":current,"day":ledger.day});
+                result["watch"] = next;
                 result["changes"] = Value::Array(changes);
                 Ok(result)
             }
@@ -7481,15 +7493,19 @@ impl EarningsWatch {
         self.dirty[part / 64] & (1 << (part % 64)) != 0
     }
 
-    fn advance(&mut self, revision: &str) {
+    fn next_token(&mut self, revision: &str, release: bool) -> Value {
+        if release {
+            return Value::Null;
+        }
         self.dirty = [0; 4];
         self.token = deals::hash(format!("{}:{revision}", self.token).as_bytes());
+        self.token.clone().into()
     }
 }
 
 // Validate every slot and cursor before refreshing or consuming any watch.
 // Each part appears once, even if all 256 slots have different ticket costs.
-fn earnings_group(m: &mut Market, cache: &mut RouterCache, inputs: &[Value]) -> Result<Value, String> {
+fn earnings_group(m: &mut Market, cache: &mut RouterCache, inputs: &[Value], release: bool) -> Result<Value, String> {
     use std::fmt::Write;
     let expired = "earnings_watch_expired: repeat earnings with the original IDs and costs";
     let receipt = cache.receipt.as_mut().ok_or(expired)?;
@@ -7548,8 +7564,12 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, inputs: &[Value]) -> 
                 }
             }
         }
-        watch.advance(&revision);
-        slots.push(Value::Array(vec![watch.slot.unwrap().into(), watch.token.clone().into(), positions.into()]));
+        let next = watch.next_token(&revision, release);
+        slots.push(Value::Array(vec![watch.slot.unwrap().into(), next, positions.into()]));
+    }
+    if release {
+        // Validation replaced each selected slot's index with the sentinel.
+        cache.release_earnings(ledger, |w| by_slot[usize::from(w.slot.unwrap())] == usize::MAX);
     }
     let mut result =
         json!({"revision":revision,"day":ledger.day,"columns":["gross","fee","net","free","earned","count","counts"]});
@@ -7710,6 +7730,14 @@ impl WatchRows {
 }
 
 impl RouterCache {
+    fn release_earnings(&mut self, ledger: &deals::Ledger, selected: impl Fn(&EarningsWatch) -> bool) {
+        let receipt = self.receipt.as_mut().unwrap();
+        receipt.watches.retain(|w| !selected(w));
+        if receipt.watches.is_empty() {
+            ledger.release_claims(self.receipt.take().unwrap().marker);
+        }
+    }
+
     fn start_earnings(&mut self, watch: Option<EarningsWatch>, result: &mut Value) {
         if let Some(mut w) = watch {
             result["watch"] = Value::String(w.token.clone());
@@ -8009,7 +8037,7 @@ fn reply(
             } else if tool.0 == "earnings_fork" {
                 earnings_fork(cache, sessions, slot, args)
             } else if tool.0 == "earnings_group" {
-                earnings_group(m, cache, args["watches"].as_array().unwrap())
+                earnings_group(m, cache, args["watches"].as_array().unwrap(), args["release"] == true)
             } else if tool.0 == "prepare_group" {
                 prepare_group(m, actor.unwrap(), sessions, args)
             } else if tool.0 == "commit_group" {
@@ -10961,5 +10989,51 @@ fn earnings_group_validates_every_cursor_before_draining_overlapping_changes() {
     assert_eq!(ask(2, "earnings_group", group)["result"]["isError"], true);
     let remaining = ask(2, "earnings_changes", json!({"watch":c}));
     assert_eq!(remaining["result"]["structuredContent"]["changes"].as_array().unwrap().len(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn earnings_final_poll_keeps_other_slots_pending_and_releases_the_last_receipt() {
+    let dir = std::env::temp_dir().join(format!("wtn-final-poll-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let text = "deposit p 200\n";
+    std::fs::write(&path, text).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions = [0, 1, 2].map(|slot| Session { slot: Some(slot), ready: true, ..Session::default() });
+    let mut cache = RouterCache::default();
+    let mut ask = |slot: usize, name: &str, args: Value| {
+        let req = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":name,"arguments":args,"_meta":{"io.github.kimjooyoon/session":slot}}});
+        reply(&mut market, None, false, &mut sessions, &mut cache, req).unwrap()
+    };
+    let args = json!({"who":"m","summary":true,"revision":"latest","watch":true,
+        "ids":{"prefix":"j","first":"000","count":256},"cost":[{"count":128,"cost":7},{"count":128,"cost":3}]});
+    let a = ask(0, "earnings", args)["result"]["structuredContent"]["watch"].take();
+    let fork = json!({"watch":a,"targets":[{"slot":1,"rotate":1},{"slot":2}]});
+    let copies = ask(0, "earnings_fork", fork.clone())["result"]["structuredContent"]["watches"].take();
+    std::fs::write(&path, format!("{text}offer j001 p 10\n")).unwrap();
+    let bad = json!({"watches":[copies[1],{"slot":1,"watch":a}],"release":true});
+    assert_eq!(ask(0, "earnings_group", bad)["result"]["isError"], true);
+    let group = json!({"watches":[copies[1],copies[0]],"release":true});
+    let last = ask(2, "earnings_group", group.clone())["result"]["structuredContent"].take();
+    assert_eq!(last["slots"], json!([[2, null, "0"], [1, null, "1"]]));
+    assert_eq!(last["rows"][0][6]["offered"], 1);
+    assert_eq!(ask(2, "earnings_group", group)["result"]["isError"], true);
+    let alerts = json!({"with_earnings":true});
+    assert_eq!(
+        ask(1, "phase_alerts", alerts)["result"]["structuredContent"]["earnings"],
+        json!({"pending":[0],"inactive":[1,2]})
+    );
+    let fresh = ask(0, "earnings_fork", fork)["result"]["structuredContent"]["watches"].take();
+    assert_ne!(fresh, copies);
+    assert_eq!(
+        ask(0, "earnings_group", json!({"watches":fresh,"release":true}))["result"]["structuredContent"]["slots"][0][1],
+        Value::Null
+    );
+    let last = ask(0, "earnings_changes", json!({"watch":a,"release":true}))["result"]["structuredContent"].take();
+    assert_eq!(last.get("watch"), Some(&Value::Null));
+    assert_eq!(last["changes"][0][1][5], 7);
+    assert!(cache.receipt.is_none());
+    assert!(sessions.iter().all(|s| s.ready && !s.reset_watches));
     std::fs::remove_dir_all(dir).unwrap();
 }
