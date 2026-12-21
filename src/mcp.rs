@@ -57,6 +57,7 @@ enum Kind {
     Candidates,
     CompactIds(usize),
     Repeat,
+    WindowPolls,
     Windows,
     Cursor,
     OptionalName,
@@ -462,6 +463,12 @@ const TOOLS: &[Tool] = &[
                 ),
             ),
         ],
+        false,
+    ),
+    Tool(
+        "window_group",
+        "Router only. Refresh distinct phases polls sharing range, windows and repeat at one revision. Save polls in input order. Keep rows on unchanged, otherwise replace columns and rows for all members. On expiry or lost reply resend original phases requests.",
+        &[("polls", WindowPolls)],
         false,
     ),
     Tool(
@@ -940,6 +947,9 @@ impl Tool {
                     "description":"With prepare=true, fit the longest ranked prefix within this unsigned event byte budget. Applies to cost comparisons too. Read event_bytes and optional next_event_bytes. With since also set retain=true."}),
                 ItemBytes => json!({"type":"integer","minimum":1,"maximum":LIMIT,
                     "description":"Byte budget for the compact JSON items array only. Try 131072. Omit to require all items."}),
+                WindowPolls => {
+                    json!({"type":"array","minItems":1,"maxItems":256,"uniqueItems":true,"items":{"type":"string","pattern":"^[0-9a-f]{64}$"}})
+                }
                 Windows => {
                     json!({"type":"array","minItems":1,"maxItems":256,"items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0,"maximum":32768}},
                     "description":"Numeric ID range only. Count each [offset,count,stride=1] in order at one revision. Zero-based offset, positive count and stride within the base block. Returns phase columns and rows. Overlaps independent. repeat scales counts."})
@@ -1307,6 +1317,11 @@ impl Tool {
                     ItemBytes | EventBytes => {
                         args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=LIMIT as u64).contains(&n))
                     }
+                    WindowPolls => v.as_array().is_some_and(|items| {
+                        let mut seen = std::collections::HashSet::with_capacity(items.len().min(256));
+                        (1..=256).contains(&items.len())
+                            && items.iter().all(|item| item.as_str().is_some_and(|s| watch_token(s) && seen.insert(s)))
+                    }),
                     Windows => {
                         args.get(field).is_none()
                             || (args["counts_only"] != false
@@ -1723,9 +1738,6 @@ impl Tool {
                         return Ok(json!({"day":ledger.day,"revision":version,"poll":saved.token,"unchanged":true}));
                     }
                     let ids = retained.map_or(&args["ids"], |p| &p.plan.ids);
-                    let Some((prefix, width, JobNumbers::Range(numbers))) = job_range(ids) else {
-                        return Err("invalid phase range".into());
-                    };
                     let repeat = retained.map_or(repeat, |p| p.repeat);
                     let keep = args["retain"] == true;
                     let windows = args["windows"].as_array();
@@ -1738,15 +1750,7 @@ impl Tool {
                         })
                         .and_then(|p| p.window(ids));
                     if window.is_none() {
-                        let mut read = ledger.claim_views();
-                        let mut id = String::with_capacity(prefix.len() + 9);
-                        id.push_str(prefix);
-                        let codes = numbers.map(|n| {
-                            id.truncate(prefix.len());
-                            push_job_number(&mut id, n, width);
-                            read(&id).map(|c| c.phase_name())
-                        });
-                        *page = Some(Box::new(PhasePage::new(version.clone(), ids.clone(), codes)));
+                        *page = Some(Box::new(PhasePage::load(ledger, &version, ids)?));
                     }
                     let saved = page.as_ref().unwrap();
                     let order =
@@ -1759,7 +1763,7 @@ impl Tool {
                     if keep || retained.is_some() {
                         let binding = retained
                             .map_or_else(|| deals::hash(&serde_json::to_vec(args).unwrap()), |p| p.token.clone());
-                        let token = deals::hash(format!("windows:{:?}:{version}:{binding}", session.slot).as_bytes());
+                        let token = window_token(session.slot, &version, &binding);
                         result["poll"] = Value::String(token.clone());
                         result["revision"] = Value::String(version.clone());
                         let marker = session.slot.map(|_| ledger.phase_marker());
@@ -7632,6 +7636,20 @@ impl PhaseData {
 }
 
 impl PhasePage {
+    fn load(ledger: &deals::Ledger, version: &str, ids: &Value) -> Result<Self, String> {
+        let Some((prefix, width, JobNumbers::Range(numbers))) = job_range(ids) else {
+            return Err("invalid phase range".into());
+        };
+        let mut read = ledger.claim_views();
+        let mut id = String::with_capacity(prefix.len() + 9);
+        id.push_str(prefix);
+        let codes = numbers.map(|n| {
+            id.truncate(prefix.len());
+            push_job_number(&mut id, n, width);
+            read(&id).map(|c| c.phase_name())
+        });
+        Ok(Self::new(version.to_owned(), ids.clone(), codes))
+    }
     fn new(version: String, ids: Value, labels: impl ExactSizeIterator<Item = Option<&'static str>>) -> Self {
         let size = labels.len();
         let mut data = PhaseData::Runs(Vec::new());
@@ -8884,6 +8902,59 @@ impl Session {
     }
 }
 
+fn window_token(slot: Option<u8>, version: &str, binding: &str) -> String {
+    deals::hash(format!("windows:{slot:?}:{version}:{binding}").as_bytes())
+}
+
+fn window_group(
+    m: &mut Market,
+    sessions: &mut [Session],
+    args: &Value,
+    cache: &mut RouterCache,
+) -> Result<Value, String> {
+    let slots: Vec<usize> = {
+        let index: std::collections::HashMap<_, _> = sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.ready)
+            .filter_map(|(i, s)| Some((s.window_poll.as_ref()?.token.as_str(), i)))
+            .collect();
+        args["polls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| index.get(v.as_str().unwrap()).copied().ok_or("window_expired: resend original phases windows"))
+            .collect::<Result<_, _>>()?
+    };
+    let poll = |i: usize| sessions[i].window_poll.as_deref().unwrap();
+    let first = poll(slots[0]);
+    if !slots.iter().all(|&i| Rc::ptr_eq(&first.plan, &poll(i).plan) && first.repeat == poll(i).repeat) {
+        return Err("window_mismatch: group identical phases ranges, windows and repeat".into());
+    }
+    let (ledger, revision) = m.deals.read_versioned()?;
+    if slots.iter().all(|&i| poll(i).revision == revision) {
+        return Ok(json!({"day":ledger.day,"revision":revision,"polls":args["polls"],"unchanged":true}));
+    }
+    if !cache.phases.as_ref().is_some_and(|p| p.version == revision && p.ids == first.plan.ids) {
+        cache.phases = Some(Box::new(PhasePage::load(ledger, &revision, &first.plan.ids)?));
+    }
+    let mut result = cache.phases.as_ref().unwrap().rows(ledger.day, first.repeat, &first.plan.order);
+    let mut polls = Vec::with_capacity(slots.len());
+    for i in slots {
+        let session = &mut sessions[i];
+        let p = session.window_poll.as_mut().unwrap();
+        if p.revision != revision {
+            p.token = window_token(session.slot, &revision, &p.token);
+            p.revision.clone_from(&revision);
+            p.marker = Some(ledger.phase_marker());
+        }
+        polls.push(Value::String(p.token.clone()));
+    }
+    result["polls"] = Value::Array(polls);
+    result["revision"] = Value::String(revision);
+    Ok(result)
+}
+
 fn phase_alerts(m: &mut Market, sessions: &[Session], args: &Value, cache: &mut RouterCache) -> Result<Value, String> {
     let (ledger, revision) = m.deals.read_versioned()?;
     let ready = sessions.iter().enumerate().filter(|(_, session)| session.ready);
@@ -8999,7 +9070,7 @@ fn dispatch(
     const SLOTS: &str = "io.github.kimjooyoon/initializeSlots";
     const NAMES: &str = "io.github.kimjooyoon/toolNames";
     let tools = TOOLS.iter().filter(|t| match t.0 {
-        "phase_alerts" | "earnings_group" | "earnings_fork" => multiplex,
+        "phase_alerts" | "window_group" | "earnings_group" | "earnings_fork" => multiplex,
         "prepare_group" | "commit_group" => multiplex && actor.is_some() && !sponsor,
         "review_reward" | "reward_demand" => sponsor,
         _ => !t.3 || (actor.is_some() && !sponsor),
@@ -9088,6 +9159,8 @@ fn dispatch(
             } else {
                 if tool.0 == "phase_alerts" {
                     phase_alerts(m, sessions, args, cache)
+                } else if tool.0 == "window_group" {
+                    window_group(m, sessions, args, cache)
                 } else if tool.0 == "earnings_fork" {
                     earnings_fork(cache, sessions, slot, args)
                 } else if tool.0 == "earnings_group" {
@@ -9453,9 +9526,15 @@ fn discovery_uses_the_same_authority_and_limits_as_tool_calls() {
             ] {
                 assert_eq!(ask("tools/list", Some(bad))["error"]["code"], -32602);
             }
-            for name in
-                ["prepare_group", "commit_exact", "review_reward", "phase_alerts", "earnings_group", "earnings_fork"]
-            {
+            for name in [
+                "prepare_group",
+                "commit_exact",
+                "review_reward",
+                "phase_alerts",
+                "window_group",
+                "earnings_group",
+                "earnings_fork",
+            ] {
                 let out = ask("tools/list", Some(json!(["work", name])));
                 if let Some(tool) = tools.iter().find(|t| t["name"] == name) {
                     assert_eq!(out["result"]["tools"][1], *tool);

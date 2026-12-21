@@ -79,6 +79,7 @@ pub(super) fn poll(slot: Option<usize>, name: &str, args: &Value, page: &Value, 
         "phases" if args["windows"].is_array() && (args.get("revision").is_none() || args["revision"] == "latest") => {
             return Some(read_link(slot, name, args.clone(), structured));
         }
+        "window_group" => return Some(read_link(slot, name, json!({"polls":page["polls"]}), structured)),
         "phase_alerts" => return Some(read_link(slot, name, args.clone(), structured)),
         _ => return None,
     };
@@ -131,6 +132,9 @@ pub(super) fn transitions(
         }
     } else {
         match name {
+            "phase_alerts" if value["windows"]["pending"].as_array().is_some_and(|v| v.len() > 1) => {
+                links["window_group"] = catalog(slot, &["window_group"]);
+            }
             "quote"
                 if write
                     && value["payer"].as_str() == actor
@@ -535,6 +539,71 @@ mod tests {
             call(&mut slots, alerts)["result"]["structuredContent"]["windows"],
             json!({"pending":[0,3],"inactive":[1,2]})
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn window_group_is_atomic_and_preserves_current_members() {
+        let dir = std::env::temp_dir().join(format!("wtn-window-group-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("market.deals");
+        let initial = "deposit p 100\noffer j000 p 10\n";
+        std::fs::write(&path, initial).unwrap();
+        let mut market = Market::connect(dir.to_str().unwrap());
+        let mut slots = [0, 1, 2, 3, 4].map(|i| Session {
+            slot: Some(i),
+            ready: i != 4,
+            reset_watches: true,
+            ..Session::default()
+        });
+        let mut cache = Default::default();
+        let mut call = |slots: &mut [Session], link: &Value| {
+            let req = json!({"jsonrpc":"2.0","id":1,"method":link["method"],"params":link["params"]});
+            super::super::reply(&mut market, None, false, slots, &mut cache, req).unwrap()
+        };
+        let start = |slot, prefix, repeat| {
+            read_link(
+                Some(slot),
+                "phases",
+                json!({"ids":{"prefix":prefix,"first":"000","count":256},"windows":[[0,256],[1,128,2]],"retain":true,"repeat":repeat}),
+                true,
+            )
+        };
+
+        let tokens = [(0, "j", 1), (1, "j", 1), (2, "j", 2), (3, "k", 1)]
+            .map(|(i, p, r)| call(&mut slots, &start(i, p, r))["result"]["structuredContent"]["poll"].clone());
+        let group = |polls: Value| read_link(Some(0), "window_group", json!({"polls":polls}), true);
+        let single = |i, token: &Value| read_link(Some(i), "phases", json!({"ids":{"poll":token}}), true);
+        let original = group(json!([tokens[1], tokens[0]]));
+        let idle = call(&mut slots, &original);
+        assert_eq!(idle["result"]["structuredContent"]["unchanged"], true);
+        assert_eq!(idle["result"]["_meta"][KEY]["_links"]["poll"], original);
+        std::fs::write(&path, format!("{initial}offer j001 p 10\n")).unwrap();
+        let alerts = read_link(Some(0), "phase_alerts", json!({"with_windows":true}), true);
+        let pending = call(&mut slots, &alerts);
+        assert_eq!(pending["result"]["_meta"][KEY]["_links"]["window_group"], catalog(Some(0), &["window_group"]));
+        for bad in [json!([]), json!([tokens[1], tokens[1]]), json!(["bad"]), json!(vec!["0".repeat(64); 257])] {
+            assert_eq!(call(&mut slots, &group(bad))["error"]["code"], -32602);
+        }
+        for other in [tokens[2].clone(), tokens[3].clone(), json!("0".repeat(64))] {
+            assert_eq!(call(&mut slots, &group(json!([tokens[1], other])))["result"]["isError"], true);
+            assert_eq!(call(&mut slots, &alerts), pending);
+        }
+        let current = call(&mut slots, &single(0, &tokens[0]));
+        let page = &current["result"]["structuredContent"];
+        assert_eq!(call(&mut slots, &original)["result"]["isError"], true);
+        let result = call(&mut slots, &group(json!([tokens[1], page["poll"]])));
+        let shared = &result["result"]["structuredContent"];
+        for key in ["columns", "rows", "day", "revision"] {
+            assert_eq!(shared[key], page[key]);
+        }
+        assert_eq!(shared["polls"][1], page["poll"]);
+        assert_ne!(shared["polls"][0], tokens[1]);
+        assert_eq!(call(&mut slots, &single(1, &shared["polls"][0]))["result"]["structuredContent"]["unchanged"], true);
+        assert_eq!(
+            call(&mut slots, &result["result"]["_meta"][KEY]["_links"]["poll"])["result"]["structuredContent"]["unchanged"],
+            true
+        );
+        assert_eq!(call(&mut slots, &alerts)["result"]["structuredContent"]["windows"]["pending"], json!([2, 3]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
