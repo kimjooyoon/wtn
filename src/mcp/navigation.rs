@@ -1,7 +1,7 @@
 use super::{Session, Value, json};
 
 pub(super) const KEY: &str = "io.github.kimjooyoon/links";
-pub(super) const SLOT: &str = "io.github.kimjooyoon/session";
+const SLOT: &str = "io.github.kimjooyoon/session";
 const NAMES: &str = "io.github.kimjooyoon/toolNames";
 
 fn metadata(slot: Option<usize>) -> Value {
@@ -30,6 +30,7 @@ fn call(slot: Option<usize>, name: &str, args: Value) -> Value {
     json!({"href":format!("wtn:tool/{name}"),"method":"tools/call","params":{"name":name,"arguments":args,"_meta":metadata(slot)}})
 }
 
+#[cfg(test)]
 pub(super) fn tool_meta(name: &str, read: bool, slot: Option<usize>) -> Value {
     let mut links = json!({"self":catalog(slot,&[name])});
     if read {
@@ -40,6 +41,7 @@ pub(super) fn tool_meta(name: &str, read: bool, slot: Option<usize>) -> Value {
     json!({(KEY):{"_links":links}})
 }
 
+#[cfg(test)]
 pub(super) fn list_meta(slot: Option<usize>) -> Value {
     json!({(KEY):{"_links":{"catalog":catalog(slot,&[])}}})
 }

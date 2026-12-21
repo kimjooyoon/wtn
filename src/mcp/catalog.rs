@@ -1,4 +1,6 @@
-use super::{Tool, Value, navigation, write_reply};
+#[cfg(test)]
+use super::navigation;
+use super::{Tool, Value, write_reply};
 use serde::Serialize;
 use serde_json::ser::{CharEscape, CompactFormatter, Formatter, Serializer};
 use std::collections::BTreeMap;
@@ -38,59 +40,53 @@ fn begin<'a, W: Write>(output: &'a mut W, id: &Value) -> io::Result<io::BufWrite
     Ok(out)
 }
 
-enum Part {
-    Json(Box<[u8]>),
-    Session,
-    Name,
-}
+struct Links<'a>(Option<&'a str>);
 
-#[derive(Default)]
-struct Links(Vec<Part>);
-
-impl Links {
-    fn write(
-        &mut self,
-        out: &mut impl Write,
-        field: &[u8],
-        name: &'static str,
-        build: impl FnOnce() -> Value,
-    ) -> io::Result<()> {
-        if self.0.is_empty() {
-            let json = build().to_string();
-            let slot = format!(r#","{}":0"#, navigation::SLOT);
-            for (i, segment) in json.split(&slot).enumerate() {
-                if i > 0 {
-                    self.0.push(Part::Session);
-                }
-                for (j, text) in segment.split(r"\u0001").enumerate() {
-                    if j > 0 {
-                        self.0.push(Part::Name);
-                    }
-                    self.0.push(Part::Json(text.as_bytes().into()));
-                }
-            }
-        }
-        for part in &self.0 {
-            out.write_all(match part {
-                Part::Json(bytes) => bytes,
-                Part::Session => field,
-                Part::Name => name.as_bytes(),
-            })?;
+impl Links<'_> {
+    fn session(&self, out: &mut impl Write) -> io::Result<()> {
+        out.write_all(br#"{"io.github.kimjooyoon/links":true"#)?;
+        if let Some(slot) = self.0 {
+            out.write_all(br#","io.github.kimjooyoon/session":"#)?;
+            out.write_all(slot.as_bytes())?;
         }
         Ok(())
+    }
+
+    fn write(&self, out: &mut impl Write, tool: Option<&Tool>) -> io::Result<()> {
+        out.write_all(br#"{"io.github.kimjooyoon/links":{"_links":{"#)?;
+        if let Some(t) = tool {
+            if !t.3 {
+                out.write_all(br#""form":{"href":"wtn:tool/"#)?;
+                out.write_all(t.0.as_bytes())?;
+                out.write_all(br##"","inputSchema":"#/inputSchema","method":"tools/call","params":{"_meta":"##)?;
+                self.session(out)?;
+                out.write_all(br#"},"arguments":{},"name":""#)?;
+                out.write_all(t.0.as_bytes())?;
+                out.write_all(br#""}},"#)?;
+            }
+            out.write_all(br#""self":"#)?;
+        } else {
+            out.write_all(br#""catalog":"#)?;
+        }
+        out.write_all(br#"{"href":"wtn:tools","method":"tools/list","params":{"_meta":"#)?;
+        self.session(out)?;
+        if let Some(t) = tool {
+            out.write_all(br#","io.github.kimjooyoon/toolNames":[""#)?;
+            out.write_all(t.0.as_bytes())?;
+            out.write_all(br#""]"#)?;
+        }
+        out.write_all(b"}}}}}}")
     }
 }
 
 pub(super) struct Catalog<'a> {
     actor: Option<&'a str>,
     entries: BTreeMap<&'static str, Box<[u8]>>,
-    list: Links,
-    forms: [Links; 2],
 }
 
 impl<'a> Catalog<'a> {
     pub(super) fn new(actor: Option<&'a str>) -> Self {
-        Self { actor, entries: BTreeMap::new(), list: Links::default(), forms: Default::default() }
+        Self { actor, entries: BTreeMap::new() }
     }
     pub(super) fn write(&mut self, output: &mut impl Write, response: Response) -> io::Result<()> {
         let (id, tools, linked, route) = match response {
@@ -116,13 +112,14 @@ impl<'a> Catalog<'a> {
             Response::List { id, tools, linked, route } => (id, tools, linked, route),
         };
         let mut out = begin(output, &id)?;
-        let mut field = Vec::new();
+        let mut digits = itoa::Buffer::new();
+        let links = Links(match route {
+            Some(slot) => Some(digits.format(slot)),
+            None => None,
+        });
         if linked {
-            if let Some(slot) = route {
-                write!(field, r#","{}":{slot}"#, navigation::SLOT)?;
-            }
             out.write_all(br#""_meta":"#)?;
-            self.list.write(&mut out, &field, "", || navigation::list_meta(Some(0)))?;
+            links.write(&mut out, None)?;
             out.write_all(b",")?;
         }
         out.write_all(br#""tools":["#)?;
@@ -136,8 +133,7 @@ impl<'a> Catalog<'a> {
             });
             if linked {
                 out.write_all(br#"{"_meta":"#)?;
-                self.forms[usize::from(t.3)]
-                    .write(&mut out, &field, t.0, || navigation::tool_meta("\x01", !t.3, Some(0)))?;
+                links.write(&mut out, Some(t))?;
                 out.write_all(b",")?;
                 out.write_all(&schema[1..])?;
             } else {
