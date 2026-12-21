@@ -130,13 +130,9 @@ impl Market {
         // Delivery histories can differ even when the new pages are identical.
         // Commit only after every lookup and the complete response succeeded.
         for (parts, names) in notes_by_text {
-            for who in names {
-                self.deals.remember(who, &parts.join(who));
-            }
+            self.deals.remember_many(names.into_iter().map(|who| (who, parts.join(who))));
         }
-        for (who, note) in updates {
-            self.deals.remember(who, &note);
-        }
+        self.deals.remember_many(updates.into_iter());
         Ok(answer)
     }
 

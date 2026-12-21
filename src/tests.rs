@@ -1884,3 +1884,27 @@ fn grouped_literal_actions_and_proofs_share_regular_delivery() {
     assert_eq!(groups[0].0.len(), 2);
     assert_eq!(groups[0].0.join("bob"), market.next("bob", 1000).unwrap());
 }
+
+#[test]
+fn parallel_poll_histories_survive_reopen_and_mode_changes() {
+    let folder = Folder::new("many-histories");
+    let mut market = folder.market("", "deposit payer 100000\n");
+    let names = (0..131).map(|i| format!("a{i}")).collect::<Vec<_>>();
+    let all = names.join(" ");
+    for (i, (tool, other, quiet)) in
+        [("poll-groups", "poll", "{}"), ("poll", "poll-groups", "[]")].into_iter().enumerate()
+    {
+        market.ask("want", &format!("j{i} payer 50 starts hello")).unwrap();
+        assert!(market.ask(tool, &all).unwrap().contains(&format!("give j{i} ")));
+        drop(market);
+        market = Market::open(folder.0.to_str().unwrap()).unwrap();
+        assert_eq!(market.ask(other, &all).unwrap(), quiet);
+        for who in &names {
+            let note = market.deals.remembered(who);
+            assert_eq!(note.lines().count(), i + 1);
+            for job in 0..=i {
+                assert!(note.lines().any(|s| s == format!("give j{job} {who} TEXT")));
+            }
+        }
+    }
+}
