@@ -7642,37 +7642,71 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Resu
     Ok(result)
 }
 
-// The row bound and strict ordering limit both formats to 256 entries.
-fn visit_cost_patch(patch: &Value, mut emit: impl FnMut(usize, i64)) -> Option<()> {
+// Parse canonical ASCII decimals directly. A zero consumes exactly one byte,
+// so the delimiter check also rejects leading zeros.
+fn visit_cost_text(text: &str, paired: bool, mut emit: impl FnMut(usize, i64)) -> Option<usize> {
+    fn number(input: &mut &[u8]) -> Option<u64> {
+        let (&first, rest) = input.split_first()?;
+        let mut value = u64::from(first.wrapping_sub(b'0'));
+        if value > 9 {
+            return None;
+        }
+        *input = rest;
+        if value != 0 {
+            while let Some((&byte, tail)) = input.split_first() {
+                let digit = byte.wrapping_sub(b'0');
+                if digit > 9 {
+                    break;
+                }
+                // The preceding value is bounded by MAX_BATCH_COST.
+                value = value * 10 + u64::from(digit);
+                if value > MAX_BATCH_COST {
+                    return None;
+                }
+                *input = tail;
+            }
+        }
+        Some(value)
+    }
+    let mut input = text.as_bytes();
     let mut next = 0;
-    let mut push = |row: u64, cost: u64| {
+    loop {
+        let row = if paired {
+            let row = number(&mut input)?;
+            input = input.strip_prefix(b":")?;
+            row
+        } else {
+            next
+        };
+        if row < next || row >= 256 {
+            return None;
+        }
+        emit(row as usize, number(&mut input)? as i64);
+        next = row + 1;
+        if input.is_empty() {
+            return Some(next as usize);
+        }
+        input = input.strip_prefix(b" ")?;
+    }
+}
+
+fn visit_cost_patch(patch: &Value, mut emit: impl FnMut(usize, i64)) -> Option<()> {
+    if let Value::String(text) = patch {
+        return visit_cost_text(text, true, emit).map(|_| ());
+    }
+    let pairs = patch.as_array()?;
+    if !(1..=256).contains(&pairs.len()) {
+        return None;
+    }
+    let mut next = 0;
+    for pair in pairs {
+        let [row, cost] = pair.as_array()?.as_slice() else { return None };
+        let (row, cost) = (row.as_u64()?, cost.as_u64()?);
         if row < next || row >= 256 || cost > MAX_BATCH_COST {
             return None;
         }
         next = row + 1;
         emit(row as usize, cost as i64);
-        Some(())
-    };
-    match patch {
-        Value::Array(pairs) if (1..=256).contains(&pairs.len()) => {
-            for pair in pairs {
-                let [row, cost] = pair.as_array()?.as_slice() else { return None };
-                push(row.as_u64()?, cost.as_u64()?)?;
-            }
-        }
-        Value::String(text) => {
-            let decimal = |s: &str| {
-                if s.len() > 14 || s.starts_with('+') || (s.len() > 1 && s.starts_with('0')) {
-                    return None;
-                }
-                s.parse::<u64>().ok()
-            };
-            for field in text.split(' ') {
-                let (row, cost) = field.split_once(':')?;
-                push(decimal(row)?, decimal(cost)?)?;
-            }
-        }
-        _ => return None,
     }
     Some(())
 }
@@ -7683,13 +7717,7 @@ fn valid_earnings_target(item: &Value) -> bool {
         && item.get("rotate").is_none_or(|v| v.as_u64().is_some_and(|n| n < 256))
         && item.get("costs").is_none_or(|v| match v {
             Value::Array(a) => (1..=256).contains(&a.len()) && a.iter().all(cost),
-            Value::String(text) => text.split(' ').enumerate().all(|(i, field)| {
-                i < 256
-                    && (field == "0"
-                        || (field.len() <= 14
-                            && matches!(field.as_bytes().first(), Some(b'1'..=b'9'))
-                            && field.parse::<u64>().is_ok_and(|c| c <= MAX_BATCH_COST)))
-            }),
+            Value::String(text) => visit_cost_text(text, false, |_, _| {}).is_some(),
             Value::Object(o) => {
                 let patch = o.get("patch");
                 let schedule = o.len() == 2 + usize::from(patch.is_some()) && cost(&v["first"]) && cost(&v["step"]);
@@ -7744,11 +7772,7 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
             Some(Value::String(text)) => {
                 // Keep only one target's validated costs in scratch space.
                 let mut values = [0i64; 256];
-                let mut len = 0;
-                for field in text.split(' ') {
-                    values[len] = field.parse().unwrap();
-                    len += 1;
-                }
+                let len = visit_cost_text(text, false, |i, v| values[i] = v).unwrap();
                 if len != n {
                     return Err(format!("slot {index}: costs must cover {n} rows"));
                 }
@@ -11594,6 +11618,48 @@ fn earnings_cost_patches_validate_pairs_and_follow_nested_rotations() {
     assert_eq!(second.at(254, 256), (2, 9));
     assert_eq!(second.at(0, 256), (4, 14));
     assert_eq!(base.at(67, 256), (67, 77));
+}
+
+#[test]
+fn earnings_text_scan_matches_canonical_cost_and_patch_encodings() {
+    for paired in [false, true] {
+        let mut text = String::new();
+        let mut expected = Vec::new();
+        for i in 0..=256 {
+            let v = [0, 1, 9, 10, MAX_BATCH_COST - 1, MAX_BATCH_COST][i % 6];
+            if i > 0 {
+                text.push(' ');
+            }
+            if paired {
+                text.push_str(&format!("{i}:"));
+            }
+            text.push_str(&v.to_string());
+            expected.push((i, v as i64));
+            let mut actual = Vec::new();
+            let len = visit_cost_text(&text, paired, |row, cost| actual.push((row, cost)));
+            assert_eq!(len, (i < 256).then_some(i + 1));
+            if i < 256 {
+                assert_eq!(actual, expected);
+            }
+        }
+        for bad in [
+            "",
+            "00",
+            "01",
+            "+1",
+            "-1",
+            "１",
+            "1 ",
+            "1  ",
+            "1:2",
+            "1\t2",
+            &"9".repeat(300),
+            &(MAX_BATCH_COST + 1).to_string(),
+        ] {
+            let input = if paired { format!("0:{bad}") } else { bad.to_owned() };
+            assert!(visit_cost_text(&input, paired, |_, _| {}).is_none());
+        }
+    }
 }
 
 #[test]

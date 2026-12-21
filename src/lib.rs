@@ -195,7 +195,7 @@ fn build_earnings_target(
         out["rotate"] = rotate.into();
     }
     let original = |i: usize| source[if i + rotate >= n { i + rotate - n } else { i + rotate }];
-    if target.iter().enumerate().all(|(i, &v)| v == original(i)) {
+    if target[..n - rotate] == source[rotate..] && target[n - rotate..] == source[..rotate] {
         return Ok(out);
     }
 
@@ -221,35 +221,49 @@ fn build_earnings_target(
     }
 
     let digits = |v: u64| v.max(1).ilog10() as usize + 1;
-    let dense = n + 1 + target.iter().map(|&v| digits(v)).sum::<usize>();
+    // Share each decimal width across all candidates. Include one separator per
+    // entry and account for the missing first separator in the fixed overhead.
+    let mut dense = 1;
+    let mut inherited = (0, 0);
+    let mut scheduled = (0, 0);
+    for (i, &v) in target.iter().enumerate() {
+        let width = digits(v);
+        dense += 1 + width;
+        let bytes = (if packed { 3 } else { 5 }) + usize::from(i >= 10) + usize::from(i >= 100) + width;
+        let price = |(count, total): &mut (usize, usize), base| {
+            let changed = usize::from(v != base);
+            *count += changed;
+            *total += changed * bytes;
+        };
+        price(&mut inherited, original(i));
+        if let Some((first, step)) = line {
+            price(&mut scheduled, first + i as u64 * step);
+        }
+    }
     let mut best = dense;
     let mut choice = None;
+    let patch = r#""patch":["#.len();
+    let bytes = 2 + patch + inherited.1;
+    if inherited.0 <= limit && bytes < best {
+        best = bytes;
+        choice = Some(None);
+    }
+    if let Some((first, step)) = line {
+        let bytes = r#"{"first":,"step":}"#.len()
+            + digits(first)
+            + digits(step)
+            + if scheduled.0 == 0 { 0 } else { 1 + patch + scheduled.1 };
+        if scheduled.0 <= limit && bytes < best {
+            best = bytes;
+            choice = Some(line);
+        }
+    }
     let changes =
         |schedule: Option<(u64, u64)>| {
             target.iter().copied().enumerate().filter(move |&(i, v)| {
                 v != schedule.map_or_else(|| original(i), |(first, step)| first + i as u64 * step)
             })
         };
-    // Compare compact JSON lengths before allocating any nested patch arrays.
-    for schedule in std::iter::once(None).chain(line.map(Some)) {
-        let mut bytes =
-            schedule.map_or(2, |(first, step)| r#"{"first":,"step":}"#.len() + digits(first) + digits(step));
-        let mut count = 0;
-        for (i, v) in changes(schedule) {
-            count += 1;
-            if count > limit || bytes >= best {
-                break;
-            }
-            if count == 1 {
-                bytes += r#""patch":["#.len() + usize::from(schedule.is_some());
-            }
-            bytes += (if packed { 2 } else { 4 }) + digits(i as u64) + digits(v);
-        }
-        if count <= limit && bytes < best {
-            best = bytes;
-            choice = Some(schedule);
-        }
-    }
     out["costs"] = if let Some(schedule) = choice {
         let mut costs = schedule.map_or_else(|| json!({}), |(first, step)| json!({"first":first,"step":step}));
         if packed {
