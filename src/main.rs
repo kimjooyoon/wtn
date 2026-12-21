@@ -67,6 +67,7 @@ fn stream(
     let mut input = io::BufReader::new(input);
     let mut output = io::BufWriter::new(output);
     let mut claims = ledger.claim_views();
+    let mut phases = ledger.phase_labels();
     let mut line = String::new();
     while input.read_line(&mut line)? != 0 {
         for (name, argument) in lines::calls(&line).filter(|(name, _)| !name.starts_with('#')) {
@@ -77,9 +78,7 @@ fn stream(
                     market::quote(document, ledger, name)
                 }
             } else if matches!(name, "phases" | "phase_counts") {
-                mcp::snapshot_phases(ledger.day, argument, name == "phase_counts", |id| {
-                    claims(id).map(|c| c.phase_name())
-                })
+                mcp::snapshot_phases(ledger.day, argument, name == "phase_counts", &mut phases)
             } else if name == "claim" && !argument.is_empty() {
                 let id = argument.trim();
                 if let Some(claim) = claims(id) {

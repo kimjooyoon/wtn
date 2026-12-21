@@ -1828,8 +1828,7 @@ impl Tool {
                     return Ok(result);
                 }
                 let ledger = snapshot(m, expected, &mut revision)?;
-                let mut read = ledger.claim_views();
-                let mut phase = |id: &str| read(id).map(|c| c.phase_name());
+                let mut phase = ledger.phase_labels();
                 let counts = args["counts_only"] == true;
                 if let Some((prefix, mut ids)) = compact_jobs(&args["ids"]) {
                     let mut buffer = prefix.to_owned();
@@ -7781,7 +7780,7 @@ impl PhasePage {
             return Err("invalid phase range".into());
         };
         let size = numbers.len();
-        let mut read = ledger.claim_views();
+        let mut read = ledger.phase_labels();
         let mut id = String::with_capacity(prefix.len() + 9);
         id.push_str(prefix);
         let mut decimal = itoa::Buffer::new();
@@ -7790,7 +7789,7 @@ impl PhasePage {
             let digits = decimal.format(n);
             id.push_str(&"000000000"[..width.saturating_sub(digits.len())]);
             id.push_str(digits);
-            read(&id).map(|c| c.phase_name())
+            read(&id)
         };
         let mut touched = None;
         let mut page = if let Some(old) = cache.as_deref_mut()
