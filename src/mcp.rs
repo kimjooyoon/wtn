@@ -2590,24 +2590,21 @@ impl RangeReceipt {
     }
 
     fn refresh(&mut self, ledger: &deals::Ledger) -> Option<()> {
-        let changes = ledger.claim_changes(&mut self.marker)?;
         let mut read = ledger.claim_views();
-        let prefix = self.ids["prefix"].as_str()?;
         // The marker only emits members of this increasing range. A newly
         // settled claim changes amounts once; closed claims cannot be edited.
-        for (id, before) in changes {
-            let number = id.strip_prefix(prefix)?.parse::<u32>().ok()?;
+        ledger.visit_claim_changes(&mut self.marker, |number, id, before| {
             let index = self.parts.partition_point(|part| part.last < number);
             let part = self.parts.get_mut(index)?;
-            let old = before.map_or(ClaimLabel::Missing, |(phase, by)| claim_label(phase, &by, &self.who));
-            let new = part.amounts.record(read(&id), &self.who);
+            let old = before.map_or(ClaimLabel::Missing, |(phase, by)| claim_label(phase, by, &self.who));
+            let new = part.amounts.record(read(id), &self.who);
             if old != new {
                 let count = &mut part.counts.0[old as usize];
                 *count = count.checked_sub(1)?;
                 part.counts.add(new);
             }
-        }
-        Some(())
+            Some(())
+        })
     }
 
     fn result(&self, day: u64, cost: Value) -> Value {
