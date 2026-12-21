@@ -1766,7 +1766,7 @@ impl Tool {
                         })
                         .and_then(|p| p.window(ids));
                     if window.is_none() {
-                        *page = Some(Box::new(PhasePage::load(ledger, &version, ids)?));
+                        PhasePage::refresh_range(page, ledger, &version, ids)?;
                     }
                     let saved = page.as_ref().unwrap();
                     let order =
@@ -7564,6 +7564,7 @@ fn window_order(items: &[Value], size: u64, sort: bool) -> Box<[[u16; 4]]> {
 }
 
 struct PhasePage {
+    marker: Option<deals::PhaseMarker>,
     version: String,
     ids: Value,
     data: PhaseData,
@@ -7652,33 +7653,105 @@ impl PhaseData {
 }
 
 impl PhasePage {
-    fn load(ledger: &deals::Ledger, version: &str, ids: &Value) -> Result<Self, String> {
+    fn refresh_range(
+        cache: &mut Option<Box<Self>>,
+        ledger: &deals::Ledger,
+        version: &str,
+        ids: &Value,
+    ) -> Result<(), String> {
         let Some((prefix, width, JobNumbers::Range(numbers))) = job_range(ids) else {
             return Err("invalid phase range".into());
         };
+        let size = numbers.len();
         let mut read = ledger.claim_views();
         let mut id = String::with_capacity(prefix.len() + 9);
         id.push_str(prefix);
-        let codes = numbers.map(|n| {
+        let mut decimal = itoa::Buffer::new();
+        let mut lookup = |n: u32| {
             id.truncate(prefix.len());
-            push_job_number(&mut id, n, width);
+            let digits = decimal.format(n);
+            id.push_str(&"000000000"[..width.saturating_sub(digits.len())]);
+            id.push_str(digits);
             read(&id).map(|c| c.phase_name())
-        });
-        Ok(Self::new(version.to_owned(), ids.clone(), codes))
-    }
-    fn new(version: String, ids: Value, labels: impl ExactSizeIterator<Item = Option<&'static str>>) -> Self {
-        let size = labels.len();
-        let mut data = PhaseData::Runs(Vec::new());
-        let mut counts = Vec::new();
-        for (i, label) in labels.enumerate() {
-            let index = counts.iter().position(|&(l, _)| l == label).unwrap_or_else(|| {
-                counts.push((label, 0usize));
-                counts.len() - 1
+        };
+        let mut page = if let Some(old) = cache.as_deref_mut()
+            && old.ids == *ids
+            && let Some(marker) = &old.marker
+            && let Some(changes) = ledger.phase_range_changes(marker, prefix, width, numbers.clone())
+        {
+            if changes.is_empty() {
+                old.version.clear();
+                old.version.push_str(version);
+                old.marker = Some(ledger.phase_marker());
+                return Ok(());
+            }
+            let mut page = Self::empty(version.to_owned(), ids.clone());
+            let mut at = 0;
+            let mut changes = changes.into_iter().peekable();
+            old.visit(PhaseWindow { offset: 0, count: size, stride: 1 }, |code, len| {
+                let end = at + len;
+                let original = old.counts[usize::from(code)].0;
+                while let Some(i) = changes.next_if(|&i| i < end) {
+                    if i > at {
+                        page.append(at, i, original, size);
+                    }
+                    let n = numbers.clone().nth(i).unwrap();
+                    page.append(i, i + 1, lookup(n), size);
+                    at = i + 1;
+                }
+                if at < end {
+                    page.append(at, end, original, size);
+                }
+                at = end;
             });
-            counts[index].1 += 1;
-            data.push(i, index as u8, size);
+            page
+        } else {
+            Self::new(version.to_owned(), ids.clone(), numbers.map(lookup))
+        };
+        page.marker = (size >= 256).then(|| ledger.phase_marker());
+        *cache = Some(Box::new(page));
+        Ok(())
+    }
+
+    fn empty(version: String, ids: Value) -> Self {
+        Self { marker: None, version, ids, data: PhaseData::Runs(Vec::new()), counts: Vec::new() }
+    }
+
+    fn append(&mut self, start: usize, end: usize, label: Option<&'static str>, size: usize) {
+        let index = self.counts.iter().position(|&(l, _)| l == label).unwrap_or_else(|| {
+            self.counts.push((label, 0));
+            self.counts.len() - 1
+        });
+        self.counts[index].1 += end - start;
+        let index = index as u8;
+        self.data.push(start, index, size);
+        if end == start + 1 {
+            return;
         }
-        Self { version, ids, data, counts }
+        if let PhaseData::Runs(runs) = &mut self.data {
+            runs.last_mut().unwrap().0 = end as u16;
+        } else {
+            for i in start + 1..end {
+                self.data.push(i, index, size);
+            }
+        }
+    }
+
+    fn new(version: String, ids: Value, mut labels: impl ExactSizeIterator<Item = Option<&'static str>>) -> Self {
+        let size = labels.len();
+        let mut page = Self::empty(version, ids);
+        if let Some(mut current) = labels.next() {
+            let mut start = 0;
+            for (i, label) in labels.enumerate() {
+                if label != current {
+                    page.append(start, i + 1, current, size);
+                    start = i + 1;
+                    current = label;
+                }
+            }
+            page.append(start, size, current, size);
+        }
+        page
     }
 
     fn window(&self, ids: &Value) -> Option<Option<PhaseWindow>> {
@@ -8981,7 +9054,7 @@ fn window_group(
         json!({"day":ledger.day,"unchanged":true})
     } else {
         if !cache.phases.as_ref().is_some_and(|p| p.version == revision && p.ids == first.plan.ids) {
-            cache.phases = Some(Box::new(PhasePage::load(ledger, &revision, &first.plan.ids)?));
+            PhasePage::refresh_range(&mut cache.phases, ledger, &revision, &first.plan.ids)?;
         }
         let result = cache.phases.as_ref().unwrap().rows(ledger.day, first.repeat, &first.plan.order);
         for &i in &slots {
@@ -13202,6 +13275,51 @@ fn graph_covers_the_live_tools_and_their_write_scope() {
         assert!(closures.insert(id, inputs).is_none());
     }
     assert!(expected.is_empty(), "{expected:?}");
+}
+
+#[test]
+fn incremental_phase_pages_match_reloads_across_storage_modes() {
+    let ids = json!({"prefix":"한","first":"990","step":3,"grow":true,"count":512});
+    let mut ledger = deals::Ledger::default();
+    ledger.add(0, "deposit p 100000").unwrap();
+    let mut cache = None;
+    let mut check = |l: &deals::Ledger, version: &str| {
+        PhasePage::refresh_range(&mut cache, l, version, &ids).unwrap();
+        let mut clean = None;
+        PhasePage::refresh_range(&mut clean, l, version, &ids).unwrap();
+        let page = cache.as_ref().unwrap();
+        let full = clean.unwrap();
+        assert_eq!(page.counts, full.counts);
+        assert_eq!(page.render(0, 2, false, None), full.render(0, 2, false, None));
+        let windows = [[0, 0, 512, 1], [1, 1, 256, 2], [2, 511, 1, 1]];
+        assert_eq!(page.rows(0, 2, &windows), full.rows(0, 2, &windows));
+        assert_eq!(page.version, version);
+        match page.data {
+            PhaseData::Runs(_) => 0,
+            PhaseData::Bits(_) => 1,
+            PhaseData::Text(_) => 2,
+        }
+    };
+    assert_eq!(check(&ledger, "initial"), 0);
+    for id in ["한0990", "한991", "한2526", "한990", "한2523"] {
+        ledger.add(0, &format!("offer {id} p 10")).unwrap();
+    }
+    assert_eq!(check(&ledger, "ends"), 0);
+    for i in (2..510).step_by(2) {
+        ledger.add(0, &format!("offer 한{} p 10", 990 + i * 3)).unwrap();
+    }
+    assert_eq!(check(&ledger, "dense"), 1);
+    ledger.add(0, "cancel 한990 p").unwrap();
+    assert_eq!(check(&ledger, "third"), 2);
+    ledger.add(0, "offer 한993 p 10").unwrap();
+    check(&ledger, "text");
+    for i in 0..257 {
+        ledger.add(0, &format!("offer other{i} p 10")).unwrap();
+    }
+    check(&ledger, "expired");
+    ledger.add(0, "offer other258 p 10").unwrap();
+    check(&ledger, "outside");
+    assert_eq!(check(&deals::Ledger::default(), "different"), 0);
 }
 
 #[test]
