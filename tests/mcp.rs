@@ -6233,3 +6233,70 @@ fn exact_ranges_keep_tickets_and_feed_earnings_across_retained_pages() {
     }
     assert_eq!(fs::read_to_string(path).unwrap(), initial);
 }
+
+#[test]
+fn earnings_batches_preserve_input_order_costs_and_one_revision() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-batch-earnings-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let hash = deals::hash(b"x");
+    let data = format!(
+        "deposit p 1000\noffer j01 p 20 sha256-{hash}\nprove j01 m 78\noffer j02 p 30 sha256-{hash}\nprove j02 rival 78\noffer j03 p 5\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let cost = json!([{"count":2,"cost":7},{"count":2,"cost":19}]);
+    let call = |ids: Value, cost: Value, summary: bool| {
+        ("earnings", json!({"who":"m","ids":ids,"cost":cost,"revision":"latest","summary":summary}))
+    };
+    let mut calls = vec![
+        call(json!("j03 j02"), json!(7), true),
+        call(json!("j01 j04"), json!(19), true),
+        call(json!(["j03", "j02", "j01", "j04"]), cost.clone(), true),
+        call(json!("j03 j02 j01 j04"), cost.clone(), true),
+        call(json!({"prefix":"j","suffixes":"03 02 01 04"}), cost.clone(), true),
+        call(json!({"prefix":"j","first":"01","count":4}), cost.clone(), false),
+        call(json!("j01 j02 j03 j01"), cost.clone(), false),
+        call(json!("j01 j02 j03"), cost.clone(), true),
+        call(json!("j01 j02 j03 j04 j05"), cost.clone(), false),
+    ];
+    for invalid in [
+        json!([]),
+        json!([{"count":0,"cost":1}]),
+        json!([{"count":1,"cost":-1}]),
+        json!([{"count":1,"cost":0,"x":1}]),
+        json!(vec![json!({"count":1,"cost":0}); 257]),
+    ] {
+        calls.push(call(json!("j01"), invalid, true));
+    }
+    let r = session(&dir.0, &[], calls);
+    let answer = |i: usize| &r[i]["result"]["structuredContent"];
+    let unpack = |i: usize, j: usize| {
+        let mut full = json!({});
+        let row = answer(i)["rows"][j].as_array().unwrap();
+        let columns = answer(i)["columns"].as_array().unwrap();
+        assert_eq!(columns.len(), row.len());
+        for (key, value) in columns.iter().zip(row) {
+            full[key.as_str().unwrap()] = value.clone();
+        }
+        for key in ["who", "day", "revision"] {
+            full[key] = answer(i)[key].clone();
+        }
+        full
+    };
+    for i in 2..=4 {
+        assert_eq!(answer(i)["rows"].as_array().unwrap().len(), 2);
+        for j in 0..2 {
+            assert_eq!(&unpack(i, j), answer(j));
+        }
+    }
+    assert_eq!(unpack(5, 0)["legend"], json!({"A":"paid","B":"other_maker"}));
+    assert_eq!(unpack(5, 1)["legend"], json!({"A":"offered","B":"missing"}));
+    assert_eq!(unpack(5, 1)["margin"], -19);
+    for reply in &r[6..9] {
+        assert_eq!(reply["result"]["isError"], true);
+    }
+    for reply in &r[9..] {
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), data);
+}

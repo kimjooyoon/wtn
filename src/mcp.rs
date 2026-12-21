@@ -376,7 +376,7 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "earnings",
-        "Reconcile distinct job IDs for a maker. Array up to 256 returns ids_by_status. String or prefix/suffixes up to 32768 returns status codes including missing. Historical net rewards, free and earned split, earned minus one cost. Excludes transfers, dispute proceeds and bond movements.",
+        "Reconcile distinct job IDs for a maker. Array up to 256 returns ids_by_status. String or prefix/suffixes up to 32768 returns status codes including missing. Historical net rewards, free and earned split, earned minus cost. For batches, pass cost as ordered {count,cost} objects. Map columns to rows in order with per-batch codes and legend, or summary=true for counts. Excludes transfers, dispute proceeds and bond movements.",
         &[("who", Name), ("ids", CompactIds(256)), ("cost", BATCH_TOTAL), ("revision", Revision), SUMMARY],
         false,
     ),
@@ -785,6 +785,14 @@ impl Tool {
                 Text | Cursor => json!({"type":"string","minLength":1}),
                 Costs | CompareCosts => json!({"type":"array","minItems":1,"maxItems":256,
                     "items":{"type":"integer","minimum":0,"maximum":MAX_COST}}),
+                Cost(max) if self.0 == "earnings" => json!({"oneOf":[
+                    {"type":"integer","minimum":0,"maximum":max},
+                    {"type":"array","minItems":1,"maxItems":256,
+                     "description":"Partition distinct ids in input order. Counts must cover every ID exactly once. One cost per batch.",
+                     "items":{"type":"object","required":["count","cost"],"additionalProperties":false,
+                        "properties":{"count":{"type":"integer","minimum":1,"maximum":32768},
+                            "cost":{"type":"integer","minimum":0,"maximum":max}}}}
+                ]}),
                 Cost(max) if self.0 == "reuse_exact" => json!({"oneOf":[
                     {"type":"integer","minimum":0,"maximum":max},
                     {"type":"array","minItems":1,"maxItems":256,"items":{"type":"integer","minimum":0,"maximum":max}}
@@ -1049,6 +1057,14 @@ impl Tool {
                     Cost(max) if self.0 == "reuse_exact" && v.is_array() => v.as_array().is_some_and(|xs| {
                         (1..=256).contains(&xs.len()) && xs.iter().all(|x| x.as_u64().is_some_and(|n| n <= max))
                     }),
+                    Cost(max) if self.0 == "earnings" && v.is_array() => v.as_array().is_some_and(|batches| {
+                        (1..=256).contains(&batches.len())
+                            && batches.iter().all(|b| {
+                                b.as_object().is_some_and(|o| o.len() == 2)
+                                    && b["count"].as_u64().is_some_and(|n| (1..=32768).contains(&n))
+                                    && b["cost"].as_u64().is_some_and(|n| n <= max)
+                            })
+                    }),
                     Cost(max) => v.as_u64().is_some_and(|n| n <= max),
                     Flag(_) => args.get(field).is_none() || v.is_boolean(),
                     Policy | IfRevision | CommitRevision => {
@@ -1168,13 +1184,17 @@ impl Tool {
             }
             "earnings" => {
                 let ids = &args["ids"];
-                let cost = args["cost"].as_i64().unwrap();
                 let summary = args["summary"] == true;
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
-                if summary && ids.get("count").and_then(Value::as_u64).is_some_and(|n| n >= 256) {
-                    RangeReceipt::read(&mut session.receipt, ledger, first, ids, cost)
+                if let Some(batches) = args["cost"].as_array() {
+                    batch_earnings(ledger, first, ids, batches, summary)
                 } else {
-                    earnings(ledger, first, Jobs::Input(ids), cost, summary)
+                    let cost = args["cost"].as_i64().unwrap();
+                    if summary && ids.get("count").and_then(Value::as_u64).is_some_and(|n| n >= 256) {
+                        RangeReceipt::read(&mut session.receipt, ledger, first, ids, cost)
+                    } else {
+                        earnings(ledger, first, Jobs::Input(ids), cost, summary)
+                    }
                 }
             }
             "offer_changes" => {
@@ -2111,12 +2131,74 @@ impl Earnings {
         label
     }
 
-    fn totals(&self, who: &str, day: u64, cost: i64) -> Value {
+    const COLUMNS: [&'static str; 7] = ["gross", "fee", "net", "free", "earned", "cost", "margin"];
+
+    fn amounts(&self, cost: i64) -> [Value; 7] {
         let Self { gross, earned, free } = *self;
         let net = earned + free;
-        json!({"who":who,"day":day,"gross":gross,"fee":gross-net,
-            "net":net,"free":free,"earned":earned,"cost":cost,"margin":earned as i64-cost})
+        [
+            gross.into(),
+            (gross - net).into(),
+            net.into(),
+            free.into(),
+            earned.into(),
+            cost.into(),
+            (earned as i64 - cost).into(),
+        ]
     }
+
+    fn totals(&self, who: &str, day: u64, cost: i64) -> Value {
+        let mut result = json!({"who":who,"day":day});
+        for (key, value) in Self::COLUMNS.into_iter().zip(self.amounts(cost)) {
+            result[key] = value;
+        }
+        result
+    }
+}
+
+fn batch_earnings(
+    ledger: &deals::Ledger,
+    who: &str,
+    ids: &Value,
+    batches: &[Value],
+    summary: bool,
+) -> Result<Value, String> {
+    // Distinctness checks may sort. Partition only the original input stream.
+    drop(distinct_job_ids(ids)?);
+    let (prefix, mut jobs) = compact_jobs(ids).unwrap_or_else(|| {
+        let values = ids.as_array().unwrap();
+        ("", JobIds::Borrowed(Box::new(values.iter().filter_map(Value::as_str))))
+    });
+    let mut buffer = prefix.to_owned();
+    let mut read = ledger.claim_views();
+    let labels_for = if summary { ["count", "counts"] } else { ["codes", "legend"] };
+    let mut rows = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let mut amounts = Earnings::default();
+        let mut result = json!({});
+        let count = batch["count"].as_u64().unwrap() as usize;
+        let mut received = 0;
+        let labels = std::iter::from_fn(|| {
+            let id = jobs.next()?;
+            received += 1;
+            Some(amounts.record(read(lookup_id(&mut buffer, prefix, id)), who))
+        });
+        receipt_labels(&mut result, summary, labels.take(count));
+        if received != count {
+            return Err("Batch counts exceed the number of IDs".into());
+        }
+        let mut row = Vec::with_capacity(Earnings::COLUMNS.len() + labels_for.len());
+        row.extend(amounts.amounts(batch["cost"].as_i64().unwrap()));
+        row.extend(labels_for.map(|key| result[key].take()));
+        rows.push(Value::Array(row));
+    }
+    if jobs.next().is_some() {
+        return Err("Batch counts do not cover all IDs".into());
+    }
+    let columns: Vec<_> = Earnings::COLUMNS.into_iter().chain(labels_for).collect();
+    let mut reply = json!({"who":who,"day":ledger.day,"columns":columns});
+    reply["rows"] = Value::Array(rows);
+    Ok(reply)
 }
 
 fn earnings(ledger: &deals::Ledger, who: &str, jobs: Jobs<'_>, cost: i64, summary: bool) -> Result<Value, String> {
