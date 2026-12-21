@@ -2679,3 +2679,33 @@ fn snapshot_and_quote_recover_after_bad_utf8_and_oversized_frames() {
         assert_eq!(rows[0], rows[3]);
     }
 }
+
+#[test]
+fn stream_batches_preserve_rows_across_read_boundaries() {
+    struct Chunks<'a>(&'a [u8], usize);
+    impl std::io::Read for Chunks<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let size = buf.len().min(self.1);
+            self.0.read(&mut buf[..size])
+        }
+    }
+    let folder = Folder::new("stream-batches");
+    let mut market = folder.market(NEEDS, DEALS);
+    let ledger = market.deals.read().unwrap();
+    for doc in [None, Some(market.needs.read().unwrap())] {
+        let name = if doc.is_some() { "n" } else { "phase_totals" };
+        let mut input = format!("  {name}\r\n# 한글\n\n{name}\n").into_bytes();
+        input.extend_from_slice(b"bad\xff\n\xfe\n");
+        input.extend_from_slice(format!("{name}\n#{}\r\n{name}", "경계".repeat(1500)).as_bytes());
+        let run = |width| {
+            let mut out = Vec::new();
+            crate::stream(ledger, doc, Chunks(&input, width), &mut out).unwrap();
+            out
+        };
+        let expected = run(1);
+        assert_eq!(expected.split(|&b| b == b'\n').count(), 7);
+        for width in [2, 3, 7, 13, 31, 64, 4096, 8191, 8192] {
+            assert_eq!(run(width), expected, "width {width}");
+        }
+    }
+}

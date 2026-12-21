@@ -100,23 +100,39 @@ fn stream(
     let mut line = Vec::new();
     let mut previous_large = false;
     loop {
-        let n = read_frame(&mut input, &mut line, STREAM_LIMIT)?;
-        if n == 0 {
+        let buffer = match input.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if buffer.is_empty() {
             break;
         }
-        let text = if n > STREAM_LIMIT {
-            let error = if quotes.is_none() && (line.starts_with(b"phases ") || line.starts_with(b"phase_counts ")) {
-                mcp::PHASE_ERROR.to_string()
-            } else {
-                format!("request exceeds {STREAM_LIMIT} bytes")
-            };
-            write_answer(&mut output, &lines::json!({"error":error}))?;
-            ""
-        } else if let Ok(text) = std::str::from_utf8(&line) {
+        let buffer = &buffer[..buffer.len().min(STREAM_LIMIT)];
+        let batch = buffer.utf8_chunks().next().and_then(|chunk| {
+            let valid = chunk.valid();
+            valid.rfind('\n').map(|end| &valid[..=end])
+        });
+        let consumed = batch.map_or(0, str::len);
+        let text = if let Some(text) = batch {
+            line.clear();
             text
         } else {
-            write_answer(&mut output, &lines::json!({"error":"invalid UTF-8"}))?;
-            ""
+            let n = read_frame(&mut input, &mut line, STREAM_LIMIT)?;
+            if n > STREAM_LIMIT {
+                let error = if quotes.is_none() && (line.starts_with(b"phases ") || line.starts_with(b"phase_counts "))
+                {
+                    mcp::PHASE_ERROR.to_string()
+                } else {
+                    format!("request exceeds {STREAM_LIMIT} bytes")
+                };
+                write_answer(&mut output, &lines::json!({"error":error}))?;
+                ""
+            } else if let Ok(text) = std::str::from_utf8(&line) {
+                text
+            } else {
+                write_answer(&mut output, &lines::json!({"error":"invalid UTF-8"}))?;
+                ""
+            }
         };
         for (name, argument) in lines::calls(text).filter(|(name, _)| !name.starts_with('#')) {
             let answer = if let Some(document) = quotes {
@@ -158,6 +174,7 @@ fn stream(
             let value = answer.unwrap_or_else(|error| lines::json!({"error": error}));
             write_answer(&mut output, &value)?;
         }
+        input.consume(consumed);
         mcp::recycle_input(&mut line, &mut previous_large);
         if !input.buffer().contains(&b'\n') {
             output.flush()?;
