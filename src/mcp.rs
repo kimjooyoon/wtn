@@ -1629,56 +1629,6 @@ impl Tool {
                 }
                 finish(result)
             }
-            "phase_changes" => {
-                let (ledger, current) = session.watch_view(m)?;
-                let expired = "watch_expired: restart watch_phases with the original IDs";
-                if args["counts_only"] == true {
-                    let (watch, counts) = ledger.phase_counts(first, &current).ok_or(expired)?;
-                    return Ok(json!({"day":ledger.day,"revision":current,"watch":watch,"counts":counts}));
-                }
-                if args["by_id"] == true {
-                    let counts = args["with_counts"] == true;
-                    if args["packed"] == true {
-                        let delta = ledger.packed_phase_ids(first, &current, counts).ok_or(expired)?;
-                        return Ok(render_id_delta(delta, ledger.day, &current, pack_phase_ids));
-                    }
-                    let delta = ledger.phase_id_delta(first, &current, counts).ok_or(expired)?;
-                    return Ok(render_id_delta(delta, ledger.day, &current, |ids| {
-                        Value::Array(ids.into_iter().map(Value::String).collect())
-                    }));
-                }
-                let bitmap = args["bitmap"] == true;
-                let compact = args["compact"] == true || bitmap;
-                let distinct = args["distinct"] == true;
-                let counts = args["with_counts"] == true;
-                let mut delta = if distinct {
-                    ledger.distinct_phase_delta(first, &current, counts)
-                } else {
-                    ledger.phase_delta(first, &current, counts)
-                }
-                .ok_or(expired)?;
-                if !compact || delta.copies < 8 {
-                    delta.expand();
-                }
-                let mut result = json!({"day":ledger.day,"revision":current,"watch":delta.watch,"changes":{}});
-                if distinct {
-                    result["distinct"] = Value::Bool(true);
-                }
-                if let Some(counts) = delta.counts {
-                    result["counts"] = json!(counts);
-                }
-                let ranges = args["ranges"] == true;
-                for (label, positions) in delta.changes {
-                    result["changes"][label] = if compact {
-                        change_runs(positions, delta.width, delta.copies, bitmap)
-                    } else if ranges {
-                        change_ranges(positions)
-                    } else {
-                        Value::from(positions)
-                    };
-                }
-                Ok(result)
-            }
             "phases" => {
                 let expected = arg("revision");
                 let repeat = args["repeat"].as_u64().unwrap_or(1) as usize;
@@ -6040,6 +5990,7 @@ enum Payload {
     Plain(Value),
     Columns(Box<Ceilings>),
     Repeated(RepeatedPhases),
+    Positions(Box<PositionPage>),
 }
 
 struct RepeatedPhases(Value, usize);
@@ -7163,6 +7114,97 @@ fn phase_runs(mut positions: &[usize]) -> impl Iterator<Item = [usize; 3]> + '_ 
     })
 }
 
+fn phase_changes(m: &mut Market, args: &Value, session: &mut Session) -> Result<Payload, String> {
+    let first = args["watch"].as_str().unwrap();
+    let (ledger, current) = session.watch_view(m)?;
+    let expired = "watch_expired: restart watch_phases with the original IDs";
+    if args["counts_only"] == true {
+        let (watch, counts) = ledger.phase_counts(first, &current).ok_or(expired)?;
+        return Ok(Payload::Plain(json!({"day":ledger.day,"revision":current,"watch":watch,"counts":counts})));
+    }
+    if args["by_id"] == true {
+        let counts = args["with_counts"] == true;
+        if args["packed"] == true {
+            let delta = ledger.packed_phase_ids(first, &current, counts).ok_or(expired)?;
+            return Ok(Payload::Plain(render_id_delta(delta, ledger.day, &current, pack_phase_ids)));
+        }
+        let delta = ledger.phase_id_delta(first, &current, counts).ok_or(expired)?;
+        return Ok(Payload::Plain(render_id_delta(delta, ledger.day, &current, |ids| {
+            Value::Array(ids.into_iter().map(Value::String).collect())
+        })));
+    }
+    let bitmap = args["bitmap"] == true;
+    let compact = args["compact"] == true || bitmap;
+    let distinct = args["distinct"] == true;
+    let counts = args["with_counts"] == true;
+    let mut delta = if distinct {
+        ledger.distinct_phase_delta(first, &current, counts)
+    } else {
+        ledger.phase_delta(first, &current, counts)
+    }
+    .ok_or(expired)?;
+
+    if compact && delta.copies < 8 {
+        delta.expand();
+    }
+    let mut fields = json!({"day":ledger.day,"revision":current,"watch":delta.watch});
+    if distinct {
+        fields["distinct"] = true.into();
+    }
+    if let Some(counts) = delta.counts {
+        fields["counts"] = json!(counts);
+    }
+    if delta.changes.is_empty() {
+        fields["changes"] = json!({});
+        return Ok(Payload::Plain(fields));
+    }
+    let ranges = args["ranges"] == true;
+    let changes = delta
+        .changes
+        .into_iter()
+        .map(|(label, positions)| {
+            let list = if compact {
+                change_runs(positions, delta.width, delta.copies, bitmap)
+            } else {
+                position_list(positions, delta.width, delta.copies, ranges)
+            };
+            (label, list)
+        })
+        .collect();
+    Ok(Payload::Positions(Box::new(PositionPage { changes, fields })))
+}
+
+#[derive(serde::Serialize)]
+struct PositionPage {
+    changes: std::collections::BTreeMap<&'static str, PositionList>,
+    #[serde(flatten)]
+    fields: Value,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum PositionList {
+    Flat(Positions),
+    Ranges { ranges: Vec<[usize; 2]> },
+    Runs { runs: Vec<[usize; 3]> },
+    Bitmap { hex: String, start: usize },
+}
+
+struct Positions {
+    base: Vec<usize>,
+    width: usize,
+    copies: usize,
+}
+
+impl serde::Serialize for Positions {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq((0..self.copies).flat_map(|k| {
+            let offset = k * self.width;
+            self.base.iter().map(move |i| offset + i)
+        }))
+    }
+}
+
 fn render_id_delta<T>(delta: deals::PhaseIdDelta<T>, day: u64, revision: &str, render: impl Fn(T) -> Value) -> Value {
     let mut result = json!({"day":day,"revision":revision,"watch":delta.watch,"changed_ids":{}});
     for (label, ids) in delta.changes {
@@ -7253,7 +7295,7 @@ fn by_id_packed_prefix_preserves_utf8_and_short_groups() {
     );
 }
 
-fn change_runs(positions: Vec<usize>, width: usize, copies: usize, bitmap: bool) -> Value {
+fn change_runs(positions: Vec<usize>, width: usize, copies: usize, bitmap: bool) -> PositionList {
     let n = positions.len();
     let limit = if copies == 1 { n / 8 } else { n / copies };
     let runs = phase_runs(&positions).take(limit + 1).count();
@@ -7262,7 +7304,7 @@ fn change_runs(positions: Vec<usize>, width: usize, copies: usize, bitmap: bool)
         && (positions[1] - positions[0]) * n == width
         && positions.windows(2).all(|p| p[1] - p[0] == positions[1] - positions[0])
     {
-        return json!({"runs":[[positions[0],positions[1]-positions[0],n*copies]]});
+        return PositionList::Runs { runs: vec![[positions[0], positions[1] - positions[0], n * copies]] };
     }
     let flat = copies == 1 && runs > limit;
     if bitmap && n != 0 {
@@ -7284,13 +7326,11 @@ fn change_runs(positions: Vec<usize>, width: usize, copies: usize, bitmap: bool)
                     bits[offset / 8] |= 1 << (offset % 8);
                 }
             }
-            let mut result = json!({"start":start});
-            result["hex"] = Value::String(lines::to_hex(&bits));
-            return result;
+            return PositionList::Bitmap { hex: lines::to_hex(&bits), start };
         }
     }
     if flat {
-        return Value::from(positions);
+        return position_list(positions, width, copies, false);
     }
     let triples = if runs > limit {
         positions.into_iter().map(|i| [i, width, copies]).collect::<Vec<_>>()
@@ -7299,18 +7339,34 @@ fn change_runs(positions: Vec<usize>, width: usize, copies: usize, bitmap: bool)
             .flat_map(|k| phase_runs(&positions).map(move |[i, step, count]| [k * width + i, step, count]))
             .collect()
     };
-    json!({"runs":triples})
+    PositionList::Runs { runs: triples }
 }
 
-fn change_ranges(positions: Vec<usize>) -> Value {
-    let runs = || positions.chunk_by(|a, b| *a + 1 == *b);
-    if positions.len() < 16 || runs().nth(positions.len() / 4).is_some() {
-        return Value::from(positions);
+fn position_list(base: Vec<usize>, width: usize, copies: usize, ranges: bool) -> PositionList {
+    let n = base.len() * copies;
+    if ranges && n >= 16 {
+        let chunks = || base.chunk_by(|a, b| *a + 1 == *b);
+        let join = base.first() == Some(&0) && base.last() == Some(&(width - 1));
+        let count = chunks().count() * copies - if join { copies - 1 } else { 0 };
+        if count <= n / 4 {
+            if count == 1 {
+                return PositionList::Ranges { ranges: vec![[base[0], base[0] + n]] };
+            }
+            let mut pairs: Vec<[usize; 2]> = Vec::with_capacity(count);
+            for k in 0..copies {
+                for chunk in chunks() {
+                    let first = k * width + chunk[0];
+                    if let Some(last) = pairs.last_mut().filter(|pair| pair[1] == first) {
+                        last[1] += chunk.len();
+                    } else {
+                        pairs.push([first, first + chunk.len()]);
+                    }
+                }
+            }
+            return PositionList::Ranges { ranges: pairs };
+        }
     }
-    let pairs = runs().map(|run| json!([run[0], run[0] + run.len()])).collect();
-    let mut result = json!({});
-    result["ranges"] = Value::Array(pairs);
-    result
+    PositionList::Flat(Positions { base, width, copies })
 }
 
 fn encode_labels(result: &mut Value, phases: impl Iterator<Item = Option<&'static str>>) {
@@ -8601,7 +8657,9 @@ fn dispatch(
                     &format!("Invalid arguments for {}. Expected {}", tool.0, tool.schema(actor)["inputSchema"]),
                 ));
             }
-            let response = if tool.0 == "reuse_costs" {
+            let response = if tool.0 == "phase_changes" {
+                phase_changes(m, args, &mut sessions[slot])
+            } else if tool.0 == "reuse_costs" {
                 reuse_costs(m, actor, args, &mut sessions[slot], &mut cache.market_curve)
             } else {
                 if tool.0 == "phase_alerts" {
@@ -8660,6 +8718,7 @@ fn dispatch(
                     let fields = match &value {
                         Payload::Plain(v) | Payload::Repeated(RepeatedPhases(v, _)) => v,
                         Payload::Columns(_) => &Value::Null,
+                        Payload::Positions(page) => &page.fields,
                     };
                     if multiplex && tool.0 == "reuse_exact" && args["save_policy"] == true {
                         let other = sessions
@@ -10223,13 +10282,18 @@ fn wire_reply_paging_counts_escape_bytes_at_exact_limits() {
     assert!(indexed(&ids, Some(one - 1), query).unwrap_err().contains(&format!("needs {one} bytes")));
 }
 
+#[cfg(test)]
+fn encoded_runs(positions: Vec<usize>, width: usize, copies: usize, bitmap: bool) -> Value {
+    serde_json::to_value(change_runs(positions, width, copies, bitmap)).unwrap()
+}
+
 #[test]
 fn compact_phase_changes_round_trip_arithmetic_runs_and_interleaved_blocks() {
     for width in 1usize..=10 {
         for mask in 1..(1usize << width) {
             let base: Vec<_> = (0..width).filter(|i| mask & (1 << i) != 0).collect();
             for copies in [1, 8, 17] {
-                let encoded = change_runs(base.clone(), width, copies, false);
+                let encoded = encoded_runs(base.clone(), width, copies, false);
                 let mut actual = Vec::new();
                 if let Some(runs) = encoded["runs"].as_array() {
                     for run in runs {
@@ -10246,10 +10310,10 @@ fn compact_phase_changes_round_trip_arithmetic_runs_and_interleaved_blocks() {
             }
         }
     }
-    assert_eq!(change_runs((0..32768).step_by(3).collect(), 32768, 1, false), json!({"runs":[[0,3,10923]]}));
-    assert_eq!(change_runs(vec![0, 2], 4, 8192, false), json!({"runs":[[0,2,16384]]}));
-    assert_eq!(change_runs(vec![1, 2], 4, 8192, false), json!({"runs":[[1,4,8192],[2,4,8192]]}));
-    assert_eq!(change_runs(vec![0, 1, 5, 20], 21, 1, false), json!([0, 1, 5, 20]));
+    assert_eq!(encoded_runs((0..32768).step_by(3).collect(), 32768, 1, false), json!({"runs":[[0,3,10923]]}));
+    assert_eq!(encoded_runs(vec![0, 2], 4, 8192, false), json!({"runs":[[0,2,16384]]}));
+    assert_eq!(encoded_runs(vec![1, 2], 4, 8192, false), json!({"runs":[[1,4,8192],[2,4,8192]]}));
+    assert_eq!(encoded_runs(vec![0, 1, 5, 20], 21, 1, false), json!([0, 1, 5, 20]));
 }
 
 #[test]
@@ -10270,8 +10334,8 @@ fn bitmap_round_trips_scattered_positions_and_never_enlarges_compact_json() {
                 if base.is_empty() {
                     continue;
                 }
-                let value = change_runs(base.clone(), width, copies, true);
-                let old = change_runs(base.clone(), width, copies, false);
+                let value = encoded_runs(base.clone(), width, copies, true);
+                let old = encoded_runs(base.clone(), width, copies, false);
                 assert!(value.to_string().len() <= old.to_string().len());
                 if let Some(hex) = value["hex"].as_str() {
                     let start = value["start"].as_u64().unwrap() as usize;
@@ -10292,9 +10356,9 @@ fn bitmap_round_trips_scattered_positions_and_never_enlarges_compact_json() {
             }
         }
     }
-    let bits = change_runs((0..128).filter(|i| matches!(i % 16, 0 | 7 | 9)).map(|i| i + 5).collect(), 133, 1, true);
+    let bits = encoded_runs((0..128).filter(|i| matches!(i % 16, 0 | 7 | 9)).map(|i| i + 5).collect(), 133, 1, true);
     assert_eq!(bits, json!({"start":5,"hex":"8102".repeat(8)}));
-    assert_eq!(change_runs(vec![0, 32767], 32768, 1, true), json!([0, 32767]));
+    assert_eq!(encoded_runs(vec![0, 32767], 32768, 1, true), json!([0, 32767]));
 }
 
 #[test]
@@ -12661,4 +12725,28 @@ fn watch_baseline_retries_revalidate_slots_replacements_and_ledger_reloads() {
     assert_eq!(ask(1, "watch_phases", range), first);
     assert_eq!(ask(1, "phase_changes", poll)["changes"], json!({}));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn streamed_positions_match_expanded_ranges_across_repeat_boundaries() {
+    for width in 1..=8 {
+        for mask in 1..1usize << width {
+            let base: Vec<usize> = (0..width).filter(|i| mask & (1 << i) != 0).collect();
+            for copies in [1, 2, 3, 7, 8, 17] {
+                let flat: Vec<_> = (0..width * copies).filter(|i| mask & (1 << (i % width)) != 0).collect();
+                let chunks: Vec<_> = flat.chunk_by(|a, b| *a + 1 == *b).map(|c| [c[0], c[c.len() - 1] + 1]).collect();
+                for ranges in [false, true] {
+                    let expected = if ranges && flat.len() >= 16 && chunks.len() <= flat.len() / 4 {
+                        json!({"ranges":chunks})
+                    } else {
+                        json!(flat)
+                    };
+                    let actual = position_list(base.clone(), width, copies, ranges);
+                    assert_eq!(serde_json::to_vec(&actual).unwrap(), serde_json::to_vec(&expected).unwrap());
+                }
+            }
+        }
+    }
+    let full = position_list(vec![0], 1, 32768, true);
+    assert_eq!(serde_json::to_value(full).unwrap(), json!({"ranges":[[0,32768]]}));
 }
