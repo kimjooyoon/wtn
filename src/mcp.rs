@@ -7672,7 +7672,10 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
     let n = receipt.parts.len();
     let generation = cache.watch_generation.checked_add(1).ok_or(expired)?;
     let targets = args["targets"].as_array().unwrap();
-    let mut pending = Vec::with_capacity(targets.len());
+    // Each rotation fixes the entire part order for this source. Only reuse
+    // a validated target when its complete cost input also matches.
+    let mut previous = [usize::MAX; 256];
+    let mut pending: Vec<EarningsWatch> = Vec::with_capacity(targets.len());
     let mut watches = Vec::with_capacity(targets.len());
     for target in targets {
         let index = target["slot"].as_u64().unwrap() as usize;
@@ -7684,9 +7687,11 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
         if rotate >= n || costs.and_then(Value::as_array).is_some_and(|list| list.len() != n) {
             return Err(format!("slot {index}: rotate must be below {n} and costs must cover {n} rows"));
         }
+        let prior = std::mem::replace(&mut previous[rotate], pending.len());
         let rotated = source.rows.rotated(rotate, n);
         let mut rows = match costs {
             None => rotated,
+            Some(_) if prior != usize::MAX && targets[prior].get("costs") == costs => pending[prior].rows.clone(),
             Some(Value::Array(list)) => rotated.with_costs(n, |i| list[i].as_i64().unwrap()),
             Some(Value::String(text)) => {
                 // Keep only one target's validated costs in scratch space.
