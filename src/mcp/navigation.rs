@@ -604,6 +604,39 @@ mod tests {
             true
         );
         assert_eq!(call(&mut slots, &alerts)["result"]["structuredContent"]["windows"]["pending"], json!([2, 3]));
+        let mut compact = group(shared["polls"].clone());
+        compact["params"]["arguments"]["compact"] = true.into();
+        let packed = call(&mut slots, &compact);
+        let link = &packed["result"]["_meta"][KEY]["_links"]["poll"];
+        let key = packed["result"]["structuredContent"]["polls"].as_str().unwrap();
+        assert_eq!(key.len(), 68);
+        assert_eq!(call(&mut slots, link), packed);
+        std::fs::write(&path, format!("{initial}offer j001 p 10\noffer j002 p 10\n")).unwrap();
+        let pending = call(&mut slots, &alerts);
+        for bad in ["0".repeat(64), "0".repeat(67), "0".repeat(578), "한".repeat(24), "G".repeat(68)] {
+            assert_eq!(call(&mut slots, &group(json!(bad)))["error"]["code"], -32602);
+        }
+        for suffix in ["0001", "0101", "01ff", "0104", "0102"] {
+            let changed = format!("{}{suffix}", &key[..64]);
+            assert_eq!(call(&mut slots, &group(json!(changed)))["result"]["isError"], true);
+            assert_eq!(call(&mut slots, &alerts), pending);
+        }
+        let updated = call(&mut slots, link);
+        let fresh = &updated["result"]["structuredContent"];
+        assert_ne!(fresh["polls"], key);
+        assert!(fresh["rows"].is_array());
+        assert_eq!(call(&mut slots, link)["result"]["isError"], true);
+        let mut expand = group(fresh["polls"].clone());
+        expand["params"]["arguments"]["compact"] = false.into();
+        let restored = call(&mut slots, &expand);
+        let array = &restored["result"]["structuredContent"]["polls"];
+        for (i, slot) in [1, 0].into_iter().enumerate() {
+            assert_eq!(call(&mut slots, &single(slot, &array[i]))["result"]["structuredContent"]["unchanged"], true);
+        }
+        std::fs::write(&path, format!("{initial}offer j001 p 10\noffer j002 p 10\noffer j003 p 10\n")).unwrap();
+        call(&mut slots, &single(0, &array[1]));
+        assert_eq!(call(&mut slots, &expand)["result"]["isError"], true);
+        assert_eq!(call(&mut slots, &alerts)["result"]["structuredContent"]["windows"]["pending"], json!([1, 2, 3]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

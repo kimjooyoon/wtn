@@ -468,7 +468,15 @@ const TOOLS: &[Tool] = &[
     Tool(
         "window_group",
         "Router only. Refresh distinct phases polls sharing range, windows and repeat at one revision. Save polls in input order. Keep rows on unchanged, otherwise replace columns and rows for all members. On expiry or lost reply resend original phases requests.",
-        &[("polls", WindowPolls)],
+        &[
+            ("polls", WindowPolls),
+            (
+                "compact",
+                Flag(
+                    "Set true to replace the poll array with one opaque cursor. Reuse it as polls. Set false to recover individual polls in original order. Any member refresh to a new revision expires the old cursor.",
+                ),
+            ),
+        ],
         false,
     ),
     Tool(
@@ -948,7 +956,7 @@ impl Tool {
                 ItemBytes => json!({"type":"integer","minimum":1,"maximum":LIMIT,
                     "description":"Byte budget for the compact JSON items array only. Try 131072. Omit to require all items."}),
                 WindowPolls => {
-                    json!({"type":"array","minItems":1,"maxItems":256,"uniqueItems":true,"items":{"type":"string","pattern":"^[0-9a-f]{64}$"}})
+                    json!({"oneOf":[{"type":"array","minItems":1,"maxItems":256,"uniqueItems":true,"items":{"type":"string","pattern":"^[0-9a-f]{64}$"}},{"type":"string","pattern":"^[0-9a-f]{64}([0-9a-f]{2}){1,256}$","minLength":66,"maxLength":576}]})
                 }
                 Windows => {
                     json!({"type":"array","minItems":1,"maxItems":256,"items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0,"maximum":32768}},
@@ -1317,11 +1325,19 @@ impl Tool {
                     ItemBytes | EventBytes => {
                         args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=LIMIT as u64).contains(&n))
                     }
-                    WindowPolls => v.as_array().is_some_and(|items| {
-                        let mut seen = std::collections::HashSet::with_capacity(items.len().min(256));
-                        (1..=256).contains(&items.len())
-                            && items.iter().all(|item| item.as_str().is_some_and(|s| watch_token(s) && seen.insert(s)))
-                    }),
+                    WindowPolls => {
+                        v.as_str().is_some_and(|s| {
+                            (66..=576).contains(&s.len())
+                                && s.len().is_multiple_of(2)
+                                && s.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+                        }) || v.as_array().is_some_and(|items| {
+                            let mut seen = std::collections::HashSet::with_capacity(items.len().min(256));
+                            (1..=256).contains(&items.len())
+                                && items
+                                    .iter()
+                                    .all(|item| item.as_str().is_some_and(|s| watch_token(s) && seen.insert(s)))
+                        })
+                    }
                     Windows => {
                         args.get(field).is_none()
                             || (args["counts_only"] != false
@@ -8906,13 +8922,42 @@ fn window_token(slot: Option<u8>, version: &str, binding: &str) -> String {
     deals::hash(format!("windows:{slot:?}:{version}:{binding}").as_bytes())
 }
 
+fn window_cursor(sessions: &[Session], slots: &[usize]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"wtn:window_group:v1");
+    let mut order = [0u8; 256];
+    for (position, &i) in slots.iter().enumerate() {
+        let session = sessions.get(i)?;
+        if !session.ready {
+            return None;
+        }
+        order[position] = i as u8;
+        hash.update([i as u8]);
+        hash.update(session.window_poll.as_ref()?.token.as_bytes());
+    }
+    let mut cursor = lines::to_hex(&hash.finalize());
+    cursor.push_str(&lines::to_hex(&order[..slots.len()]));
+    Some(cursor)
+}
+
 fn window_group(
     m: &mut Market,
     sessions: &mut [Session],
     args: &Value,
     cache: &mut RouterCache,
 ) -> Result<Value, String> {
-    let slots: Vec<usize> = {
+    let expired = "window_expired: resend original phases windows";
+    let cursor = args["polls"].as_str();
+    let compact = args["compact"].as_bool().unwrap_or(cursor.is_some());
+    let slots: Vec<usize> = if let Some(key) = cursor {
+        let slots: Vec<_> =
+            (64..key.len()).step_by(2).map(|i| usize::from_str_radix(&key[i..i + 2], 16).unwrap()).collect();
+        if window_cursor(sessions, &slots).as_deref() != Some(key) {
+            return Err(expired.into());
+        }
+        slots
+    } else {
         let index: std::collections::HashMap<_, _> = sessions
             .iter()
             .enumerate()
@@ -8923,7 +8968,7 @@ fn window_group(
             .as_array()
             .unwrap()
             .iter()
-            .map(|v| index.get(v.as_str().unwrap()).copied().ok_or("window_expired: resend original phases windows"))
+            .map(|v| index.get(v.as_str().unwrap()).copied().ok_or(expired))
             .collect::<Result<_, _>>()?
     };
     let poll = |i: usize| sessions[i].window_poll.as_deref().unwrap();
@@ -8932,25 +8977,31 @@ fn window_group(
         return Err("window_mismatch: group identical phases ranges, windows and repeat".into());
     }
     let (ledger, revision) = m.deals.read_versioned()?;
-    if slots.iter().all(|&i| poll(i).revision == revision) {
-        return Ok(json!({"day":ledger.day,"revision":revision,"polls":args["polls"],"unchanged":true}));
-    }
-    if !cache.phases.as_ref().is_some_and(|p| p.version == revision && p.ids == first.plan.ids) {
-        cache.phases = Some(Box::new(PhasePage::load(ledger, &revision, &first.plan.ids)?));
-    }
-    let mut result = cache.phases.as_ref().unwrap().rows(ledger.day, first.repeat, &first.plan.order);
-    let mut polls = Vec::with_capacity(slots.len());
-    for i in slots {
-        let session = &mut sessions[i];
-        let p = session.window_poll.as_mut().unwrap();
-        if p.revision != revision {
-            p.token = window_token(session.slot, &revision, &p.token);
-            p.revision.clone_from(&revision);
-            p.marker = Some(ledger.phase_marker());
+    let mut result = if slots.iter().all(|&i| poll(i).revision == revision) {
+        json!({"day":ledger.day,"unchanged":true})
+    } else {
+        if !cache.phases.as_ref().is_some_and(|p| p.version == revision && p.ids == first.plan.ids) {
+            cache.phases = Some(Box::new(PhasePage::load(ledger, &revision, &first.plan.ids)?));
         }
-        polls.push(Value::String(p.token.clone()));
-    }
-    result["polls"] = Value::Array(polls);
+        let result = cache.phases.as_ref().unwrap().rows(ledger.day, first.repeat, &first.plan.order);
+        for &i in &slots {
+            let session = &mut sessions[i];
+            let p = session.window_poll.as_mut().unwrap();
+            if p.revision != revision {
+                p.token = window_token(session.slot, &revision, &p.token);
+                p.revision.clone_from(&revision);
+                p.marker = Some(ledger.phase_marker());
+            }
+        }
+        result
+    };
+    result["polls"] = if compact {
+        Value::String(window_cursor(sessions, &slots).unwrap())
+    } else {
+        Value::Array(
+            slots.iter().map(|&i| Value::String(sessions[i].window_poll.as_ref().unwrap().token.clone())).collect(),
+        )
+    };
     result["revision"] = Value::String(revision);
     Ok(result)
 }
