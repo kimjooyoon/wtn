@@ -834,6 +834,34 @@ fn who_calls_a_thing_by_another_name_is_told() {
 }
 
 #[test]
+fn input_index_preserves_first_provider_and_falls_back_beyond_capacity() {
+    for count in [2, 1023, 1024, 1025] {
+        let folder = Folder::new("input-index");
+        let mut needs = String::from("need n by ann wants result\n");
+        let mut ledger = String::from("deposit ann 50000\ndeposit eve 50000\ndeposit pal 50000\n");
+        for i in 0..count {
+            needs.push_str(&format!("product p{i:04} by bob gives t{i} cost=5\n"));
+            ledger.push_str(&format!("offer n.p{i:04} ann 5 bob\n"));
+        }
+        needs.push_str("product z by mal gives t0 cost=5\n");
+        ledger.push_str("offer n.z ann 5 mal\n");
+        for (i, item) in ["t0", "absent", "t0", &format!("t{}", count - 1), "missing", "t0", "t0"].iter().enumerate() {
+            needs.push_str(&format!("product s{i} by eve takes {item} gives result cost=5\n"));
+            let payer = if i == 5 { "pal" } else { "ann" };
+            ledger.push_str(&format!("offer n.s{i} {payer} 5 eve\n"));
+        }
+        let mut market = folder.market(&needs, &ledger);
+        let answer = market.ask("next", "eve").unwrap();
+        assert_eq!(answer.matches("as n.p0000").count(), 3, "{answer}");
+        assert!(answer.contains(&format!("as n.p{:04}", count - 1)), "{answer}");
+        for i in [1, 4, 5] {
+            assert!(answer.contains(&format!("# give n.s{i} eve")), "{answer}");
+        }
+        assert!(!answer.contains("as n.z"));
+    }
+}
+
+#[test]
 fn repeated_inputs_follow_need_payer_order_and_fresh_ledger() {
     let folder = Folder::new("shared-inputs");
     let needs = "need n by ann wants result\nneed m by ann wants result\n\

@@ -805,13 +805,22 @@ struct Source {
     since: u64,
 }
 
-type Input = (String, Option<(String, Source)>);
+impl Source {
+    fn of(other: &Claim) -> Self {
+        Self { by: other.by.clone(), phase: other.phase, content: other.content, since: other.since }
+    }
+}
+
+type Input = (String, Option<(lines::Name, Source)>);
+const INDEXED_INPUTS: usize = 1024;
 
 #[derive(Default)]
 struct Inputs {
     need: lines::Name,
     payer: lines::Name,
     rows: Vec<Input>,
+    sources: HashMap<lines::Name, lines::Name>,
+    complete: bool,
 }
 
 impl Inputs {
@@ -824,27 +833,39 @@ impl Inputs {
                 }
                 let has = document.get(need, |need, _| owned(&need.has)).unwrap_or_default();
                 let required = product.takes.iter().copied().filter(|thing| !has.iter().any(|s| s == *thing));
-                if self.need == need
-                    && self.payer == claim.payer
-                    && self.rows.iter().map(|row| row.0.as_str()).eq(required.clone())
-                {
+                let same = self.need == need && self.payer == claim.payer;
+                if !same {
+                    self.sources.clear();
+                    self.complete = false;
+                    self.need = need.into();
+                    self.payer.clone_from(&claim.payer);
+                } else if self.rows.iter().map(|row| row.0.as_str()).eq(required.clone()) {
                     return &self.rows;
                 }
-                self.need = need.into();
-                self.payer.clone_from(&claim.payer);
                 let result = &mut self.rows;
                 result.clear();
                 let mut pending = HashMap::new();
                 for thing in required {
-                    if product.takes.len() > 1 {
+                    let source = self
+                        .sources
+                        .get(thing)
+                        .and_then(|from| deals.find(from).map(|other| (from.clone(), Source::of(&other))));
+                    if source.is_none() && product.takes.len() > 1 {
                         pending.insert(thing, result.len());
                     }
-                    result.push((thing.to_owned(), None));
+                    result.push((thing.to_owned(), source));
                 }
-                if result.is_empty() {
+                if self.complete || result.iter().all(|row| row.1.is_some()) {
                     return result;
                 }
+                let mut extra = self.sources.len().min(INDEXED_INPUTS - self.sources.len());
                 for (from, other) in deals.called(need) {
+                    if pending.is_empty() && result[0].1.is_some() {
+                        if extra == 0 {
+                            return result;
+                        }
+                        extra -= 1;
+                    }
                     if other.payer != claim.payer
                         || !matches!(other.phase, Phase::Offered | Phase::Open | Phase::Disputed | Phase::Paid)
                     {
@@ -854,26 +875,21 @@ impl Inputs {
                         if provider.by == other.by {
                             for &thing in &provider.gives {
                                 let index = if product.takes.len() == 1 {
-                                    (result[0].0 == thing).then_some(0)
+                                    (result[0].1.is_none() && result[0].0 == thing).then_some(0)
                                 } else {
                                     pending.remove(thing)
                                 };
+                                if same && self.sources.len() < INDEXED_INPUTS {
+                                    self.sources.entry(thing.into()).or_insert_with(|| from.as_str().into());
+                                }
                                 if let Some(i) = index {
-                                    let source = Source {
-                                        by: other.by.clone(),
-                                        phase: other.phase,
-                                        content: other.content,
-                                        since: other.since,
-                                    };
-                                    result[i].1 = Some((from.clone(), source));
+                                    result[i].1 = Some((from.as_str().into(), Source::of(&other)));
                                 }
                             }
                         }
                     });
-                    if pending.is_empty() && result[0].1.is_some() {
-                        break;
-                    }
                 }
+                self.complete = same && self.sources.len() < INDEXED_INPUTS;
                 result
             })
             .unwrap_or_default()
