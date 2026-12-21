@@ -1836,6 +1836,26 @@ fn full_notification_pages_retain_late_deeds_and_forget_removed_ones() {
 }
 
 #[test]
+fn remembered_text_does_not_hide_a_program_or_a_different_maker() {
+    let folder = Folder::new("remembered-proofs");
+    let mut market =
+        folder.market("", &format!("deposit payer 1000\ncheck {CHECK}\noffer code payer 80 check-{CHECK_HASH}"));
+    market.ask("want", "word payer 79 starts hi").unwrap();
+    market.deals.remember("ann", "give code ann TEXT\ngive word ann TEXT");
+    market.deals.remember("bob", "give word ann TEXT\nadd prove word bob HEX");
+    let got: lines::Value = market.ask("poll", "ann bob").unwrap().parse().unwrap();
+    let ann = got["ann"].as_str().unwrap();
+    assert_eq!(ann.lines().count(), 1);
+    assert!(ann.starts_with("# add prove code ann HEX # pays "));
+    assert_eq!(got["bob"], market.next("bob", 1000).unwrap());
+    assert_eq!(market.ask("poll-groups", "ann bob").unwrap(), "[]");
+    assert!(market.next("ann", 1000).unwrap().contains("# give word ann TEXT # pays "));
+    market.ask("add", "cancel word payer").unwrap();
+    assert_eq!(market.ask("wait", "ann 0").unwrap(), "# nothing new for ann");
+    assert_eq!(market.deals.remembered("ann"), "add prove code ann HEX");
+}
+
+#[test]
 fn shared_rule_hints_preserve_unicode_rewards_and_recipient_boundaries() {
     use std::fmt::Write;
     let folder = Folder::new("rule-hints");

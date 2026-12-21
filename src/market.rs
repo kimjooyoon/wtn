@@ -344,7 +344,7 @@ impl Market {
         let deals = self.deals.read()?;
         let document = self.needs.ready(["gaps"])?;
         let mut lines = Vec::new();
-        let _ = Actions::new(deals, document).for_agent(who, shown, |line| {
+        let _ = Actions::new(deals, document).for_agent(who, shown, &BTreeSet::new(), |line| {
             lines.push(line);
             ControlFlow::Continue(())
         });
@@ -380,6 +380,7 @@ impl<'a> Actions<'a> {
         &mut self,
         who: &str,
         shown: usize,
+        told: &BTreeSet<&str>,
         mut emit: impl FnMut(String) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let (deals, needs) = (self.deals, self.needs);
@@ -474,8 +475,18 @@ impl<'a> Actions<'a> {
                 emit(format!("# {} said nothing of {id} yet", silent.join(" and ")))?;
             }
         }
-        for (id, claim) in deals.offers(who, true, u64::MAX).take(shown) {
-            let (proof, pays) = (&claim.proof, claim.amount - deals::fee(claim.amount));
+        for (id, claim) in deals.ranked_proof_offers(who).take(shown) {
+            let proof = claim.proof;
+            // Keep the deed in the current window without expanding an explanation
+            // the recipient has already seen. A module requires a different deed.
+            if !told.is_empty() && proof.starts_with("check-") {
+                let deed = format!("# give {id} {who} TEXT");
+                if told.contains(&deed[2..]) && deals.has_text_rules(proof) {
+                    emit(deed)?;
+                    continue;
+                }
+            }
+            let pays = claim.amount - deals::fee(claim.amount);
             let one;
             let hint = if !proof.starts_with("check-") {
                 &None
@@ -487,7 +498,7 @@ impl<'a> Actions<'a> {
                     None => rules,
                 });
                 if self.hints.len() < 64 {
-                    self.hints.entry(proof.clone()).or_insert(hint)
+                    self.hints.entry(proof.into()).or_insert(hint)
                 } else {
                     one = hint;
                     &one

@@ -38,7 +38,7 @@ fn deed(line: &str) -> Option<&str> {
 fn unseen(actions: &mut Actions<'_>, who: &str, told: &mut BTreeSet<&str>) -> Vec<String> {
     let mut retained = BTreeSet::new();
     let mut new = Vec::new();
-    let _ = actions.for_agent(who, LOOKED_AT, |action| {
+    let _ = actions.for_agent(who, LOOKED_AT, told, |action| {
         for line in action.lines() {
             let Some(key) = deed(line) else { continue };
             if let Some(&old) = told.get(key) {
