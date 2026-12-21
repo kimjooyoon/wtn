@@ -834,6 +834,29 @@ fn who_calls_a_thing_by_another_name_is_told() {
 }
 
 #[test]
+fn next_resolves_inputs_in_declared_order_from_the_first_eligible_claim() {
+    let folder = Folder::new("input-order");
+    let needs = "need n by ann wants summary has paper\n\
+        product s by eve takes paper table chart data gives summary cost=10\n\
+        product a by bob gives data paper cost=5\n\
+        product b by bob gives chart table cost=5\n\
+        product c by mal gives table cost=5\n";
+    let mut market = folder.market(needs, DEALS);
+    market.ask("add","offer n.1.b pal 5 bob\noffer n.2.b ann 5 mal\noffer n.3.b ann 5 bob\ncancel n.3.b ann\noffer n.a ann 5 bob\noffer n.b ann 5 bob\noffer n.c ann 5 mal\noffer n.s ann 10 eve").unwrap();
+    let next = |market: &mut Market| market.ask("next", "eve").unwrap();
+    assert!(next(&mut market).starts_with("# n.s has to wait: bob hasn't given table yet, as n.b"));
+    market.ask("give", "n.b bob figures").unwrap();
+    assert!(next(&mut market).starts_with("# n.s has to wait: bob hasn't given data yet, as n.a"));
+    market.ask("give", "n.a bob source").unwrap();
+    let answer = next(&mut market);
+    let rows: Vec<_> = answer.lines().filter(|line| line.starts_with("read ")).collect();
+    assert_eq!(rows.len(), 3, "{answer}");
+    for (line, expected) in rows.iter().zip(["n.b # the table", "n.b # the chart", "n.a # the data"]) {
+        assert!(line.contains(expected), "{answer}");
+    }
+}
+
+#[test]
 fn work_that_builds_on_other_work_waits_for_it() {
     let folder = Folder::new("chain");
     let needs = "need n by ann wants summary has paper\nproduct t by bob gives table cost=10\n\
