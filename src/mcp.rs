@@ -561,6 +561,12 @@ const TOOLS: &[Tool] = &[
         "Trusted router only. Prepare 2–256 disjoint packed reuse_exact plans at one revision. Each initialized slot explicitly delegates its new ticket to this router. Replaces groupable tickets only, all or none. Review results in input order before commit_group.",
         &[
             ("plans", GroupPlans),
+            (
+                "compact",
+                Flag(
+                    "Review rows in plan order by columns instead of results. Shared status, eligible, revision, who and day. Ignore null source or sources.",
+                ),
+            ),
             ("if_revision", IfRevision),
             (
                 "group_ticket",
@@ -1740,6 +1746,10 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
         return Err("ledger_changed: review the current group again".into());
     }
     let Value::Array(plans) = args["plans"].take() else { unreachable!() };
+    let compact = args["compact"] == true;
+    let columns = || {
+        Earnings::COLUMNS.into_iter().chain(["scanned", "slot", "prefix", "suffixes", "source", "sources", "ticket"])
+    };
     let mut staged = Vec::with_capacity(plans.len());
     let mut results = Vec::with_capacity(plans.len());
     let mut seen = [false; 256];
@@ -1770,6 +1780,11 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
         }
         staged.push((slot, batch));
         plan["slot"] = json!(slot);
+        // Drop each preview map as soon as its values move into the row.
+        if compact {
+            let fields = plan.as_object_mut().unwrap();
+            plan = Value::Array(columns().map(|key| fields.remove(key).unwrap_or(Value::Null)).collect());
+        }
         results.push(plan);
     }
     // Sort borrowed names, never the reviewed event sequence.
@@ -1793,7 +1808,17 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
         sessions[slot].pending = Some(batch);
         sessions[slot].declined = None;
     }
-    reply["results"] = Value::Array(results);
+    if compact {
+        // Staging only succeeded for eligible previews from the same ledger.
+        reply["status"] = "preview".into();
+        reply["eligible"] = true.into();
+        reply["who"] = who.into();
+        reply["day"] = ledger.day.into();
+        reply["columns"] = columns().map(Value::from).collect();
+        reply["rows"] = Value::Array(results);
+    } else {
+        reply["results"] = Value::Array(results);
+    }
     Ok(reply)
 }
 
@@ -8996,6 +9021,29 @@ fn prepare_group_matches_individual_reviews_and_only_replaces_complete_groups() 
     let r = ask(2, "prepare_group", plans.clone());
     assert_eq!(r["result"]["structuredContent"]["results"], json!(expected), "{r}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    let mut small = plans.clone();
+    small["compact"] = json!("true");
+    assert_eq!(ask(2, "prepare_group", small.clone())["error"]["code"], -32602);
+    small["compact"] = true.into();
+    let packed = ask(2, "prepare_group", small);
+    let content = &packed["result"]["structuredContent"];
+    assert!(content.get("results").is_none());
+    let columns = content["columns"].as_array().unwrap();
+    let rows = content["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), expected.len());
+    for (row, full) in rows.iter().zip(&expected) {
+        let mut item = json!({});
+        for key in ["status", "eligible", "who", "day", "revision"] {
+            item[key] = content[key].clone();
+        }
+        assert_eq!(row.as_array().unwrap().len(), columns.len());
+        for (key, value) in columns.iter().zip(row.as_array().unwrap()) {
+            if !value.is_null() {
+                item[key.as_str().unwrap()] = value.clone();
+            }
+        }
+        assert_eq!(&item, full);
+    }
     let mut other = a.clone();
     other["candidates"] = json!(["c"]);
     for last in [
