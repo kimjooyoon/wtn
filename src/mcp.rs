@@ -565,7 +565,15 @@ const TOOLS: &[Tool] = &[
     Tool(
         "commit_group",
         "Publish 2–256 reviewed groupable tickets from this trusted router at one revision in ticket order. Disjoint jobs only. Up to 32768 jobs and 1048576 event bytes total. Returns results with earnings per ticket. On verify_ids reconcile without resubmitting.",
-        &[("tickets", Tickets)],
+        &[
+            ("tickets", Tickets),
+            (
+                "compact",
+                Flag(
+                    "On fully paid groups return columns and rows in ticket order with shared who, day and next_revision. Each count is paid. Otherwise handle results or verify_ids as usual.",
+                ),
+            ),
+        ],
         true,
     ),
     Tool(
@@ -1771,7 +1779,8 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
 
 // Only explicitly delegated tickets from this trusted router may cross slots.
 // Keep the reviewed order and use one revision check under the writer lock.
-fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], tickets: &[Value]) -> Result<Value, String> {
+fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Value) -> Result<Value, String> {
+    let tickets = args["tickets"].as_array().unwrap();
     let mut slots = Vec::with_capacity(tickets.len());
     let mut events = Vec::with_capacity(tickets.len());
     let mut bytes = 0;
@@ -1797,44 +1806,65 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], tickets: &[
             return Err("Group exceeds 1048576 event bytes".into());
         }
         let text = batch.events.materialize(batch.end, who)?;
-        count += text.lines().count();
+        let jobs = text.lines().count();
+        count += jobs;
         if count > 32768 {
             return Err("Group exceeds 32768 jobs".into());
         }
-        slots.push((slot, batch.cost));
+        slots.push((slot, batch.cost, jobs));
         events.push(text);
         cost += batch.cost;
     }
     let revision = revision.unwrap().clone();
     // Keep borrowed previews and expanded ranges alive through receipt projection.
     let parts: Vec<&str> = events.iter().map(|text| text.as_ref()).collect();
+    // Capture the exact post-payment state under the lock. Allocate and
+    // encode JSON only after the write has succeeded and the lock is released.
+    let mut receipts = Vec::with_capacity(parts.len());
     let write = m.deals.add_parts_at_with(&parts, &revision, |ledger| {
-        slots
-            .iter()
-            .zip(&parts)
-            .map(|((_, cost), text)| earnings(ledger, who, Jobs::Published(text), *cost, true))
-            .collect::<Vec<_>>()
+        let mut read = ledger.claim_views();
+        for text in &parts {
+            let mut amounts = Earnings::default();
+            let mut counts = ClaimCounts::default();
+            for id in published_ids(text) {
+                counts.add(amounts.record(read(id), who));
+            }
+            receipts.push((amounts, counts));
+        }
+        ledger.day
     });
-    let (next, receipts) = match write {
+    let (next, day) = match write {
         Ok(pair) => pair,
         Err(error) => {
             let mut result = uncertain_receipt(error, &revision, who, cost, || {
                 joined_ids(parts.iter().flat_map(|text| published_ids(text)))
             })?;
-            for (slot, _) in slots {
+            for (slot, _, _) in slots {
                 sessions[slot].pending = None;
             }
             result["tickets"] = json!(tickets);
             return Ok(result);
         }
     };
+    let compact = args["compact"] == true
+        && receipts
+            .iter()
+            .zip(&slots)
+            .all(|((_, counts), (_, _, n))| usize::from(counts.0[ClaimLabel::Paid as usize]) == *n);
     let mut results = Vec::with_capacity(slots.len());
-    for ((&(slot, _), text), receipt) in slots.iter().zip(parts).zip(receipts) {
-        let mut item = json!({"slot":slot});
-        attach_earnings(&mut item, &next, text, true, receipt);
-        results.push(item);
+    for ((&(slot, cost, count), text), (amounts, counts)) in slots.iter().zip(parts).zip(receipts) {
+        if compact {
+            results.push(amounts.row(cost, [count.into(), slot.into()]));
+        } else {
+            let mut item = json!({"slot":slot});
+            let mut totals = amounts.totals(who, day, cost);
+            totals["count"] = count.into();
+            totals["counts"] = counts.value();
+            attach_earnings(&mut item, &next, text, true, Ok(totals));
+            results.push(item);
+        }
     }
-    for ((slot, _), item) in slots.into_iter().zip(&mut results) {
+    for ((slot, _, _), item) in slots.into_iter().zip(&mut results) {
         let session = &mut sessions[slot];
         let batch = session.pending.take().unwrap();
         if let Some(terms) = batch.retained
@@ -1844,10 +1874,20 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], tickets: &[
             set.paid += terms.count;
             set.revision.clone_from(&next);
         }
-        item["ticket"] = Value::String(batch.ticket);
+        if !compact {
+            item["ticket"] = Value::String(batch.ticket);
+        }
     }
     let mut reply = json!({"status":"paid","next_revision":next});
-    reply["results"] = Value::Array(results);
+    if compact {
+        let columns: Vec<_> = Earnings::COLUMNS.into_iter().chain(["count", "slot"]).collect();
+        reply["columns"] = json!(columns);
+        reply["who"] = who.into();
+        reply["day"] = day.into();
+        reply["rows"] = Value::Array(results);
+    } else {
+        reply["results"] = Value::Array(results);
+    }
     Ok(reply)
 }
 
@@ -6932,7 +6972,7 @@ fn reply(
             } else if tool.0 == "prepare_group" {
                 prepare_group(m, actor.unwrap(), sessions, args)
             } else if tool.0 == "commit_group" {
-                commit_group(m, actor.unwrap(), sessions, args["tickets"].as_array().unwrap())
+                commit_group(m, actor.unwrap(), sessions, args)
             } else if matches!(tool.0, "quote" | "quotes") {
                 cache.quotes.answer(m, args, sessions.len())
             } else {
@@ -8669,6 +8709,63 @@ fn interleaved_quotes_drop_aliases_on_eviction_or_revision() {
     let fresh = cache.answer(&mut m, &args, 1).unwrap();
     assert_eq!(fresh["items"][2]["offers"][0], "offer longer.cheaper ann 2 bob");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn compact_group_rows_follow_ticket_order_and_match_full_receipts() {
+    let run = |compact: bool| {
+        let dir = std::env::temp_dir().join(format!("wtn-group-rows-{}-{compact}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("market.deals");
+        let h = format!("sha256-{}", deals::hash(b"x"));
+        let text = format!(
+            "deposit p 500\noffer src p 10 {h}\nprove src m 78\nday\noffer a p 20 {h}\noffer b p 25 {h}\noffer c p 30 {h}\n"
+        );
+        std::fs::write(&path, &text).unwrap();
+        let mut m = Market::connect(dir.to_str().unwrap());
+        let mut sessions: [Session; 2] =
+            std::array::from_fn(|i| Session { ready: true, slot: Some(i as u8), ..Session::default() });
+        let mut ask = |name: &str, args: Value| {
+            let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":name,"arguments":args,"_meta":{"io.github.kimjooyoon/session":0}}});
+            reply(&mut m, Some("m"), false, &mut sessions, &mut RouterCache::default(), request).unwrap()
+        };
+        let plans = json!({"plans":[{"slot":0,"candidates":["a","b"],"unit_cost":1,"min_margin":1},{"slot":1,"candidates":["c"],"unit_cost":3,"min_margin":1}]});
+        let prepared = ask("prepare_group", plans);
+        let items = &prepared["result"]["structuredContent"]["results"];
+        let tickets = json!([items[1]["ticket"], items[0]["ticket"]]);
+        assert_eq!(ask("commit_group", json!({"tickets":tickets,"compact":"yes"}))["error"]["code"], -32602);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let args = json!({"tickets":tickets,"compact":compact});
+        let mut paid = ask("commit_group", args.clone());
+        let ledger = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(ledger.matches("reuse ").count(), 3);
+        assert_eq!(ask("commit_group", args)["result"]["isError"], true);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), ledger);
+        std::fs::remove_dir_all(dir).unwrap();
+        (paid["result"]["structuredContent"].take(), ledger)
+    };
+    let (full, ledger) = run(false);
+    let (small, other) = run(true);
+    assert_eq!(ledger, other);
+    assert_eq!(small["status"], "paid");
+    assert_eq!(small["next_revision"], full["next_revision"]);
+    assert!(small.get("results").is_none());
+    assert_eq!(small["columns"], json!(["gross", "fee", "net", "free", "earned", "cost", "margin", "count", "slot"]));
+    assert_eq!(small["rows"].as_array().unwrap().len(), 2);
+    for i in 0..2 {
+        let row = &small["rows"][i];
+        let item = &full["results"][i];
+        assert_eq!(row[8], 1 - i);
+        assert_eq!(row[8], item["slot"]);
+        let earnings = &item["earnings"];
+        assert_eq!(earnings["counts"]["paid"], row[7]);
+        for field in ["who", "day"] {
+            assert_eq!(small[field], earnings[field]);
+        }
+        for (j, key) in small["columns"].as_array().unwrap()[..8].iter().enumerate() {
+            assert_eq!(row[j], earnings[key.as_str().unwrap()]);
+        }
+    }
 }
 
 #[test]
