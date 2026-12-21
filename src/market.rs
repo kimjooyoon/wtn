@@ -377,18 +377,25 @@ impl<'a> Actions<'a> {
         Self { deals, needs, hints: HashMap::new() }
     }
 
-    // A full public prefix hides every later category. Share it only when
-    // nothing precedes it and the recipient can see every offer in it.
+    fn personal_needs<'b>(&'b self, who: &'b str) -> impl Iterator<Item = String> + 'b {
+        self.needs.needs_of(who, true, usize::MAX).chain(self.needs.needs_of(who, false, WAITING))
+    }
+
+    // A short public page leaves room for personal reads and purchases.
+    // Exclude even potential recipients of those actions from sharing.
     pub(crate) fn shared_page<'n>(&self, notes: &[(&'n str, String)], limit: usize) -> Vec<&'n str> {
         if notes.iter().filter(|(_, note)| note.is_empty()).take(2).count() < 2 {
             return Vec::new();
         }
         let deals = self.deals;
-        let mut offers = deals.proof_offers("", false, u64::MAX);
         let mut payers = HashSet::new();
-        for _ in 0..limit {
-            let Some((_, claim)) = offers.next() else { return Vec::new() };
+        let mut count = 0;
+        for (_, claim) in deals.proof_offers("", false, u64::MAX).take(limit) {
             payers.insert(claim.payer);
+            count += 1;
+        }
+        if count == 0 {
+            return Vec::new();
         }
         notes
             .iter()
@@ -398,7 +405,9 @@ impl<'a> Actions<'a> {
                     && !deals.judges.contains(who)
                     && deals.proof_offers(who, true, u64::MAX).next().is_none()
                     && deals.list(&format!("in {who}"), "").next().is_none()
-                    && deals::todo(deals, who).next().is_none())
+                    && deals::todo(deals, who).next().is_none()
+                    && (count == limit
+                        || (deals.bought(who).next().is_none() && self.personal_needs(who).next().is_none())))
                 .then_some(who)
             })
             .collect()
@@ -558,7 +567,7 @@ impl<'a> Actions<'a> {
         let (mut buys, mut waits) = (0, Vec::new());
         let known = Known::default();
         // (who does these lines in turn doesn't buy again what they cancel first)
-        for need in needs.needs_of(who, true, usize::MAX).chain(needs.needs_of(who, false, WAITING)) {
+        for need in self.personal_needs(who) {
             if buys == shown {
                 break;
             }

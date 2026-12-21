@@ -115,7 +115,17 @@ impl Market {
         let read_note = self.deals.note_reader();
         let mut names = names.into_iter();
         while names.len() != 0 {
-            let notes: Vec<_> = names.by_ref().take(64).map(|who| (who, read_note(who))).collect();
+            // Finish the last history intact even if it exceeds the batch budget.
+            let mut notes = Vec::new();
+            let mut bytes = 0;
+            for who in names.by_ref().take(64) {
+                let note = read_note(who);
+                bytes += note.capacity();
+                notes.push((who, note));
+                if bytes >= 128 * 1024 {
+                    break;
+                }
+            }
             let mut actions = Actions::new(self.deals.read()?, self.needs.ready(["gaps"])?);
             let shared = if grouped { actions.shared_page(&notes, limit) } else { Vec::new() };
             for (who, remembered) in notes {

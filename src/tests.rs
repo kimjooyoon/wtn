@@ -1956,6 +1956,35 @@ fn shared_rule_hints_preserve_unicode_rewards_and_recipient_boundaries() {
 }
 
 #[test]
+fn short_public_page_preserves_personal_reads_and_purchases() {
+    let folder = Folder::new("short-public");
+    let needs = "product p by seller gives x cost=10\nneed n by buyer wants x\n";
+    let mut m =
+        folder.market(needs, "deposit buyer 100\ndeposit seller 100\ndeposit reader 100\ndeposit payer 10000\n");
+    m.ask("want", "report reader 50 starts hello").unwrap();
+    m.ask("give", "report seller hello").unwrap();
+    for i in 0..19 {
+        m.ask("want", &format!("j{i} payer 10 starts ann")).unwrap();
+    }
+    let names = "ann buyer cy reader z";
+    let groups: Vec<(Vec<String>, Vec<String>)> = serde_json::from_str(&m.ask("poll-groups", names).unwrap()).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for (parts, agents) in groups {
+        for who in agents {
+            let text = parts.join(&who);
+            assert_eq!(text.matches("# give ").count(), 19);
+            assert_eq!(text.contains("read report # it came from seller"), who == "reader");
+            assert_eq!(text.contains("buy n # costs 10"), who == "buyer");
+            assert_eq!(text.lines().count(), if matches!(who.as_str(), "buyer" | "reader") { 20 } else { 19 });
+            assert!(seen.insert(who));
+        }
+    }
+    assert_eq!(seen.len(), 5);
+    assert_eq!(m.ask("poll", names).unwrap(), "{}");
+    assert_eq!(m.ask("wait", "reader 0").unwrap(), "# nothing new for reader");
+}
+
+#[test]
 fn shared_pages_match_individual_delivery_with_exceptions_across_chunks() {
     let a = Folder::new("shared-full");
     let b = Folder::new("individual-full");
