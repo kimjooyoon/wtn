@@ -108,10 +108,11 @@ fn stream(
             break;
         }
         let buffer = &buffer[..buffer.len().min(STREAM_LIMIT)];
-        let batch = buffer.utf8_chunks().next().and_then(|chunk| {
-            let valid = chunk.valid();
-            valid.rfind('\n').map(|end| &valid[..=end])
-        });
+        let valid = match std::str::from_utf8(buffer) {
+            Ok(text) => text,
+            Err(error) => std::str::from_utf8(&buffer[..error.valid_up_to()]).unwrap(),
+        };
+        let batch = valid.rfind('\n').map(|end| &valid[..=end]);
         let consumed = batch.map_or(0, str::len);
         let text = if let Some(text) = batch {
             line.clear();

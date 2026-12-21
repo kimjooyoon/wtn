@@ -2704,7 +2704,7 @@ fn stream_batches_preserve_rows_across_read_boundaries() {
         };
         let expected = run(1);
         assert_eq!(expected.split(|&b| b == b'\n').count(), 7);
-        for width in [2, 3, 7, 13, 31, 64, 4096, 8191, 8192] {
+        for width in (2..=64).chain([4096, 8191, 8192]) {
             assert_eq!(run(width), expected, "width {width}");
         }
     }
