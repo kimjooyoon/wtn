@@ -11693,6 +11693,102 @@ fn earnings_bundle_advance_reuses_token_storage_and_matches_legacy_bytes() {
 }
 
 #[test]
+fn earnings_group_rejects_faults_at_every_position_without_consuming_changes() {
+    let dir = std::env::temp_dir().join(format!("wtn-earnings-positions-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let run = |shared: bool, inject: bool| {
+        let path = dir.join("market.deals");
+        std::fs::write(&path, "deposit p 200\n").unwrap();
+        let mut market = Market::connect(dir.to_str().unwrap());
+        let mut sessions: Vec<_> =
+            (0..=255).map(|slot| Session { slot: Some(slot), ready: true, ..Session::default() }).collect();
+        let mut cache = RouterCache::default();
+        let request = |name: &str, args: Value| {
+            json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":name,"arguments":args,
+                "_meta":{"io.github.kimjooyoon/session":0}}})
+        };
+        let args = json!({"who":"m","summary":true,"revision":"latest","watch":true,
+            "ids":{"ranges":[{"prefix":"j","first":"001","count":128,"step":2},{"prefix":"j","first":"000","count":128,"step":2}]},
+            "cost":[{"count":128,"cost":7},{"count":128,"cost":3}]});
+        let source = reply(&mut market, None, false, &mut sessions, &mut cache, request("earnings", args))
+            .unwrap()["result"]["structuredContent"]["watch"].take();
+        // Multiplication by 128 permutes all 255 targets, independently of registration order.
+        let slots: Vec<_> = (0..255).map(|i| (i * 128) % 255 + 1).collect();
+        let old: Vec<_> = (1..=255)
+            .map(|slot| {
+                let targets = if shared { json!(slot.to_string()) } else { json!([{"slot":slot}]) };
+                let out = earnings_fork(&mut cache, &sessions, 0, &json!({"watch":source,"targets":targets})).unwrap();
+                let key = if shared { &out["watches"] } else { &out["watches"][0]["watch"] };
+                key.as_str().unwrap().to_owned()
+            })
+            .collect();
+        let watches = |keys: &[String]| {
+            if shared {
+                Value::String(keys.join(" "))
+            } else {
+                Value::Array(slots.iter().zip(keys).map(|(slot, key)| json!({"slot":slot,"watch":key})).collect())
+            }
+        };
+        let tokens = |out: &Value| -> Vec<String> {
+            if shared {
+                out["watches"].as_str().unwrap().split(' ').map(str::to_owned).collect()
+            } else {
+                out["slots"].as_array().unwrap().iter().map(|s| s[1].as_str().unwrap().to_owned()).collect()
+            }
+        };
+        let stale: Vec<_> = slots.iter().map(|&slot| old[slot - 1].clone()).collect();
+        let mut args = json!({"keyed":shared,"watches":watches(&stale)});
+        let mut keys = tokens(&earnings_group(&mut market, &mut cache, &mut args).unwrap());
+        assert_eq!(keys.len(), 255);
+        std::fs::write(&path, "deposit p 200\noffer j001 p 10\n").unwrap();
+        phase_alerts(&mut market, &sessions, &json!({"with_earnings":true}), &mut cache).unwrap();
+        if inject {
+            let state = |cache: &RouterCache| {
+                let r = cache.receipt.as_ref().unwrap();
+                let groups: Vec<_> = r.bundles.iter().map(|g| (g.slots, g.dirty, g.token.clone())).collect();
+                let single: Vec<_> = r.watches.iter().map(|w| (w.slot, w.dirty, w.token)).collect();
+                (groups, single)
+            };
+            let expected = state(&cache);
+            assert!(expected.0.iter().all(|g| g.1 != [0; 4]) && expected.1.iter().all(|w| w.1 != [0; 4]));
+            for i in 0..keys.len() {
+                let mut changed = keys[i][..63].to_owned();
+                changed.push(if keys[i].ends_with('0') { '1' } else { '0' });
+                let duplicate = keys[(i + 1) % keys.len()].clone();
+                for (kind, bad) in [("stale", &stale[i]), ("changed", &changed), ("duplicate", &duplicate)] {
+                    let original = std::mem::replace(&mut keys[i], bad.clone());
+                    for release in [false, true] {
+                        let mut args = json!({"keyed":shared,"release":release});
+                        args["watches"] = watches(&keys);
+                        let result = earnings_group(&mut market, &mut cache, &mut args);
+                        assert!(
+                            result.as_ref().is_err_and(|e| e.contains("earnings_watch_expired"))
+                                && state(&cache) == expected,
+                            "shared={shared} index={i} fault={kind} release={release} result={result:?}"
+                        );
+                    }
+                    keys[i] = original;
+                }
+            }
+        }
+        let mut args = json!({"keyed":shared,"watches":watches(&keys)});
+        let recovered = earnings_group(&mut market, &mut cache, &mut args).unwrap();
+        assert_eq!(recovered["rows"].as_array().unwrap().len(), 1);
+        let mut args = json!({"keyed":shared,"release":true,"watches":watches(&tokens(&recovered))});
+        assert_eq!(earnings_group(&mut market, &mut cache, &mut args).unwrap()["rows"], json!([]));
+        let r = cache.receipt.as_ref().unwrap();
+        assert!(r.bundles.is_empty() && r.watches.len() == 1 && r.watches[0].slot == Some(0));
+        let audit = reply(&mut market, None, false, &mut sessions, &mut cache, request("audit", json!({}))).unwrap();
+        assert_eq!(audit["result"]["structuredContent"]["adds_up"], true);
+        recovered
+    };
+    for shared in [true, false] {
+        assert_eq!(run(shared, true), run(shared, false));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn earnings_shared_cursors_validate_before_draining_and_keep_independent_order() {
     let dir = std::env::temp_dir().join(format!("wtn-earnings-multi-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
