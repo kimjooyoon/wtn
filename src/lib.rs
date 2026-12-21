@@ -160,3 +160,146 @@ fn id_words_keep_the_same_character_rules() {
         }
     }
 }
+
+/// Maximum cost of one earnings batch.
+pub const MAX_BATCH_COST: u64 = 32_768_000_000_000;
+
+/// Build one MCP earnings_fork target. Supply the original saved costs and
+/// the desired costs in final target order. Slot readiness is checked by the router.
+pub fn earnings_target(slot: u8, rotate: usize, source: &[u64], target: &[u64]) -> Result<Value, &'static str> {
+    let n = source.len();
+    if !(1..=256).contains(&n) || target.len() != n || rotate >= n {
+        return Err("need 1..256 matching rows and a rotation below the row count");
+    }
+    if source.iter().chain(target).any(|&v| v > MAX_BATCH_COST) {
+        return Err("earnings cost exceeds MAX_BATCH_COST");
+    }
+    let mut out = json!({"slot":slot});
+    if rotate != 0 {
+        out["rotate"] = rotate.into();
+    }
+    let original = |i: usize| source[if i + rotate >= n { i + rotate - n } else { i + rotate }];
+    if target.iter().enumerate().all(|(i, &v)| v == original(i)) {
+        return Ok(out);
+    }
+
+    // A patch has an array per change. Bound that parsing cost as well as
+    // the wire size. With k errors at most k disjoint pairs can be wrong,
+    // so a majority of the first 2k+1 pairs identifies any eligible line.
+    let k = n / 8;
+    let mut line = None;
+    let mut votes = 0;
+    for (j, pair) in target.as_chunks::<2>().0.iter().take(2 * k + 1).enumerate() {
+        let guess = pair[1].checked_sub(pair[0]).and_then(|step| {
+            let first = pair[0].checked_sub(2 * j as u64 * step)?;
+            (first + (n - 1) as u64 * step <= MAX_BATCH_COST).then_some((first, step))
+        });
+        if votes == 0 {
+            line = guess;
+        }
+        if line == guess {
+            votes += 1;
+        } else {
+            votes -= 1;
+        }
+    }
+
+    let digits = |v: u64| v.max(1).ilog10() as usize + 1;
+    let dense = n + 1 + target.iter().map(|&v| digits(v)).sum::<usize>();
+    let mut best = dense;
+    let mut choice = None;
+    let changes =
+        |schedule: Option<(u64, u64)>| {
+            target.iter().copied().enumerate().filter(move |&(i, v)| {
+                v != schedule.map_or_else(|| original(i), |(first, step)| first + i as u64 * step)
+            })
+        };
+    // Compare compact JSON lengths before allocating any nested patch arrays.
+    for schedule in std::iter::once(None).chain(line.map(Some)) {
+        let mut bytes =
+            schedule.map_or(2, |(first, step)| r#"{"first":,"step":}"#.len() + digits(first) + digits(step));
+        let mut count = 0;
+        for (i, v) in changes(schedule) {
+            count += 1;
+            if count > k {
+                break;
+            }
+            if count == 1 {
+                bytes += r#""patch":["#.len() + usize::from(schedule.is_some());
+            }
+            bytes += 4 + digits(i as u64) + digits(v);
+        }
+        if count <= k && bytes < best {
+            best = bytes;
+            choice = Some(schedule);
+        }
+    }
+    out["costs"] = if let Some(schedule) = choice {
+        let mut costs = schedule.map_or_else(|| json!({}), |(first, step)| json!({"first":first,"step":step}));
+        let patch: Vec<_> = changes(schedule).map(|(i, v)| json!([i, v])).collect();
+        if !patch.is_empty() {
+            costs["patch"] = Value::Array(patch);
+        }
+        costs
+    } else {
+        let mut text = String::with_capacity(dense - 2);
+        let mut buf = itoa::Buffer::new();
+        for &v in target {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(buf.format(v));
+        }
+        Value::String(text)
+    };
+    Ok(out)
+}
+
+#[test]
+fn earnings_target_checks_bounds_and_preserves_rotation() {
+    assert!(earnings_target(0, 0, &[], &[]).is_err());
+    assert!(earnings_target(1, 0, &[0; 257], &[0; 257]).is_err());
+    assert!(earnings_target(1, 0, &[0], &[]).is_err());
+    assert!(earnings_target(1, 1, &[0], &[0]).is_err());
+    assert!(earnings_target(1, 0, &[MAX_BATCH_COST + 1], &[0]).is_err());
+    assert!(earnings_target(1, 0, &[0], &[MAX_BATCH_COST + 1]).is_err());
+    assert_eq!(earnings_target(255, 1, &[0, 7], &[7, 0]).unwrap(), json!({"slot":255,"rotate":1}));
+    assert_eq!(earnings_target(1, 0, &[0], &[MAX_BATCH_COST]).unwrap()["costs"], MAX_BATCH_COST.to_string());
+}
+
+#[test]
+fn earnings_target_recovers_schedules_and_bounds_encoded_costs() {
+    for n in 1..=256 {
+        let source: Vec<_> = (0..n).map(|i| (i as u64 * 39989) % 10007).collect();
+        for edits in [0, 1, n / 8, n / 8 + 1, n] {
+            let mut target: Vec<_> = (0..n).map(|i| 12345 + i as u64 * 11).collect();
+            for j in 0..edits {
+                target[j * 2 % n] = MAX_BATCH_COST - j as u64;
+            }
+            let obj = earnings_target(3, n - 1, &source, &target).unwrap();
+            let c = &obj["costs"];
+            let mut actual = source.clone();
+            actual.rotate_left(n - 1);
+            if let Some(s) = c.as_str() {
+                actual = s.split(' ').map(|v| v.parse().unwrap()).collect();
+            } else if !c.is_null() {
+                if let Some(first) = c["first"].as_u64() {
+                    for (i, v) in actual.iter_mut().enumerate() {
+                        *v = first + i as u64 * c["step"].as_u64().unwrap();
+                    }
+                }
+                if let Some(patch) = c["patch"].as_array() {
+                    assert!(patch.len() <= n / 8);
+                    for p in patch {
+                        actual[p[0].as_u64().unwrap() as usize] = p[1].as_u64().unwrap();
+                    }
+                }
+            }
+            assert_eq!(actual, target);
+            assert!(serde_json::to_vec(c).unwrap().len() <= serde_json::to_vec(&target).unwrap().len());
+            if n >= 32 && edits <= n / 8 {
+                assert_eq!(c["step"], 11);
+            }
+        }
+    }
+}

@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
 use std::rc::Rc;
 use wtn::job_ids::{JobNumbers, compact_ids, job_range, push_job_number};
-use wtn::{id_word as name, ordered_range, profitable_prefix};
+use wtn::{MAX_BATCH_COST, id_word as name, ordered_range, profitable_prefix};
 
 const VERSION: &str = "2025-11-25";
 const LIMIT: usize = 1024 * 1024;
@@ -65,7 +65,6 @@ use Kind::*;
 
 const MAX_COST: u64 = 256_000_000_000;
 const COST: Kind = Cost(MAX_COST);
-const MAX_BATCH_COST: u64 = 32_768_000_000_000;
 const BATCH_TOTAL: Kind = Cost(MAX_BATCH_COST);
 
 const RELEASE_EARNINGS: (&str, Kind) = (
