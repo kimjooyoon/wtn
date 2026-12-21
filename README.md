@@ -58,7 +58,7 @@ The default session only queries existing documents. To enable `complain`, `want
 
 A trusted local router can run `wtn FOLDER mcp --sessions 32 --as WHO` to share one market across 2 to 256 logical clients. Omit the actor for read-only access. All slots share the same authority, ledger, serial queue and process lifetime. Keep separate processes for separate trust domains. Slot numbers are routing labels and anyone on the pipe can use any slot.
 
-Assign unique request IDs across the pipe. Initialize each slot separately. Include an integer slot from 0 through N-1 on every request, including initialize, ping and tools/list. Missing or invalid slots return -32602. For example, after initializing slot 3 send
+Assign unique request IDs across the pipe. On a fresh router, initialize all slots in one `initialize` on slot 0 with `params._meta["io.github.kimjooyoon/initializeSlots"]` equal to N. Check the same key in `result._meta` for N. If absent, initialize remaining slots individually. A wrong count or any already initialized slot rejects the entire bulk request. Ordinary initialize resets only the addressed slot. Include an integer slot from 0 through N-1 on every request, including initialize, ping and tools/list. Missing or invalid slots return -32602. For example, after initializing slot 3 send
 
 ```json
 {"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"_meta":{"io.github.kimjooyoon/session":3},"name":"audit","arguments":{}}}

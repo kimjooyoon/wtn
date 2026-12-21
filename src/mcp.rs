@@ -5645,9 +5645,15 @@ fn exact_ticket(revision: &str, unit: u64, minimum: u64, hash: &str, slot: Optio
     deals::hash(binding.as_bytes())
 }
 
-fn retained_set<'a>(retained: &'a mut Option<Arrivals>, token: &str) -> Result<&'a mut Arrivals, String> {
+fn keep_arrivals(slot: &mut Option<Box<Arrivals>>, arrivals: Arrivals) -> &mut Arrivals {
+    let set = slot.get_or_insert_with(Box::default);
+    **set = arrivals;
+    set
+}
+
+fn retained_set<'a>(retained: &'a mut Option<Box<Arrivals>>, token: &str) -> Result<&'a mut Arrivals, String> {
     retained
-        .as_mut()
+        .as_deref_mut()
         .filter(|set| set.token == token)
         .ok_or_else(|| "arrivals_expired: reconcile outstanding offers before restarting the watch".into())
 }
@@ -6169,7 +6175,7 @@ fn exact_plan(
         let set = if let Some(group) = offers {
             let token = deals::hash(format!("watched {who} {previous} {}", delta.watch).as_bytes());
             resume = Some(token.clone());
-            Some(session.retained.insert(Arrivals::watched(group, token)))
+            Some(keep_arrivals(&mut session.retained, Arrivals::watched(group, token)))
         } else {
             // Never fall through to the market-wide scan on an empty change set.
             candidates = Some(Value::Array(Vec::new()));
@@ -6185,11 +6191,10 @@ fn exact_plan(
         if args["retain"] == true {
             let token = deals::hash(format!("arrivals {since} {revision}").as_bytes());
             resume = Some(token.clone());
-            Some(session.retained.insert(Arrivals {
-                token,
-                ids: RetainedIds::Names(added.into_iter().collect()),
-                ..Arrivals::default()
-            }))
+            Some(keep_arrivals(
+                &mut session.retained,
+                Arrivals { token, ids: RetainedIds::Names(added.into_iter().collect()), ..Arrivals::default() },
+            ))
         } else {
             local = Some(added);
             None
@@ -6224,7 +6229,10 @@ fn exact_plan(
         }
         let token = lines::to_hex(&key.finalize());
         resume = Some(token.clone());
-        Some(session.retained.insert(Arrivals { token, prefix, ids: RetainedIds::Names(ids), ..Arrivals::default() }))
+        Some(keep_arrivals(
+            &mut session.retained,
+            Arrivals { token, prefix, ids: RetainedIds::Names(ids), ..Arrivals::default() },
+        ))
     } else {
         None
     };
@@ -7157,7 +7165,7 @@ struct Session {
     reset_watches: bool,
     pending: Option<Prepared>,
     declined: Option<Rc<BatchSummary>>,
-    retained: Option<Arrivals>,
+    retained: Option<Box<Arrivals>>,
     policy: Option<Rc<SavedPolicy>>,
     demand: Option<Box<Demand>>,
     draft: DraftCache,
@@ -7246,7 +7254,7 @@ fn reply(
         };
         index as usize
     };
-    let session = &mut sessions[slot];
+    const SLOTS: &str = "io.github.kimjooyoon/initializeSlots";
     const NAMES: &str = "io.github.kimjooyoon/toolNames";
     let tools = TOOLS.iter().filter(|t| match t.0 {
         "phase_alerts" => multiplex,
@@ -7256,15 +7264,34 @@ fn reply(
     });
     let result = match method.unwrap() {
         "initialize" => {
-            *session = Session { ready: true, slot: session.slot, reset_watches: true, ..Session::default() };
+            let all = params["_meta"].get(SLOTS);
+            if let Some(count) = all {
+                if !multiplex || slot != 0 || count.as_u64() != Some(sessions.len() as u64) {
+                    return Some(error(id, -32602, "Use initializeSlots on slot 0 with the exact --sessions count"));
+                }
+                if sessions.iter().any(|s| s.ready) {
+                    return Some(error(id, -32602, "initializeSlots requires all slots to be unused"));
+                }
+                // Unused slots are pristine. Never reset a live ticket or watch in bulk.
+                for session in sessions.iter_mut() {
+                    session.ready = true;
+                    session.reset_watches = true;
+                }
+            } else {
+                let session = &mut sessions[slot];
+                *session = Session { ready: true, slot: session.slot, reset_watches: true, ..Session::default() };
+            }
             let mut result = json!({"protocolVersion":VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"wtn","version":env!("CARGO_PKG_VERSION")}});
+            if all.is_some() {
+                result["_meta"][SLOTS] = Value::from(sessions.len());
+            }
             if params["_meta"][NAMES] == true {
                 result["_meta"][NAMES] = Value::Array(tools.map(|t| Value::from(t.0)).collect());
             }
             result
         }
         "ping" => json!({}),
-        _ if !session.ready => return Some(error(id, -32002, "Initialize first")),
+        _ if !sessions[slot].ready => return Some(error(id, -32002, "Initialize first")),
         "tools/list" => {
             let mut result = json!({});
             result["tools"] = Value::Array(if let Some(names) = params["_meta"].get(NAMES) {
@@ -7474,6 +7501,46 @@ fn oversized_group_returns_an_error_instead_of_partial_results() {
         Ok(Value::String("x".repeat(LIMIT / 2)))
     });
     assert!(result.unwrap_err().contains("1 MiB"));
+}
+
+#[test]
+fn initialize_slots_checks_every_slot_before_changing_any() {
+    let mut market = Market::connect(".");
+    let mut cache = RouterCache::default();
+    for count in [1, 2, 3, 256] {
+        let fresh = || {
+            (0..count)
+                .map(|i| Session { slot: (count > 1).then_some(i as u8), ..Session::default() })
+                .collect::<Vec<_>>()
+        };
+        let mut sessions = fresh();
+        let mut init = |sessions: &mut [Session], slot: usize, n: Value| {
+            let request = json!({"jsonrpc":"2.0","method":"initialize","id":7,"params":{"_meta":{
+                "io.github.kimjooyoon/session":slot,"io.github.kimjooyoon/initializeSlots":n,
+                "io.github.kimjooyoon/toolNames":true}}});
+            reply(&mut market, None, false, sessions, &mut cache, request).unwrap()
+        };
+        for n in [json!(null), json!(true), json!("2"), json!(-1), json!(count + 1), json!(count - 1), json!(2.0)] {
+            assert_eq!(init(&mut sessions, 0, n)["error"]["code"], -32602);
+        }
+        assert_eq!(init(&mut sessions, 1, json!(count))["error"]["code"], -32602);
+        assert!(sessions.iter().all(|s| !s.ready && !s.reset_watches));
+        if count == 1 {
+            assert_eq!(init(&mut sessions, 0, json!(1))["error"]["code"], -32602);
+            continue;
+        }
+        sessions[count - 1].ready = true;
+        assert_eq!(init(&mut sessions, 0, json!(count))["error"]["code"], -32602);
+        assert!(sessions[..count - 1].iter().all(|s| !s.ready));
+        assert!(!sessions[count - 1].reset_watches);
+        let mut sessions = fresh();
+        let response = init(&mut sessions, 0, json!(count));
+        let meta = &response["result"]["_meta"];
+        assert_eq!(meta["io.github.kimjooyoon/initializeSlots"], count);
+        assert!(meta["io.github.kimjooyoon/toolNames"].is_array());
+        assert!(sessions.iter().enumerate().all(|(i, s)| s.ready && s.reset_watches && s.slot == Some(i as u8)));
+        assert_eq!(init(&mut sessions, 0, json!(count))["error"]["code"], -32602);
+    }
 }
 
 #[test]
