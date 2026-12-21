@@ -1648,11 +1648,11 @@ impl Tool {
                         let mut read = ledger.claim_views();
                         let mut id = String::with_capacity(prefix.len() + 9);
                         id.push_str(prefix);
-                        let codes = phase_codes(numbers.map(|n| {
+                        let codes = numbers.map(|n| {
                             id.truncate(prefix.len());
                             push_job_number(&mut id, n, width);
                             read(&id).map(|c| c.phase_name())
-                        }));
+                        });
                         let saved = Box::new(PhasePage::new(version.clone(), args["ids"].clone(), codes));
                         let result = saved.render(ledger.day, repeat, totals, None);
                         *page = Some(saved);
@@ -7391,9 +7391,7 @@ fn phase_codes(phases: impl Iterator<Item = Option<&'static str>>) -> PhaseCodes
 struct PhasePage {
     version: String,
     ids: Value,
-    codes: Box<str>,
-    runs: Box<[(u16, u8)]>,
-    legend: Value,
+    data: PhaseData,
     counts: Vec<(Option<&'static str>, usize)>,
 }
 
@@ -7403,33 +7401,74 @@ struct PhaseWindow {
     count: usize,
 }
 
-impl PhasePage {
-    fn new(version: String, ids: Value, encoded: PhaseCodes) -> Self {
-        let PhaseCodes { codes, legend, labels } = encoded;
-        let mut counts: Vec<_> = labels.into_iter().map(|l| (l, 0usize)).collect();
-        let mut runs = Vec::new();
-        let mut start = 0;
-        if counts.len() == 1 {
-            counts[0].1 = codes.len();
-            start = codes.len();
-            runs.push((start as u16, b'A'));
-        }
-        while start < codes.len() && runs.len() <= codes.len() / 16 {
-            let c = codes.as_bytes()[start];
-            let end = start + codes.as_bytes()[start..].iter().take_while(|&&v| v == c).count();
-            counts[usize::from(c - b'A')].1 += end - start;
-            runs.push((end as u16, c));
-            start = end;
-        }
-        let (codes, runs) = if start == codes.len() {
-            (Box::default(), runs.into_boxed_slice())
-        } else {
-            for &c in &codes.as_bytes()[start..] {
-                counts[usize::from(c - b'A')].1 += 1;
+impl PhaseWindow {
+    fn bits<'a>(&self, bits: &'a [u64]) -> impl Iterator<Item = u8> + use<'a> {
+        (self.offset..).step_by(self.stride).take(self.count).map(move |i| ((bits[i / 64] >> (i % 64)) & 1) as u8)
+    }
+}
+enum PhaseData {
+    Runs(Vec<(u16, u8)>),
+    Bits(Vec<u64>),
+    Text(String),
+}
+
+impl PhaseData {
+    fn push(&mut self, at: usize, code: u8, size: usize) {
+        match self {
+            Self::Runs(runs) => {
+                if let Some((end, last)) = runs.last_mut()
+                    && *last == code
+                {
+                    *end += 1;
+                    return;
+                }
+                if runs.len() <= size / 16 {
+                    runs.push(((at + 1) as u16, code));
+                    return;
+                }
+                let mut data = if code > 1 || runs.iter().any(|&(_, c)| c > 1) {
+                    Self::Text(String::with_capacity(size))
+                } else {
+                    Self::Bits(vec![0; size.div_ceil(64)])
+                };
+                let mut start = 0;
+                for &(end, c) in runs.iter() {
+                    for i in start..usize::from(end) {
+                        data.push(i, c, size);
+                    }
+                    start = usize::from(end);
+                }
+                *self = data;
+                self.push(at, code, size);
             }
-            (codes.into_boxed_str(), Box::default())
-        };
-        Self { version, ids, codes, runs, legend, counts }
+            Self::Bits(bits) if code <= 1 => bits[at / 64] |= u64::from(code) << (at % 64),
+            Self::Bits(bits) => {
+                let mut text = String::with_capacity(size);
+                for i in 0..at {
+                    text.push(char::from(b'A' + ((bits[i / 64] >> (i % 64)) & 1) as u8));
+                }
+                text.push(char::from(b'A' + code));
+                *self = Self::Text(text);
+            }
+            Self::Text(text) => text.push(char::from(b'A' + code)),
+        }
+    }
+}
+
+impl PhasePage {
+    fn new(version: String, ids: Value, labels: impl ExactSizeIterator<Item = Option<&'static str>>) -> Self {
+        let size = labels.len();
+        let mut data = PhaseData::Runs(Vec::new());
+        let mut counts = Vec::new();
+        for (i, label) in labels.enumerate() {
+            let index = counts.iter().position(|&(l, _)| l == label).unwrap_or_else(|| {
+                counts.push((label, 0usize));
+                counts.len() - 1
+            });
+            counts[index].1 += 1;
+            data.push(i, index as u8, size);
+        }
+        Self { version, ids, data, counts }
     }
 
     fn window(&self, ids: &Value) -> Option<Option<PhaseWindow>> {
@@ -7459,15 +7498,24 @@ impl PhasePage {
     }
 
     fn visit(&self, w: PhaseWindow, mut emit: impl FnMut(u8, usize)) {
-        if self.runs.is_empty() {
-            for c in self.codes.bytes().skip(w.offset).step_by(w.stride).take(w.count) {
-                emit(c, 1);
+        let runs = match &self.data {
+            PhaseData::Text(text) => {
+                for c in text.bytes().skip(w.offset).step_by(w.stride).take(w.count) {
+                    emit(c - b'A', 1);
+                }
+                return;
             }
-            return;
-        }
-        let first = self.runs.partition_point(|&(end, _)| usize::from(end) <= w.offset);
+            PhaseData::Bits(bits) => {
+                for bit in w.bits(bits) {
+                    emit(bit, 1);
+                }
+                return;
+            }
+            PhaseData::Runs(runs) => runs,
+        };
+        let first = runs.partition_point(|&(end, _)| usize::from(end) <= w.offset);
         let mut done = 0;
-        for &(end, c) in &self.runs[first..] {
+        for &(end, c) in &runs[first..] {
             let next = (usize::from(end) - w.offset).div_ceil(w.stride).min(w.count);
             if next > done {
                 emit(c, next - done);
@@ -7487,7 +7535,22 @@ impl PhasePage {
                 for (_, n) in &mut values {
                     *n = 0;
                 }
-                self.visit(w, |c, n| values[usize::from(c - b'A')].1 += n);
+                if let PhaseData::Bits(bits) = &self.data
+                    && w.stride <= 2
+                {
+                    let end = w.offset + (w.count - 1) * w.stride;
+                    let mask = if w.stride == 1 { u64::MAX } else { (u64::MAX / 3) << (w.offset % 2) };
+                    let mut ones = 0;
+                    for (i, &word) in bits.iter().enumerate().take(end / 64 + 1).skip(w.offset / 64) {
+                        let lo = w.offset.saturating_sub(i * 64);
+                        let hi = (end - i * 64).min(63);
+                        ones += (word & mask & (u64::MAX << lo) & (u64::MAX >> (63 - hi))).count_ones() as usize;
+                    }
+                    values[0].1 = w.count - ones;
+                    values[1].1 = ones;
+                } else {
+                    self.visit(w, |c, n| values[usize::from(c)].1 += n);
+                }
             }
             out["counts"] = Value::Object(
                 values
@@ -7496,9 +7559,15 @@ impl PhasePage {
                     .map(|(label, n)| (label.unwrap_or("missing").to_owned(), Value::from(n * repeat)))
                     .collect(),
             );
-        } else if window.is_none() && self.runs.is_empty() {
-            out["legend"] = self.legend.clone();
-            out["codes"] = Value::String(self.codes.repeat(repeat));
+        } else if window.is_none()
+            && let PhaseData::Text(text) = &self.data
+        {
+            let mut encoded = PhaseCodes::new(0);
+            for &(label, _) in &self.counts {
+                encoded.code(label);
+            }
+            encoded.codes = text.repeat(repeat);
+            encoded.finish(&mut out);
         } else {
             let w = window.unwrap_or_else(|| PhaseWindow {
                 offset: 0,
@@ -7506,7 +7575,16 @@ impl PhasePage {
                 count: self.ids["count"].as_u64().unwrap() as usize,
             });
             let mut encoded = PhaseCodes::new(w.count);
-            self.visit(w, |c, n| encoded.push_run(self.counts[usize::from(c - b'A')].0, n));
+            if let PhaseData::Bits(bits) = &self.data {
+                let first = w.bits(bits).next().unwrap();
+                encoded.code(self.counts[usize::from(first)].0);
+                encoded.codes.extend(w.bits(bits).map(|bit| char::from(b'A' + (bit ^ first))));
+                if encoded.codes.contains('B') {
+                    encoded.code(self.counts[usize::from(first ^ 1)].0);
+                }
+            } else {
+                self.visit(w, |c, n| encoded.push_run(self.counts[usize::from(c)].0, n));
+            }
             if repeat > 1 {
                 encoded.codes = encoded.codes.repeat(repeat);
             }
@@ -12792,7 +12870,7 @@ fn phase_page_rechecks_revision_and_preserves_repeat_counts_and_order() {
         json!({"missing":32768})
     );
     assert_eq!(query(json!({"ids":other})).unwrap()["codes"], "A".repeat(256));
-    assert!(cache.phases.unwrap().codes.is_empty());
+    assert!(matches!(cache.phases.unwrap().data, PhaseData::Runs(_)));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -12862,11 +12940,18 @@ fn phase_windows_match_direct_reads_and_reject_unaligned_ids() {
     let base = json!({"prefix":"한","first":"00000","count":32768,"step":3});
     for period in [1, 15, 16, 17, 511, 32768] {
         let label = |i: usize| [None, Some("offered"), Some("cancelled")][i / period % 3];
-        let page = PhasePage::new("v".into(), base.clone(), phase_codes((0..32768).map(label)));
-        let storage = page.codes.len() + std::mem::size_of_val(&*page.runs);
+        let page = PhasePage::new("v".into(), base.clone(), (0..32768).map(label));
+        let storage = match &page.data {
+            PhaseData::Runs(runs) => std::mem::size_of_val(&runs[..]),
+            PhaseData::Bits(bits) => std::mem::size_of_val(&bits[..]),
+            PhaseData::Text(text) => text.len(),
+        };
         assert!(storage <= 32768);
+        if period == 17 {
+            assert!(matches!(page.data, PhaseData::Runs(_)));
+        }
         if period == 511 {
-            assert_eq!(page.runs.len(), 65);
+            assert!(matches!(&page.data,PhaseData::Runs(runs) if runs.len()==65));
             assert!(storage * 100 < 32768);
         }
         for (start, stride, count) in [
@@ -12896,6 +12981,53 @@ fn phase_windows_match_direct_reads_and_reject_unaligned_ids() {
             [("한", "00001", 3), ("한", "00000", 4), ("한", "0000", 3), ("한", "97539", 3), ("다", "00000", 3)]
         {
             assert!(page.window(&json!({"prefix":prefix,"first":first,"count":256,"step":step})).is_none());
+        }
+    }
+}
+
+#[test]
+fn phase_bits_match_word_edges_partial_tails_and_late_third_labels() {
+    for size in [256usize, 257, 319, 320, 321, 32767, 32768] {
+        let ids = json!({"prefix":"j","first":"00000","count":size});
+        for third in [size, size - 1] {
+            let label = |i: usize| {
+                if i == third {
+                    Some("paid")
+                } else if (i * 17 % 97) < 41 {
+                    Some("given")
+                } else {
+                    None
+                }
+            };
+            let page = PhasePage::new("v".into(), ids.clone(), (0..size).map(label));
+            if third == size {
+                let PhaseData::Bits(bits) = &page.data else { panic!() };
+                assert_eq!(bits.len(), size.div_ceil(64));
+            } else {
+                assert!(matches!(page.data, PhaseData::Text(_)));
+            }
+            let direct = phase_codes((0..size).map(label));
+            assert_eq!(page.render(1, 1, false, None), json!({"day":1,"codes":direct.codes,"legend":direct.legend}));
+            for offset in [0, 1, 2, 62, 63, 64, 65, 127, 128, 129] {
+                for stride in [1, 2, 3, 7, 64] {
+                    let len = (size - offset).div_ceil(stride);
+                    for count in [1, 2, len] {
+                        let window = || Some(PhaseWindow { offset, stride, count });
+                        let labels = (0..count).map(|i| label(offset + i * stride));
+                        let mut counts = std::collections::BTreeMap::new();
+                        let repeat = (32768 / count).min(2);
+                        for l in labels.clone() {
+                            *counts.entry(l.unwrap_or("missing")).or_insert(0usize) += repeat;
+                        }
+                        assert_eq!(page.render(1, repeat, true, window())["counts"], json!(counts));
+                        let direct = phase_codes(labels);
+                        assert_eq!(
+                            page.render(1, repeat, false, window()),
+                            json!({"day":1,"codes":direct.codes.repeat(repeat),"legend":direct.legend})
+                        );
+                    }
+                }
+            }
         }
     }
 }
