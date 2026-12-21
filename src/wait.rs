@@ -10,7 +10,7 @@ use std::os::unix::process::parent_id;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use crate::market::{Market, SHOWN};
+use crate::market::{Actions, Market, SHOWN};
 
 /// It rests this many times as long as it took to look at the documents, so many who wait cost little in a busy market.
 const REST: u32 = 30;
@@ -35,10 +35,10 @@ fn deed(line: &str) -> Option<&str> {
 
 // Only discard a remembered deed after checking the entire window. Once
 // every old deed is accounted for and the page is full, the rest cannot affect it.
-fn unseen(deals: &deals::Ledger, needs: &needs::Document, who: &str, told: &mut BTreeSet<&str>) -> Vec<String> {
+fn unseen(actions: &mut Actions<'_>, who: &str, told: &mut BTreeSet<&str>) -> Vec<String> {
     let mut retained = BTreeSet::new();
     let mut new = Vec::new();
-    let _ = Market::actions(deals, needs, who, LOOKED_AT, |action| {
+    let _ = actions.for_agent(who, LOOKED_AT, |action| {
         for line in action.lines() {
             let Some(key) = deed(line) else { continue };
             if let Some(&old) = told.get(key) {
@@ -103,11 +103,10 @@ impl Market {
         let mut names = names.into_iter();
         while names.len() != 0 {
             let notes: Vec<_> = names.by_ref().take(64).map(|who| (who, read_note(who))).collect();
-            let deals = self.deals.read()?;
-            let needs = self.needs.ready(["gaps"])?;
+            let mut actions = Actions::new(self.deals.read()?, self.needs.ready(["gaps"])?);
             for (who, remembered) in notes {
                 let mut told = remembered.lines().collect();
-                let new = unseen(deals, needs, who, &mut told);
+                let new = unseen(&mut actions, who, &mut told);
                 if !new.is_empty() {
                     let note = told.into_iter().chain(new.iter().filter_map(|line| deed(line)));
                     if let Some(ready) = &mut ready {
@@ -161,7 +160,7 @@ impl Market {
             if who.is_empty() {
                 return Err("next needs a name".into());
             }
-            let new = unseen(self.deals.read()?, self.needs.ready(["gaps"])?, who, &mut told);
+            let new = unseen(&mut Actions::new(self.deals.read()?, self.needs.ready(["gaps"])?), who, &mut told);
             rested = rested.max(start.checked_sub(SAVED).unwrap_or(start)) + (start.elapsed() * REST).min(LONGEST);
             if !new.is_empty() {
                 self.tell(who, told.into_iter().chain(new.iter().map(String::as_str)));

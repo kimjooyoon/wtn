@@ -1836,6 +1836,42 @@ fn full_notification_pages_retain_late_deeds_and_forget_removed_ones() {
 }
 
 #[test]
+fn shared_rule_hints_preserve_unicode_rewards_and_recipient_boundaries() {
+    use std::fmt::Write;
+    let folder = Folder::new("rule-hints");
+    let mut ledger = String::from("deposit payer 100000\n");
+    let mut expected = Vec::new();
+    for i in 0..66 {
+        let rule = format!("starts {i:02}{}", "가".repeat(291 + i % 2));
+        let proof = format!("check-{}", deals::hash(rule.as_bytes()));
+        let amount = (200 - i) as u64;
+        writeln!(ledger, "check {}\noffer j{i} payer {amount} {proof}", crate::market::hex(&rule)).unwrap();
+        let suffix = if i % 2 == 0 { String::new() } else { format!(" .. `rules {proof}` has all") };
+        let prefix = format!("starts {i:02}{}", "가".repeat(291));
+        expected.push(format!(
+            "# give j{i} bob TEXT # pays {} at once, {amount} less the fee, if TEXT is as follows: {prefix}{suffix}",
+            amount - deals::fee(amount)
+        ));
+    }
+    let mut market = folder.market("", &ledger);
+    for page in expected.chunks(20) {
+        let got: lines::Value = market.ask("poll", "ann bob payer").unwrap().parse().unwrap();
+        assert_eq!(got["bob"], page.join("\n"));
+        assert_eq!(got["ann"], page.join("\n").replace(" bob ", " ann "));
+        assert!(got.get("payer").is_none());
+    }
+    assert_eq!(market.ask("poll-groups", "ann bob").unwrap(), "[]");
+    let proof = deals::hash(format!("starts 00{}", "가".repeat(291)).as_bytes());
+    market.ask("add", &format!("offer private payer 999 bob check-{proof}")).unwrap();
+    let got: lines::Value = market.ask("poll", "ann bob").unwrap().parse().unwrap();
+    assert_eq!(got.as_object().unwrap().len(), 1);
+    assert!(got["bob"].as_str().unwrap().starts_with(&format!(
+        "# give private bob TEXT # pays {} at once, 999 less the fee, if TEXT is as follows: starts 00",
+        999 - deals::fee(999)
+    )));
+}
+
+#[test]
 fn grouped_notifications_round_trip_and_keep_distinct_histories() {
     let folder = Folder::new("grouped-notes");
     let mut market = folder.market("", "deposit payer 1000000\n");

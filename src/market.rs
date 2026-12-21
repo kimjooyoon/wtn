@@ -344,7 +344,7 @@ impl Market {
         let deals = self.deals.read()?;
         let document = self.needs.ready(["gaps"])?;
         let mut lines = Vec::new();
-        let _ = Self::actions(deals, document, who, shown, |line| {
+        let _ = Actions::new(deals, document).for_agent(who, shown, |line| {
             lines.push(line);
             ControlFlow::Continue(())
         });
@@ -360,15 +360,29 @@ impl Market {
             lines.join("\n")
         })
     }
+}
+
+// A rule description is independent of the recipient and reward. Bind its
+// lifetime to the same ledger read as the offers that use it.
+pub(crate) struct Actions<'a> {
+    deals: &'a Ledger,
+    needs: &'a Document,
+    hints: HashMap<lines::Name, Option<String>>,
+}
+
+impl<'a> Actions<'a> {
+    pub(crate) fn new(deals: &'a Ledger, needs: &'a Document) -> Self {
+        Self { deals, needs, hints: HashMap::new() }
+    }
 
     // Notifications discard the market-wide gap ranking. Keep settlement for needs_of.
-    pub(crate) fn actions(
-        deals: &Ledger,
-        needs: &Document,
+    pub(crate) fn for_agent(
+        &mut self,
         who: &str,
         shown: usize,
         mut emit: impl FnMut(String) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
+        let (deals, needs) = (self.deals, self.needs);
         let todo = deals::todo(deals, who);
         let line = |(event, why): (String, String)| -> Vec<String> {
             let id = event.split(' ').nth(1).unwrap_or_default();
@@ -462,16 +476,31 @@ impl Market {
         }
         for (id, claim) in deals.offers(who, true, u64::MAX).take(shown) {
             let (proof, pays) = (&claim.proof, claim.amount - deals::fee(claim.amount));
-            let Some(rules) = deals.rules(proof) else {
+            let one;
+            let hint = if !proof.starts_with("check-") {
+                &None
+            } else if let Some(hint) = self.hints.get(proof) {
+                hint
+            } else {
+                let hint = deals.rules(proof).map(|rules| match rules.char_indices().nth(RULES) {
+                    Some((end, _)) => format!("{} .. `rules {proof}` has all", &rules[..end]),
+                    None => rules,
+                });
+                if self.hints.len() < 64 {
+                    self.hints.entry(proof.clone()).or_insert(hint)
+                } else {
+                    one = hint;
+                    &one
+                }
+            };
+            let Some(hint) = hint else {
                 emit(format!(
                     "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content that {proof} wants"
                 ))?;
                 continue;
             };
-            let short: String = rules.chars().take(RULES).collect();
-            let rest = if short.len() < rules.len() { format!(" .. `rules {proof}` has all") } else { String::new() };
             emit(format!(
-                "# give {id} {who} TEXT # pays {pays} at once, {} less the fee, if TEXT is as follows: {short}{rest}",
+                "# give {id} {who} TEXT # pays {pays} at once, {} less the fee, if TEXT is as follows: {hint}",
                 claim.amount
             ))?;
         }
