@@ -1877,7 +1877,7 @@ impl Tool {
                 let batch = session
                     .pending
                     .as_ref()
-                    .filter(|b| b.ticket == first)
+                    .filter(|b| b.ticket.as_ref() == first)
                     .ok_or("preview_expired: reconcile before preparing another batch")?;
                 let who = actor.ok_or("read-only session")?;
                 let prepare_next = args["prepare_next"] == true;
@@ -1896,7 +1896,7 @@ impl Tool {
                     && let Some(set) = &mut session.retained
                     && set.revision == batch.revision
                 {
-                    set.paid += usize::from(terms.count);
+                    set.paid += usize::from(batch.count);
                     set.revision = next;
                     if prepare_next && result.get("earnings_error").is_none() && result.get("reconcile_ids").is_none() {
                         let range = args["range_ids"] == true;
@@ -2209,7 +2209,6 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
             if !eligible {
                 return Err(format!("slot {slot}: no eligible batch"));
             }
-            jobs += facts.count;
             let ticket = exact_ticket(&revision, unit, minimum, &old.events.hash, session.slot, true);
             if let Value::Array(fields) = &mut plan {
                 fields.extend([
@@ -2228,12 +2227,13 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
             (
                 plan,
                 Box::new(Prepared {
+                    count: old.count,
                     groupable: true,
                     group: None,
                     settlement: Settlement::review(ledger, who, facts),
                     retained: None,
                     cost: cost as i64,
-                    ticket,
+                    ticket: ticket.into_boxed_str(),
                     revision: revision.clone(),
                     events: old.events.clone(),
                     end: old.end,
@@ -2248,7 +2248,6 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
                 compact,
                 review: origin.as_ref().map(|o| (o, position)),
                 ranking: &mut ranking,
-                jobs: &mut jobs,
                 active: active.as_deref(),
             };
             let plan =
@@ -2256,6 +2255,7 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
             let batch = temp.pending.ok_or_else(|| format!("slot {slot}: no eligible batch"))?;
             (plan, batch)
         };
+        jobs += usize::from(batch.count);
         bytes += batch.end;
         if bytes > LIMIT || jobs > 32768 {
             return Err("Group exceeds 32768 jobs or 1048576 event bytes".into());
@@ -2354,7 +2354,7 @@ impl GroupTicket {
             .enumerate()
             .filter_map(|(slot, s)| {
                 let batch = s.pending.as_ref().filter(|b| b.groupable)?;
-                Some((batch.ticket.as_str(), slot as u8))
+                Some((batch.ticket.as_ref(), slot as u8))
             })
             .collect::<std::collections::HashMap<_, _>>();
         let slots = tickets
@@ -2386,7 +2386,8 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Valu
             return Err("Group exceeds 1048576 event bytes".into());
         }
         let text = batch.events.materialize(batch.end, who)?;
-        let jobs = text.lines().count();
+        let jobs = usize::from(batch.count);
+        debug_assert_eq!(jobs, text.lines().count());
         count += jobs;
         if count > 32768 {
             return Err("Group exceeds 32768 jobs".into());
@@ -2438,7 +2439,7 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Valu
             result["tickets"] = Value::Array(
                 slots
                     .into_iter()
-                    .map(|(slot, _, _)| Value::String(sessions[slot].pending.take().unwrap().ticket))
+                    .map(|(slot, _, _)| Value::String(sessions[slot].pending.take().unwrap().ticket.into_string()))
                     .collect(),
             );
             return Ok(result);
@@ -2465,15 +2466,15 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Valu
     for ((slot, _, _), item) in slots.into_iter().zip(&mut results) {
         let session = &mut sessions[slot];
         let batch = session.pending.take().unwrap();
-        if let Some(terms) = batch.retained
+        if batch.retained.is_some()
             && let Some(set) = &mut session.retained
             && set.revision == revision
         {
-            set.paid += usize::from(terms.count);
+            set.paid += usize::from(batch.count);
             set.revision.clone_from(&next);
         }
         if !compact {
-            item["ticket"] = Value::String(batch.ticket);
+            item["ticket"] = Value::String(batch.ticket.into_string());
         }
     }
     let mut reply = json!({"status":"paid","next_revision":next});
@@ -5488,7 +5489,6 @@ impl ExactOrder<'_> {
 }
 
 struct RetainedBatch {
-    count: u16,
     unit: u64,
     minimum: u64,
     limit: std::num::NonZeroU16,
@@ -5537,12 +5537,13 @@ impl Settlement {
 }
 
 struct Prepared {
+    count: u16,
     groupable: bool,
     group: Option<Rc<GroupTicket>>,
     settlement: Option<Box<Settlement>>,
     retained: Option<RetainedBatch>,
     cost: i64,
-    ticket: String,
+    ticket: Box<str>,
     revision: String,
     events: Rc<BatchEvents>,
     end: usize,
@@ -6271,7 +6272,6 @@ enum ExactView<'a> {
         compact: bool,
         review: Option<(&'a Rc<str>, usize)>,
         ranking: &'a mut Vec<ArrivalRow<usize>>,
-        jobs: &'a mut usize,
         active: Option<&'a [u32]>,
     },
 }
@@ -6373,11 +6373,12 @@ fn exact_plan(
                 let ticket = exact_ticket(&revision, unit, minimum, &batch.events.hash, session.slot, groupable);
                 result["ticket"] = json!(ticket);
                 session.pending = Some(Box::new(Prepared {
+                    count: batch.count,
                     groupable,
                     group: None,
                     settlement: Settlement::review(ledger, who, &summary.totals),
                     retained: None,
-                    ticket,
+                    ticket: ticket.into_boxed_str(),
                     revision,
                     cost: cost as i64,
                     end: batch.end,
@@ -6399,11 +6400,12 @@ fn exact_plan(
             let ticket = exact_ticket(&revision, price, required, &events.digest(end), session.slot, groupable);
             result["ticket"] = json!(ticket);
             session.pending = Some(Box::new(Prepared {
+                count: summary.totals.count.try_into().expect("bounded preview count"),
                 groupable,
                 group: None,
                 settlement: Settlement::review(ledger, who, &summary.totals),
                 retained: None,
-                ticket,
+                ticket: ticket.into_boxed_str(),
                 revision: revision.clone(),
                 cost: result["cost"].as_i64().unwrap(),
                 events,
@@ -6840,9 +6842,6 @@ fn exact_plan(
             session.declined = summary;
             return Ok(result);
         }
-        if let ExactView::Shared { jobs, .. } = view {
-            *jobs += count;
-        }
         let hash = deals::hash(events.as_bytes());
         let ticket = exact_ticket(&revision, unit, minimum, &hash, session.slot, groupable);
         debug_assert_eq!(events.len(), event_bytes);
@@ -6866,12 +6865,12 @@ fn exact_plan(
             result["ticket"] = Value::String(ticket.clone());
         }
         session.pending = Some(Box::new(Prepared {
+            count: count.try_into().map_err(|_| "Preview count out of range")?,
             groupable,
             group: None,
             settlement,
             retained: if from_retained {
                 Some(RetainedBatch {
-                    count: count.try_into().map_err(|_| "Retained count out of range")?,
                     unit,
                     minimum,
                     limit: u16::try_from(limit)
@@ -6890,7 +6889,7 @@ fn exact_plan(
             } else {
                 None
             },
-            ticket,
+            ticket: ticket.into_boxed_str(),
             revision,
             events,
             end: event_bytes,

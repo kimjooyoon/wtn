@@ -89,7 +89,7 @@ pub(super) fn transitions(
                     && session
                         .pending
                         .as_ref()
-                        .is_some_and(|p| value["ticket"] == p.ticket && value["revision"] == p.revision) =>
+                        .is_some_and(|p| value["ticket"] == *p.ticket && value["revision"] == p.revision) =>
             {
                 links["review"] = call(slot, "commit_exact", json!({"ticket":value["ticket"]}));
             }
