@@ -134,7 +134,7 @@ pub(super) fn transitions(
     let mut links = json!({"catalog":catalog(slot,&[])});
     if failed {
         if value["verify_ids"].is_string() || value["verify_ids"].is_object() {
-            links["reconcile"] = catalog(slot, &["earnings", "phases"]);
+            links["reconcile"] = catalog(slot, &["earnings", "phases", "receipts"]);
         }
     } else {
         match name {
@@ -175,7 +175,7 @@ pub(super) fn transitions(
             "work" => links["inspect"] = catalog(slot, &["preview", "draft_plan", "match_work"]),
             "demand" => links["inspect"] = catalog(slot, &["plan_work", "draft_plan"]),
             "buy" | "commit_exact" | "commit_group" | "give" | "give_many" | "reward_demand" => {
-                links["reconcile"] = catalog(slot, &["activity", "earnings", "phases"])
+                links["reconcile"] = catalog(slot, &["activity", "earnings", "phases", "receipts"])
             }
             _ => {}
         }
