@@ -185,11 +185,18 @@ pub fn earnings_shared_target(slots: &[(u8, u8)], costs: &[u64]) -> Result<Value
     {
         return Err("need 1..255 slots and 1..256 bounded costs");
     }
+    let mut item = json!({});
+    item["slots"] = slot_text(slots, costs.len())?;
+    item["costs"] = cost_text(costs, costs.len() * 6);
+    Ok(item)
+}
+
+fn slot_text(slots: &[(u8, u8)], rows: usize) -> Result<Value, &'static str> {
     let mut seen = [false; 256];
     let mut text = String::with_capacity(slots.len() * 8);
     let mut buf = itoa::Buffer::new();
     for &(slot, rotate) in slots {
-        if std::mem::replace(&mut seen[usize::from(slot)], true) || usize::from(rotate) >= costs.len() {
+        if std::mem::replace(&mut seen[usize::from(slot)], true) || usize::from(rotate) >= rows {
             return Err("need distinct slots and rotations below the row count");
         }
         if !text.is_empty() {
@@ -199,10 +206,7 @@ pub fn earnings_shared_target(slots: &[(u8, u8)], costs: &[u64]) -> Result<Value
         text.push(':');
         text.push_str(buf.format(rotate));
     }
-    let mut item = json!({});
-    item["slots"] = text.into();
-    item["costs"] = cost_text(costs, costs.len() * 6);
-    Ok(item)
+    Ok(text.into())
 }
 
 #[test]
@@ -227,47 +231,116 @@ pub fn earnings_fork_targets(source: &[u64], targets: &[(u8, u8, &[u64])]) -> Re
     if !(1..=255).contains(&targets.len()) || !(1..=256).contains(&source.len()) {
         return Err("need 1..255 targets and 1..256 rows");
     }
+    // At most 255 targets, so every input index fits below the end marker.
+    // Build chains backwards to preserve both group and member order.
+    const END: u8 = u8::MAX;
+    let mut heads = std::collections::BTreeMap::new();
+    let mut next = [END; 255];
     let mut seen = [false; 256];
-    let mut index = std::collections::BTreeMap::new();
-    let mut groups = Vec::new();
-    for &(slot, rotate, costs) in targets {
+    for (i, &(slot, rotate, costs)) in targets.iter().enumerate().rev() {
         if costs.len() != source.len() || usize::from(rotate) >= source.len() {
             return Err("need matching rows and a rotation below the row count");
         }
         if std::mem::replace(&mut seen[usize::from(slot)], true) {
             return Err("need distinct slots");
         }
-        let at = index.entry(costs).or_insert_with(|| {
-            groups.push((costs, Vec::new()));
-            groups.len() - 1
-        });
-        groups[*at].1.push((slot, rotate));
+        next[i] = heads.insert(costs, i as u8).unwrap_or(END);
     }
 
-    let mut out = Vec::with_capacity(groups.len());
-    for (costs, slots) in groups {
+    let mut out = Vec::with_capacity(heads.len());
+    drop(heads);
+    let mut members = [(0, 0); 255];
+    for (i, &(slot, rotate, costs)) in targets.iter().enumerate() {
+        if !seen[usize::from(slot)] {
+            continue;
+        }
+        if next[i] == END {
+            out.push(earnings_target_packed(slot, rotate.into(), source, costs)?);
+            continue;
+        }
+        let mut count = 0;
+        let mut at = i as u8;
+        while at != END {
+            let (slot, rotate, _) = targets[usize::from(at)];
+            seen[usize::from(slot)] = false;
+            members[count] = (slot, rotate);
+            count += 1;
+            at = next[usize::from(at)];
+        }
+        let slots = &members[..count];
         let start = out.len();
-        for &(slot, rotate) in &slots {
-            let item = earnings_target_packed(slot, rotate.into(), source, costs)?;
-            // One full table plus any other slot already costs more than
-            // the shared table, even if the other slot inherits every price.
-            let dense = item["costs"].is_string();
-            out.push(item);
-            if dense {
+        // Compare wire sizes without serializing either alternative. Commas
+        // between items cancel spaces between pairs. Every saving is positive.
+        let fixed = r#"{"slots":"","costs":""}"#.len()
+            + costs.iter().map(|&v| v.max(1).ilog10() as usize + 2).sum::<usize>()
+            - 1;
+        // Slot digits cancel too. A zero rotation is omitted in a single
+        // target, but occupies one digit in a shared pair.
+        let mut saved = slots.len() * (r#"{"slot":}"#.len() - 2)
+            + slots.iter().filter(|(_, r)| *r != 0).count() * (r#","rotate":"#.len() + 1);
+        for &(slot, rotate) in slots {
+            let (mut item, bytes) = build_earnings_target(slot, rotate.into(), source, costs, true)?;
+            if bytes > 0 {
+                saved += r#","costs":"#.len() + bytes;
+            }
+            if saved > fixed {
+                out.truncate(start);
+                let mut shared = json!({});
+                shared["slots"] = slot_text(slots, costs.len())?;
+                shared["costs"] =
+                    if item["costs"].is_string() { item["costs"].take() } else { cost_text(costs, fixed) };
+                out.push(shared);
                 break;
             }
-        }
-        if slots.len() > 1 {
-            let shared = earnings_shared_target(&slots, costs)?;
-            if out.last().unwrap()["costs"].is_string()
-                || shared.to_string().len() + 2 < serde_json::to_vec(&out[start..]).unwrap().len()
-            {
-                out.truncate(start);
-                out.push(shared);
-            }
+            out.push(item);
         }
     }
     Ok(out)
+}
+
+#[test]
+fn earnings_fork_target_sizes_match_serialized_alternatives() {
+    for n in [1, 2, 7, 10, 32, 99, 100, 128, 256] {
+        let source: Vec<_> = (0..n).map(|i| i as u64 % 37).collect();
+        let mut patch = source.clone();
+        patch[n - 1] = MAX_BATCH_COST;
+        for costs in [&source, &patch, &vec![0; n], &vec![MAX_BATCH_COST; n]] {
+            let mut slots = Vec::new();
+            let mut inputs = Vec::new();
+            let mut individual = Vec::new();
+            for slot in 0..32 {
+                let rotate = slot as usize % n;
+                let (item, bytes) = build_earnings_target(slot, rotate, &source, costs, true).unwrap();
+                assert_eq!(bytes, item.get("costs").map_or(0, |v| v.to_string().len()));
+                slots.push((slot, rotate as u8));
+                inputs.push((slot, rotate as u8, costs.as_slice()));
+                individual.push(item);
+                let shared = [earnings_shared_target(&slots, costs).unwrap()];
+                let expected =
+                    if serde_json::to_vec(&shared).unwrap().len() < serde_json::to_vec(&individual).unwrap().len() {
+                        &shared[..]
+                    } else {
+                        &individual[..]
+                    };
+                assert_eq!(earnings_fork_targets(&source, &inputs).unwrap(), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn earnings_fork_targets_keep_late_differences_and_group_order() {
+    let mut costs = vec![[0; 256]; 255];
+    for (i, table) in costs.iter_mut().enumerate() {
+        table[254] = i as u64 + 1;
+    }
+    let inputs: Vec<_> = costs.iter().enumerate().map(|(i, t)| (i as u8, 0, &t[..])).collect();
+    let source = [0; 256];
+    let items = earnings_fork_targets(&source, &inputs).unwrap();
+    assert_eq!(items.len(), 255);
+    for (item, &(slot, _, table)) in items.iter().zip(&inputs) {
+        assert_eq!(*item, earnings_target_packed(slot, 0, &source, table).unwrap());
+    }
 }
 
 #[test]
@@ -301,22 +374,23 @@ fn earnings_fork_targets_check_every_slot_before_grouping() {
 /// Build one MCP earnings_fork target. Supply the original saved costs and
 /// the desired costs in final target order. Slot readiness is checked by the router.
 pub fn earnings_target(slot: u8, rotate: usize, source: &[u64], target: &[u64]) -> Result<Value, &'static str> {
-    build_earnings_target(slot, rotate, source, target, false)
+    build_earnings_target(slot, rotate, source, target, false).map(|(item, _)| item)
 }
 
 /// Use with routers whose earnings_fork schema accepts string patches.
 /// Compare decimal costs with row:cost overrides without a changed-row cutoff.
 pub fn earnings_target_packed(slot: u8, rotate: usize, source: &[u64], target: &[u64]) -> Result<Value, &'static str> {
-    build_earnings_target(slot, rotate, source, target, true)
+    build_earnings_target(slot, rotate, source, target, true).map(|(item, _)| item)
 }
 
+// Return the selected cost field value length as well (zero for omitted costs).
 fn build_earnings_target(
     slot: u8,
     rotate: usize,
     source: &[u64],
     target: &[u64],
     packed: bool,
-) -> Result<Value, &'static str> {
+) -> Result<(Value, usize), &'static str> {
     let n = source.len();
     if !(1..=256).contains(&n) || target.len() != n || rotate >= n {
         return Err("need 1..256 matching rows and a rotation below the row count");
@@ -330,7 +404,7 @@ fn build_earnings_target(
     }
     let original = |i: usize| source[if i + rotate >= n { i + rotate - n } else { i + rotate }];
     if target[..n - rotate] == source[rotate..] && target[n - rotate..] == source[..rotate] {
-        return Ok(out);
+        return Ok((out, 0));
     }
 
     // With k errors at most k disjoint pairs can be wrong,
@@ -424,7 +498,7 @@ fn build_earnings_target(
     } else {
         cost_text(target, dense - 2)
     };
-    Ok(out)
+    Ok((out, best))
 }
 
 #[test]
