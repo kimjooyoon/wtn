@@ -1262,16 +1262,16 @@ impl Tool {
                     && who.len() <= lines::events::LONG_NAME
                     && ids.get("count").and_then(Value::as_u64).is_some_and(|n| n >= min as u64)
                 {
-                    RangeReceipt::read(&mut cache.receipt, ledger, who, ids, cost)
+                    RangeReceipt::read(&mut cache.receipt, ledger, who, ids, cost, None)
                 } else if let Value::Array(mut batches) = cost {
                     if summary
                         && who.len() <= lines::events::LONG_NAME
-                        && let Some((range, order)) = contiguous_batches(ids, &batches, min)
+                        && let Some((range, order, lanes)) = contiguous_batches(ids, &batches, min)
                     {
                         // Move the costs into ledger order, then reuse their storage
                         // for rows in the original ticket order.
                         let sorted = Value::Array(order.iter().map(|&i| batches[i].take()).collect());
-                        let mut result = RangeReceipt::read(&mut cache.receipt, ledger, who, &range, sorted)?;
+                        let mut result = RangeReceipt::read(&mut cache.receipt, ledger, who, &range, sorted, lanes)?;
                         for (i, row) in order.into_iter().zip(result["rows"].as_array_mut().unwrap()) {
                             batches[i] = row.take();
                         }
@@ -2446,7 +2446,7 @@ fn attach_earnings(result: &mut Value, next: &str, events: &str, summary: bool, 
 
 // A single ledger cursor can follow a permutation of adjacent batches.
 // Require the same spelling of every ID, including padding across powers of ten.
-fn contiguous_batches(ids: &Value, batches: &[Value], min: usize) -> Option<(Value, Vec<usize>)> {
+fn contiguous_batches(ids: &Value, batches: &[Value], min: usize) -> Option<(Value, Vec<usize>, Option<u32>)> {
     let ranges = ids.get("ranges")?.as_array()?;
     if ranges.len() != batches.len() {
         return None;
@@ -2469,8 +2469,11 @@ fn contiguous_batches(ids: &Value, batches: &[Value], min: usize) -> Option<(Val
     let base = &ranges[first];
     let width = base["first"].as_str()?.len();
     let step = base["step"].as_u64().unwrap_or(1);
+    // A full set of interleaved tickets covers one dense range. Prove the
+    // exact length of each lane, including a possibly incomplete last round.
+    let lanes = (step == order.len() as u64 && step > 1 && order[1].0 == next + 1).then_some(next);
     let mut digits = String::with_capacity(9);
-    for (number, i) in order.iter().copied() {
+    for (pos, (number, i)) in order.iter().copied().enumerate() {
         let range = &ranges[i];
         if number != next || range["prefix"] != base["prefix"] || range["step"].as_u64().unwrap_or(1) != step {
             return None;
@@ -2480,17 +2483,29 @@ fn contiguous_batches(ids: &Value, batches: &[Value], min: usize) -> Option<(Val
         if range["first"].as_str()? != digits {
             return None;
         }
-        next = (u64::from(number) + step * range["count"].as_u64()?).try_into().ok()?;
+        let count = range["count"].as_u64()?;
+        if lanes.is_some() {
+            if count as usize != (total - pos).div_ceil(order.len()) {
+                return None;
+            }
+            next += 1;
+        } else {
+            next = (u64::from(number) + step * count).try_into().ok()?;
+        }
     }
     let mut joined = base.clone();
+    if lanes.is_some() {
+        joined.as_object_mut()?.remove("step");
+    }
     joined["count"] = total.into();
     joined["grow"] = true.into();
-    Some((joined, order.into_iter().map(|(_, i)| i).collect()))
+    Some((joined, order.into_iter().map(|(_, i)| i).collect(), lanes))
 }
 
 // The ledger tracks one numeric range, so the router keeps one matching receipt. Costs are request-local and never cached.
 struct RangeReceipt {
     marker: deals::ClaimMarker,
+    lane_start: Option<u32>,
     ids: Value,
     who: String,
     parts: Vec<ReceiptPart>,
@@ -2511,13 +2526,21 @@ impl RangeReceipt {
         who: &str,
         ids: &Value,
         cost: Value,
+        lane_start: Option<u32>,
     ) -> Result<Value, String> {
         let total = ids["count"].as_u64().unwrap() as usize;
         let batches = cost.as_array();
         let len = batches.map_or(1, Vec::len);
         let size = |i: usize| batches.map_or(total, |list| list[i]["count"].as_u64().unwrap() as usize);
-        let current =
-            slot.as_mut().filter(|r| r.ids == *ids && r.who == who).and_then(|r| r.refresh(ledger).map(|()| r));
+        let current = slot
+            .as_mut()
+            .filter(|r| {
+                r.ids == *ids
+                    && r.who == who
+                    && r.lane_start == lane_start
+                    && (lane_start.is_none() || r.parts.len() == len)
+            })
+            .and_then(|r| r.refresh(ledger).map(|()| r));
         if let Some(last) = &current
             && last.parts.len() == len
             && last.parts.iter().enumerate().all(|(i, p)| usize::from(p.count) == size(i))
@@ -2538,19 +2561,26 @@ impl RangeReceipt {
             let last = numbers.nth(count - 1).unwrap();
             parts.push(ReceiptPart { last, count: count.try_into().unwrap(), ..ReceiptPart::default() });
         }
-        if let Some(last) = current {
+        if let Some(last) = current.filter(|_| lane_start.is_none()) {
             last.repartition(ledger, parts, prefix, width);
             return Ok(last.result(ledger.day, cost));
         }
         let marker = ledger.track_claims(prefix, width, range).ok_or("Empty job range")?;
         let (_, mut jobs) = distinct_job_ids(ids)?;
         let mut read = ledger.claim_views();
-        for part in &mut parts {
-            for _ in 0..part.count {
+        if lane_start.is_some() {
+            for i in 0..total {
+                let part = &mut parts[i % len];
                 part.counts.add(part.amounts.record(read(jobs.next().unwrap()), who));
             }
+        } else {
+            for part in &mut parts {
+                for _ in 0..part.count {
+                    part.counts.add(part.amounts.record(read(jobs.next().unwrap()), who));
+                }
+            }
         }
-        let receipt = Self { marker, ids: ids.clone(), who: who.into(), parts };
+        let receipt = Self { marker, lane_start, ids: ids.clone(), who: who.into(), parts };
         let result = receipt.result(ledger.day, cost);
         *slot = Some(receipt);
         Ok(result)
@@ -2606,7 +2636,10 @@ impl RangeReceipt {
         // The marker only emits members of this increasing range. A newly
         // settled claim changes amounts once; closed claims cannot be edited.
         ledger.visit_claim_changes(&mut self.marker, |number, id, before| {
-            let index = self.parts.partition_point(|part| part.last < number);
+            let index = match self.lane_start {
+                Some(first) => (number - first) as usize % self.parts.len(),
+                None => self.parts.partition_point(|part| part.last < number),
+            };
             let part = self.parts.get_mut(index)?;
             let old = before.map_or(ClaimLabel::Missing, |(phase, by)| claim_label(phase, by, &self.who));
             let new = part.amounts.record(read(id), &self.who);
@@ -10127,7 +10160,8 @@ fn regrouped_batches_require_exact_spelling_spacing_and_counts() {
     let b = json!({"prefix":"j","first":"101","count":2});
     let costs = [json!({"count":2,"cost":9}), json!({"count":3,"cost":2})];
     let join = |b: Value| contiguous_batches(&json!({"ranges":[b,a]}), &costs, 5);
-    let (range, order) = join(b.clone()).unwrap();
+    let (range, order, lanes) = join(b.clone()).unwrap();
+    assert_eq!(lanes, None);
     assert_eq!(range, json!({"prefix":"j","first":"098","count":5,"grow":true}));
     assert_eq!(order, [1, 0]);
     for (key, value) in [
@@ -10181,5 +10215,44 @@ fn regrouped_receipts_refresh_changed_jobs_and_reprice_in_ticket_order() {
     assert_eq!(shifted[0][8], json!({"offered":1,"paid":1,"missing":127}));
     assert_eq!(ask("other", 127, 1)[0][8]["other_maker"], 1);
     assert_eq!(ask("m", 128, 5), after);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn interleaved_receipts_track_incomplete_rounds_and_isolate_layouts() {
+    let dir = std::env::temp_dir().join(format!("wtn-lanes-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let text = "deposit p 200\ndeposit m 100\noffer j99 p 20\nclaim j99 m\n";
+    std::fs::write(&path, text).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions = [Session { ready: true, ..Session::default() }];
+    let mut cache = RouterCache::default();
+    let mut ask = |lanes: usize, cost: usize, who: &str| {
+        let mut ranges = vec![];
+        let mut batches = vec![];
+        for i in (0..lanes).rev() {
+            let count = (256 - i).div_ceil(lanes);
+            ranges.push(json!({"prefix":"j","first":(98+i).to_string(),"grow":true,"step":lanes,"count":count}));
+            batches.push(json!({"count":count,"cost":cost+i}));
+        }
+        let args = json!({"who":who,"ids":{"ranges":ranges},"cost":batches,"summary":true,"revision":"latest"});
+        let req = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"earnings","arguments":args}});
+        let value = reply(&mut market, None, false, &mut sessions, &mut cache, req).unwrap();
+        let receipt = cache.receipt.as_ref().unwrap();
+        assert_eq!(receipt.lane_start, (lanes > 1).then_some(98));
+        assert_eq!(receipt.parts.len(), lanes);
+        value["result"]["structuredContent"]["rows"].clone()
+    };
+    assert_eq!(ask(3, 2, "m")[1][8]["open"], 1);
+    std::fs::write(&path, format!("{text}accept j99 p\noffer j353 p 10\n")).unwrap();
+    let rows = ask(3, 8, "m");
+    assert_eq!(rows[1][8]["paid"], 1);
+    assert_eq!(rows[2][8], json!({"missing":85,"offered":1}));
+    assert_eq!(rows[0][6], -10);
+    assert_eq!(ask(2, 8, "m")[0][8], json!({"missing":126,"offered":1,"paid":1}));
+    assert_eq!(ask(1, 8, "m")[0][8], json!({"missing":254,"offered":1,"paid":1}));
+    assert_eq!(ask(3, 8, "other")[1][8]["other_maker"], 1);
+    assert_eq!(ask(3, 8, "m"), rows);
     std::fs::remove_dir_all(dir).unwrap();
 }
