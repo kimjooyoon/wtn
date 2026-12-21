@@ -1956,6 +1956,52 @@ fn shared_rule_hints_preserve_unicode_rewards_and_recipient_boundaries() {
 }
 
 #[test]
+fn shared_pages_match_individual_delivery_with_exceptions_across_chunks() {
+    let a = Folder::new("shared-full");
+    let b = Folder::new("individual-full");
+    let mut ledger = String::from("deposit payer 100000\ndeposit a04 1000\ndeposit a05 1000\n");
+    let hash = format!("sha256-{}", deals::hash(b"x"));
+    ledger
+        .push_str(&format!("offer own a04 800 {hash}\noffer private payer 900 a02 {hash}\noffer first payer 10 a05\n"));
+    for i in 0..58 {
+        ledger.push_str(&format!("offer j{i} payer {} {hash}\n", 500 - i));
+    }
+    let mut single = a.market("", &ledger);
+    let mut many = b.market("", &ledger);
+    let names = (0..70).map(|i| format!("a{i:02}")).collect::<Vec<_>>();
+    let all = names.join(" ");
+    for m in [&mut single, &mut many] {
+        m.ask("want", "a00 payer 600 starts a00 a01").unwrap();
+        m.ask("poll", "a01").unwrap();
+        m.deals.remember("a03", "give gone a03 TEXT");
+    }
+    for pages in [2, 1, 1] {
+        let mut expected = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for _ in 0..pages {
+            let page: std::collections::BTreeMap<String, String> =
+                serde_json::from_str(&single.ask("poll", &all).unwrap()).unwrap();
+            for (who, text) in page {
+                expected.entry(who).or_default().push(text);
+            }
+        }
+        let groups: Vec<(Vec<String>, Vec<String>)> =
+            serde_json::from_str(&many.ask("poll-pages", &format!("{pages} {all}")).unwrap()).unwrap();
+        for (parts, agents) in groups {
+            assert!(agents.is_sorted());
+            for who in agents {
+                let text = parts.join(&who);
+                assert_eq!(text, expected.remove(&who).unwrap().join("\n"));
+                assert!(!text.contains("private ") || who == "a02");
+            }
+        }
+        assert!(expected.is_empty());
+        for who in &names {
+            assert_eq!(single.deals.remembered(who), many.deals.remembered(who));
+        }
+    }
+}
+
+#[test]
 fn grouped_notifications_round_trip_and_keep_distinct_histories() {
     let folder = Folder::new("grouped-notes");
     let mut market = folder.market("", "deposit payer 1000000\n");

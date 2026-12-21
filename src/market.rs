@@ -377,6 +377,33 @@ impl<'a> Actions<'a> {
         Self { deals, needs, hints: HashMap::new() }
     }
 
+    // A full public prefix hides every later category. Share it only when
+    // nothing precedes it and the recipient can see every offer in it.
+    pub(crate) fn shared_page<'n>(&self, notes: &[(&'n str, String)], limit: usize) -> Vec<&'n str> {
+        if notes.iter().filter(|(_, note)| note.is_empty()).take(2).count() < 2 {
+            return Vec::new();
+        }
+        let deals = self.deals;
+        let mut offers = deals.proof_offers("", false, u64::MAX);
+        let mut payers = HashSet::new();
+        for _ in 0..limit {
+            let Some((_, claim)) = offers.next() else { return Vec::new() };
+            payers.insert(claim.payer);
+        }
+        notes
+            .iter()
+            .filter_map(|&(who, ref note)| {
+                (note.is_empty()
+                    && !payers.contains(who)
+                    && !deals.judges.contains(who)
+                    && deals.proof_offers(who, true, u64::MAX).next().is_none()
+                    && deals.list(&format!("in {who}"), "").next().is_none()
+                    && deals::todo(deals, who).next().is_none())
+                .then_some(who)
+            })
+            .collect()
+    }
+
     // Notifications discard the market-wide gap ranking. Keep settlement for needs_of.
     pub(crate) fn for_agent(
         &mut self,

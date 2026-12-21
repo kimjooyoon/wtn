@@ -117,7 +117,13 @@ impl Market {
         while names.len() != 0 {
             let notes: Vec<_> = names.by_ref().take(64).map(|who| (who, read_note(who))).collect();
             let mut actions = Actions::new(self.deals.read()?, self.needs.ready(["gaps"])?);
+            let shared = if grouped { actions.shared_page(&notes, limit) } else { Vec::new() };
             for (who, remembered) in notes {
+                let recipients = match shared.binary_search(&who) {
+                    Ok(0) => shared.as_slice(),
+                    Ok(_) => continue,
+                    Err(_) => std::slice::from_ref(&who),
+                };
                 let mut told = remembered.lines().collect();
                 let new = unseen(&mut actions, who, &mut told, limit);
                 if !new.is_empty() {
@@ -128,8 +134,11 @@ impl Market {
                         ready.serialize_entry(who, &new.join("\n")).map_err(|e| e.to_string())?;
                         updates.push((who, note.collect::<Vec<_>>().join("\n")));
                     } else {
-                        pages.entry(parts(who, new.iter().map(String::as_str))).or_default().push(who);
-                        notes_by_text.entry(parts(who, note)).or_default().push(who);
+                        pages
+                            .entry(parts(who, new.iter().map(String::as_str)))
+                            .or_default()
+                            .extend_from_slice(recipients);
+                        notes_by_text.entry(parts(who, note)).or_default().extend_from_slice(recipients);
                     }
                 } else if told.len() != remembered.lines().count() {
                     updates.push((who, told.into_iter().collect::<Vec<_>>().join("\n")));
@@ -140,6 +149,10 @@ impl Market {
             ready.end().map_err(|e| e.to_string())?;
             String::from_utf8(output).map_err(|e| e.to_string())?
         } else {
+            // An individual reply can match a shared page between two of its names.
+            for names in pages.values_mut() {
+                names.sort_unstable();
+            }
             serde_json::to_string(&pages.into_iter().collect::<Vec<_>>()).map_err(|e| e.to_string())?
         };
         // Delivery histories can differ even when the new pages are identical.
