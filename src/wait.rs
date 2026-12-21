@@ -36,10 +36,10 @@ fn unseen(
     told: &mut Vec<&str>,
     mut limit: usize,
     mut pack: Option<&mut Packed>,
-) -> Vec<String> {
+) -> Vec<lines::Name> {
     let mut live = vec![false; told.len()];
     let mut remaining = told.len();
-    let mut new = Vec::<String>::new();
+    let mut new = Vec::<lines::Name>::new();
     let mut earlier = lines::Table::default();
     let mut bytes = 0;
     let _ = actions.for_agent(who, LOOKED_AT, Some(told), |action| {
@@ -53,9 +53,9 @@ fn unseen(
                 bytes += line.len() + 1;
                 if let Some(out) = &mut pack {
                     out.push(line);
-                    new.push(key.to_owned());
+                    new.push(key.into());
                 } else {
-                    new.push(line.to_owned());
+                    new.push(line.into());
                 }
                 if new.len() < limit && new.len().is_multiple_of(SHOWN) {
                     if limit == DRAIN_LINES && bytes >= DRAIN_BYTES {
@@ -175,7 +175,7 @@ fn merge_page(public: &[(u64, String)], assigned: &[(u64, String)], limit: usize
     (parts("", lines.into_iter()), parts("", keys.into_iter()))
 }
 
-fn record_page<'a>(told: &mut Vec<&'a str>, new: &'a [String]) {
+fn record_page<'a>(told: &mut Vec<&'a str>, new: &'a [lines::Name]) {
     if new.is_empty() {
         return;
     }
@@ -188,12 +188,38 @@ fn record_page<'a>(told: &mut Vec<&'a str>, new: &'a [String]) {
     told.extend(new[previous..].iter().filter_map(|line| deed(line)));
 }
 
+struct OrderedIds(String);
+
+impl serde::Serialize for OrderedIds {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let ids = self.0.split(' ');
+        if let Some(range) = wtn::ordered_range(ids.clone()) {
+            return range.serialize(serializer);
+        }
+        serializer.collect_seq(ids)
+    }
+}
+
+enum Row {
+    Literal(String),
+    Run(&'static str, OrderedIds, String),
+}
+
+impl serde::Serialize for Row {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Literal(line) => serializer.serialize_str(line),
+            Self::Run(prefix, ids, suffix) if !ids.0.contains(' ') => {
+                serializer.collect_str(&format_args!("{prefix}{}{suffix}", ids.0))
+            }
+            Self::Run(prefix, ids, suffix) => (prefix, ids, suffix).serialize(serializer),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Packed {
-    rows: Vec<serde_json::Value>,
-    prefix: &'static str,
-    suffix: String,
-    ids: Vec<lines::Name>,
+    rows: Vec<Row>,
 }
 
 impl Packed {
@@ -201,30 +227,19 @@ impl Packed {
         for prefix in ["# give ", "# add prove ", "read ", "buy ", "why "] {
             if let Some(rest) = line.strip_prefix(prefix) {
                 let (id, suffix) = rest.split_at(rest.find(' ').unwrap_or(rest.len()));
-                if prefix != self.prefix || suffix != self.suffix {
-                    self.flush();
-                    self.prefix = prefix;
-                    suffix.clone_into(&mut self.suffix);
+                if let Some(Row::Run(head, ids, tail)) = self.rows.last_mut()
+                    && *head == prefix
+                    && tail == suffix
+                {
+                    ids.0.push(' ');
+                    ids.0.push_str(id);
+                } else {
+                    self.rows.push(Row::Run(prefix, OrderedIds(id.into()), suffix.into()));
                 }
-                self.ids.push(id.into());
                 return;
             }
         }
-        self.flush();
-        self.rows.push(line.into());
-    }
-
-    fn flush(&mut self) {
-        match self.ids.as_slice() {
-            [] => return,
-            [id] => self.rows.push(format!("{}{id}{}", self.prefix, self.suffix).into()),
-            ids => {
-                let ids = wtn::ordered_range(ids.iter().map(|id| id.as_str()))
-                    .unwrap_or_else(|| serde_json::Value::Array(ids.iter().map(|id| id.as_str().into()).collect()));
-                self.rows.push(serde_json::Value::Array(vec![self.prefix.into(), ids, self.suffix.as_str().into()]));
-            }
-        }
-        self.ids.clear();
+        self.rows.push(Row::Literal(line.into()));
     }
 }
 
@@ -238,8 +253,8 @@ impl Market {
         let mut actions = Actions::new(self.deals.read()?, self.needs.ready(["gaps"])?);
         let mut pack = Packed::default();
         let new = unseen(&mut actions, who, &mut told, DRAIN_LINES, Some(&mut pack));
-        pack.flush();
         let answer = serde_json::to_string(&pack.rows).map_err(|e| e.to_string())?;
+        drop(pack);
         if !new.is_empty() || told.len() != remembered.lines().count() {
             record_page(&mut told, &new);
             self.deals.remember(who, &told.join("\n"));
@@ -324,10 +339,10 @@ impl Market {
                     if let Some(ready) = &mut ready {
                         ready.serialize_entry(who, &new.join("\n")).map_err(|e| e.to_string())?;
                     } else if indexed {
-                        response.add(parts(who, new.iter().map(String::as_str)), recipients);
+                        response.add(parts(who, new.iter().map(lines::Name::as_str)), recipients);
                     } else {
                         pages
-                            .entry(parts(who, new.iter().map(String::as_str)))
+                            .entry(parts(who, new.iter().map(lines::Name::as_str)))
                             .or_default()
                             .extend_from_slice(recipients);
                     }
@@ -399,7 +414,7 @@ impl Market {
                 unseen(&mut Actions::new(self.deals.read()?, self.needs.ready(["gaps"])?), who, &mut told, SHOWN, None);
             rested = rested.max(start.checked_sub(SAVED).unwrap_or(start)) + (start.elapsed() * REST).min(LONGEST);
             if !new.is_empty() {
-                self.tell(who, told.into_iter().chain(new.iter().map(String::as_str)));
+                self.tell(who, told.into_iter().chain(new.iter().map(lines::Name::as_str)));
                 return Ok(new.join("\n"));
             }
             self.needs.reopen();
@@ -435,9 +450,38 @@ fn drain_preserves_literals_duplicates_and_conditions() {
     ] {
         pack.push(line);
     }
-    pack.flush();
     assert_eq!(
-        serde_json::Value::Array(pack.rows),
+        serde_json::to_value(pack.rows).unwrap(),
         serde_json::json!([["# give ", ["가나다", "가나다", "t"], " ann TEXT # 설명"], "add cancel x", "read foo"])
+    );
+}
+
+#[test]
+fn drain_keeps_escaped_ids_and_run_boundaries() {
+    let mut pack = Packed::default();
+    for line in [
+        r#"read path\a # "x""#,
+        r#"read path\b # "x""#,
+        "read 한글 # 조건",
+        "why 한글 # 조건",
+        "why 나 # 조건",
+        "add cancel x",
+        "why 다 # 조건",
+        "buy a",
+        "buy b",
+    ] {
+        pack.push(line);
+    }
+    let wire = serde_json::to_string(&pack.rows).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&wire).unwrap(),
+        serde_json::json!([
+            ["read ", [r"path\a", r"path\b"], r#" # "x""#],
+            "read 한글 # 조건",
+            ["why ", ["한글", "나"], " # 조건"],
+            "add cancel x",
+            "why 다 # 조건",
+            ["buy ", ["a", "b"], ""]
+        ])
     );
 }
