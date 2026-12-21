@@ -78,8 +78,8 @@ pub(super) fn poll(slot: Option<usize>, name: &str, args: &Value, page: &Value, 
         {
             let mut next =
                 if name == "phases" { json!({"ids":{"poll":page["poll"]}}) } else { json!({"polls":page["polls"]}) };
-            if args["delta"] == true {
-                next["delta"] = true.into();
+            if args["delta"] == true || args["delta"] == "runs" {
+                next["delta"] = args["delta"].clone();
             }
             return Some(read_link(slot, name, next, structured));
         }
@@ -547,6 +547,73 @@ mod tests {
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn window_runs_preserve_gaps_and_exclusive_ends() {
+        let dir = std::env::temp_dir().join(format!("wtn-window-runs-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("market.deals");
+        let mut log = "deposit p 1000\noffer j000 p 10\n".to_owned();
+        std::fs::write(&path, &log).unwrap();
+        let mut append = |event: &str| {
+            log.push_str(event);
+            std::fs::write(&path, &log).unwrap();
+        };
+        let mut market = Market::connect(dir.to_str().unwrap());
+        let mut slots =
+            [0, 1].map(|i| Session { slot: Some(i), ready: true, reset_watches: true, ..Session::default() });
+        let mut cache = Default::default();
+        let mut call = |link: &Value| {
+            let req = json!({"jsonrpc":"2.0","id":1,"method":link["method"],"params":link["params"]});
+            super::super::reply(&mut market, None, false, &mut slots, &mut cache, req).unwrap()
+        };
+        let start = |slot, windows: &Value| {
+            read_link(
+                Some(slot),
+                "phases",
+                json!({"ids":{"prefix":"j","first":"000","count":256},"windows":windows,"repeat":2,"retain":true,"delta":"runs"}),
+                true,
+            )
+        };
+        let page = |r: &Value| r["result"]["structuredContent"].clone();
+        let next = |r: &Value| r["result"]["_meta"][KEY]["_links"]["poll"].clone();
+        let mut windows = json!(vec![[0, 256]; 256]);
+        windows[1] = json!([1, 255]);
+        windows[2] = json!([1, 255]);
+        windows[3] = json!([50, 2]);
+        let initial = call(&start(0, &windows));
+        let link = next(&initial);
+        assert_eq!(link["params"]["arguments"]["delta"], "runs");
+        let mut invalid = link.clone();
+        invalid["params"]["arguments"]["delta"] = "bad".into();
+        assert_eq!(call(&invalid)["error"]["code"], -32602);
+        append("offer j001 p 10\n");
+        let changed = call(&link);
+        assert_eq!(page(&changed)["base"], page(&initial)["revision"]);
+        assert_eq!(page(&changed)["runs"], json!([[0, 1, [4, 508]], [1, 3, [2, 508]], [4, 256, [4, 508]]]));
+        assert_eq!(call(&link)["result"]["isError"], true);
+        let peer = call(&start(1, &windows));
+        let group = read_link(
+            Some(0),
+            "window_group",
+            json!({"polls":[page(&changed)["poll"],page(&peer)["poll"]],"delta":"runs","compact":true}),
+            true,
+        );
+        append("offer j002 p 10\n");
+        let grouped = call(&group);
+        assert_eq!(page(&grouped)["runs"], json!([[0, 1, [6, 506]], [1, 3, [4, 506]], [4, 256, [6, 506]]]));
+        assert_eq!(next(&grouped)["params"]["arguments"]["delta"], "runs");
+        append("cancel j002 p\n");
+        let full = page(&call(&next(&grouped)));
+        assert_eq!(full["columns"].as_array().unwrap().len(), 3);
+        assert_eq!(full["rows"].as_array().unwrap().len(), 256);
+        let varied = json!((1..=256).map(|n| [0, n]).collect::<Vec<_>>());
+        let init = call(&start(0, &varied));
+        append("offer j003 p 10\n");
+        let full = page(&call(&next(&init)));
+        assert_eq!(full["rows"].as_array().unwrap().len(), 256);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn window_delta_links_bind_rows_to_a_single_base() {
         let dir = std::env::temp_dir().join(format!("wtn-window-delta-{}", std::process::id()));
