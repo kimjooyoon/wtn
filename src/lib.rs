@@ -167,6 +167,22 @@ pub const MAX_BATCH_COST: u64 = 32_768_000_000_000;
 /// Build one MCP earnings_fork target. Supply the original saved costs and
 /// the desired costs in final target order. Slot readiness is checked by the router.
 pub fn earnings_target(slot: u8, rotate: usize, source: &[u64], target: &[u64]) -> Result<Value, &'static str> {
+    build_earnings_target(slot, rotate, source, target, false)
+}
+
+/// Use with routers whose earnings_fork schema accepts string patches.
+/// Compare decimal costs with row:cost overrides without a changed-row cutoff.
+pub fn earnings_target_packed(slot: u8, rotate: usize, source: &[u64], target: &[u64]) -> Result<Value, &'static str> {
+    build_earnings_target(slot, rotate, source, target, true)
+}
+
+fn build_earnings_target(
+    slot: u8,
+    rotate: usize,
+    source: &[u64],
+    target: &[u64],
+    packed: bool,
+) -> Result<Value, &'static str> {
     let n = source.len();
     if !(1..=256).contains(&n) || target.len() != n || rotate >= n {
         return Err("need 1..256 matching rows and a rotation below the row count");
@@ -183,10 +199,10 @@ pub fn earnings_target(slot: u8, rotate: usize, source: &[u64], target: &[u64]) 
         return Ok(out);
     }
 
-    // A patch has an array per change. Bound that parsing cost as well as
-    // the wire size. With k errors at most k disjoint pairs can be wrong,
+    // With k errors at most k disjoint pairs can be wrong,
     // so a majority of the first 2k+1 pairs identifies any eligible line.
     let k = n / 8;
+    let limit = if packed { n } else { k };
     let mut line = None;
     let mut votes = 0;
     for (j, pair) in target.as_chunks::<2>().0.iter().take(2 * k + 1).enumerate() {
@@ -221,24 +237,40 @@ pub fn earnings_target(slot: u8, rotate: usize, source: &[u64], target: &[u64]) 
         let mut count = 0;
         for (i, v) in changes(schedule) {
             count += 1;
-            if count > k {
+            if count > limit || bytes >= best {
                 break;
             }
             if count == 1 {
                 bytes += r#""patch":["#.len() + usize::from(schedule.is_some());
             }
-            bytes += 4 + digits(i as u64) + digits(v);
+            bytes += (if packed { 2 } else { 4 }) + digits(i as u64) + digits(v);
         }
-        if count <= k && bytes < best {
+        if count <= limit && bytes < best {
             best = bytes;
             choice = Some(schedule);
         }
     }
     out["costs"] = if let Some(schedule) = choice {
         let mut costs = schedule.map_or_else(|| json!({}), |(first, step)| json!({"first":first,"step":step}));
-        let patch: Vec<_> = changes(schedule).map(|(i, v)| json!([i, v])).collect();
-        if !patch.is_empty() {
-            costs["patch"] = Value::Array(patch);
+        if packed {
+            let mut patch = String::with_capacity(best);
+            let mut buf = itoa::Buffer::new();
+            for (i, v) in changes(schedule) {
+                if !patch.is_empty() {
+                    patch.push(' ');
+                }
+                patch.push_str(buf.format(i));
+                patch.push(':');
+                patch.push_str(buf.format(v));
+            }
+            if !patch.is_empty() {
+                costs["patch"] = patch.into();
+            }
+        } else {
+            let patch: Vec<_> = changes(schedule).map(|(i, v)| json!([i, v])).collect();
+            if !patch.is_empty() {
+                costs["patch"] = Value::Array(patch);
+            }
         }
         costs
     } else {
@@ -301,5 +333,38 @@ fn earnings_target_recovers_schedules_and_bounds_encoded_costs() {
                 assert_eq!(c["step"], 11);
             }
         }
+    }
+}
+
+#[test]
+fn earnings_target_packed_crosses_the_old_patch_cutoff_without_losing_rows() {
+    let source: Vec<_> = (0..256).map(|i| 10000 + i * i).collect();
+    for count in 0..=256 {
+        let mut target = source.clone();
+        target.rotate_left(255);
+        for v in &mut target[..count] {
+            *v += 1;
+        }
+        let obj = earnings_target_packed(1, 255, &source, &target).unwrap();
+        let c = &obj["costs"];
+        if count == 0 {
+            assert!(c.is_null());
+            continue;
+        }
+        if count == 33 {
+            assert!(c["patch"].is_string());
+        }
+        assert!(serde_json::to_vec(c).unwrap().len() <= serde_json::to_vec(&target).unwrap().len());
+        let mut actual = source.clone();
+        actual.rotate_left(255);
+        if let Some(text) = c.as_str() {
+            actual = text.split(' ').map(|v| v.parse().unwrap()).collect();
+        } else {
+            for field in c["patch"].as_str().unwrap().split(' ') {
+                let (i, v) = field.split_once(':').unwrap();
+                actual[i.parse::<usize>().unwrap()] = v.parse().unwrap();
+            }
+        }
+        assert_eq!(actual, target);
     }
 }

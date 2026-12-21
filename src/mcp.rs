@@ -412,7 +412,7 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "earnings_fork",
-        "Router only. Copy this slot's saved earnings snapshot and pending changes to initialized slots without watches. No fresh read. Target row i copies source row (i+rotate) mod row count. Keep its cost or replace with costs[i] or first+i*step. Then apply optional costs.patch pairs [targetRow,cost] in strictly increasing zero-based row order. Recompute margin=earned-cost. Returns watches for earnings_group in target order. Source watch stays valid. On lost reply repeat full earnings for targets.",
+        "Router only. Copy this slot's saved earnings snapshot and pending changes to initialized slots without watches. No fresh read. Target row i copies source row (i+rotate) mod row count. Keep its cost or replace with costs[i] or first+i*step. Then apply optional costs.patch pairs [targetRow,cost] or space-separated row:cost fields in strictly increasing zero-based row order. Recompute margin=earned-cost. Returns watches for earnings_group in target order. Source watch stays valid. On lost reply repeat full earnings for targets.",
         &[("watch", Name), ("targets", EarningsTargets)],
         false,
     ),
@@ -943,10 +943,12 @@ impl Tool {
                 }
                 EarningsTargets => {
                     let cost = json!({"type":"integer","minimum":0,"maximum":MAX_BATCH_COST});
-                    let patch = json!({"type":"array","minItems":1,"maxItems":256,
+                    let patch = json!({"oneOf":[{"type":"array","minItems":1,"maxItems":256,
                         "description":"Sorted [targetRow,cost] replacements after rotation or first+step. No duplicate rows.",
                         "items":{"type":"array","minItems":2,"maxItems":2,
-                        "prefixItems":[{"type":"integer","minimum":0,"maximum":255},cost]}});
+                        "prefixItems":[{"type":"integer","minimum":0,"maximum":255},cost]}},
+                        {"type":"string","pattern":"^(0|[1-9][0-9]{0,2}):(0|[1-9][0-9]{0,13})( (0|[1-9][0-9]{0,2}):(0|[1-9][0-9]{0,13})){0,255}$",
+                        "description":"Strictly increasing zero-based row:cost pairs with the same bounds as array patches."}]});
                     json!({"type":"array","minItems":1,"maxItems":255,"items":{
                         "type":"object","additionalProperties":false,"required":["slot"],
                         "properties":{"slot":{"type":"integer","minimum":0,"maximum":255},
@@ -7640,6 +7642,41 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Resu
     Ok(result)
 }
 
+// The row bound and strict ordering limit both formats to 256 entries.
+fn visit_cost_patch(patch: &Value, mut emit: impl FnMut(usize, i64)) -> Option<()> {
+    let mut next = 0;
+    let mut push = |row: u64, cost: u64| {
+        if row < next || row >= 256 || cost > MAX_BATCH_COST {
+            return None;
+        }
+        next = row + 1;
+        emit(row as usize, cost as i64);
+        Some(())
+    };
+    match patch {
+        Value::Array(pairs) if (1..=256).contains(&pairs.len()) => {
+            for pair in pairs {
+                let [row, cost] = pair.as_array()?.as_slice() else { return None };
+                push(row.as_u64()?, cost.as_u64()?)?;
+            }
+        }
+        Value::String(text) => {
+            let decimal = |s: &str| {
+                if s.len() > 14 || s.starts_with('+') || (s.len() > 1 && s.starts_with('0')) {
+                    return None;
+                }
+                s.parse::<u64>().ok()
+            };
+            for field in text.split(' ') {
+                let (row, cost) = field.split_once(':')?;
+                push(decimal(row)?, decimal(cost)?)?;
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
 fn valid_earnings_target(item: &Value) -> bool {
     let cost = |v: &Value| v.as_u64().is_some_and(|c| c <= MAX_BATCH_COST);
     item.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "slot" | "rotate" | "costs")))
@@ -7657,17 +7694,7 @@ fn valid_earnings_target(item: &Value) -> bool {
                 let patch = o.get("patch");
                 let schedule = o.len() == 2 + usize::from(patch.is_some()) && cost(&v["first"]) && cost(&v["step"]);
                 (schedule || (o.len() == 1 && patch.is_some()))
-                    && patch.is_none_or(|p| {
-                        p.as_array().is_some_and(|pairs| {
-                            (1..=256).contains(&pairs.len())
-                                && pairs.iter().all(|pair| {
-                                    pair.as_array().is_some_and(|a| {
-                                        a.len() == 2 && a[0].as_u64().is_some_and(|i| i < 256) && cost(&a[1])
-                                    })
-                                })
-                                && pairs.windows(2).all(|w| w[0][0].as_u64() < w[1][0].as_u64())
-                        })
-                    })
+                    && patch.is_none_or(|p| visit_cost_patch(p, |_, _| {}).is_some())
             }
             _ => false,
         })
@@ -7737,11 +7764,8 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
                 } else {
                     rotated
                 };
-                if let Some(pairs) = c["patch"].as_array() {
-                    if pairs.last().unwrap()[0].as_u64().unwrap() as usize >= n {
-                        return Err(format!("slot {index}: patch rows must be below {n}"));
-                    }
-                    base.patched(n, pairs)
+                if let Some(patch) = c.get("patch") {
+                    base.patched(n, patch).ok_or_else(|| format!("slot {index}: patch rows must be below {n}"))?
                 } else {
                     base
                 }
@@ -7845,30 +7869,41 @@ impl WatchRows {
         }
     }
 
-    fn patched(self, n: usize, pairs: &[Value]) -> Self {
-        let entries = || pairs.iter().map(|p| (p[0].as_u64().unwrap() as usize, p[1].as_i64().unwrap()));
-        if matches!(self, Self::Sparse(..)) || n < 16 {
-            let mut costs = [0; 256];
+    fn patched(self, n: usize, patch: &Value) -> Option<Self> {
+        let mut costs = [0i64; 256];
+        let flatten = matches!(self, Self::Sparse(..)) || n < 16;
+        if flatten {
             for (i, v) in costs[..n].iter_mut().enumerate() {
                 *v = self.at(i, n).1;
             }
-            for (i, v) in entries() {
-                costs[i] = v;
-            }
-            return self.with_costs(n, |i| costs[i]);
         }
         let mut mask = [0u64; 4];
         let mut bits = 0i64;
-        for (i, v) in entries() {
+        let mut last = 0;
+        let mut count = 0;
+        visit_cost_patch(patch, |i, v| {
+            costs[i] = v;
             mask[i / 64] |= 1 << (i % 64);
             bits |= v;
+            last = i;
+            count += 1;
+        })?;
+        if last >= n {
+            return None;
+        }
+        if flatten {
+            return Some(self.with_costs(n, |i| costs[i]));
         }
         let width = 8 - bits.leading_zeros() as usize / 8;
-        let mut values = Vec::with_capacity(width * pairs.len());
-        for (_, v) in entries() {
-            values.extend_from_slice(&v.to_le_bytes()[..width]);
+        let mut values = Vec::with_capacity(width * count);
+        for (word, mut pending) in mask.into_iter().enumerate() {
+            while pending != 0 {
+                let i = word * 64 + pending.trailing_zeros() as usize;
+                values.extend_from_slice(&costs[i].to_le_bytes()[..width]);
+                pending &= pending - 1;
+            }
         }
-        Self::Sparse(Rc::new(SparseCosts { base: self, mask, width, values: values.into_boxed_slice() }), 0)
+        Some(Self::Sparse(Rc::new(SparseCosts { base: self, mask, width, values: values.into_boxed_slice() }), 0))
     }
 
     fn with_costs(self, n: usize, value: impl Fn(usize) -> i64) -> Self {
@@ -11551,12 +11586,44 @@ fn earnings_cost_patches_validate_pairs_and_follow_nested_rotations() {
     let pairs = json!([[0, 0], [64, MAX_BATCH_COST], [255, 9]]);
     assert!(valid(pairs.clone()));
     let base = WatchRows::pack(256, |i| (if i < 2 { 1 - i } else { i }, i as i64 + 10));
-    let first = base.rotated(3, 256).patched(256, pairs.as_array().unwrap());
-    let second = first.rotated(1, 256).patched(256, &[json!([63, 7])]);
+    let first = base.rotated(3, 256).patched(256, &pairs).unwrap();
+    let second = first.rotated(1, 256).patched(256, &json!([[63, 7]])).unwrap();
     assert_eq!(first.at(64, 256), (67, MAX_BATCH_COST as i64));
     assert_eq!(second.at(63, 256), (67, 7));
     assert_eq!(second.at(255, 256), (3, 0));
     assert_eq!(second.at(254, 256), (2, 9));
     assert_eq!(second.at(0, 256), (4, 14));
     assert_eq!(base.at(67, 256), (67, 77));
+}
+
+#[test]
+fn earnings_patch_text_has_exactly_the_array_semantics() {
+    for bad in [
+        "",
+        "0",
+        "0:",
+        ":0",
+        "+0:1",
+        "0:+1",
+        "00:1",
+        "1:01",
+        "0:-1",
+        "0:0 ",
+        " 1:0",
+        "0:0  1:0",
+        "0:1 0:2",
+        "2:0 1:0",
+        "256:0",
+        "1:32768000000001",
+        "0:1\n",
+    ] {
+        assert!(visit_cost_patch(&json!(bad), |_, _| {}).is_none(), "{bad:?}");
+    }
+    let source = WatchRows::pack(256, |i| (255 - i, i as i64));
+    let text = (0..256).map(|i| format!("{i}:{}", MAX_BATCH_COST - i)).collect::<Vec<_>>().join(" ");
+    assert!(source.clone().patched(255, &json!(text)).is_none());
+    let rows = source.patched(256, &json!(text)).unwrap();
+    for i in 0..256 {
+        assert_eq!(rows.at(i, 256), (255 - i, MAX_BATCH_COST as i64 - i as i64));
+    }
 }
