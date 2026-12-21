@@ -950,8 +950,12 @@ impl Tool {
                         {"type":"string","pattern":"^(0|[1-9][0-9]{0,2}):(0|[1-9][0-9]{0,13})( (0|[1-9][0-9]{0,2}):(0|[1-9][0-9]{0,13})){0,255}$",
                         "description":"Strictly increasing zero-based row:cost pairs with the same bounds as array patches."}]});
                     json!({"type":"array","minItems":1,"maxItems":255,"items":{
-                        "type":"object","additionalProperties":false,"required":["slot"],
-                        "properties":{"slot":{"type":"integer","minimum":0,"maximum":255},
+                        "type":"object","additionalProperties":false,
+                        "oneOf":[{"required":["slot"],"not":{"required":["slots"]}},
+                                 {"required":["slots","costs"],"properties":{"slot":false,"rotate":false,"costs":{"type":"string"}}}],
+                        "properties":{"slots":{"type":"string","pattern":"^(0|[1-9][0-9]{0,2}):(0|[1-9][0-9]{0,2})( (0|[1-9][0-9]{0,2}):(0|[1-9][0-9]{0,2})){0,254}$",
+                            "description":"Space-separated slot:rotate pairs sharing one full decimal costs string in local row order. No slot or rotate fields. Unique slots 0..255, at most 255 total across targets. Returns watches in listed order."},
+                            "slot":{"type":"integer","minimum":0,"maximum":255},
                             "rotate":{"type":"integer","minimum":0,"maximum":255,"default":0},
                             "costs":{"oneOf":[{"type":"array","minItems":1,"maxItems":256,"items":cost},
                               {"type":"string","pattern":"^(0|[1-9][0-9]{0,13})( (0|[1-9][0-9]{0,13})){0,255}$",
@@ -1283,13 +1287,24 @@ impl Tool {
                     }),
                     EarningsWatches | EarningsTargets => v.as_array().is_some_and(|items| {
                         let fork = matches!(kind, EarningsTargets);
+                        let limit = if fork { 255 } else { 256 };
                         let mut seen = [false; 256];
+                        let mut count = 0;
+                        let mut take = |i: usize| {
+                            count += 1;
+                            i < 256 && count <= limit && !std::mem::replace(&mut seen[i], true)
+                        };
                         let mut tables = [None; 16];
-                        (1..=if fork { 255 } else { 256 }).contains(&items.len())
+                        (1..=limit).contains(&items.len())
                             && items.iter().enumerate().all(|(position, item)| {
-                                item["slot"]
-                                    .as_u64()
-                                    .is_some_and(|i| i < 256 && !std::mem::replace(&mut seen[i as usize], true))
+                                if fork && let Some(slots) = item["slots"].as_str() {
+                                    return item.as_object().is_some_and(|o| o.len() == 2)
+                                        && slot_pairs(slots).all(|pair| pair.is_some_and(|(i, _)| take(i)))
+                                        && item["costs"]
+                                            .as_str()
+                                            .is_some_and(|text| visit_cost_text(text, false, |_, _| {}).is_some());
+                                }
+                                item["slot"].as_u64().is_some_and(|i| i < 256 && take(i as usize))
                                     && if fork {
                                         valid_earnings_target(
                                             item,
@@ -7745,6 +7760,31 @@ fn valid_earnings_target(item: &Value, known_table: bool) -> bool {
         })
 }
 
+fn slot_pairs(text: &str) -> impl Iterator<Item = Option<(usize, usize)>> + '_ {
+    fn index(s: &str) -> Option<usize> {
+        if s.len() > 3 || s.starts_with('+') || (s.len() > 1 && s.starts_with('0')) {
+            return None;
+        }
+        s.parse::<u8>().ok().map(usize::from)
+    }
+    text.split(' ').map(|pair| {
+        let (slot, rotate) = pair.split_once(':')?;
+        Some((index(slot)?, index(rotate)?))
+    })
+}
+
+fn full_cost_table(rows: WatchRows, n: usize, text: &str, index: Option<usize>) -> Result<WatchRows, String> {
+    let mut values = [0i64; 256];
+    let len = visit_cost_text(text, false, |i, v| values[i] = v);
+    if len != Some(n) {
+        return Err(format!(
+            "{}: costs must cover {n} rows",
+            index.map_or_else(|| "slots".into(), |i| format!("slot {i}"))
+        ));
+    }
+    Ok(rows.with_costs(n, |i| values[i]))
+}
+
 // A fork shares the caller's last delivered snapshot. Pending parts belong
 // to every copy until its own next poll, even if the source polls first.
 fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, args: &Value) -> Result<Value, String> {
@@ -7769,36 +7809,67 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
     // a validated target when its complete cost input also matches.
     let mut previous = [usize::MAX; 256];
     let mut tables = [None; 16];
-    let mut pending: Vec<EarningsWatch> = Vec::with_capacity(targets.len());
-    let mut watches = Vec::with_capacity(targets.len());
-    for target in targets {
-        let index = target["slot"].as_u64().unwrap() as usize;
+    // Target positions and output positions differ when a table expands to multiple slots.
+    let mut offsets = [0u8; 255];
+    let count = targets.iter().map(|t| t["slots"].as_str().map_or(1, |s| s.split(' ').count())).sum();
+    let mut pending: Vec<EarningsWatch> = Vec::with_capacity(count);
+    let mut watches = Vec::with_capacity(count);
+    let ready = |index: usize| {
         if busy[index] || !sessions.get(index).is_some_and(|s| s.ready) {
             return Err(format!("slot {index}: need an initialized slot without an earnings watch"));
         }
+        Ok(())
+    };
+    let mut add = |pending: &mut Vec<EarningsWatch>, index: usize, rows: WatchRows, token: String| {
+        pending.push(EarningsWatch {
+            slot: Some(index as u8),
+            dirty: source.dirty,
+            rows,
+            token: token.as_bytes().try_into().unwrap(),
+        });
+        let mut item = json!({"slot":index});
+        item["watch"] = token.into();
+        watches.push(item);
+    };
+    for (position, target) in targets.iter().enumerate() {
+        offsets[position] = pending.len() as u8;
+        if let Some(slots) = target["slots"].as_str() {
+            let text = target["costs"].as_str().unwrap();
+            let table = full_cost_table(source.rows.clone(), n, text, None)?;
+            let key = deals::hash(format!("table:{}:{generation}:{text}", source.token()).as_bytes());
+            for pair in slot_pairs(slots) {
+                let (index, rotate) = pair.unwrap();
+                ready(index)?;
+                if rotate >= n {
+                    return Err(format!("slot {index}: rotate must be below {n}"));
+                }
+                let token = deals::hash(format!("group:{key}:{index}:{rotate}").as_bytes());
+                add(&mut pending, index, table.shift_parts(rotate, n), token);
+            }
+            continue;
+        }
+        let index = target["slot"].as_u64().unwrap() as usize;
+        ready(index)?;
         let rotate = target["rotate"].as_u64().unwrap_or(0) as usize;
         let costs = target.get("costs");
         if rotate >= n || costs.and_then(Value::as_array).is_some_and(|list| list.len() != n) {
             return Err(format!("slot {index}: rotate must be below {n} and costs must cover {n} rows"));
         }
-        let prior = std::mem::replace(&mut previous[rotate], pending.len());
-        let repeated = prior_table(&mut tables, pending.len(), costs);
+        let prior = std::mem::replace(&mut previous[rotate], position);
+        let repeated = prior_table(&mut tables, position, costs);
         let rotated = source.rows.rotated(rotate, n);
         let mut rows = match costs {
             None => rotated,
-            Some(_) if prior != usize::MAX && targets[prior].get("costs") == costs => pending[prior].rows.clone(),
+            Some(_) if prior != usize::MAX && targets[prior].get("costs") == costs => {
+                pending[usize::from(offsets[prior])].rows.clone()
+            }
             Some(Value::Array(list)) => rotated.with_costs(n, |i| list[i].as_i64().unwrap()),
             Some(Value::String(text)) => {
                 if let Some(i) = repeated {
                     let origin = targets[i]["rotate"].as_u64().unwrap_or(0) as usize;
-                    pending[i].rows.shift_parts((rotate + n - origin) % n, n)
+                    pending[usize::from(offsets[i])].rows.shift_parts((rotate + n - origin) % n, n)
                 } else {
-                    let mut values = [0i64; 256];
-                    let len = visit_cost_text(text, false, |i, v| values[i] = v).unwrap();
-                    if len != n {
-                        return Err(format!("slot {index}: costs must cover {n} rows"));
-                    }
-                    rotated.with_costs(n, |i| values[i])
+                    full_cost_table(rotated, n, text, Some(index))?
                 }
             }
             Some(c) => {
@@ -7831,15 +7902,7 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
             }
         }
         let token = deals::hash(format!("fork:{}:{generation}:{index}:{target}", source.token()).as_bytes());
-        pending.push(EarningsWatch {
-            slot: Some(index as u8),
-            dirty: source.dirty,
-            rows,
-            token: token.as_bytes().try_into().unwrap(),
-        });
-        let mut item = json!({"slot":index});
-        item["watch"] = token.into();
-        watches.push(item);
+        add(&mut pending, index, rows, token);
     }
     cache.watch_generation = generation;
     receipt.watches.extend(pending);
@@ -11223,6 +11286,30 @@ fn earnings_watch_rows_preserve_full_costs_permutations_and_late_exceptions() {
             check(&order, &batches, false);
         }
     }
+}
+
+#[test]
+fn earnings_fork_checks_shared_slots_across_the_whole_request() {
+    let tool = TOOLS.iter().find(|t| t.0 == "earnings_fork").unwrap();
+    let valid = |targets: Value| tool.accepts(&mut json!({"watch":"w","targets":targets}));
+    assert!(valid(json!([{"slots":"255:0 0:1","costs":"0 7"},{"slot":2}])));
+    for bad in ["", "1", "1:", "1:0 ", "1:0  2:0", "1:+0", "01:0", "256:0", "1:256", "1:0 1:1", "１:0"] {
+        assert!(!valid(json!([{"slots":bad,"costs":"0 7"}])));
+    }
+    for bad in [
+        json!({"slot":1}),
+        json!({"slots":"3:0 2:0","costs":"0 7"}),
+        json!({"slots":"3:0","costs":[0,7]}),
+        json!({"slots":"3:0","costs":{"patch":"0:1"}}),
+        json!({"slots":"3:0","rotate":0,"costs":"0 7"}),
+        json!({"slots":"3:0","costs":"00"}),
+        json!({"slots":"3:0","slot":4,"costs":"0 7"}),
+    ] {
+        assert!(!valid(json!([{"slots":"1:0 2:1","costs":"0 7"},bad])));
+    }
+    let slots = (1..=255).map(|i| format!("{i}:0")).collect::<Vec<_>>().join(" ");
+    assert!(valid(json!([{"slots":slots,"costs":"0"}])));
+    assert!(!valid(json!([{"slots":slots,"costs":"0"},{"slot":0}])));
 }
 
 #[test]

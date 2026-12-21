@@ -164,6 +164,62 @@ fn id_words_keep_the_same_character_rules() {
 /// Maximum cost of one earnings batch.
 pub const MAX_BATCH_COST: u64 = 32_768_000_000_000;
 
+fn cost_text(costs: &[u64], capacity: usize) -> Value {
+    let mut text = String::with_capacity(capacity);
+    let mut buf = itoa::Buffer::new();
+    for &v in costs {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(buf.format(v));
+    }
+    Value::String(text)
+}
+
+/// Build one earnings_fork target for slots sharing a full local cost table.
+/// Each pair is (slot, rotation). Discover support via targets.items.properties.slots.
+pub fn earnings_shared_target(slots: &[(u8, u8)], costs: &[u64]) -> Result<Value, &'static str> {
+    if !(1..=255).contains(&slots.len())
+        || !(1..=256).contains(&costs.len())
+        || costs.iter().any(|&v| v > MAX_BATCH_COST)
+    {
+        return Err("need 1..255 slots and 1..256 bounded costs");
+    }
+    let mut seen = [false; 256];
+    let mut text = String::with_capacity(slots.len() * 8);
+    let mut buf = itoa::Buffer::new();
+    for &(slot, rotate) in slots {
+        if std::mem::replace(&mut seen[usize::from(slot)], true) || usize::from(rotate) >= costs.len() {
+            return Err("need distinct slots and rotations below the row count");
+        }
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(buf.format(slot));
+        text.push(':');
+        text.push_str(buf.format(rotate));
+    }
+    let mut item = json!({});
+    item["slots"] = text.into();
+    item["costs"] = cost_text(costs, costs.len() * 6);
+    Ok(item)
+}
+
+#[test]
+fn earnings_shared_target_keeps_slot_order_and_bounds() {
+    assert_eq!(
+        earnings_shared_target(&[(255, 1), (0, 0)], &[0, MAX_BATCH_COST]).unwrap(),
+        json!({"slots":"255:1 0:0","costs":"0 32768000000000"})
+    );
+    for slots in [vec![], vec![(0, 1)], vec![(0, 0), (0, 0)], (0..=255).map(|i| (i, 0)).collect()] {
+        assert!(earnings_shared_target(&slots, &[7]).is_err());
+    }
+    for costs in [vec![], vec![MAX_BATCH_COST + 1], vec![0; 257]] {
+        assert!(earnings_shared_target(&[(1, 0)], &costs).is_err());
+    }
+    assert!(earnings_shared_target(&[(0, 255)], &[1; 256]).is_ok());
+}
+
 /// Build one MCP earnings_fork target. Supply the original saved costs and
 /// the desired costs in final target order. Slot readiness is checked by the router.
 pub fn earnings_target(slot: u8, rotate: usize, source: &[u64], target: &[u64]) -> Result<Value, &'static str> {
@@ -288,15 +344,7 @@ fn build_earnings_target(
         }
         costs
     } else {
-        let mut text = String::with_capacity(dense - 2);
-        let mut buf = itoa::Buffer::new();
-        for &v in target {
-            if !text.is_empty() {
-                text.push(' ');
-            }
-            text.push_str(buf.format(v));
-        }
-        Value::String(text)
+        cost_text(target, dense - 2)
     };
     Ok(out)
 }
