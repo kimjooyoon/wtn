@@ -732,6 +732,7 @@ struct Order {
     offers: Vec<String>,
     payer: String,
     price: Price,
+    stable_from: Option<u64>,
 }
 
 impl Order {
@@ -742,18 +743,21 @@ impl Order {
             let more = "; first say `need NAME by WHO wants THING liked=N`, then buy NAME";
             error + if is_need { "" } else { more }
         };
-        let offers = open_offers(document, deals, need, &Known::default(), &HashSet::new()).map_err(hint)?;
+        let (offers, stable_from) =
+            open_offers_at(document, deals, need, &Known::default(), &HashSet::new(), 0).map_err(hint)?;
         let Some(payer) = offers.iter().find_map(|s| s.strip_prefix("offer ")?.split(' ').nth(1)) else {
             let free: String = offers.iter().map(|line| format!("; {line}")).collect();
             return Err(format!("nothing is left to buy for {need}: what it wants is there or on its way{free}"));
         };
         let price = Price::of(&offers);
-        Ok(Self { payer: payer.into(), offers, price })
+        Ok(Self { payer: payer.into(), offers, price, stable_from })
     }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Quote {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stable_from: Option<u64>,
     payer: String,
     offers: Vec<String>,
     cost: u64,
@@ -775,15 +779,19 @@ impl Quote {
         packed: &str,
     ) -> Option<Self> {
         let need = next.name;
-        let same = document.get(old, |previous, _| {
+        let (same, old_budget) = document.get(old, |previous, _| {
             let mut candidate = next.clone();
             candidate.name = previous.name;
-            candidate == *previous
+            candidate.budget = previous.budget;
+            (candidate == *previous, previous.budget)
         })?;
         if !same || deals.called(old).next().is_some() || deals.called(need).next().is_some() {
             return None;
         }
         let quote = Self::renamed(old, need, packed)?;
+        if next.budget != old_budget && next.budget.unwrap_or(u64::MAX) < quote.stable_from?.max(quote.cost) {
+            return None;
+        }
         for line in &quote.offers {
             if deals.has(line.split_whitespace().nth(1)?) {
                 return None;
@@ -807,7 +815,7 @@ impl Quote {
     }
 
     pub(crate) fn plan(document: &Document, deals: &Ledger, need: &str) -> Result<Self, String> {
-        let Order { offers, payer, price } = Order::plan(document, deals, need)?;
+        let Order { offers, payer, price, stable_from } = Order::plan(document, deals, need)?;
         let purse = deals.purse(&deals::Place::Person(payer.as_str().into()));
         let balance = purse.sum();
         let refused = price.refused(deals, &offers, &payer, balance);
@@ -817,13 +825,28 @@ impl Quote {
             .map(|s| warnings(deals, s))
             .filter(|s| !s.is_empty())
             .collect();
-        Ok(Self { payer, offers, cost: price.cost, stake: price.stake, balance, free: purse.free, warnings, refused })
+        Ok(Self {
+            stable_from,
+            payer,
+            offers,
+            cost: price.cost,
+            stake: price.stake,
+            balance,
+            free: purse.free,
+            warnings,
+            refused,
+        })
     }
 
     pub(crate) fn response(self, need: &str) -> lines::Value {
-        let Self { payer, offers, cost, stake, balance, free, warnings, refused } = self;
+        self.render(need, false)
+    }
+    pub(crate) fn render(self, need: &str, batch: bool) -> lines::Value {
+        let Self { payer, offers, cost, stake, balance, free, warnings, refused, .. } = self;
         let price = Price { cost, stake };
-        let quote_id = refused.is_none().then(|| price.id(&offers.join("\n"), free));
+        let packed = batch && offers.len() > 1 && offers.iter().all(|s| !s.contains('\n'));
+        let joined = if packed || refused.is_none() { offers.join("\n") } else { String::new() };
+        let quote_id = refused.is_none().then(|| price.id(&joined, free));
         let spend = (cost <= balance).then(|| {
             let free = free.min(cost);
             lines::json!({"free":free,"earned":cost-free})
@@ -832,7 +855,7 @@ impl Quote {
             "shortfall":(cost+stake).saturating_sub(balance)});
         result["payer"] = payer.into();
         result["spend"] = spend.into();
-        result["offers"] = offers.into();
+        result["offers"] = if packed { joined.into() } else { offers.into() };
         result["warnings"] = warnings.into();
         result["quote_id"] = quote_id.into();
         result["refused"] = refused.into();
@@ -1124,7 +1147,7 @@ fn open_offers(
     known: &Known,
     cancelled: &HashSet<(String, String)>,
 ) -> Result<Vec<String>, String> {
-    open_offers_at(document, deals, need, known, cancelled, 0)
+    open_offers_at(document, deals, need, known, cancelled, 0).map(|o| o.0)
 }
 
 fn open_offers_at(
@@ -1134,7 +1157,7 @@ fn open_offers_at(
     known: &Known,
     cancelled: &HashSet<(String, String)>,
     minimum: u32,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, Option<u64>), String> {
     let (buyer, budget) = document.get(need, |need, _| (need.by.to_string(), need.budget)).unwrap_or_default();
     let offer = |product: &Statement| {
         let cost = product.cost.unwrap_or(0).max(deals::least());
@@ -1171,7 +1194,7 @@ fn open_offers_at(
             has_failed.is_none()
         };
         let own = Known::default();
-        let order = needs::offers_at_least(
+        let order = needs::priced_offers(
             document,
             need,
             held,
@@ -1184,7 +1207,7 @@ fn open_offers_at(
         let poor = poor.into_inner();
         let order = order
             .map_err(|error| [error].into_iter().chain(failed.clone()).chain(poor).collect::<Vec<_>>().join(" "))?;
-        Ok::<_, String>((order, failed))
+        Ok::<_, String>((order.lines, failed, order.stable_from))
     };
     let (held, gone) = held(document, deals, need);
     let plan = |held: &Held| {
@@ -1197,7 +1220,7 @@ fn open_offers_at(
     {
         best = Ok(anew);
     }
-    let (order, failed) = best?;
+    let (order, failed, stable_from) = best?;
     let comes_back = document.get(need, |need, _| need.every.is_some()) == Some(true);
     let open = order.into_iter().filter_map(|line| match line.strip_prefix("offer ") {
         Some(rest) => document.get(parts(rest.split(' ').next()?).1, |product, _| offer(product)),
@@ -1222,7 +1245,7 @@ fn open_offers_at(
         let thing = offer.rsplit(' ').next().unwrap_or_default();
         return Err(format!("what meets {thing} once does so for ever, and everybody can read it then"));
     }
-    Ok(open)
+    Ok((open, if minimum == 0 { stable_from } else { None }))
 }
 
 #[cfg(test)]

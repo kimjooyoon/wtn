@@ -6644,7 +6644,7 @@ enum Payload {
     Repeated(RepeatedPhases),
     Positions(Box<PositionPage>),
     Quotes { items: OrderedQuotes },
-    CompactQuotes { items: Vec<Value>, positions: Vec<u8> },
+    CompactQuotes { items: Vec<QuoteRow>, positions: Vec<u8> },
 }
 
 struct RepeatedPhases(Value, usize);
@@ -9689,7 +9689,30 @@ impl RouterCache {
     }
 }
 
-struct OrderedQuotes(Vec<Value>, Vec<u8>);
+struct QuoteRow(Value);
+impl serde::Serialize for QuoteRow {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let Some(text) = self.0.get("offers").and_then(Value::as_str) else { return self.0.serialize(serializer) };
+        struct Lines<'a>(&'a str);
+        impl serde::Serialize for Lines<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq(self.0.split('\n'))
+            }
+        }
+        let fields = self.0.as_object().unwrap();
+        let mut map = serializer.serialize_map(Some(fields.len()))?;
+        for (key, value) in fields {
+            if key == "offers" {
+                map.serialize_entry(key, &Lines(text))?;
+            } else {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
+struct OrderedQuotes(Vec<QuoteRow>, Vec<u8>);
 
 impl serde::Serialize for OrderedQuotes {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -9711,7 +9734,7 @@ fn quote_rows(
         let (index, size) = match distinct.get(id).copied() {
             Some((index, size)) => (index, if compact { 0 } else { size }),
             None => {
-                let row = query(id).unwrap_or_else(|error| json!({"id":id,"error":error}));
+                let row = QuoteRow(query(id).unwrap_or_else(|error| json!({"id":id,"error":error})));
                 let entry = (u8::try_from(items.len()).map_err(|_| "too many quotes")?, json_bytes(&row) + 1);
                 distinct.insert(id, entry);
                 items.push(row);
@@ -9774,20 +9797,24 @@ impl Quotes {
         if self.needs != needs || self.deals != deals {
             *self = Self { needs, deals, ..Self::default() };
         }
+        let batch = args["needs"].as_array().is_some_and(|ids| {
+            let mut seen = std::collections::HashSet::with_capacity(ids.len());
+            args["compact"] == true || ids.iter().all(|id| seen.insert(id.as_str()))
+        });
         let mut quote = |id: &str| {
             if let Some((_, reply, _)) = self.entries.iter().rev().find(|(key, _, _)| key.as_ref() == id) {
                 let text = Self::unpack(reply)?;
                 let saved: market::Quote = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-                return Ok(saved.response(id));
+                return Ok(saved.render(id, batch));
             }
             if let Some(q) = self.alias(id) {
-                return Ok(q.response(id));
+                return Ok(q.render(id, batch));
             }
             let mut tag = 0;
             let shared = doc.get(id, |n, _| {
                 use std::hash::{DefaultHasher, Hash, Hasher};
                 let mut hash = DefaultHasher::new();
-                (n.by, &n.has, &n.wants, n.budget, n.liked, n.every).hash(&mut hash);
+                (n.by, &n.has, &n.wants, n.liked, n.every).hash(&mut hash);
                 tag = hash.finish();
                 let (index, (old, packed, _)) =
                     self.entries.iter().enumerate().rev().find(|(_, (_, value, key))| *key == tag && value.is_ok())?;
@@ -9801,7 +9828,7 @@ impl Quotes {
                     self.aliases.extend([index as u8, len]);
                     self.aliases.extend_from_slice(id.as_bytes());
                 }
-                return Ok(q.response(id));
+                return Ok(q.render(id, batch));
             }
             let reply = market::Quote::plan(doc, ledger, id);
             let packed = reply
@@ -9830,7 +9857,7 @@ impl Quotes {
                 self.bytes += size;
                 self.entries.push_back((id.into(), packed, tag));
             }
-            reply.map(|q| q.response(id))
+            reply.map(|q| q.render(id, batch))
         };
         if let Some(id) = args["need"].as_str() {
             quote(id).map(Payload::Plain)
@@ -14546,4 +14573,44 @@ fn oversized_quotes_share_bounded_storage_until_either_input_changes() {
     let cheaper = cache.answer(&mut market, &args, 1).unwrap();
     assert_eq!(cheaper["items"][1]["cost"], 25);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn budget_aliases_match_independent_plans_across_fallbacks() {
+    let path = std::env::temp_dir().join(format!("wtn-budget-share-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let mut data = String::from(
+        "product one by bob gives a cost=4\nproduct two by eve gives b cost=4\nproduct prepare by dan gives core cost=3\nproduct x by cy takes core gives a cost=2\nproduct y by jay takes core gives b cost=2\n",
+    );
+    for (name, budget) in
+        [("tight", " cost<=7"), ("normal", " cost<=8"), ("high", " cost<=9"), ("open", ""), ("low", " cost<=5")]
+    {
+        data += &format!("need {name} by ann wants a b{budget}\n");
+    }
+    std::fs::write(path.join("market.needs"), data).unwrap();
+    std::fs::write(
+        path.join("market.deals"),
+        "deposit ann 100\ndeposit bob 100\ndeposit eve 100\ndeposit jay 100\ndeposit cy 100\ndeposit dan 100\n",
+    )
+    .unwrap();
+    let mut m = Market::connect(path.to_str().unwrap());
+    for ids in [["tight", "normal", "high", "open", "low"], ["high", "tight", "open", "normal", "low"]] {
+        let mut cache = Quotes::default();
+        let page = cache.answer(&mut m, &json!({"needs":ids}), 1).unwrap();
+        for (i, id) in ids.iter().enumerate() {
+            let planned = market::Quote::plan(m.needs.read().unwrap(), m.deals.read().unwrap(), id);
+            match *id {
+                "low" => {
+                    assert!(planned.is_err());
+                    assert!(page["items"][i]["error"].is_string());
+                }
+                _ => {
+                    assert_eq!(page["items"][i], planned.unwrap().response(id));
+                    assert_eq!(page["items"][i]["cost"], if *id == "tight" { 7 } else { 8 });
+                }
+            }
+        }
+        assert!(cache.alias("normal").is_some() || cache.alias("high").is_some());
+    }
+    std::fs::remove_dir_all(path).unwrap();
 }
