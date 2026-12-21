@@ -97,7 +97,7 @@ impl Market {
 
     pub fn connect(folder: &str) -> Market {
         Market {
-            idle: Default::default(),
+            idle: crate::wait::Idle::at(folder),
             needs: Store::new(&format!("{folder}/market.needs")),
             deals: Store::new(&format!("{folder}/market.deals")),
         }

@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 
 use crate::market::{Actions, Market, SHOWN};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod signal;
+
 const REST: u32 = 30;
 
 const LONGEST: Duration = Duration::from_secs(1);
@@ -254,10 +257,15 @@ impl Packed {
 
 #[derive(Default)]
 pub(crate) struct Idle {
+    folder: Option<Box<std::path::Path>>,
     keys: Vec<[u8; 32]>,
 }
 
 impl Idle {
+    pub(crate) fn at(folder: &str) -> Self {
+        Self { folder: Some(std::path::Path::new(folder).into()), ..Self::default() }
+    }
+
     fn key(deals: &str, needs: &str, who: &str, history: &str) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
@@ -480,6 +488,13 @@ impl Market {
             }
             self.needs.reopen();
             self.deals.reopen();
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let signal = self
+                .idle
+                .folder
+                .as_deref()
+                .filter(|_| end.is_none_or(|deadline| Instant::now() < deadline))
+                .and_then(signal::Signal::arm);
             loop {
                 let now = Instant::now();
                 if end.is_some_and(|end| now >= end) {
@@ -491,6 +506,16 @@ impl Market {
                 }
                 if now >= rested && (self.needs.stamp()?, self.deals.stamp()?) != stamps {
                     break;
+                }
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if now >= rested
+                    && let Some(watch) = &signal
+                {
+                    match watch.wait(end.map_or(LONGEST, |end| end - now)) {
+                        Some(true) if end.is_none_or(|t| Instant::now() < t) && parent_id() == parent => break,
+                        Some(_) => continue,
+                        None => {}
+                    }
                 }
                 let pause = rested.saturating_duration_since(now).max(PAUSE);
                 sleep(end.map_or(pause, |end| pause.min(end - now)));

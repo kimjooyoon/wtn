@@ -749,7 +749,7 @@ fn who_waits_is_woken_once_for_each_thing() {
         let ((needs, keys), (deals, _)) = (store("market.needs"), store("market.deals"));
         let needs = lines::Store::with_keys(&needs, keys.clone()).with_cache(cache.clone());
         Market {
-            idle: Default::default(),
+            idle: crate::wait::Idle::at(folder.0.to_str().unwrap()),
             needs,
             deals: lines::Store::with_keys(&deals, keys).with_cache(cache.clone()),
         }
