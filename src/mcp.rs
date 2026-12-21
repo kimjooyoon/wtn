@@ -1570,6 +1570,23 @@ impl Tool {
                 let (ledger, current) = session.watch_view(m)?;
                 let repeat = args["repeat"].as_u64().unwrap_or(1) as usize;
                 let totals = args["counts_only"] == true;
+                let retain = repeat >= 1024 || args["ids"]["count"].as_u64().is_some_and(|n| n >= 256);
+                if retain
+                    && let Some(saved) = &cache.baseline
+                    && saved.slot == session.slot
+                    && saved.request == *args
+                    && saved.page["revision"] == current
+                    && let Some(token) = saved.page["watch"].as_str()
+                    && ledger.phase_counts(token, &current).is_some_and(|(active, _)| active == token)
+                {
+                    return Ok(saved.page.clone());
+                }
+                let request = retain.then(|| args.clone());
+                let finish = |page: Value| {
+                    cache.baseline = request
+                        .map(|request| Box::new(PhaseBaseline { slot: session.slot, request, page: page.clone() }));
+                    Ok(page)
+                };
                 let mut phases = Vec::new();
                 let mut encoded = None;
                 let (watch, counts) = if let Some((prefix, digits, numbers)) = job_range(&args["ids"]) {
@@ -1591,7 +1608,7 @@ impl Tool {
                 }
                 .ok_or("invalid watch block")?;
                 if totals {
-                    return Ok(json!({"day":ledger.day,"revision":current,"watch":watch,"counts":counts}));
+                    return finish(json!({"day":ledger.day,"revision":current,"watch":watch,"counts":counts}));
                 }
                 let mut result = json!({"day":ledger.day,"revision":current,"watch":watch});
                 if args["with_counts"] == true {
@@ -1610,7 +1627,7 @@ impl Tool {
                     }
                     result["phases"] = args["ids"].take();
                 }
-                Ok(result)
+                finish(result)
             }
             "phase_changes" => {
                 let (ledger, current) = session.watch_view(m)?;
@@ -7469,8 +7486,15 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
 
 type PackedQuote = Result<Box<str>, Box<str>>;
 
+struct PhaseBaseline {
+    slot: Option<u8>,
+    request: Value,
+    page: Value,
+}
+
 #[derive(Default)]
 struct RouterCache {
+    baseline: Option<Box<PhaseBaseline>>,
     phases: Option<Box<PhasePage>>,
     quotes: Quotes,
     receipt: Option<RangeReceipt>,
@@ -12592,5 +12616,42 @@ fn phase_page_rechecks_revision_and_preserves_repeat_counts_and_order() {
     );
     assert_eq!(query(json!({"ids":other})).unwrap()["codes"], "A".repeat(256));
     assert!(cache.phases.unwrap().codes.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn watch_baseline_retries_revalidate_slots_replacements_and_ledger_reloads() {
+    let dir = std::env::temp_dir().join(format!("wtn-retry-slots-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let text = "deposit p 200\n";
+    std::fs::write(&path, text).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions =
+        [0, 1].map(|i| Session { slot: Some(i), ready: true, reset_watches: true, ..Session::default() });
+    let mut cache = RouterCache::default();
+    let mut ask = |slot: usize, name: &str, args: Value| {
+        let req = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":name,"arguments":args,"_meta":{"io.github.kimjooyoon/session":slot}}});
+        reply(&mut market, None, false, &mut sessions, &mut cache, req).unwrap()["result"]["structuredContent"].take()
+    };
+    let range = json!({"ids":{"prefix":"j","first":"000","count":256},"counts_only":true});
+    let first = ask(0, "watch_phases", range.clone());
+    assert_eq!(first["counts"], json!({"missing":256}));
+    assert_eq!(ask(0, "watch_phases", range.clone()), first);
+    assert_eq!(ask(1, "watch_phases", range.clone()), first);
+    let poll = json!({"watch":first["watch"]});
+    assert_eq!(ask(1, "phase_changes", poll.clone())["changes"], json!({}));
+    let other = ask(1, "watch_phases", json!({"ids":["j007"]}));
+    assert_ne!(other["watch"], first["watch"]);
+    assert_eq!(ask(1, "watch_phases", range.clone()), first);
+    assert_eq!(ask(1, "phase_changes", poll.clone())["changes"], json!({}));
+    std::fs::write(&path, format!("{text}offer j007 p 10\n")).unwrap();
+    let fresh = ask(1, "watch_phases", range.clone());
+    assert_ne!(fresh["watch"], first["watch"]);
+    assert_eq!(fresh["counts"], json!({"missing":255,"offered":1}));
+    assert_eq!(ask(0, "phase_changes", poll.clone())["changes"], json!({"offered":[7]}));
+    std::fs::write(&path, text).unwrap();
+    assert_eq!(ask(1, "watch_phases", range), first);
+    assert_eq!(ask(1, "phase_changes", poll)["changes"], json!({}));
     std::fs::remove_dir_all(dir).unwrap();
 }
