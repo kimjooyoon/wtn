@@ -1,4 +1,6 @@
 use super::{Tool, Value, navigation, write_reply};
+use serde::Serialize;
+use serde_json::ser::{CharEscape, CompactFormatter, Formatter, Serializer};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
@@ -8,23 +10,23 @@ pub(super) enum Response {
     List { id: Value, tools: Vec<&'static Tool>, linked: bool, route: Option<usize> },
 }
 
-struct EscapeJson<W>(W);
+struct EscapeJson;
 
-impl<W: Write> Write for EscapeJson<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let mut start = 0;
-        for (i, &byte) in bytes.iter().enumerate() {
-            if matches!(byte, b'"' | b'\\') {
-                self.0.write_all(&bytes[start..i])?;
-                self.0.write_all(b"\\")?;
-                start = i;
-            }
-        }
-        self.0.write_all(&bytes[start..])?;
-        Ok(bytes.len())
+impl Formatter for EscapeJson {
+    fn begin_string<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        writer.write_all(b"\\\"")
     }
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+
+    fn end_string<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.begin_string(writer)
+    }
+
+    fn write_char_escape<W: ?Sized + Write>(&mut self, writer: &mut W, escape: CharEscape) -> io::Result<()> {
+        match escape {
+            CharEscape::Quote | CharEscape::ReverseSolidus => writer.write_all(b"\\\\")?,
+            _ => writer.write_all(b"\\")?,
+        }
+        CompactFormatter.write_char_escape(writer, escape)
     }
 }
 
@@ -63,7 +65,7 @@ impl<'a> Catalog<'a> {
                 out.write_all(br#""content":["#)?;
                 if !structured_only {
                     out.write_all(br#"{"text":""#)?;
-                    serde_json::to_writer(EscapeJson(&mut out), &value)?;
+                    value.serialize(&mut Serializer::with_formatter(&mut out, EscapeJson))?;
                     out.write_all(br#"","type":"text"}"#)?;
                 }
                 out.write_all(br#"],"structuredContent":"#)?;
@@ -145,9 +147,13 @@ fn streamed_calls_match_json_for_escaped_text_routes_and_compact_results() {
     use serde_json::json;
     let mut cache = Catalog::new(None);
     let id = json!("한\n\"\\");
-    for value in
-        [json!(null), json!([0,-1,true,false,{"\t":"\u{0000}\\\"\r\n🦀".repeat(4000)}]), json!("일".repeat(350000))]
-    {
+    let ascii: String = (0..=127).map(char::from).collect();
+    for value in [
+        json!({(ascii.clone()):ascii}),
+        json!(null),
+        json!([0,-1,true,false,{"\t":"\u{0000}\\\"\r\n🦀".repeat(4000)}]),
+        json!("일".repeat(350000)),
+    ] {
         for structured_only in [false, true] {
             for meta in [None, Some(navigation::list_meta(Some(255)))] {
                 let content =
