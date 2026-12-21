@@ -46,6 +46,7 @@ enum Kind {
     Limit(u64),
     MinEarned(u64),
     Tickets,
+    GroupPlans,
     Names(usize),
     Candidates,
     CompactIds(usize),
@@ -124,6 +125,19 @@ const DRAFT_PLAN: Tool = Tool(
             ),
         ),
         ("revision", Revision),
+    ],
+    false,
+);
+
+const GROUP_PLAN: Tool = Tool(
+    "group_plan",
+    "",
+    &[
+        ("slot", Cost(255)),
+        ("unit_cost", COST),
+        ("min_margin", BATCH_TOTAL),
+        ("limit", Limit(1024)),
+        ("candidates", Candidates),
     ],
     false,
 );
@@ -543,6 +557,12 @@ const TOOLS: &[Tool] = &[
         true,
     ),
     Tool(
+        "prepare_group",
+        "Trusted router only. Prepare 2–256 disjoint packed reuse_exact plans at one revision. Each initialized slot explicitly delegates its new ticket to this router. Replaces groupable tickets only, all or none. Review results in input order before commit_group.",
+        &[("plans", GroupPlans), ("if_revision", IfRevision)],
+        true,
+    ),
+    Tool(
         "commit_group",
         "Publish 2–256 reviewed groupable tickets from this trusted router at one revision in ticket order. Disjoint jobs only. Up to 32768 jobs and 1048576 event bytes total. Returns results with earnings per ticket. On verify_ids reconcile without resubmitting.",
         &[("tickets", Tickets)],
@@ -799,6 +819,13 @@ impl Tool {
                          "description":"Prepend prefix literally to each of 1–1024 distinct suffixes joined with single ASCII spaces. Each resulting ID must fit in 500 bytes."}],
                     "description":"Rank only these IDs, e.g. offer_changes.added. Skip unavailable or ineligible jobs. Empty selects none. Omit for the whole market. Repeat the same list on commit."})
                 }
+                GroupPlans => {
+                    let mut item = GROUP_PLAN.schema(None)["inputSchema"].take();
+                    item["required"].as_array_mut().unwrap().push(json!("candidates"));
+                    item["properties"]["candidates"]["description"] =
+                        json!("Rank only these IDs, up to 1024 per slot.");
+                    json!({"type":"array","minItems":2,"maxItems":256,"items":item})
+                }
                 Tickets => {
                     json!({"type":"array","minItems":2,"maxItems":256,"uniqueItems":true,"items":{"type":"string","minLength":1}})
                 }
@@ -858,8 +885,9 @@ impl Tool {
                 "Last watch_phases token. With prepare=true, consume all phase changes, rank only newly offered watched IDs, return watch, counts and packed other_changes. Nonempty offers replace the retained set and return resume. Excludes candidates, since and resume. Above 512 set max_event_bytes and omit costs."
             );
         }
-        if matches!(self.0, "earnings" | "draft_plan" | "phases" | "watch_phases" | "reuse_exact") {
-            let (field, max) = if self.0 == "reuse_exact" { ("candidates", 1024) } else { ("ids", 32768) };
+        if matches!(self.0, "earnings" | "draft_plan" | "phases" | "watch_phases" | "reuse_exact" | "group_plan") {
+            let (field, max) =
+                if matches!(self.0, "reuse_exact" | "group_plan") { ("candidates", 1024) } else { ("ids", 32768) };
             let forms = props[field]["oneOf"].as_array_mut().unwrap();
             forms.push(json!({
                 "type":"object","required":["prefix","first","count"],"additionalProperties":false,
@@ -972,6 +1000,17 @@ impl Tool {
                 return false;
             }
         }
+        if self.0 == "prepare_group" {
+            let Some(plans) = args.get_mut("plans").and_then(Value::as_array_mut) else { return false };
+            if !(2..=256).contains(&plans.len())
+                || !plans.iter_mut().all(|p| {
+                    GROUP_PLAN.valid_fields(p)
+                        && p.get_mut("candidates").is_some_and(|v| normalize_candidates(v, false))
+                })
+            {
+                return false;
+            }
+        }
         self.valid_fields(args)
     }
 
@@ -997,7 +1036,7 @@ impl Tool {
                         let item = draft_item();
                         (1..=MAX_PLANS).contains(&plans.len()) && plans.iter().all(|p| item.valid_fields(p))
                     }),
-                    Candidates => true, // checked and ordered above
+                    Candidates | GroupPlans => true, // checked and ordered above
                     OptionalName => args.get(field).is_none() || v.as_str().is_some_and(name),
                     Name => v.as_str().is_some_and(name),
                     Cursor => args.get(field).is_none() || v.as_str().is_some_and(|s| !s.is_empty()),
@@ -1077,11 +1116,9 @@ impl Tool {
                             })
                     }),
                     Tickets => v.as_array().is_some_and(|list| {
+                        let mut seen = std::collections::HashSet::new();
                         (2..=256).contains(&list.len())
-                            && list
-                                .iter()
-                                .enumerate()
-                                .all(|(i, t)| t.as_str().is_some_and(name) && !list[..i].contains(t))
+                            && list.iter().all(|t| t.as_str().is_some_and(|key| name(key) && seen.insert(key)))
                     }),
                     Names(max) | CompactIds(max) => v.as_array().is_some_and(|names| {
                         (1..=max).contains(&names.len()) && names.iter().all(|n| n.as_str().is_some_and(name))
@@ -1648,6 +1685,64 @@ fn snapshot<'a>(m: &'a mut Market, expected: &str, revision: &mut Option<String>
     Ok(ledger)
 }
 
+// Candidate-only plans need neither a watch switch nor a separate file refresh.
+// Stage the tickets until the whole group can be reviewed and committed together.
+fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut Value) -> Result<Value, String> {
+    let (ledger, revision) = m.deals.read_versioned()?;
+    if args["if_revision"].as_str().is_some_and(|r| r != revision) {
+        return Err("ledger_changed: review the current group again".into());
+    }
+    let Value::Array(plans) = args["plans"].take() else { unreachable!() };
+    let mut staged = Vec::with_capacity(plans.len());
+    let mut results = Vec::with_capacity(plans.len());
+    let mut seen = [false; 256];
+    let mut bytes = 0;
+    let mut jobs = 0;
+    for mut item in plans {
+        let slot = item["slot"].as_u64().unwrap() as usize;
+        let Some(session) = sessions.get(slot).filter(|s| s.ready) else {
+            return Err(format!("slot {slot}: initialize first"));
+        };
+        if std::mem::replace(&mut seen[slot], true) {
+            return Err(format!("slot {slot}: duplicate plan"));
+        }
+        if session.pending.as_ref().is_some_and(|p| !p.groupable) {
+            return Err(format!("slot {slot}: private ticket pending"));
+        }
+        let mut temp = Session { slot: session.slot, ..Session::default() };
+        item["prepare"] = Value::Bool(true);
+        item["groupable"] = Value::Bool(true);
+        item["packed"] = Value::Bool(true);
+        let mut plan = exact_plan(ExactView::Shared(ledger, &revision), who, &mut item, &mut temp, (&[], &[]))
+            .map_err(|e| format!("slot {slot}: {e}"))?;
+        let batch = temp.pending.ok_or_else(|| format!("slot {slot}: no eligible batch"))?;
+        bytes += batch.end;
+        jobs += batch.events.text.lines().count();
+        if bytes > LIMIT || jobs > 32768 {
+            return Err("Group exceeds 32768 jobs or 1048576 event bytes".into());
+        }
+        staged.push((slot, batch));
+        plan["slot"] = json!(slot);
+        results.push(plan);
+    }
+    // Sort borrowed names, never the reviewed event sequence.
+    let mut ids = Vec::with_capacity(jobs);
+    for (_, batch) in &staged {
+        ids.extend(published_ids(&batch.events.text));
+    }
+    ids.sort_unstable();
+    if ids.windows(2).any(|w| w[0] == w[1]) {
+        return Err("Overlapping jobs in group".into());
+    }
+    for (slot, batch) in staged {
+        sessions[slot].pending = Some(batch);
+        sessions[slot].declined = None;
+    }
+    let mut reply = json!({"revision":revision});
+    reply["results"] = Value::Array(results);
+    Ok(reply)
+}
+
 // Only explicitly delegated tickets from this trusted router may cross slots.
 // Keep the reviewed order and use one revision check under the writer lock.
 fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], tickets: &[Value]) -> Result<Value, String> {
@@ -1656,13 +1751,17 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], tickets: &[
     let mut revision = None;
     let mut cost = 0;
     let mut count = 0;
+    let mut pending = sessions
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, s)| {
+            let batch = s.pending.as_ref().filter(|b| b.groupable)?;
+            Some((batch.ticket.as_str(), (slot, batch)))
+        })
+        .collect::<std::collections::HashMap<_, _>>();
     for ticket in tickets {
-        let (slot, batch) = sessions
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| Some((i, s.pending.as_ref()?)))
-            .find(|(_, b)| b.groupable && ticket == &b.ticket)
-            .ok_or("preview_expired: expected a pending groupable ticket")?;
+        let (slot, batch) =
+            pending.remove(ticket.as_str().unwrap()).ok_or("preview_expired: expected a pending groupable ticket")?;
         if *revision.get_or_insert(&batch.revision) != &batch.revision {
             return Err("preview_expired: group revisions differ".into());
         }
@@ -1711,7 +1810,9 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], tickets: &[
         attach_earnings(&mut item, &next, &events[span], true, receipt);
         results.push(item);
     }
-    Ok(json!({"status":"paid","next_revision":next,"results":results}))
+    let mut reply = json!({"status":"paid","next_revision":next});
+    reply["results"] = Value::Array(results);
+    Ok(reply)
 }
 
 fn publish_exact(
@@ -5278,6 +5379,21 @@ fn reuse_exact(
     session: &mut Session,
     peers: (&[Session], &[Session]),
 ) -> Result<Value, String> {
+    exact_plan(ExactView::Single(m), who, args, session, peers)
+}
+
+enum ExactView<'a> {
+    Single(&'a mut Market),
+    Shared(&'a deals::Ledger, &'a str),
+}
+
+fn exact_plan(
+    mut view: ExactView<'_>,
+    who: &str,
+    args: &mut Value,
+    session: &mut Session,
+    peers: (&[Session], &[Session]),
+) -> Result<Value, String> {
     let groupable = args["groupable"] == true;
     if groupable && (session.slot.is_none() || args["prepare"] != true) {
         return Err("groupable requires --sessions and prepare:true".into());
@@ -5330,7 +5446,10 @@ fn reuse_exact(
     let reuse_range = whole && range && saved.is_none();
     let (previous, declined) =
         if prepare && watch.is_none() { (session.pending.take(), session.declined.take()) } else { (None, None) };
-    let (ledger, revision) = session.watch_view(m)?;
+    let (ledger, revision) = match &mut view {
+        ExactView::Single(m) => session.watch_view(m)?,
+        ExactView::Shared(ledger, revision) => (*ledger, (*revision).to_owned()),
+    };
     if commit.or_else(|| args["if_revision"].as_str()).is_some_and(|r| r != revision) {
         return Err("ledger_changed: reconcile before submitting another batch".into());
     }
@@ -5843,6 +5962,7 @@ fn reuse_exact(
         // The selection and amounts belong to exactly this revision. Every reuse
         // event is still validated by Deals under the writer lock.
         debug_assert_eq!(events.len(), event_bytes);
+        let ExactView::Single(m) = view else { return Err("Shared previews cannot publish".into()) };
         publish_exact(m, &mut result, &revision, who, &events, (cost as i64, settlement), args)?;
     }
     Ok(result)
@@ -6522,7 +6642,7 @@ fn reply(
     let session = &mut sessions[slot];
     let tools = TOOLS.iter().filter(|t| match t.0 {
         "phase_alerts" => multiplex,
-        "commit_group" => multiplex && actor.is_some() && !sponsor,
+        "prepare_group" | "commit_group" => multiplex && actor.is_some() && !sponsor,
         "review_reward" | "reward_demand" => sponsor,
         _ => !t.3 || (actor.is_some() && !sponsor),
     });
@@ -6554,6 +6674,8 @@ fn reply(
             }
             let response = if tool.0 == "phase_alerts" {
                 phase_alerts(m, sessions, args)
+            } else if tool.0 == "prepare_group" {
+                prepare_group(m, actor.unwrap(), sessions, args)
             } else if tool.0 == "commit_group" {
                 commit_group(m, actor.unwrap(), sessions, args["tickets"].as_array().unwrap())
             } else if matches!(tool.0, "quote" | "quotes") {
@@ -8305,5 +8427,65 @@ fn commit_group_requires_delegation_one_revision_and_disjoint_reviewed_jobs() {
     std::fs::write(&path, &expected).unwrap();
     assert_eq!(ask(1, "commit_group", group(&c, &d))["result"]["isError"], true);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn prepare_group_matches_individual_reviews_and_only_replaces_complete_groups() {
+    let dir = std::env::temp_dir().join(format!("wtn-prepare-group-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let h = format!("sha256-{}", deals::hash(b"x"));
+    let text = format!(
+        "deposit p 500\noffer src p 10 {h}\nprove src m 78\noffer a p 20 {h}\noffer b1 p 25 {h}\noffer b2 p 30 {h}\noffer c p 40 {h}\n"
+    );
+    std::fs::write(&path, &text).unwrap();
+    let mut m = Market::connect(dir.to_str().unwrap());
+    let mut sessions: [Session; 3] =
+        std::array::from_fn(|i| Session { ready: true, slot: Some(i as u8), ..Session::default() });
+    let mut ask = |slot: usize, tool: &str, args: Value| {
+        let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":tool,"arguments":args,"_meta":{"io.github.kimjooyoon/session":slot}}});
+        reply(&mut m, Some("m"), false, &mut sessions, &mut Quotes::default(), request).unwrap()
+    };
+    let a = json!({"slot":1,"candidates":["a"],"unit_cost":1,"min_margin":1});
+    let b = json!({"slot":0,"candidates":{"prefix":"b","first":"1","count":2},"unit_cost":3,"min_margin":2});
+    let mut expected = vec![];
+    for item in [&a, &b] {
+        let mut args = item.clone();
+        let slot = args.as_object_mut().unwrap().remove("slot").unwrap();
+        for flag in ["groupable", "packed", "prepare"] {
+            args[flag] = json!(true);
+        }
+        let mut result =
+            ask(slot.as_u64().unwrap() as usize, "reuse_exact", args)["result"]["structuredContent"].take();
+        result["slot"] = slot;
+        expected.push(result);
+    }
+    let plans = json!({"plans":[a,b],"if_revision":expected[0]["revision"]});
+    let r = ask(2, "prepare_group", plans.clone());
+    assert_eq!(r["result"]["structuredContent"]["results"], json!(expected), "{r}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    let mut other = a.clone();
+    other["candidates"] = json!(["c"]);
+    for last in [
+        a.clone(),
+        json!({"slot":0,"candidates":["c"],"unit_cost":1,"min_margin":1}),
+        json!({"slot":0,"candidates":["missing"],"unit_cost":1,"min_margin":1}),
+    ] {
+        assert_eq!(ask(2, "prepare_group", json!({"plans":[other,last]}))["result"]["isError"], true);
+    }
+    for invalid in
+        [json!([]), json!({"plans":[a]}), json!({"plans":[a,{}]}), json!({"plans":[a,b],"commit_revision":"bad"})]
+    {
+        assert_eq!(ask(2, "prepare_group", invalid)["error"]["code"], -32602);
+    }
+    let tickets: Vec<_> = expected.iter().map(|r| r["ticket"].clone()).collect();
+    let paid = ask(2, "commit_group", json!({"tickets":tickets}));
+    assert_eq!(paid["result"]["structuredContent"]["status"], "paid", "{paid}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{text}reuse a m src\nreuse b2 m src\nreuse b1 m src\n")
+    );
+    assert_eq!(ask(2, "prepare_group", plans)["result"]["isError"], true);
     std::fs::remove_dir_all(dir).unwrap();
 }
