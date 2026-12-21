@@ -1135,30 +1135,63 @@ fn the_costs_of_a_trade() {
     measured("trade.bytes", bytes as f64, "bytes");
 }
 
+fn large_market(folder: &Folder, count: usize) -> Market {
+    use std::io::{BufWriter, Write};
+
+    let writer = |name: &str| BufWriter::with_capacity(65536, std::fs::File::create(folder.0.join(name)).unwrap());
+    let mut dice = Dice(7);
+    let mut needs = writer("market.needs");
+    for p in 0..2000 {
+        writeln!(needs, "product p{p} by m{} gives t{} cost={}", p % 500, p % 1000, 2 + p % 9).unwrap();
+    }
+    for n in 0..5000 {
+        writeln!(needs, "need n{n} by u{} wants t{}", n % 2000, dice.roll(1000)).unwrap();
+    }
+    writeln!(needs).unwrap();
+    needs.flush().unwrap();
+    drop(needs);
+    let mut deals = writer("market.deals");
+    for u in 0..2000 {
+        writeln!(deals, "deposit u{u} 10000000").unwrap();
+    }
+    for m in 0..500 {
+        writeln!(deals, "deposit m{m} 100000000").unwrap();
+    }
+    for deal in 0..count {
+        let p = dice.roll(2000);
+        let maker = p % 500;
+        writeln!(deals, "offer x{deal}.p{p} u{} {} m{maker}\nclaim x{deal}.p{p} m{maker}", deal % 2000, 2 + p % 9)
+            .unwrap();
+        if deal % 10_000 == 9_999 {
+            writeln!(deals, "day").unwrap();
+        }
+    }
+    writeln!(deals).unwrap();
+    deals.flush().unwrap();
+    drop(deals);
+    Market::open(folder.0.to_str().unwrap()).unwrap()
+}
+
+#[test]
+fn large_market_matches_the_baseline_across_a_day() {
+    let folder = Folder::new("sample");
+    large_market(&folder, 10_001);
+    let digest = |name: &str| deals::hash(&std::fs::read(folder.0.join(name)).unwrap());
+    assert_eq!(digest("market.needs"), "8e270ea5350f68b71958462b41e367cbe08a12d5287765b79711e50f1b92fdf4");
+    assert_eq!(digest("market.deals"), "eec2c774740e4514445ed250612818a1d6402b4e4a30cdc433beaec5d2574015");
+}
+
 #[test]
 #[ignore = "a measurement"]
 fn the_speed_of_a_large_market() {
-    let (folder, mut dice) = (Folder::new("large"), Dice(7));
-    let mut needs: String =
-        (0..2000).map(|p| format!("product p{p} by m{} gives t{} cost={}\n", p % 500, p % 1000, 2 + p % 9)).collect();
-    (0..5000).for_each(|n| needs += &format!("need n{n} by u{} wants t{}\n", n % 2000, dice.roll(1000)));
-    let mut deals: String = (0..2000).map(|u| format!("deposit u{u} 10000000\n")).collect();
-    (0..500).for_each(|m| deals += &format!("deposit m{m} 100000000\n"));
-    for deal in 0..1_000_000 {
-        let p = dice.roll(2000);
-        let (id, maker) = (format!("x{deal}.p{p}"), p % 500);
-        deals += &format!("offer {id} u{} {} m{maker}\nclaim {id} m{maker}\n", deal % 2000, 2 + p % 9);
-        if deal % 10_000 == 9_999 {
-            deals += "day\n";
-        }
-    }
+    let folder = Folder::new("large");
+    let mut market = large_market(&folder, 1_000_000);
     let path = folder.0.to_str().unwrap().to_string();
     let time = |work: &mut dyn FnMut()| {
         let start = std::time::Instant::now();
         work();
         start.elapsed().as_secs_f64() * 1000.0
     };
-    let mut market = folder.market(&needs, &deals);
     measured("large.first.s", time(&mut || _ = market.ask("audit", "").unwrap()) / 1000.0, "s");
     let fastest = |name: &str, tool: &str, argument: &dyn Fn(u64) -> String| {
         let times: Vec<f64> =
