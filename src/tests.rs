@@ -1956,6 +1956,54 @@ fn shared_rule_hints_preserve_unicode_rewards_and_recipient_boundaries() {
 }
 
 #[test]
+fn mixed_index_merges_assigned_ties_and_keeps_exact_history() {
+    type Reply = (Vec<String>, Vec<(Vec<[usize; 2]>, Vec<String>)>);
+    let a = Folder::new("combined-proof");
+    let b = Folder::new("ranked-proof");
+    let digest = format!("sha256-{}", deals::hash(b"x"));
+    let mut ledger = String::from("deposit payer 1000000\n");
+    for i in 0..43 {
+        ledger.push_str(&format!("offer j{i:02} payer {} {digest}\n", 100 - i));
+    }
+    let mut one = a.market("", &ledger);
+    let mut many = b.market("", &ledger);
+    for m in [&mut one, &mut many] {
+        for who in ["ann", "bob", "cy"] {
+            for (job, amount) in [("lead", 101), ("tie", 100), ("edge", 83), ("tail", 2)] {
+                m.want(&format!("{who}{job} payer {amount} starts ann bob 가"), Some(who)).unwrap();
+            }
+        }
+    }
+    let names = "ann bob cy eve payer";
+    let (words, groups): Reply = serde_json::from_str(&many.ask("poll-index", &format!("2 {names}")).unwrap()).unwrap();
+    let mut expected = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for _ in 0..2 {
+        let out: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&one.ask("poll", names).unwrap()).unwrap();
+        for (name, page) in out {
+            expected.entry(name).or_default().push(page);
+        }
+    }
+    assert!(!words.iter().any(|s| s.contains("tail")));
+    for (ranges, names) in groups {
+        let parts: Vec<_> =
+            ranges.into_iter().flat_map(|[start, n]| &words[start..start + n]).map(String::as_str).collect();
+        for name in names {
+            let text = parts.join(&name);
+            assert_eq!(text, expected.remove(&name).unwrap().join("\n"));
+            if name != "eve" {
+                assert!(text.lines().nth(1).unwrap().starts_with(&format!("# give {name}tie {name} TEXT")));
+                assert!(text.lines().nth(19).unwrap().contains(&format!("{name}edge")));
+            }
+            assert_eq!(one.deals.remembered(&name), many.deals.remembered(&name));
+        }
+    }
+    assert!(expected.is_empty());
+    assert_eq!(many.ask("poll", names), one.ask("poll", names));
+    assert_eq!(many.ask("poll-index", &format!("1 {names}")).unwrap(), "[[],[]]");
+}
+
+#[test]
 fn indexed_pages_round_trip_without_disclosing_previous_deeds() {
     type Reply = (Vec<String>, Vec<(Vec<[usize; 2]>, Vec<String>)>);
     let a = Folder::new("index-poll");

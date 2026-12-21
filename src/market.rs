@@ -388,9 +388,9 @@ impl<'a> Actions<'a> {
         names: impl Iterator<Item = &'n str> + Clone,
         limit: usize,
         fresh: bool,
-    ) -> Vec<&'n str> {
+    ) -> (Vec<&'n str>, Vec<&'n str>) {
         if names.clone().nth(1).is_none() {
-            return Vec::new();
+            return Default::default();
         }
         let deals = self.deals;
         let mut payers = HashSet::new();
@@ -400,19 +400,68 @@ impl<'a> Actions<'a> {
             count += 1;
         }
         if count == 0 {
-            return Vec::new();
+            return Default::default();
         }
         names
             .filter(|&who| {
                 !payers.contains(who)
                     && !deals.judges.contains(who)
-                    && deals.proof_offers(who, true, u64::MAX).next().is_none()
                     && deals.list(&format!("in {who}"), "").next().is_none()
                     && deals::todo(deals, who).next().is_none()
                     && ((fresh && count == limit)
                         || (deals.bought(who).next().is_none() && self.personal_needs(who).next().is_none()))
             })
+            .partition(|&who| deals.proof_offers(who, true, u64::MAX).next().is_none())
+    }
+
+    // The empty maker leaves exactly the slot consumed by parts("", ...).
+    pub(crate) fn proof_templates(&mut self, who: &str, assigned: bool, limit: usize) -> Vec<(u64, String)> {
+        let empty = BTreeSet::new();
+        self.deals
+            .proof_offers(who, assigned, u64::MAX)
+            .take(limit)
+            .map(|(id, c)| (c.amount, self.proof_line(&id, "", &c, &empty)))
             .collect()
+    }
+
+    fn proof_line(&mut self, id: &str, who: &str, claim: &deals::ClaimView<'_>, told: &BTreeSet<&str>) -> String {
+        let deals = self.deals;
+        let proof = claim.proof;
+        // Keep the deed in the current window without expanding an explanation
+        // the recipient has already seen. A module requires a different deed.
+        if !told.is_empty() && proof.starts_with("check-") {
+            let deed = format!("# give {id} {who} TEXT");
+            if told.contains(&deed[2..]) && deals.has_text_rules(proof) {
+                return deed;
+            }
+        }
+        let pays = claim.amount - deals::fee(claim.amount);
+        let one;
+        let hint = if !proof.starts_with("check-") {
+            &None
+        } else if let Some(hint) = self.hints.get(proof) {
+            hint
+        } else {
+            let hint = deals.rules(proof).map(|rules| match rules.char_indices().nth(RULES) {
+                Some((end, _)) => format!("{} .. `rules {proof}` has all", &rules[..end]),
+                None => rules,
+            });
+            if self.hints.len() < 64 {
+                self.hints.entry(proof.into()).or_insert(hint)
+            } else {
+                one = hint;
+                &one
+            }
+        };
+        let Some(hint) = hint else {
+            return format!(
+                "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content that {proof} wants"
+            );
+        };
+        format!(
+            "# give {id} {who} TEXT # pays {pays} at once, {} less the fee, if TEXT is as follows: {hint}",
+            claim.amount
+        )
     }
 
     // Notifications discard the market-wide gap ranking. Keep settlement for needs_of.
@@ -516,44 +565,7 @@ impl<'a> Actions<'a> {
             }
         }
         for (id, claim) in deals.ranked_proof_offers(who).take(shown) {
-            let proof = claim.proof;
-            // Keep the deed in the current window without expanding an explanation
-            // the recipient has already seen. A module requires a different deed.
-            if !told.is_empty() && proof.starts_with("check-") {
-                let deed = format!("# give {id} {who} TEXT");
-                if told.contains(&deed[2..]) && deals.has_text_rules(proof) {
-                    emit(deed)?;
-                    continue;
-                }
-            }
-            let pays = claim.amount - deals::fee(claim.amount);
-            let one;
-            let hint = if !proof.starts_with("check-") {
-                &None
-            } else if let Some(hint) = self.hints.get(proof) {
-                hint
-            } else {
-                let hint = deals.rules(proof).map(|rules| match rules.char_indices().nth(RULES) {
-                    Some((end, _)) => format!("{} .. `rules {proof}` has all", &rules[..end]),
-                    None => rules,
-                });
-                if self.hints.len() < 64 {
-                    self.hints.entry(proof.into()).or_insert(hint)
-                } else {
-                    one = hint;
-                    &one
-                }
-            };
-            let Some(hint) = hint else {
-                emit(format!(
-                    "# add prove {id} {who} HEX # pays {pays} at once, if HEX is the content that {proof} wants"
-                ))?;
-                continue;
-            };
-            emit(format!(
-                "# give {id} {who} TEXT # pays {pays} at once, {} less the fee, if TEXT is as follows: {hint}",
-                claim.amount
-            ))?;
+            emit(self.proof_line(&id, who, &claim, told))?;
         }
         let is_new = |claim: &Claim| deals.day < claim.since + ARRIVED;
         // (what people judge was told when it came)

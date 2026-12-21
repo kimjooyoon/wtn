@@ -150,6 +150,25 @@ impl<'a> Index<'a> {
     }
 }
 
+// Fresh proof orders have unique IDs. Match ranked_proof_offers (assigned
+// first on ties) and the exact history order of successive 20-line pages.
+fn merge_page(public: &[(u64, String)], assigned: &[(u64, String)], limit: usize) -> (Vec<String>, Vec<String>) {
+    let mut open = public.iter().peekable();
+    let mut own = assigned.iter().peekable();
+    let lines: Vec<_> = std::iter::from_fn(|| match (own.peek(), open.peek()) {
+        (Some(a), Some(b)) if a.0 >= b.0 => own.next(),
+        (_, Some(_)) => open.next(),
+        _ => own.next(),
+    })
+    .take(limit)
+    .map(|(_, line)| line.as_str())
+    .collect();
+    let mut keys: Vec<_> = lines.iter().filter_map(|line| deed(line)).collect();
+    let previous = keys.len().saturating_sub(1) / SHOWN * SHOWN;
+    keys[..previous].sort_unstable();
+    (parts("", lines.into_iter()), parts("", keys.into_iter()))
+}
+
 impl Market {
     /// One coordinator checks its agents after a document change. A quiet agent costs no write.
     pub fn poll(&mut self, tool: &str, argument: &str) -> Result<String, String> {
@@ -203,15 +222,24 @@ impl Market {
                 }
             }
             let mut actions = Actions::new(self.deals.read()?, self.needs.ready(["gaps"])?);
-            let (fresh, prior) = if grouped {
+            let ((fresh, mixed), prior) = if grouped {
                 let fresh = notes.iter().filter_map(|(who, note)| (note.as_deref() == Some("")).then_some(*who));
                 let prior = notes.iter().filter_map(|(who, note)| note.is_none().then_some(*who));
                 // Known deeds can expose later payers and personal tasks.
-                (actions.shared_page(fresh, limit, true), actions.shared_page(prior, LOOKED_AT, false))
+                (actions.shared_page(fresh, limit, true), actions.shared_page(prior, LOOKED_AT, false).0)
             } else {
-                (Vec::new(), Vec::new())
+                Default::default()
             };
+            let public =
+                if indexed && mixed.len() > 1 { actions.proof_templates("", false, limit) } else { Vec::new() };
             for (who, remembered) in notes {
+                if !public.is_empty() && mixed.binary_search(&who).is_ok() {
+                    let assigned = actions.proof_templates(who, true, limit);
+                    let (page, note) = merge_page(&public, &assigned, limit);
+                    response.add(page, &[who]);
+                    history.add(note, &[who]);
+                    continue;
+                }
                 let shared = if remembered.is_none() { &prior } else { &fresh };
                 let recipients = match shared.binary_search(&who) {
                     Ok(0) => shared.as_slice(),
