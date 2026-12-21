@@ -7656,7 +7656,7 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
     let mut shared = [const { None }; 256];
     for w in &receipt.watches {
         busy[usize::from(w.slot.unwrap())] = true;
-        if let WatchRows::Exact(rows) = &w.rows {
+        if let WatchRows::Exact(rows, _) = &w.rows {
             shared[(rows[0] & 255) as usize] = Some(rows.clone());
         }
     }
@@ -7677,8 +7677,7 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
         }
         let original = |i: usize| source.rows.at((i + rotate) % n, n);
         let mut rows = match costs {
-            None if rotate == 0 => source.rows.clone(),
-            None => WatchRows::pack(n, original),
+            None => source.rows.rotated(rotate, n),
             Some(Value::Array(list)) => WatchRows::pack(n, |i| (original(i).0, list[i].as_i64().unwrap())),
             Some(Value::String(text)) => {
                 // Keep only one target's validated costs in scratch space.
@@ -7701,13 +7700,15 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
                 }
                 // A cyclic shift of a modular progression preserves its step.
                 if let WatchRows::Run { step, .. } = source.rows {
-                    WatchRows::Run { first: original(0).0 as u8, step, cost, delta }
+                    WatchRows::Run { first: original(0).0 as u8, step, cost, delta, start: 0 }
                 } else {
                     WatchRows::pack(n, |i| (original(i).0, cost + i as i64 * delta))
                 }
             }
         };
-        if let WatchRows::Exact(values) = &mut rows {
+        if costs.is_some()
+            && let WatchRows::Exact(values, _) = &mut rows
+        {
             let candidate = &mut shared[(values[0] & 255) as usize];
             if let Some(old) = candidate
                 && old == values
@@ -7730,15 +7731,23 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
 
 #[derive(Clone)]
 enum WatchRows {
-    Run { first: u8, step: u8, cost: i64, delta: i64 },
-    Exact(Rc<[u64]>),
+    Run { first: u8, step: u8, cost: i64, delta: i64, start: u8 },
+    Exact(Rc<[u64]>, u8),
 }
 
 impl WatchRows {
+    // Keep the cost paired with its part even across nested forks and wraparound.
+    fn rotated(&self, rotate: usize, n: usize) -> Self {
+        let mut rows = self.clone();
+        let (Self::Run { start, .. } | Self::Exact(_, start)) = &mut rows;
+        *start = ((usize::from(*start) + rotate) % n) as u8;
+        rows
+    }
+
     fn step(&self) -> Option<u8> {
         match self {
             Self::Run { step, .. } => Some(*step),
-            Self::Exact(_) => None,
+            Self::Exact(..) => None,
         }
     }
 
@@ -7769,7 +7778,13 @@ impl WatchRows {
     fn pack(n: usize, row: impl Fn(usize) -> (usize, i64)) -> Self {
         let (first, cost) = row(0);
         let (next, second) = row(1 % n);
-        let run = Self::Run { first: first as u8, step: ((next + n - first) % n) as u8, cost, delta: second - cost };
+        let run = Self::Run {
+            first: first as u8,
+            step: ((next + n - first) % n) as u8,
+            cost,
+            delta: second - cost,
+            start: 0,
+        };
         if (0..n).all(|i| run.at(i, n) == row(i)) {
             return run;
         }
@@ -7782,15 +7797,19 @@ impl WatchRows {
                     ((cost as u64) << 8) | part as u64
                 })
                 .collect(),
+            0,
         )
     }
 
     fn at(&self, i: usize, n: usize) -> (usize, i64) {
+        let (Self::Run { start, .. } | Self::Exact(_, start)) = self;
+        let i = i + usize::from(*start);
+        let i = if i >= n { i - n } else { i };
         match self {
-            Self::Run { first, step, cost, delta } => {
+            Self::Run { first, step, cost, delta, .. } => {
                 ((usize::from(*first) + i * usize::from(*step)) % n, cost + i as i64 * delta)
             }
-            Self::Exact(rows) => ((rows[i] & 255) as usize, (rows[i] >> 8) as i64),
+            Self::Exact(rows, _) => ((rows[i] & 255) as usize, (rows[i] >> 8) as i64),
         }
     }
 }
@@ -7809,9 +7828,9 @@ impl RouterCache {
             result["watch"] = Value::String(w.token.clone());
             let watches = &mut self.receipt.as_mut().unwrap().watches;
             watches.retain(|old| old.slot != w.slot);
-            if let WatchRows::Exact(rows) = &mut w.rows {
+            if let WatchRows::Exact(rows, _) = &mut w.rows {
                 for old in watches.iter() {
-                    if let WatchRows::Exact(shared) = &old.rows
+                    if let WatchRows::Exact(shared, _) = &old.rows
                         && shared == rows
                     {
                         *rows = shared.clone();
@@ -10916,7 +10935,7 @@ fn earnings_fork_shares_only_equal_costs_and_part_orders() {
     earnings_fork(&mut cache, &sessions, 0, &args).unwrap();
     let watches = &cache.receipt.as_ref().unwrap().watches;
     let shared = |i: usize, j: usize| {
-        let (WatchRows::Exact(a), WatchRows::Exact(b)) = (&watches[i].rows, &watches[j].rows) else { panic!() };
+        let (WatchRows::Exact(a, _), WatchRows::Exact(b, _)) = (&watches[i].rows, &watches[j].rows) else { panic!() };
         Rc::ptr_eq(a, b)
     };
     assert!(shared(0, 1) && shared(2, 3));
@@ -11201,4 +11220,29 @@ fn keyed_earnings_share_absolute_rows_across_uneven_lanes() {
     assert_eq!(other["rows"], out["rows"]);
     assert!(cache.receipt.is_none());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn earnings_inherited_rotations_share_storage_and_keep_costs_across_wraparound() {
+    for n in [1, 2, 3, 63, 64, 65, 127, 128, 129, 255, 256] {
+        for irregular in [false, true] {
+            let source = WatchRows::pack(n, |i| {
+                (n - 1 - i, if irregular && i == n - 1 { 0 } else { MAX_BATCH_COST as i64 - i as i64 })
+            });
+            let mut rows = source.clone();
+            let mut start = 0;
+            for shift in 0..n {
+                rows = rows.rotated(shift, n);
+                start = (start + shift) % n;
+                match (&source, &rows) {
+                    (WatchRows::Exact(a, _), WatchRows::Exact(b, _)) => assert!(Rc::ptr_eq(a, b)),
+                    (WatchRows::Run { .. }, WatchRows::Run { .. }) => (),
+                    _ => panic!(),
+                }
+                for i in 0..n {
+                    assert_eq!(rows.at(i, n), source.at((i + start) % n, n));
+                }
+            }
+        }
+    }
 }
