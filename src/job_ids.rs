@@ -49,6 +49,16 @@ impl Iterator for JobNumbers<'_> {
             }
         }
     }
+    fn nth(&mut self, n: usize) -> Option<u32> {
+        if let Self::Range(seq) = self {
+            return seq.nth(n);
+        }
+        for _ in 0..n {
+            self.next()?;
+        }
+        self.next()
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         let n = match self {
             Self::Range(seq) => seq.len(),
@@ -189,6 +199,26 @@ pub fn same_job_ids(expected: &Value, actual: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn seeking_preserves_remaining_numbers_length_and_maximum() {
+        for ids in [
+            json!({"prefix":"한","first":"009","count":32768,"step":17,"grow":true}),
+            json!({"prefix":"","first":"000000000","count":2,"step":999999999}),
+            json!({"prefix":"x","first":"99","gaps":"1 7 9 999 12345"}),
+            json!({"prefix":"","first":"0","gaps":vec!["1";32767].join(" ")}),
+        ] {
+            let expected: Vec<_> = job_range(&ids).unwrap().2.collect();
+            for offset in [0, 1, 2, 7, expected.len() - 1, expected.len(), 32767, usize::MAX] {
+                let mut numbers = job_range(&ids).unwrap().2;
+                assert_eq!(numbers.nth(offset), expected.get(offset).copied());
+                let rest = &expected[offset.saturating_add(1).min(expected.len())..];
+                assert_eq!(numbers.len(), rest.len());
+                assert_eq!(numbers.maximum(), rest.last().copied());
+                assert!(numbers.eq(rest.iter().copied()));
+            }
+        }
+    }
 
     #[test]
     fn equivalent_encodings_match_in_both_directions() {

@@ -2207,12 +2207,20 @@ fn receipts(
         let mut buffer = prefix.to_owned();
         let mut positions = Vec::new();
         if let Some((limit, start, revision)) = options {
-            let total = if let Some(items) = ids.as_array() {
-                items.len()
-            } else if let Some((_, text)) = compact_ids(ids) {
-                text.split(' ').count()
-            } else {
-                job_range(ids).unwrap().2.len()
+            let total = match &mut jobs {
+                JobIds::Sequence { numbers, .. } => {
+                    let count = numbers.len();
+                    if start > 0 {
+                        numbers.nth(start - 1);
+                    }
+                    count
+                }
+                JobIds::Borrowed(words) => {
+                    if start > 0 {
+                        words.nth(start - 1);
+                    }
+                    ids.as_array().map_or_else(|| compact_ids(ids).unwrap().1.split(' ').count(), Vec::len)
+                }
             };
             if start >= total {
                 return Err("cursor outside receipt IDs".into());
@@ -2220,16 +2228,6 @@ fn receipts(
             page["revision"] = revision.into();
             page["next_cursor"] = Value::Null;
             let mut bytes = json_bytes(&page) - 4;
-            if start > 0 {
-                match &mut jobs {
-                    JobIds::Sequence { numbers, .. } => {
-                        numbers.nth(start - 1);
-                    }
-                    JobIds::Borrowed(ids) => {
-                        ids.nth(start - 1);
-                    }
-                }
-            }
             while let Some(id) = jobs.next() {
                 let old = rows.len();
                 let value = position(lookup_id(&mut buffer, prefix, id), &mut rows);
