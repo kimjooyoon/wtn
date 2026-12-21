@@ -945,6 +945,48 @@ fn normalize_candidates(value: &mut Value, retain: bool) -> bool {
     !ids.windows(2).any(|pair| pair[0] == pair[1])
 }
 
+fn compact_names(text: &str) -> bool {
+    if text.len() < 64 || !text.is_ascii() {
+        return text.split(' ').enumerate().all(|(i, word)| i < 32768 && name(word));
+    }
+    if !name(&text[..1]) || text.ends_with(' ') {
+        return false;
+    }
+    let mut spaces = 0u32;
+    let mut invalid = false;
+    for pair in text.as_bytes().windows(2) {
+        let b = pair[1];
+        let space = b == b' ';
+        spaces += u32::from(space);
+        invalid |= (space & (pair[0] == b' ')) | !(b' '..=b'~').contains(&b) | (b == b'#') | (b == b'"');
+    }
+    !invalid && spaces < 32768
+}
+
+#[test]
+fn compact_names_match_word_validation_at_boundaries() {
+    let check = |text: &str| {
+        let expected = text.split(' ').enumerate().all(|(i, word)| i < 32768 && name(word));
+        assert_eq!(compact_names(text), expected, "{:?}", text.chars().take(80).collect::<String>());
+    };
+    for n in [0, 1, 31, 32, 33, 32767, 32768, 32769] {
+        check(&vec!["x"; n].join(" "));
+    }
+    for n in [63, 64, 65, 127, 128, 129] {
+        check(&"a".repeat(n));
+        check(&format!("{} ", "x".repeat(n - 1)));
+        check(&format!("{}  z", "x".repeat(n - 3)));
+    }
+    for pos in [0, 1, 15, 16, 31, 32, 62, 63, 64, 65, 126, 127] {
+        for c in (0..=127).filter_map(char::from_u32).chain(['한', '🦀', '\u{2003}']) {
+            let mut text = "abc ".repeat(32);
+            text.replace_range(127.., "z");
+            text.replace_range(pos..pos + 1, &c.to_string());
+            check(&text);
+        }
+    }
+}
+
 impl Tool {
     fn schema(&self, actor: Option<&str>) -> Value {
         let mut props = json!({});
@@ -1490,12 +1532,11 @@ impl Tool {
                         matches!(self.0, "earnings" | "draft_plan" | "phases" | "receipts" | "watch_phases")
                             && job_range(v).is_some()
                     }
+                    CompactIds(_) if v.is_string() => compact_names(v.as_str().unwrap()),
                     CompactIds(_) if !v.is_array() => compact_ids(v).is_some_and(|(prefix, text)| {
                         (prefix.is_empty() || name(prefix))
                             && text.split(' ').enumerate().all(|(i, id)| {
-                                i < 32768
-                                    && (!v.is_object() || prefix.len() + id.len() <= lines::events::LONG_NAME)
-                                    && name(id)
+                                i < 32768 && prefix.len() + id.len() <= lines::events::LONG_NAME && name(id)
                             })
                     }),
                     EarningsTargets if v.is_string() => v.as_str().and_then(bundle_slots).is_some(),
