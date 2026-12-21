@@ -1183,17 +1183,19 @@ impl Tool {
                 }
             }
             "earnings" => {
-                let ids = &args["ids"];
                 let summary = args["summary"] == true;
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
-                if let Some(batches) = args["cost"].as_array() {
-                    batch_earnings(ledger, first, ids, batches, summary)
+                let cost = args["cost"].take();
+                let who = args["who"].as_str().unwrap();
+                let ids = &args["ids"];
+                if let Value::Array(batches) = cost {
+                    batch_earnings(ledger, who, ids, batches, summary)
                 } else {
-                    let cost = args["cost"].as_i64().unwrap();
+                    let cost = cost.as_i64().unwrap();
                     if summary && ids.get("count").and_then(Value::as_u64).is_some_and(|n| n >= 256) {
-                        RangeReceipt::read(&mut session.receipt, ledger, first, ids, cost)
+                        RangeReceipt::read(&mut session.receipt, ledger, who, ids, cost)
                     } else {
-                        earnings(ledger, first, Jobs::Input(ids), cost, summary)
+                        earnings(ledger, who, Jobs::Input(ids), cost, summary)
                     }
                 }
             }
@@ -2079,16 +2081,26 @@ fn published_ids(events: &str) -> impl Iterator<Item = &str> {
     events.split_terminator('\n').map(|line| line["reuse ".len()..].split_once(' ').unwrap().0)
 }
 
-fn receipt_labels(result: &mut Value, summary: bool, labels: impl Iterator<Item = &'static str>) {
+fn receipt_columns(summary: bool) -> [&'static str; 2] {
+    if summary { ["count", "counts"] } else { ["codes", "legend"] }
+}
+
+fn receipt_values(summary: bool, labels: impl Iterator<Item = &'static str>) -> [Value; 2] {
     if summary {
         let mut counts = std::collections::BTreeMap::<_, usize>::new();
         for label in labels {
             *counts.entry(label).or_default() += 1;
         }
-        result["count"] = json!(counts.values().sum::<usize>());
-        result["counts"] = json!(counts);
+        [counts.values().sum::<usize>().into(), json!(counts)]
     } else {
-        encode_labels(result, labels.map(Some));
+        let encoded = phase_codes(labels.map(Some));
+        [Value::String(encoded.codes), encoded.legend]
+    }
+}
+
+fn receipt_labels(result: &mut Value, summary: bool, labels: impl Iterator<Item = &'static str>) {
+    for (key, value) in receipt_columns(summary).into_iter().zip(receipt_values(summary, labels)) {
+        result[key] = value;
     }
 }
 
@@ -2160,7 +2172,7 @@ fn batch_earnings(
     ledger: &deals::Ledger,
     who: &str,
     ids: &Value,
-    batches: &[Value],
+    mut batches: Vec<Value>,
     summary: bool,
 ) -> Result<Value, String> {
     // Distinctness checks may sort. Partition only the original input stream.
@@ -2171,33 +2183,34 @@ fn batch_earnings(
     });
     let mut buffer = prefix.to_owned();
     let mut read = ledger.claim_views();
-    let labels_for = if summary { ["count", "counts"] } else { ["codes", "legend"] };
-    let mut rows = Vec::with_capacity(batches.len());
-    for batch in batches {
-        let mut amounts = Earnings::default();
-        let mut result = json!({});
+    let labels_for = receipt_columns(summary);
+    // Replace each consumed input with its row. No partial result escapes on failure.
+    for batch in &mut batches {
         let count = batch["count"].as_u64().unwrap() as usize;
+        let cost = batch["cost"].as_i64().unwrap();
+        *batch = Value::Null;
+        let mut amounts = Earnings::default();
         let mut received = 0;
         let labels = std::iter::from_fn(|| {
             let id = jobs.next()?;
             received += 1;
             Some(amounts.record(read(lookup_id(&mut buffer, prefix, id)), who))
         });
-        receipt_labels(&mut result, summary, labels.take(count));
+        let fields = receipt_values(summary, labels.take(count));
         if received != count {
             return Err("Batch counts exceed the number of IDs".into());
         }
         let mut row = Vec::with_capacity(Earnings::COLUMNS.len() + labels_for.len());
-        row.extend(amounts.amounts(batch["cost"].as_i64().unwrap()));
-        row.extend(labels_for.map(|key| result[key].take()));
-        rows.push(Value::Array(row));
+        row.extend(amounts.amounts(cost));
+        row.extend(fields);
+        *batch = Value::Array(row);
     }
     if jobs.next().is_some() {
         return Err("Batch counts do not cover all IDs".into());
     }
     let columns: Vec<_> = Earnings::COLUMNS.into_iter().chain(labels_for).collect();
     let mut reply = json!({"who":who,"day":ledger.day,"columns":columns});
-    reply["rows"] = Value::Array(rows);
+    reply["rows"] = Value::Array(batches);
     Ok(reply)
 }
 
@@ -6409,11 +6422,15 @@ fn change_ranges(positions: Vec<usize>) -> Value {
 }
 
 fn encode_labels(result: &mut Value, phases: impl Iterator<Item = Option<&'static str>>) {
+    phase_codes(phases).finish(result);
+}
+
+fn phase_codes(phases: impl Iterator<Item = Option<&'static str>>) -> PhaseCodes {
     let mut encoded = PhaseCodes::new(phases.size_hint().0);
     for label in phases {
         encoded.push(label);
     }
-    encoded.finish(result);
+    encoded
 }
 
 struct PhaseCodes {
@@ -8573,4 +8590,31 @@ fn prepare_group_matches_individual_reviews_and_only_replaces_complete_groups() 
     );
     assert_eq!(ask(2, "prepare_group", plans)["result"]["isError"], true);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn earnings_rows_reuse_the_batch_allocation_and_reject_a_short_last_batch() {
+    let ledger = deals::Ledger::default();
+    let mut ids = json!({"prefix":"일","first":"00000","count":32768});
+    let costs = || (0..256).map(|i| json!({"count":128,"cost":i})).collect::<Vec<_>>();
+    for summary in [false, true] {
+        let input = costs();
+        let address = input.as_ptr();
+        let answer = batch_earnings(&ledger, "m", &ids, input, summary).unwrap();
+        let rows = answer["rows"].as_array().unwrap();
+        assert_eq!(rows.as_ptr(), address);
+        assert_eq!(rows.len(), 256);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row[6], -(i as i64));
+            if summary {
+                assert_eq!(row[7], 128);
+                assert_eq!(row[8], json!({"missing":128}));
+            } else {
+                assert_eq!(row[7], "A".repeat(128));
+                assert_eq!(row[8], json!({"A":"missing"}));
+            }
+        }
+    }
+    ids["count"] = json!(32767);
+    assert!(batch_earnings(&ledger, "m", &ids, costs(), true).is_err());
 }
