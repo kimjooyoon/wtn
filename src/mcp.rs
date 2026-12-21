@@ -2005,6 +2005,7 @@ struct RangeReceipt {
     parts: Vec<ReceiptPart>,
 }
 
+#[derive(Default)]
 struct ReceiptPart {
     last: u32,
     count: u16,
@@ -2024,12 +2025,11 @@ impl RangeReceipt {
         let batches = cost.as_array();
         let len = batches.map_or(1, Vec::len);
         let size = |i: usize| batches.map_or(total, |list| list[i]["count"].as_u64().unwrap() as usize);
-        if let Some(last) = slot
-            && last.ids == *ids
-            && last.who == who
+        let current =
+            slot.as_mut().filter(|r| r.ids == *ids && r.who == who).and_then(|r| r.refresh(ledger).map(|()| r));
+        if let Some(last) = &current
             && last.parts.len() == len
-            && last.parts.iter().enumerate().all(|(i, part)| usize::from(part.count) == size(i))
-            && last.refresh(ledger).is_some()
+            && last.parts.iter().enumerate().all(|(i, p)| usize::from(p.count) == size(i))
         {
             return Ok(last.result(ledger.day, cost));
         }
@@ -2041,23 +2041,73 @@ impl RangeReceipt {
         let Some((prefix, width, JobNumbers::Range(mut numbers))) = job_range(ids) else {
             return Err("Invalid job range".into());
         };
-        let marker = ledger.track_claims(prefix, width, numbers.clone()).ok_or("Empty job range")?;
-        let (_, mut jobs) = distinct_job_ids(ids)?;
-        let mut read = ledger.claim_views();
+        let range = numbers.clone();
         let mut parts = Vec::with_capacity(len);
         for count in (0..len).map(size) {
             let last = numbers.nth(count - 1).unwrap();
-            let mut amounts = Earnings::default();
-            let mut counts = ClaimCounts::default();
-            for _ in 0..count {
-                counts.add(amounts.record(read(jobs.next().unwrap()), who));
+            parts.push(ReceiptPart { last, count: count.try_into().unwrap(), ..ReceiptPart::default() });
+        }
+        if let Some(last) = current {
+            last.repartition(ledger, parts, prefix, width);
+            return Ok(last.result(ledger.day, cost));
+        }
+        let marker = ledger.track_claims(prefix, width, range).ok_or("Empty job range")?;
+        let (_, mut jobs) = distinct_job_ids(ids)?;
+        let mut read = ledger.claim_views();
+        for part in &mut parts {
+            for _ in 0..part.count {
+                part.counts.add(part.amounts.record(read(jobs.next().unwrap()), who));
             }
-            parts.push(ReceiptPart { last, count: count.try_into().unwrap(), amounts, counts });
         }
         let receipt = Self { marker, ids: ids.clone(), who: who.into(), parts };
         let result = receipt.result(ledger.day, cost);
         *slot = Some(receipt);
         Ok(result)
+    }
+
+    // Each old part donates its totals to the largest overlap. Only the
+    // remaining IDs need a lookup, even if the number of parts changes.
+    fn repartition(&mut self, ledger: &deals::Ledger, mut next: Vec<ReceiptPart>, prefix: &str, width: usize) {
+        let step = self.ids["step"].as_u64().unwrap_or(1) as u32;
+        let first = |p: &ReceiptPart| p.last - (u32::from(p.count) - 1) * step;
+        let mut read = ledger.claim_views();
+        let mut id = String::with_capacity(prefix.len() + 9);
+        id.push_str(prefix);
+        let mut start = 0;
+        for mut old in self.parts.drain(..) {
+            let low = first(&old);
+            let mut end = start;
+            while next[end].last < old.last {
+                end += 1;
+            }
+            let targets = &mut next[start..=end];
+            let keep =
+                targets.iter().enumerate().max_by_key(|(_, p)| p.last.min(old.last) - low.max(first(p))).unwrap().0;
+            for (i, target) in targets.iter_mut().enumerate() {
+                if i == keep {
+                    continue;
+                }
+                let mut moved = Earnings::default();
+                for number in (low.max(first(target))..=old.last.min(target.last)).step_by(step as usize) {
+                    id.truncate(prefix.len());
+                    push_job_number(&mut id, number, width);
+                    let label = moved.record(read(&id), &self.who);
+                    old.counts.0[label as usize] -= 1;
+                    target.counts.add(label);
+                }
+                old.amounts.gross -= moved.gross;
+                old.amounts.free -= moved.free;
+                old.amounts.earned -= moved.earned;
+                target.amounts.include(moved);
+            }
+            let target = &mut targets[keep];
+            target.amounts.include(old.amounts);
+            for (dest, n) in target.counts.0.iter_mut().zip(old.counts.0) {
+                *dest += n;
+            }
+            start = end + usize::from(next[end].last == old.last);
+        }
+        self.parts = next;
     }
 
     fn refresh(&mut self, ledger: &deals::Ledger) -> Option<()> {
@@ -2213,6 +2263,12 @@ struct Earnings {
 }
 
 impl Earnings {
+    fn include(&mut self, other: Self) {
+        self.gross += other.gross;
+        self.free += other.free;
+        self.earned += other.earned;
+    }
+
     fn record(&mut self, claim: Option<deals::ClaimView<'_>>, who: &str) -> ClaimLabel {
         let Some(c) = claim else { return ClaimLabel::Missing };
         let label = claim_label(c.phase, c.by, who);

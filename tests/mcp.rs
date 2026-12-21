@@ -6378,3 +6378,46 @@ fn earnings_count_a_full_range_and_remove_the_last_empty_bucket() {
     assert_eq!(row(2)["rows"][1][8], json!({"missing":32766,"offered":1}));
     assert_eq!(row(3)["counts"], json!({"missing":32766,"offered":2}));
 }
+
+#[test]
+fn earnings_split_and_merge_reconcile_changed_jobs_with_fresh_reads() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-reshuffle-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let mut data = String::from("deposit p 100000\ndeposit m 100000\n");
+    let ids: Vec<_> = (0..512).map(|i| format!("주문{:03}", 99 + 3 * i)).collect();
+    for (i, id) in ids.iter().enumerate() {
+        if i % 5 == 0 {
+            continue;
+        }
+        data += &format!("offer {id} p {}\n", 10 + i % 13);
+        if i % 5 == 1 {
+            data += &format!("claim {id} m\naccept {id} p\n");
+        }
+    }
+    fs::write(&path, &data).unwrap();
+    let range = json!({"prefix":"주문","first":"099","count":512,"step":3,"grow":true});
+    let text = json!(ids.join(" "));
+    let mut calls = Vec::new();
+    for sizes in [&[512][..], &[1, 510, 1], &[300, 1, 1, 1, 209], &[1, 1, 1, 509], &[256, 256], &[255, 257], &[512]] {
+        let cost: Vec<_> = sizes.iter().enumerate().map(|(i, count)| json!({"count":count,"cost":i+3})).collect();
+        for input in [&range, &text] {
+            calls.push(("earnings", json!({"who":"m","ids":input,"summary":true,"cost":cost,"revision":"latest"})));
+        }
+    }
+    let replies = session_after(&dir.0, &[], calls, |i| {
+        if i == 3 || i == 9 {
+            let id = &ids[if i == 3 { 302 } else { 255 }];
+            let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            if i == 9 {
+                writeln!(f, "offer {id} p 18").unwrap();
+            }
+            writeln!(f, "claim {id} m\naccept {id} p").unwrap();
+        }
+    });
+    for pair in replies.as_chunks::<2>().0 {
+        let result = &pair[0]["result"]["structuredContent"];
+        assert!(result["rows"].is_array(), "{:?}", pair[0]);
+        assert_eq!(result, &pair[1]["result"]["structuredContent"]);
+    }
+}
