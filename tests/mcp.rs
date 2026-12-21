@@ -6926,3 +6926,49 @@ fn zlib_delivery_requires_judged_work_and_explicit_read() {
     assert_eq!(received[4]["result"]["isError"], true);
     assert_eq!(received[5]["result"]["structuredContent"]["value"], "wtn-z1:1:invalid");
 }
+
+#[test]
+fn compact_quotes_preserve_order_errors_refusals_and_revisions() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-positions-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    fs::write(
+        dir.0.join("market.needs"),
+        "product p by bob gives x cost=5\nneed n by ann wants x\nneed poor by cy wants x\n",
+    )
+    .unwrap();
+    let file = dir.0.join("market.deals");
+    let initial = "deposit ann 100\ndeposit bob 100\n";
+    fs::write(&file, initial).unwrap();
+    let ids = ["bad", "n", "bad", "poor", "n"];
+    let compact = ("quotes", json!({"needs":ids,"compact":true}));
+    let replies = session(
+        &dir.0,
+        &[],
+        vec![("quotes", json!({"needs":ids})), compact.clone(), ("quotes", json!({"needs":ids,"compact":"true"}))],
+    );
+    let page = &replies[1]["result"]["structuredContent"];
+    assert_eq!(page["positions"], json!([0, 1, 0, 2, 1]));
+    assert_eq!(page["items"].as_array().unwrap().len(), 3);
+    for (i, index) in page["positions"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(
+            page["items"][index.as_u64().unwrap() as usize],
+            replies[0]["result"]["structuredContent"]["items"][i]
+        );
+    }
+    assert!(page["items"][0]["error"].is_string());
+    assert!(page["items"][2]["refused"].is_string());
+    assert_eq!(
+        serde_json::from_str::<Value>(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap(),
+        *page
+    );
+    assert_eq!(replies[2]["error"]["code"], -32602);
+    assert_eq!(fs::read_to_string(&file).unwrap(), initial);
+    let refreshed = session_after(&dir.0, &[], vec![compact.clone(), compact], |i| {
+        if i == 0 {
+            fs::write(&file, format!("{initial}deposit ann 1\n")).unwrap();
+        }
+    });
+    for (i, reply) in refreshed.iter().enumerate() {
+        assert_eq!(reply["result"]["structuredContent"]["items"][1]["balance"], 100 + i);
+    }
+}

@@ -617,7 +617,15 @@ const TOOLS: &[Tool] = &[
     Tool(
         "quotes",
         "Compare up to 64 independent quotes. Items follow input order and may contain an error. No funds reserved.",
-        &[("needs", Names(64))],
+        &[
+            ("needs", Names(64)),
+            (
+                "compact",
+                Flag(
+                    "Return one item per distinct need in first-seen order. positions maps every input to its zero-based item, including errors.",
+                ),
+            ),
+        ],
         false,
     ),
     Tool(
@@ -6635,6 +6643,8 @@ enum Payload {
     Columns(Box<Ceilings>),
     Repeated(RepeatedPhases),
     Positions(Box<PositionPage>),
+    Quotes { items: OrderedQuotes },
+    CompactQuotes { items: Vec<Value>, positions: Vec<u8> },
 }
 
 struct RepeatedPhases(Value, usize);
@@ -9679,6 +9689,48 @@ impl RouterCache {
     }
 }
 
+struct OrderedQuotes(Vec<Value>, Vec<u8>);
+
+impl serde::Serialize for OrderedQuotes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.1.iter().map(|&i| &self.0[i as usize]))
+    }
+}
+
+fn quote_rows(
+    ids: &[Value],
+    compact: bool,
+    mut query: impl FnMut(&str) -> Result<Value, String>,
+) -> Result<Payload, String> {
+    let mut distinct = std::collections::HashMap::with_capacity(ids.len());
+    let mut items = Vec::new();
+    let mut positions = Vec::with_capacity(ids.len());
+    let mut bytes = 1;
+    for key in ids {
+        let id = key.as_str().ok_or("expected a need ID")?;
+        let (index, size) = match distinct.get(id).copied() {
+            Some((index, size)) => (index, if compact { 0 } else { size }),
+            None => {
+                let row = query(id).unwrap_or_else(|error| json!({"id":id,"error":error}));
+                let entry = (u8::try_from(items.len()).map_err(|_| "too many quotes")?, json_bytes(&row) + 1);
+                distinct.insert(id, entry);
+                items.push(row);
+                entry
+            }
+        };
+        bytes += size;
+        if bytes > LIMIT + 1 {
+            return Err("Combined items exceed 1 MiB. Request fewer IDs or use a single lookup.".into());
+        }
+        positions.push(index);
+    }
+    Ok(if compact {
+        Payload::CompactQuotes { items, positions }
+    } else {
+        Payload::Quotes { items: OrderedQuotes(items, positions) }
+    })
+}
+
 #[derive(Default)]
 struct Quotes {
     needs: String,
@@ -9689,20 +9741,34 @@ struct Quotes {
 }
 
 impl Quotes {
+    fn unpack(entry: &PackedQuote) -> Result<Cow<'_, str>, String> {
+        let text = entry.as_deref().map_err(|e| e.to_string())?;
+        if text.starts_with(delivery::PREFIX) {
+            delivery::decode(text).map(Cow::Owned)
+        } else {
+            Ok(Cow::Borrowed(text))
+        }
+    }
+
     fn alias(&self, id: &str) -> Option<market::Quote> {
         let mut rows = self.aliases.as_slice();
         while let [index, len, rest @ ..] = rows {
             let (name, tail) = rest.split_at(*len as usize);
             if name == id.as_bytes() {
                 let (old, packed, _) = &self.entries[*index as usize];
-                return market::Quote::renamed(old, id, packed.as_ref().ok()?);
+                return market::Quote::renamed(old, id, &Self::unpack(packed).ok()?);
             }
             rows = tail;
         }
         None
     }
 
+    #[cfg(test)]
     fn answer(&mut self, m: &mut Market, args: &Value, slots: usize) -> Result<Value, String> {
+        self.payload(m, args, slots).map(|v| serde_json::to_value(v).unwrap())
+    }
+
+    fn payload(&mut self, m: &mut Market, args: &Value, slots: usize) -> Result<Payload, String> {
         let (doc, needs) = m.needs.read_versioned()?;
         let (ledger, deals) = m.deals.read_versioned()?;
         if self.needs != needs || self.deals != deals {
@@ -9710,8 +9776,8 @@ impl Quotes {
         }
         let mut quote = |id: &str| {
             if let Some((_, reply, _)) = self.entries.iter().rev().find(|(key, _, _)| key.as_ref() == id) {
-                let text = reply.as_ref().map_err(|e| e.to_string())?;
-                let saved: market::Quote = serde_json::from_str(text).expect("internally serialized quote");
+                let text = Self::unpack(reply)?;
+                let saved: market::Quote = serde_json::from_str(&text).map_err(|e| e.to_string())?;
                 return Ok(saved.response(id));
             }
             if let Some(q) = self.alias(id) {
@@ -9725,7 +9791,7 @@ impl Quotes {
                 tag = hash.finish();
                 let (index, (old, packed, _)) =
                     self.entries.iter().enumerate().rev().find(|(_, (_, value, key))| *key == tag && value.is_ok())?;
-                Some((index, market::Quote::rebind(doc, ledger, old, n, packed.as_ref().ok()?)?))
+                Some((index, market::Quote::rebind(doc, ledger, old, n, &Self::unpack(packed).ok()?)?))
             });
             if let Some(Some((index, q))) = shared {
                 if let Ok(len) = u8::try_from(id.len())
@@ -9740,7 +9806,17 @@ impl Quotes {
             let reply = market::Quote::plan(doc, ledger, id);
             let packed = reply
                 .as_ref()
-                .map(|q| serde_json::to_string(q).unwrap().into_boxed_str())
+                .map(|q| {
+                    let text = serde_json::to_string(q).unwrap();
+                    if id.len() + text.len() > 8192
+                        && id.len() < 8192
+                        && let Ok(smaller) = delivery::encode(&text)
+                    {
+                        smaller.into_boxed_str()
+                    } else {
+                        text.into_boxed_str()
+                    }
+                })
                 .map_err(|e| Box::<str>::from(e.as_str()));
             let size = id.len() + packed.as_deref().unwrap_or_else(|e| e).len();
             if size <= 8192 {
@@ -9756,7 +9832,11 @@ impl Quotes {
             }
             reply.map(|q| q.response(id))
         };
-        if let Some(id) = args["need"].as_str() { quote(id) } else { many(&args["needs"], quote) }
+        if let Some(id) = args["need"].as_str() {
+            quote(id).map(Payload::Plain)
+        } else {
+            quote_rows(args["needs"].as_array().unwrap(), args["compact"] == true, quote)
+        }
     }
 }
 
@@ -10075,7 +10155,9 @@ fn dispatch(
                     &format!("Invalid arguments for {}. Expected {}", tool.0, tool.schema(actor)["inputSchema"]),
                 ));
             }
-            let response = if tool.0 == "phase_changes" {
+            let response = if matches!(tool.0, "quote" | "quotes") {
+                cache.quotes.payload(m, args, sessions.len())
+            } else if tool.0 == "phase_changes" {
                 phase_changes(m, args, &mut sessions[slot])
             } else if tool.0 == "reuse_costs" {
                 reuse_costs(m, actor, args, &mut sessions[slot], &mut cache.market_curve)
@@ -10092,8 +10174,6 @@ fn dispatch(
                     prepare_group(m, actor.unwrap(), sessions, args)
                 } else if tool.0 == "commit_group" {
                     commit_group(m, actor.unwrap(), sessions, args)
-                } else if matches!(tool.0, "quote" | "quotes") {
-                    cache.quotes.answer(m, args, sessions.len())
                 } else {
                     let (left, rest) = sessions.split_at_mut(slot);
                     let (current, right) = rest.split_first_mut().unwrap();
@@ -10137,7 +10217,7 @@ fn dispatch(
                 Ok(value) => {
                     let fields = match &value {
                         Payload::Plain(v) | Payload::Repeated(RepeatedPhases(v, _)) => v,
-                        Payload::Columns(_) => &Value::Null,
+                        Payload::Columns(_) | Payload::Quotes { .. } | Payload::CompactQuotes { .. } => &Value::Null,
                         Payload::Positions(page) => &page.fields,
                     };
                     if multiplex && tool.0 == "reuse_exact" && args["save_policy"] == true {
@@ -14405,4 +14485,65 @@ fn sliding_phase_rows_match_independent_counts_for_shuffled_ranges() {
             }
         }
     }
+}
+
+#[test]
+fn quote_rows_count_wire_bytes_and_evaluate_each_id_once() {
+    let ids = vec![json!("a"); 64];
+    for compact in [false, true] {
+        let mut count = 0;
+        let payload = quote_rows(&ids, compact, |_| {
+            count += 1;
+            Ok(json!("x".repeat(16381)))
+        })
+        .unwrap();
+        assert_eq!(count, 1);
+        let body = serde_json::to_value(payload).unwrap();
+        assert_eq!(body["items"].as_array().unwrap().len(), if compact { 1 } else { 64 });
+        assert_eq!(body.get("positions").is_some(), compact);
+    }
+    assert!(quote_rows(&ids, false, |_| Ok(json!("x".repeat(16382)))).is_err());
+    assert!(quote_rows(&ids, true, |_| Ok(json!("x".repeat(LIMIT)))).is_err());
+}
+
+#[test]
+fn oversized_quotes_share_bounded_storage_until_either_input_changes() {
+    let dir = std::env::temp_dir().join(format!("wtn-big-quote-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let goals: Vec<_> = (0..256).map(|i| format!("goal{i}")).collect();
+    let mut text = String::new();
+    for goal in &goals {
+        text += &format!("product unit{goal} by provider gives {goal} cost=2\n");
+    }
+    let wants = goals.join(" ");
+    for id in ["job", "next"] {
+        text += &format!("need {id} by pool wants {wants} cost<=512\n");
+    }
+    let catalog = dir.join("market.needs");
+    let ledger = dir.join("market.deals");
+    let funds = "deposit pool 5000\ndeposit provider 950\n";
+    std::fs::write(&catalog, &text).unwrap();
+    std::fs::write(&ledger, funds).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut cache = Quotes::default();
+    let args = json!({"needs":["job","next","job"],"compact":true});
+    let first = cache.answer(&mut market, &args, 1).unwrap();
+    assert_eq!(cache.entries.len(), 1);
+    assert!(Quotes::unpack(&cache.entries[0].1).unwrap().len() > 8192);
+    assert!(cache.bytes + cache.aliases.len() <= 8192);
+    assert_eq!(first["positions"], json!([0, 1, 0]));
+    assert_eq!(cache.answer(&mut market, &args, 1).unwrap(), first);
+    for (index, id) in ["job", "next"].into_iter().enumerate() {
+        assert_eq!(
+            first["items"][index],
+            market::Quote::plan(market.needs.read().unwrap(), market.deals.read().unwrap(), id).unwrap().response(id)
+        );
+    }
+    std::fs::write(&ledger, format!("{funds}grant pool 1\n")).unwrap();
+    let changed = cache.answer(&mut market, &args, 1).unwrap();
+    assert_ne!(changed["items"][1]["quote_id"], first["items"][1]["quote_id"]);
+    std::fs::write(&catalog, format!("{text}product cheap by provider gives {wants} cost=25\n")).unwrap();
+    let cheaper = cache.answer(&mut market, &args, 1).unwrap();
+    assert_eq!(cheaper["items"][1]["cost"], 25);
+    std::fs::remove_dir_all(dir).unwrap();
 }

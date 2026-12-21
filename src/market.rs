@@ -828,8 +828,15 @@ impl Quote {
             let free = free.min(cost);
             lines::json!({"free":free,"earned":cost-free})
         });
-        lines::json!({"need":need,"payer":payer,"cost":cost,"spend":spend,"stake":stake,"balance":balance,
-            "shortfall":(cost+stake).saturating_sub(balance),"offers":offers,"warnings":warnings,"quote_id":quote_id,"refused":refused})
+        let mut result = lines::json!({"need":need,"cost":cost,"stake":stake,"balance":balance,
+            "shortfall":(cost+stake).saturating_sub(balance)});
+        result["payer"] = payer.into();
+        result["spend"] = spend.into();
+        result["offers"] = offers.into();
+        result["warnings"] = warnings.into();
+        result["quote_id"] = quote_id.into();
+        result["refused"] = refused.into();
+        result
     }
 }
 
