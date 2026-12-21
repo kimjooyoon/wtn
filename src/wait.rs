@@ -112,7 +112,16 @@ fn same_history(template: &mut Vec<String>, who: &str, note: &str) -> bool {
         }
         *template = candidate;
     }
-    template.join(who) == note
+    let mut rest = note;
+    for (i, part) in template.iter().enumerate() {
+        if i != 0 {
+            let Some(tail) = rest.strip_prefix(who) else { return false };
+            rest = tail;
+        }
+        let Some(tail) = rest.strip_prefix(part.as_str()) else { return false };
+        rest = tail;
+    }
+    rest.is_empty()
 }
 
 type Ranges = Vec<[usize; 2]>;
@@ -259,6 +268,27 @@ impl Idle {
         hash.finalize().into()
     }
 
+    fn pending<'a>(
+        &mut self,
+        key: [u8; 32],
+        actions: &mut Actions<'_>,
+        who: &str,
+        remembered: &'a str,
+        limit: usize,
+        pack: Option<&mut Packed>,
+    ) -> Option<(Vec<&'a str>, Vec<lines::Name>)> {
+        if self.keys.contains(&key) {
+            return None;
+        }
+        let mut told = history_keys(remembered);
+        let new = unseen(actions, who, &mut told, limit, pack);
+        if new.is_empty() && told.len() == remembered.lines().count() {
+            self.insert(key);
+            return None;
+        }
+        Some((told, new))
+    }
+
     fn insert(&mut self, key: [u8; 32]) {
         if self.keys.len() <= u8::MAX as usize {
             self.keys.push(key);
@@ -277,21 +307,17 @@ impl Market {
         let (ledger, deals) = self.deals.read_versioned()?;
         let (document, needs) = self.needs.ready_versioned(["gaps"])?;
         let key = Idle::key(&deals, &needs, who, &remembered);
-        if self.idle.keys.contains(&key) {
-            return Ok("[]".into());
-        }
-        let mut told = history_keys(&remembered);
         let mut actions = Actions::new(ledger, document);
         let mut pack = Packed::default();
-        let new = unseen(&mut actions, who, &mut told, DRAIN_LINES, Some(&mut pack));
+        let Some((mut told, new)) =
+            self.idle.pending(key, &mut actions, who, &remembered, DRAIN_LINES, Some(&mut pack))
+        else {
+            return Ok("[]".into());
+        };
         let answer = serde_json::to_string(&pack.rows).map_err(|e| e.to_string())?;
         drop(pack);
-        if !new.is_empty() || told.len() != remembered.lines().count() {
-            record_page(&mut told, &new);
-            self.deals.remember(who, &told.join("\n"));
-        } else {
-            self.idle.insert(key);
-        }
+        record_page(&mut told, &new);
+        self.deals.remember(who, &told.join("\n"));
         Ok(answer)
     }
 
@@ -340,7 +366,9 @@ impl Market {
                     break;
                 }
             }
-            let mut actions = Actions::new(self.deals.read()?, self.needs.ready(["gaps"])?);
+            let (ledger, deals) = self.deals.read_versioned()?;
+            let (document, needs) = self.needs.ready_versioned(["gaps"])?;
+            let mut actions = Actions::new(ledger, document);
             let ((fresh, mixed), prior) = if grouped {
                 let fresh = notes.iter().filter_map(|(who, note)| (note.as_deref() == Some("")).then_some(*who));
                 let prior = notes.iter().filter_map(|(who, note)| note.is_none().then_some(*who));
@@ -365,8 +393,10 @@ impl Market {
                     Err(_) => std::slice::from_ref(&who),
                 };
                 let remembered = remembered.unwrap_or_else(|| template.join(who));
-                let mut told = history_keys(&remembered);
-                let new = unseen(&mut actions, who, &mut told, limit, None);
+                let key = Idle::key(&deals, &needs, who, &remembered);
+                let Some((mut told, new)) = self.idle.pending(key, &mut actions, who, &remembered, limit, None) else {
+                    continue;
+                };
                 if !new.is_empty() {
                     record_page(&mut told, &new);
                     if let Some(ready) = &mut ready {
@@ -386,12 +416,10 @@ impl Market {
                     } else {
                         notes_by_text.entry(parts(who, told.into_iter())).or_default().extend_from_slice(recipients);
                     }
-                } else if told.len() != remembered.lines().count() {
-                    if recipients.len() > 1 {
-                        notes_by_text.entry(parts(who, told.into_iter())).or_default().extend_from_slice(recipients);
-                    } else {
-                        updates.push((who, told.join("\n")));
-                    }
+                } else if recipients.len() > 1 {
+                    notes_by_text.entry(parts(who, told.into_iter())).or_default().extend_from_slice(recipients);
+                } else {
+                    updates.push((who, told.join("\n")));
                 }
             }
         }
@@ -534,4 +562,23 @@ fn idle_drain_bounds_storage_and_checks_the_whole_key() {
     assert!(!idle.keys.contains(&[7; 32]));
     assert!(idle.keys.contains(&[8; 32]));
     assert_ne!(Idle::key("d", "n", "ab", "c"), Idle::key("d", "n", "a", "bc"));
+}
+
+#[test]
+fn shared_history_requires_exact_substitution() {
+    let mut template = Vec::new();
+    let first = "give ann.task ann TEXT\nadd prove t ann 내용";
+    assert!(same_history(&mut template, "ann", first));
+    let next = "give ann.task 영 TEXT\nadd prove t 영 내용";
+    assert!(same_history(&mut template, "영", next));
+    for bad in [
+        next.replace("ann.task", "영.task"),
+        next.replace("t 영", "t 영희"),
+        next.replace("내용", "내역"),
+        next.replace("TEXT", "TExT"),
+        format!("{next}\n"),
+        next.lines().next().unwrap().into(),
+    ] {
+        assert!(!same_history(&mut template, "영", &bad));
+    }
 }

@@ -2458,3 +2458,41 @@ fn idle_drain_preserves_delivery_across_rotation_and_eviction() {
     assert_eq!(market.drain("a256").unwrap(), "[]");
     assert_eq!(market.drain("a0").unwrap(), a);
 }
+
+#[test]
+fn idle_poll_routes_recheck_each_recipient_and_prune_stale_notes() {
+    let folder = Folder::new("idle-poll-routes");
+    let mut market = folder.market(
+        "need n by ann wants x",
+        "deposit ann 1000\ndeposit bob 100\ndeposit cy 100\noffer first ann 5 bob\noffer last ann 5 cy",
+    );
+    let mut writer = Market::open(folder.0.to_str().unwrap()).unwrap();
+    for (who, id) in [("bob", "first"), ("cy", "last")] {
+        assert!(market.drain(who).unwrap().contains(id));
+    }
+    let names = "bob cy ann bob";
+    let routes = [
+        ("poll", names, "{}"),
+        ("poll-index", "1 cy bob ann", "[[],[]]"),
+        ("poll-groups", names, "[]"),
+        ("poll-pages", "50 bob ann cy", "[]"),
+        ("poll-drain", "bob", "[]"),
+    ];
+    for (tool, args, empty) in routes {
+        assert_eq!(market.ask(tool, args).unwrap(), empty);
+    }
+    let cy = writer.deals.remembered("cy");
+    writer.deals.remember("bob", "");
+    let page = market.ask("poll-index", "1 bob cy").unwrap();
+    assert!(page.contains("first") && !page.contains("last"));
+    assert_eq!(writer.deals.remembered("cy"), cy);
+    writer.ask("add", "day\ncancel first ann").unwrap();
+    assert_eq!(market.ask("poll-groups", "bob cy").unwrap(), "[]");
+    assert!(writer.deals.remembered("bob").is_empty());
+    assert_eq!(writer.deals.remembered("cy"), cy);
+    writer.ask("add", "product p by cy gives x cost=10").unwrap();
+    assert!(market.ask("poll-pages", "1 bob ann cy").unwrap().contains("buy n # costs 10"));
+    for (tool, args, empty) in routes {
+        assert_eq!(market.ask(tool, args).unwrap(), empty);
+    }
+}
