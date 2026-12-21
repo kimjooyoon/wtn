@@ -1257,9 +1257,9 @@ impl Tool {
                     let limit = args["limit"].as_u64().unwrap_or(10) as usize;
                     let costs = args["costs"].as_array();
                     let floor = costs.into_iter().flatten().fold(unit, |low, c| low.min(c.as_u64().unwrap()));
+                    let mut scratch = Vec::new();
                     let ranked =
-                        rank_arrivals(ledger, who, floor, limit, "", added.iter().map(|id| id.as_str()), false)
-                            .map(|(order, _)| order);
+                        rank_changes(&mut scratch, ledger, who, floor, limit, &added, false).map(|(order, _)| order);
                     page["reuse"] = if let Some(costs) = costs {
                         // All positive-margin selections are prefixes of this one ranking.
                         let mut orders: Vec<_> = ranked.collect();
@@ -1764,6 +1764,7 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
     let mut seen = [false; 256];
     let mut bytes = 0;
     let mut jobs = 0;
+    let mut ranking = Vec::new();
     for mut item in plans {
         let slot = item["slot"].as_u64().unwrap() as usize;
         let Some(session) = sessions.get(slot).filter(|s| s.ready) else {
@@ -1776,7 +1777,7 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
             return Err(format!("slot {slot}: private ticket pending"));
         }
         let mut temp = Session { slot: session.slot, ..Session::default() };
-        let view = ExactView::Shared { ledger, revision: &revision, compact };
+        let view = ExactView::Shared { ledger, revision: &revision, compact, ranking: &mut ranking };
         let mut plan =
             exact_plan(view, who, &mut item, &mut temp, (&[], &[])).map_err(|e| format!("slot {slot}: {e}"))?;
         let batch = temp.pending.ok_or_else(|| format!("slot {slot}: no eligible batch"))?;
@@ -1791,6 +1792,7 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
         }
         results.push(plan);
     }
+    drop(ranking);
     // Sort borrowed names, never the reviewed event sequence.
     let mut ids = Vec::with_capacity(jobs);
     for (_, batch) in &staged {
@@ -3214,20 +3216,39 @@ fn lookup_id<'a>(buffer: &'a mut String, prefix: &str, id: &'a str) -> &'a str {
     buffer
 }
 
-fn rank_arrivals<'a>(
+// Array positions and byte offsets follow the validated lexical order. Only
+// these positions, never references into a previous plan, enter shared scratch.
+type ArrivalRow<K> = std::cmp::Reverse<(u64, u64, std::cmp::Reverse<K>, lines::Name, bool)>;
+
+fn rank_changes<'a, 'id: 'a>(
+    scratch: &'a mut Vec<ArrivalRow<&'id str>>,
     ledger: &deals::Ledger,
     who: &str,
     unit: u64,
     limit: usize,
-    prefix: &'a str,
-    added: impl IntoIterator<Item = &'a str>,
+    added: &'id std::collections::BTreeSet<lines::Name>,
     exact: bool,
 ) -> impl ExactSizeIterator<Item = (ReuseOrder, u64)> + 'a {
+    let names = added.iter().map(|id| (id.as_str(), id.as_str()));
+    rank_arrivals(scratch, ledger, who, (unit, limit), ("", exact), names, std::convert::identity)
+}
+
+fn rank_arrivals<'s, 'a: 's, K: Ord>(
+    scratch: &'s mut Vec<ArrivalRow<K>>,
+    ledger: &deals::Ledger,
+    who: &str,
+    terms: (u64, usize),
+    query: (&'a str, bool),
+    added: impl IntoIterator<Item = (K, &'a str)>,
+    resolve: impl Fn(K) -> &'a str + 's,
+) -> impl ExactSizeIterator<Item = (ReuseOrder, u64)> + 's {
     use std::cmp::Reverse;
-    let mut best = std::collections::BinaryHeap::new();
+    let (prefix, exact) = query;
+    let (unit, limit) = terms;
+    let mut best = std::collections::BinaryHeap::from(std::mem::take(scratch));
     let mut buffer = prefix.to_owned();
     let mut sources = ledger.paid_sources(who);
-    for id in added {
+    for (key, id) in added {
         let Some(c) = available_offer(ledger, lookup_id(&mut buffer, prefix, id), who) else { continue };
         let earned = c.reward.split_fee().1.earned;
         if earned <= unit || c.proof.is_empty() || (exact && !c.proof.starts_with("sha256-")) {
@@ -3238,7 +3259,7 @@ fn rank_arrivals<'a>(
             continue;
         }
         let Some(source) = sources.lookup(c.proof).cloned() else { continue };
-        let row = Reverse((earned, c.amount, Reverse(id), source, !c.by.is_empty()));
+        let row = Reverse((earned, c.amount, Reverse(key), source, !c.by.is_empty()));
         if best.len() == limit {
             // The cutoff above already rejected worse rows and later ties.
             // Replace the root without growing a full heap for one extra item.
@@ -3247,10 +3268,11 @@ fn rank_arrivals<'a>(
             best.push(row);
         }
     }
-    let mut rows = best.into_vec();
-    rows.sort_unstable();
-    rows.into_iter().map(move |Reverse((earned, amount, Reverse(id), src, assigned))| {
-        ((src, lookup_id(&mut buffer, prefix, id).into(), earned, assigned), amount)
+    *scratch = best.into_vec();
+    scratch.sort_unstable();
+    // Dropping a partially consumed drain also discards the unreviewed tail.
+    scratch.drain(..).map(move |Reverse((earned, amount, Reverse(key), src, assigned))| {
+        ((src, lookup_id(&mut buffer, prefix, resolve(key)).into(), earned, assigned), amount)
     })
 }
 
@@ -5807,7 +5829,7 @@ fn reuse_exact(
 
 enum ExactView<'a> {
     Single(&'a mut Market),
-    Shared { ledger: &'a deals::Ledger, revision: &'a str, compact: bool },
+    Shared { ledger: &'a deals::Ledger, revision: &'a str, compact: bool, ranking: &'a mut Vec<ArrivalRow<usize>> },
 }
 
 fn exact_plan(
@@ -5873,9 +5895,10 @@ fn exact_plan(
     let reuse_range = whole && range && saved.is_none();
     let (previous, declined) =
         if prepare && watch.is_none() { (session.pending.take(), session.declined.take()) } else { (None, None) };
-    let (ledger, revision) = match &mut view {
-        ExactView::Single(m) => session.watch_view(m)?,
-        ExactView::Shared { ledger, revision, .. } => (*ledger, (*revision).to_owned()),
+    let mut single = Vec::new();
+    let ((ledger, revision), ranking) = match &mut view {
+        ExactView::Single(m) => (session.watch_view(m)?, &mut single),
+        ExactView::Shared { ledger, revision, ranking, .. } => ((*ledger, (*revision).to_owned()), &mut **ranking),
     };
     if commit.or_else(|| args["if_revision"].as_str()).is_some_and(|r| r != revision) {
         return Err("ledger_changed: reconcile before submitting another batch".into());
@@ -6089,31 +6112,32 @@ fn exact_plan(
         String::new()
     };
     let from_retained = retained.is_some();
+    let mut arrivals = Vec::new();
+    let terms = (floor, rank_limit);
     let (scanned, orders): (_, Box<dyn Iterator<Item = ExactOrder>>) = if let Some(set) = retained {
         (set.ids.len(), Box::new(set.rank(ledger, &revision, who).take(rank_limit).map(ExactOrder::Retained)))
     } else if let Some(added) = &local {
-        (
-            added.len(),
-            Box::new(
-                rank_arrivals(ledger, who, floor, rank_limit, "", added.iter().map(|id| id.as_str()), true)
-                    .map(ExactOrder::candidate),
-            ),
-        )
+        let ranked = rank_changes(&mut arrivals, ledger, who, floor, rank_limit, added, true);
+        (added.len(), Box::new(ranked.map(ExactOrder::candidate)))
     } else if let Some(Value::Object(fields)) = &candidates {
         let prefix = fields["prefix"].as_str().unwrap();
-        let suffixes = fields["suffixes"].as_str().unwrap().split(' ');
-        (
-            suffixes.clone().count(),
-            Box::new(rank_arrivals(ledger, who, floor, rank_limit, prefix, suffixes, true).map(ExactOrder::candidate)),
-        )
+        let text = fields["suffixes"].as_str().unwrap();
+        let suffixes = text.split(' ');
+        let mut start = 0;
+        let indexed = suffixes.clone().map(|id| {
+            let at = start;
+            start += id.len() + 1;
+            (at, id)
+        });
+        let ranked = rank_arrivals(ranking, ledger, who, terms, (prefix, true), indexed, move |at| {
+            text[at..].split(' ').next().unwrap()
+        });
+        (suffixes.count(), Box::new(ranked.map(ExactOrder::candidate)))
     } else if let Some(Value::Array(ids)) = &candidates {
-        (
-            ids.len(),
-            Box::new(
-                rank_arrivals(ledger, who, floor, rank_limit, "", ids.iter().map(|id| id.as_str().unwrap()), true)
-                    .map(ExactOrder::candidate),
-            ),
-        )
+        let indexed = ids.iter().map(|id| id.as_str().unwrap()).enumerate();
+        let ranked =
+            rank_arrivals(ranking, ledger, who, terms, ("", true), indexed, move |at| ids[at].as_str().unwrap());
+        (ids.len(), Box::new(ranked.map(ExactOrder::candidate)))
     } else {
         let (scanned, orders) = ledger.exact_matches(who, floor, rank_limit);
         (scanned, Box::new(orders.map(|m| ExactOrder::Ranked((m.source, m.id, m.earned, m.amount, m.scanned)))))
@@ -6259,6 +6283,8 @@ fn exact_plan(
             sources.push(Value::String(source.into_owned().into_string()));
         }
     }
+    drop(single);
+    drop(arrivals);
     let facts =
         BatchTotals { count, scanned, gross, fee, earned, event_bytes: budget.map(|_| event_bytes), next_event_bytes };
     let (mut result, cost, margin, eligible) = if row {
@@ -7330,6 +7356,34 @@ fn covered_prices_match_a_fresh_search() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn arrival_scratch_drops_unread_rows_and_reuses_only_capacity() {
+    let mut ledger = deals::Ledger::default();
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    for event in ["deposit p 500", &format!("offer src p 10 {proof}"), "prove src m 78"] {
+        ledger.add(0, event).unwrap();
+    }
+    let ids = ["가", "나", "다", "라", "마"];
+    for id in ids {
+        ledger.add(0, &format!("offer {id} p 20 {proof}")).unwrap();
+    }
+    let mut scratch = Vec::new();
+    for (maker, n, expected) in [("m", 5, 5), ("other", 2, 0), ("m", 1, 1)] {
+        let names = &ids[ids.len() - n..];
+        let mut ranked =
+            rank_arrivals(&mut scratch, &ledger, maker, (1, 5), ("", true), names.iter().copied().enumerate(), |i| {
+                names[i]
+            });
+        assert_eq!(ranked.len(), expected);
+        if expected > 0 {
+            assert_eq!(ranked.next().unwrap().0.1.as_str(), names[0]);
+        }
+        drop(ranked);
+        assert!(scratch.is_empty());
+        assert!(scratch.capacity() >= ids.len());
     }
 }
 
