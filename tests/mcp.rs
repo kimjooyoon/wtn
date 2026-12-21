@@ -2692,14 +2692,20 @@ fn reuse_cost_ceiling_meets_margin_and_preserves_ticket() {
     let first = session(&dir.0, actor, vec![preview.clone()]);
     let ticket = &first[0]["result"]["structuredContent"]["ticket"];
     assert!(ticket.is_string());
+    let batch = ("reuse_costs", json!({"who":"m","costs":"ceiling","min_margin":[11,28,29,0],"limit":[2,2,2,1]}));
     let replies = session(
         &dir.0,
         actor,
-        vec![preview.clone(), quote(11, 2), ("commit_exact", json!({"ticket":ticket})), quote(11, 2), preview],
+        vec![preview.clone(), quote(11, 2), batch.clone(), ("commit_exact", json!({"ticket":ticket})), batch, preview],
     );
-    assert_eq!(replies[2]["result"]["structuredContent"]["status"], "paid");
-    assert_eq!(replies[3]["result"]["structuredContent"].get("max_unit_cost"), Some(&Value::Null));
-    assert_eq!(replies[4]["result"]["isError"], true);
+    let values = &replies[2]["result"]["structuredContent"];
+    assert_eq!(values["max_unit_cost"], json!([8, 0, null, 18]));
+    assert_eq!(values["revision"], get(1)["revision"]);
+    assert_eq!(replies[3]["result"]["structuredContent"]["status"], "paid");
+    let empty = &replies[4]["result"]["structuredContent"];
+    assert_ne!(empty["revision"], values["revision"]);
+    assert_eq!(empty["max_unit_cost"], json!([null, null, null, null]));
+    assert_eq!(replies[5]["result"]["isError"], true);
 }
 
 #[test]
@@ -6522,4 +6528,61 @@ fn earnings_split_and_merge_reconcile_changed_jobs_with_fresh_reads() {
         assert!(result["rows"].is_array(), "{:?}", pair[0]);
         assert_eq!(result, &pair[1]["result"]["structuredContent"]);
     }
+}
+
+#[test]
+fn ceiling_columns_match_scalar_queries_and_reject_partial_inputs() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-ceiling-columns-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    let mut data = format!("deposit p 500000\noffer src p 10 {proof}\nprove src m 78\n");
+    for i in 0..540 {
+        data.push_str(&format!("offer j{i} p {} {proof}\n", 2 + i / 3));
+    }
+    let file = dir.0.join("market.deals");
+    fs::write(&file, &data).unwrap();
+    let limits: Vec<_> = (0..256).map(|i| [512, 1, 2, 10, 511][i % 5]).collect();
+    let minima: Vec<_> = (0..256).map(|i| [0, 1, 19, 32768000000000u64, i as u64 * 111][(i / 5) % 5]).collect();
+    let mut calls = Vec::new();
+    for (m, n) in [(json!(minima), json!(limits)), (json!(minima), json!(512)), (json!(0), json!(limits))] {
+        calls.push(("reuse_costs", json!({"who":"m","costs":"ceiling","min_margin":m,"limit":n})));
+        for i in 0..256 {
+            calls.push((
+                "reuse_costs",
+                json!({"who":"m","costs":"ceiling","min_margin":m.get(i).unwrap_or(&m),"limit":n.get(i).unwrap_or(&n)}),
+            ));
+        }
+    }
+    let replies = session(&dir.0, &[], calls);
+    assert_eq!(replies.len(), 3 * 257);
+    for group in replies.as_chunks::<257>().0 {
+        let batch = &group[0]["result"]["structuredContent"];
+        assert!(batch["revision"].is_string());
+        assert!(batch.get("ticket").is_none());
+        for (i, item) in group[1..].iter().enumerate() {
+            let scalar = &item["result"]["structuredContent"];
+            assert_eq!(batch["revision"], scalar["revision"]);
+            for key in ["max_unit_cost", "count", "earned", "margin"] {
+                assert_eq!(batch[key].as_array().unwrap().len(), 256);
+                assert_eq!(batch[key][i], scalar[key]);
+            }
+        }
+    }
+    let mut bad = vec![];
+    for (costs, min, n) in [
+        (json!("curve"), json!([0]), json!(1)),
+        (json!([0]), json!(1), json!([1])),
+        (json!("ceiling"), json!([0]), json!([2, 1])),
+        (json!("ceiling"), json!([]), json!(2)),
+        (json!("ceiling"), json!(vec![1; 257]), json!(512)),
+        (json!("ceiling"), json!([0, -1]), json!(1)),
+        (json!("ceiling"), json!([0, 32768000000001u64]), json!(1)),
+        (json!("ceiling"), json!(1), json!([1, 513])),
+        (json!("ceiling"), json!(1), json!([0])),
+        (json!("ceiling"), json!([null]), json!(1)),
+    ] {
+        bad.push(("reuse_costs", json!({"who":"m","costs":costs,"min_margin":min,"limit":n})));
+    }
+    assert!(session(&dir.0, &[], bad).iter().all(|r| r["error"]["code"] == -32602));
+    assert_eq!(fs::read_to_string(file).unwrap(), data);
 }

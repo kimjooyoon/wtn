@@ -23,6 +23,10 @@ pub fn profitable_prefix(totals: &[u64], unit: u64) -> (usize, u64) {
 }
 
 pub fn unit_cost_ceiling(totals: &[u64], minimum: u64) -> Option<u64> {
+    ceiling_prefix(totals, minimum).map(|(unit, _, _)| unit)
+}
+
+pub fn ceiling_prefix(totals: &[u64], minimum: u64) -> Option<(u64, usize, u64)> {
     let target = minimum.max(1);
     if *totals.last()? < target {
         return None;
@@ -37,7 +41,8 @@ pub fn unit_cost_ceiling(totals: &[u64], minimum: u64) -> Option<u64> {
             high = mid;
         }
     }
-    Some((totals[low - 1] - target) / low as u64)
+    let earned = totals[low - 1];
+    Some(((earned - target) / low as u64, low, earned))
 }
 
 #[test]
@@ -59,6 +64,13 @@ fn ceiling_matches_every_integer_price_on_small_curves() {
                 margin > 0 && margin >= minimum
             });
             assert_eq!(unit_cost_ceiling(&totals, minimum), expected, "{rewards:?} {minimum}");
+            assert_eq!(
+                ceiling_prefix(&totals, minimum),
+                expected.map(|cost| {
+                    let n = rewards.iter().take_while(|&&reward| reward > cost).count();
+                    (cost, n, rewards[..n].iter().sum())
+                })
+            );
         }
     }
     assert_eq!(unit_cost_ceiling(&[u64::MAX], 0), Some(u64::MAX - 1));

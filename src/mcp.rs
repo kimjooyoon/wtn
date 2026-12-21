@@ -1016,10 +1016,14 @@ impl Tool {
             }));
         }
         if self.0 == "reuse_costs" {
+            for key in ["min_margin", "limit"] {
+                let scalar = props[key].take();
+                props[key] = json!({"oneOf":[scalar,{"type":"array","minItems":1,"maxItems":256,"items":scalar}]});
+            }
             let list = props["costs"].take();
             props["costs"] = json!({"oneOf":[list, {"const":"curve",
                 "description":"totals[i] sums the first i+1 positive earned rewards in descending order. Take rewards strictly above unit cost. Subtract count times cost and check a nonempty count and min_margin."},
-                {"const":"ceiling","description":"max_unit_cost is null when no profitable prefix meets min_margin, otherwise the greatest integer cost meeting it. count, earned and margin describe that prefix."}]});
+                {"const":"ceiling","description":"max_unit_cost is null when no profitable prefix meets min_margin, otherwise the greatest integer cost meeting it. count, earned and margin describe that prefix. Only for ceiling, min_margin and/or limit accept 1-256 aligned values. Scalars broadcast. With arrays all four result fields are arrays in input order."}]});
         }
         if self.0 == "offer_changes" {
             props["costs"]["description"] = json!(
@@ -1064,6 +1068,11 @@ impl Tool {
         let mut schema = json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
             "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|Policy|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
         schema["inputSchema"]["properties"] = props;
+        if self.0 == "reuse_costs" {
+            let input = &mut schema["inputSchema"];
+            input["if"] = json!({"properties":{"costs":{"const":"ceiling"}}});
+            input["else"] = json!({"properties":{"min_margin":{"type":"integer"},"limit":{"type":"integer"}}});
+        }
         if self.0 == "reuse_exact" {
             let input = &mut schema["inputSchema"];
             let terms = input["required"].take();
@@ -1089,6 +1098,12 @@ impl Tool {
         if matches!(self.0, "watch_phases" | "phase_changes")
             && args["counts_only"] == true
             && args["with_counts"] == true
+        {
+            return false;
+        }
+        if self.0 == "reuse_costs"
+            && let (Some(a), Some(b)) = (args["min_margin"].as_array(), args["limit"].as_array())
+            && a.len() != b.len()
         {
             return false;
         }
@@ -1261,6 +1276,14 @@ impl Tool {
                             })
                     }
                     Scan => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=256).contains(&n)),
+                    MinEarned(max) | Limit(max)
+                        if self.0 == "reuse_costs" && args["costs"] == "ceiling" && v.is_array() =>
+                    {
+                        let low = u64::from(matches!(kind, Limit(_)));
+                        let values = v.as_array().unwrap();
+                        (1..=256).contains(&values.len())
+                            && values.iter().all(|x| x.as_u64().is_some_and(|n| (low..=max).contains(&n)))
+                    }
                     MinEarned(max) => args.get(field).is_none() || v.as_u64().is_some_and(|n| n <= max),
                     Limit(max) => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=max).contains(&n)),
                     Amount => valid_reward(v),
@@ -5986,7 +6009,12 @@ fn reuse_costs(
     let who = args["who"].as_str().unwrap();
     lines::events::name(who, lines::events::LONG_NAME)?;
     let floor = costs.as_array().and_then(|list| list.iter().filter_map(Value::as_u64).min()).unwrap_or(0);
-    let limit = args["limit"].as_u64().unwrap_or(10) as usize;
+    let limits = args["limit"].as_array();
+    let minima = args["min_margin"].as_array();
+    let limit = limits
+        .and_then(|xs| xs.iter().filter_map(Value::as_u64).max())
+        .or_else(|| args["limit"].as_u64())
+        .unwrap_or(10) as usize;
     let minimum = args["min_margin"].as_u64().unwrap_or(0);
     let (ledger, revision) = m.deals.read_versioned()?;
     let curve = if let Some(token) = args["resume"].as_str() {
@@ -6017,16 +6045,43 @@ fn reuse_costs(
     if let Value::Array(costs) = costs {
         compare_costs(Some(&mut result), costs, totals, |_| minimum);
     } else if costs == "ceiling" {
-        let ceiling = wtn::unit_cost_ceiling(totals, minimum);
-        let (count, earned) = ceiling.map(|unit| profitable_prefix(totals, unit)).unwrap_or_default();
-        result["max_unit_cost"] = json!(ceiling);
-        result["count"] = json!(count);
-        result["earned"] = json!(earned);
-        result["margin"] = json!(earned - ceiling.unwrap_or_default() * count as u64);
+        if let Some(rows) = limits.or(minima) {
+            let mut columns = std::array::from_fn::<_, 4, _>(|_| Vec::with_capacity(rows.len()));
+            for i in 0..rows.len() {
+                let n = limits.map_or(limit, |xs| xs[i].as_u64().unwrap() as usize);
+                let min = minima.map_or(minimum, |xs| xs[i].as_u64().unwrap());
+                for (col, val) in columns.iter_mut().zip(ceiling_row(&totals[..n.min(totals.len())], min)) {
+                    col.push(val);
+                }
+            }
+            for key in ["limit", "min_margin"] {
+                if args[key].is_array() {
+                    result[key] = args[key].take();
+                }
+            }
+            for (key, col) in CEILING_FIELDS.into_iter().zip(columns) {
+                result[key] = Value::Array(col);
+            }
+        } else {
+            for (key, val) in CEILING_FIELDS.into_iter().zip(ceiling_row(totals, minimum)) {
+                result[key] = val;
+            }
+        }
     } else {
         result["totals"] = json!(totals);
     }
     Ok(result)
+}
+
+const CEILING_FIELDS: [&str; 4] = ["max_unit_cost", "count", "earned", "margin"];
+
+fn ceiling_row(totals: &[u64], minimum: u64) -> [Value; 4] {
+    match wtn::ceiling_prefix(totals, minimum) {
+        Some((cost, count, earned)) => {
+            [cost.into(), count.into(), earned.into(), (earned - cost * count as u64).into()]
+        }
+        None => [Value::Null, 0.into(), 0.into(), 0.into()],
+    }
 }
 
 fn compare_costs(
@@ -8930,7 +8985,13 @@ fn router_shares_market_prices_but_retained_prices_follow_their_own_set() {
         assert_eq!(ask(i, "reuse_costs", retained[1 - i].clone())["isError"], true);
         let mut ceiling = retained[i].clone();
         ceiling["costs"] = json!("ceiling");
-        assert_eq!(ask(i, "reuse_costs", ceiling)["structuredContent"]["max_unit_cost"], expected - 1);
+        assert_eq!(ask(i, "reuse_costs", ceiling.clone())["structuredContent"]["max_unit_cost"], expected - 1);
+        ceiling["min_margin"] = json!([expected, expected + 1, 0]);
+        assert_eq!(
+            ask(i, "reuse_costs", ceiling.clone())["structuredContent"]["max_unit_cost"],
+            json!([0, null, expected - 1])
+        );
+        assert_eq!(ask(1 - i, "reuse_costs", ceiling)["isError"], true);
     }
     std::fs::write(&path, format!("{text}cancel b p\n")).unwrap();
     assert_eq!(ask(1, "reuse_costs", costs.clone())["structuredContent"]["totals"], json!([19]));
