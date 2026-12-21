@@ -927,6 +927,8 @@ impl Tool {
                         "properties":{"slot":{"type":"integer","minimum":0,"maximum":255},
                             "rotate":{"type":"integer","minimum":0,"maximum":255,"default":0},
                             "costs":{"oneOf":[{"type":"array","minItems":1,"maxItems":256,"items":cost},
+                              {"type":"string","pattern":"^(0|[1-9][0-9]{0,13})( (0|[1-9][0-9]{0,13})){0,255}$",
+                               "description":"One decimal cost per target row, single ASCII spaces, no leading zeros. Same maximum as array costs."},
                               {"type":"object","additionalProperties":false,"required":["first","step"],
                                "properties":{"first":cost,"step":cost}}]}}}})
                 }
@@ -7562,6 +7564,13 @@ fn valid_earnings_target(item: &Value) -> bool {
         && item.get("rotate").is_none_or(|v| v.as_u64().is_some_and(|n| n < 256))
         && item.get("costs").is_none_or(|v| match v {
             Value::Array(a) => (1..=256).contains(&a.len()) && a.iter().all(cost),
+            Value::String(text) => text.split(' ').enumerate().all(|(i, field)| {
+                i < 256
+                    && (field == "0"
+                        || (field.len() <= 14
+                            && matches!(field.as_bytes().first(), Some(b'1'..=b'9'))
+                            && field.parse::<u64>().is_ok_and(|c| c <= MAX_BATCH_COST)))
+            }),
             Value::Object(o) => o.len() == 2 && cost(&v["first"]) && cost(&v["step"]),
             _ => false,
         })
@@ -7575,8 +7584,14 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
     let source =
         receipt.watches.iter().find(|w| w.slot == Some(slot as u8) && args["watch"] == w.token).ok_or(expired)?;
     let mut busy = [false; 256];
+    // Different first parts cannot share rows. Keep one candidate per first
+    // part and compare at most one full list per target, even for long prefixes.
+    let mut shared = [const { None }; 256];
     for w in &receipt.watches {
         busy[usize::from(w.slot.unwrap())] = true;
+        if let WatchRows::Exact(rows) = &w.rows {
+            shared[(rows[0] & 255) as usize] = Some(rows.clone());
+        }
     }
     let n = receipt.parts.len();
     let generation = cache.watch_generation.checked_add(1).ok_or(expired)?;
@@ -7594,10 +7609,23 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
             return Err(format!("slot {index}: rotate must be below {n} and costs must cover {n} rows"));
         }
         let original = |i: usize| source.rows.at((i + rotate) % n, n);
-        let rows = match costs {
+        let mut rows = match costs {
             None if rotate == 0 => source.rows.clone(),
             None => WatchRows::pack(n, original),
             Some(Value::Array(list)) => WatchRows::pack(n, |i| (original(i).0, list[i].as_i64().unwrap())),
+            Some(Value::String(text)) => {
+                // Keep only one target's validated costs in scratch space.
+                let mut values = [0i64; 256];
+                let mut len = 0;
+                for field in text.split(' ') {
+                    values[len] = field.parse().unwrap();
+                    len += 1;
+                }
+                if len != n {
+                    return Err(format!("slot {index}: costs must cover {n} rows"));
+                }
+                WatchRows::pack(n, |i| (original(i).0, values[i]))
+            }
             Some(c) => {
                 let cost = c["first"].as_i64().unwrap();
                 let delta = c["step"].as_i64().unwrap();
@@ -7612,6 +7640,16 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
                 }
             }
         };
+        if let WatchRows::Exact(values) = &mut rows {
+            let candidate = &mut shared[(values[0] & 255) as usize];
+            if let Some(old) = candidate
+                && old == values
+            {
+                *values = old.clone();
+            } else {
+                *candidate = Some(values.clone());
+            }
+        }
         let token = deals::hash(format!("fork:{}:{generation}:{index}:{target}", source.token).as_bytes());
         watches.push(json!({"slot":index,"watch":token}));
         pending.push(EarningsWatch { slot: Some(index as u8), dirty: source.dirty, rows, token });
@@ -10765,6 +10803,62 @@ fn earnings_watch_rows_preserve_full_costs_permutations_and_late_exceptions() {
 }
 
 #[test]
+fn earnings_fork_shares_only_equal_costs_and_part_orders() {
+    let dir = std::env::temp_dir().join(format!("wtn-fork-costs-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("market.deals"), "deposit p 200\n").unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions = [0, 1, 2, 3, 4].map(|slot| Session { slot: Some(slot), ready: true, ..Session::default() });
+    let mut cache = RouterCache::default();
+    let args = json!({"who":"m","summary":true,"revision":"latest","watch":true,
+        "ids":{"prefix":"j","first":"000","count":256},
+        "cost":[{"count":64,"cost":0},{"count":64,"cost":7},{"count":64,"cost":0},{"count":64,"cost":1}]});
+    let req = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"earnings","arguments":args,"_meta":{"io.github.kimjooyoon/session":0}}});
+    let a = reply(&mut market, None, false, &mut sessions, &mut cache, req).unwrap();
+    let watch = &a["result"]["structuredContent"]["watch"];
+    assert!(watch.is_string(), "{a}");
+    let args = json!({"watch":watch,"targets":[{"slot":1,"costs":"0 7 0 1"},{"slot":2,"costs":[0,7,0,2]},
+        {"slot":3,"costs":"0 7 0 2"},{"slot":4,"rotate":1,"costs":"0 7 0 2"}]});
+    earnings_fork(&mut cache, &sessions, 0, &args).unwrap();
+    let watches = &cache.receipt.as_ref().unwrap().watches;
+    let shared = |i: usize, j: usize| {
+        let (WatchRows::Exact(a), WatchRows::Exact(b)) = (&watches[i].rows, &watches[j].rows) else { panic!() };
+        Rc::ptr_eq(a, b)
+    };
+    assert!(shared(0, 1) && shared(2, 3));
+    assert!(!shared(1, 2) && !shared(3, 4));
+    assert_eq!(watches[4].rows.at(3, 4), (0, 2));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn earnings_fork_cost_strings_are_bounded_canonical_decimal_lists() {
+    let accepts = |costs: &str| valid_earnings_target(&json!({"slot":1,"costs":costs}));
+    for bad in [
+        "",
+        " 1",
+        "1 ",
+        "0  2",
+        "1\t2",
+        "1\n",
+        "+1",
+        "-0",
+        "00",
+        "01",
+        "1e3",
+        "1.0",
+        "７",
+        "32768000000001",
+        "18446744073709551616",
+    ] {
+        assert!(!accepts(bad), "{bad:?}");
+    }
+    let full = vec![MAX_BATCH_COST.to_string(); 256].join(" ");
+    assert!(accepts(&full));
+    assert!(!accepts(&format!("{full} 0")));
+}
+
+#[test]
 fn earnings_fork_preserves_pending_changes_and_rejects_partial_registration() {
     let dir = std::env::temp_dir().join(format!("wtn-earnings-fork-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
@@ -10803,12 +10897,13 @@ fn earnings_fork_preserves_pending_changes_and_rejects_partial_registration() {
         json!({"slot":255}),
         json!({"slot":2,"rotate":2}),
         json!({"slot":2,"costs":[1]}),
+        json!({"slot":2,"costs":"0 1 2"}),
         json!({"slot":2,"costs":{"first":MAX_BATCH_COST,"step":1}}),
     ] {
         assert_eq!(ask(0, "earnings_fork", fork(json!([{"slot":1},bad])))["result"]["isError"], true);
     }
     let targets =
-        fork(json!([{"slot":2,"rotate":1,"costs":{"first":MAX_BATCH_COST-1,"step":1}},{"slot":1,"costs":[19,2]}]));
+        fork(json!([{"slot":2,"rotate":1,"costs":{"first":MAX_BATCH_COST-1,"step":1}},{"slot":1,"costs":"19 2"}]));
     assert_eq!(ask(1, "earnings_fork", targets.clone())["result"]["isError"], true);
     let out = ask(0, "earnings_fork", targets.clone())["result"]["structuredContent"]["watches"].take();
     assert_eq!(out[0]["slot"], 2);
