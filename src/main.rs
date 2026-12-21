@@ -76,6 +76,10 @@ fn stream(
                 } else {
                     market::quote(document, ledger, name)
                 }
+            } else if matches!(name, "phases" | "phase_counts") {
+                mcp::snapshot_phases(ledger.day, argument, name == "phase_counts", |id| {
+                    claims(id).map(|c| c.phase_name())
+                })
             } else if name == "claim" && !argument.is_empty() {
                 let id = argument.trim();
                 if let Some(claim) = claims(id) {

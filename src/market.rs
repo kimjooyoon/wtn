@@ -31,7 +31,7 @@ give NAME WHO TEXT: delivers the text that an offer wants, for all to read. If p
 forget TEXT: loses a private text, such as personal data, that was added as "~TEXT" in a statement
 then COMMAND: in a batch only, run COMMAND if the previous call succeeded. For a decision based on its content, read the answer first in a separate call. No rollback
 batch LINES: many of these, one on a line; the answers too, several lines as a JSON string, like those of a text to `give`. It doesn't `wait` at the end if something was refused
-snapshot -: CLI only. Ask balance, claim, offers, audit, rules or read on one fixed ledger. One question per input line, one JSON value or {"error":"..."} per answer. Start again to see changes
+snapshot -: CLI only. Fixed ledger, JSONL. Ask balance, claim, offers, audit, rules, usage or read. phases IDS returns day,codes,legend in order (null=missing). phase_counts IDS returns day,counts including missing. 1..32768 space-separated IDs, <=1 MiB, duplicates count. Restart to refresh.
 key NAME [KEY]: makes a key on this computer. In an empty market NAME is the admin then, and from then on everybody has to sign. Others do it where they are, and are told what the admin has to do to let them in"#;
 
 fn help(words: &str) -> Result<String, String> {

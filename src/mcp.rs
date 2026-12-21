@@ -1830,37 +1830,23 @@ impl Tool {
                 let ledger = snapshot(m, expected, &mut revision)?;
                 let mut read = ledger.claim_views();
                 let mut phase = |id: &str| read(id).map(|c| c.phase_name());
-                let mut result = json!({"day":ledger.day});
-                if args["counts_only"] == true {
-                    let mut counts = std::collections::BTreeMap::<_, usize>::new();
-                    let mut count = |id: &str| *counts.entry(phase(id).unwrap_or("missing")).or_default() += repeat;
-                    if let Some((prefix, mut ids)) = compact_jobs(&args["ids"]) {
-                        let mut buffer = prefix.to_owned();
-                        while let Some(id) = ids.next() {
-                            count(lookup_id(&mut buffer, prefix, id));
-                        }
-                    } else {
-                        for id in args["ids"].as_array().unwrap() {
-                            count(id.as_str().unwrap());
-                        }
-                    }
-                    result["counts"] = json!(counts);
-                } else if !args["ids"].is_array() {
-                    let (prefix, mut ids) = compact_jobs(&args["ids"]).unwrap();
+                let counts = args["counts_only"] == true;
+                if let Some((prefix, mut ids)) = compact_jobs(&args["ids"]) {
                     let mut buffer = prefix.to_owned();
                     let labels = std::iter::from_fn(|| ids.next().map(|id| phase(lookup_id(&mut buffer, prefix, id))));
-                    encode_labels(&mut result, labels);
-                    if repeat > 1 {
-                        result["codes"] = Value::String(result["codes"].as_str().unwrap().repeat(repeat));
-                    }
+                    Ok(phase_result(ledger.day, labels, counts, repeat))
+                } else if counts {
+                    let labels = args["ids"].as_array().unwrap().iter().map(|id| phase(id.as_str().unwrap()));
+                    Ok(phase_result(ledger.day, labels, true, repeat))
                 } else {
                     let items = args["ids"].as_array_mut().unwrap();
                     for item in &mut *items {
                         set_phase(item, phase(item.as_str().unwrap()));
                     }
+                    let mut result = json!({"day":ledger.day});
                     result["phases"] = args["ids"].take();
+                    Ok(result)
                 }
-                Ok(result)
             }
             "reads" | "claims" | "claim" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
@@ -7540,8 +7526,37 @@ fn position_list(base: Vec<usize>, width: usize, copies: usize, ranges: bool) ->
     PositionList::Flat(Positions { base, width, copies })
 }
 
-fn encode_labels(result: &mut Value, phases: impl Iterator<Item = Option<&'static str>>) {
-    phase_codes(phases).finish(result);
+pub(super) fn snapshot_phases(
+    day: u64,
+    ids: &str,
+    counts: bool,
+    phase: impl FnMut(&str) -> Option<&'static str>,
+) -> Result<Value, String> {
+    let words = ids.split_whitespace();
+    if ids.len() > LIMIT
+        || words.clone().next().is_none()
+        || !words.clone().enumerate().all(|(i, id)| i < 32768 && name(id))
+    {
+        return Err("expected 1..32768 phase IDs within 1048576 bytes".into());
+    }
+    Ok(phase_result(day, words.map(phase), counts, 1))
+}
+
+fn phase_result(day: u64, labels: impl Iterator<Item = Option<&'static str>>, counts: bool, repeat: usize) -> Value {
+    if counts {
+        let mut totals = std::collections::BTreeMap::<_, usize>::new();
+        for label in labels {
+            *totals.entry(label.unwrap_or("missing")).or_default() += repeat;
+        }
+        return json!({"day":day,"counts":totals});
+    }
+    let mut encoded = phase_codes(labels);
+    if repeat > 1 {
+        encoded.codes = encoded.codes.repeat(repeat);
+    }
+    let mut result = json!({"day":day});
+    encoded.finish(&mut result);
+    result
 }
 
 fn phase_codes(phases: impl Iterator<Item = Option<&'static str>>) -> PhaseCodes {

@@ -2547,3 +2547,44 @@ fn streamed_claims_match_inspection_across_pages_and_errors() {
     assert_eq!(out.len(), expected.len());
     assert!(out == expected.as_bytes());
 }
+
+#[test]
+fn snapshot_phase_codes_and_totals_keep_order_and_multiplicity() {
+    let folder = Folder::new("snapshot-phases");
+    let mut market = folder.market("", "deposit p 200\ndeposit m 200\noffer 갑 p 10 m\nclaim 갑 m\noffer b p 10\npay p m 5 gift\noffer c p 5 m\nclaim c m\naccept c p\nday");
+    let ledger = market.ledger();
+    let ids = "c 갑  gift b 없음 c 갑";
+    let input = format!("phases {ids}\r\nphase_counts {ids}\nclaim 갑\nphases c");
+    let mut out = Vec::new();
+    crate::stream(ledger, None, input.as_bytes(), &mut out).unwrap();
+    let rows: Vec<lines::Value> =
+        std::str::from_utf8(&out).unwrap().lines().map(|line| line.parse().unwrap()).collect();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(
+        rows[0],
+        lines::json!({"day":1,"codes":"ABCDEAB","legend":{"A":"paid","B":"open","C":"given","D":"offered","E":null}})
+    );
+    assert_eq!(rows[1], lines::json!({"day":1,"counts":{"paid":2,"open":2,"given":1,"offered":1,"missing":1}}));
+    assert_eq!(rows[2], ledger.inspect("갑").unwrap().1);
+    assert_eq!(rows[3], lines::json!({"day":1,"codes":"A","legend":{"A":"paid"}}));
+}
+
+#[test]
+fn snapshot_phase_limits_reject_whole_lines_and_recover() {
+    let folder = Folder::new("phase-limit");
+    let mut market = folder.market("", "deposit p 100\noffer x p 5");
+    let block = vec!["x"; 32768].join(" ");
+    let bytes = "a".repeat(1 << 20);
+    let input = format!(
+        "phases\nphase_counts x #bad\nphases {block} x\nphase_counts {bytes}a\nphases {block}\nphase_counts {bytes}\nphase_counts x x"
+    );
+    let mut out = Vec::new();
+    crate::stream(market.ledger(), None, input.as_bytes(), &mut out).unwrap();
+    let rows: Vec<lines::Value> =
+        std::str::from_utf8(&out).unwrap().lines().map(|line| line.parse().unwrap()).collect();
+    assert_eq!(rows.len(), 7);
+    assert!(rows[..4].iter().all(|r| r["error"].is_string()));
+    assert_eq!(rows[4]["codes"], "A".repeat(32768));
+    assert_eq!(rows[5]["counts"]["missing"], 1);
+    assert_eq!(rows[6]["counts"]["offered"], 2);
+}
