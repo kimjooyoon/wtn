@@ -1354,7 +1354,7 @@ impl Tool {
                 let expired = "earnings_watch_expired: repeat earnings with the original IDs and costs";
                 let receipt = cache.receipt.as_mut().ok_or(expired)?;
                 let index =
-                    receipt.watches.iter().position(|w| w.slot == session.slot && w.token == first).ok_or(expired)?;
+                    receipt.watches.iter().position(|w| w.slot == session.slot && w.token() == first).ok_or(expired)?;
                 let (ledger, current) = m.deals.read_versioned()?;
                 if receipt.refresh(ledger).is_none() {
                     cache.receipt = None;
@@ -1405,7 +1405,10 @@ impl Tool {
                                 batches,
                             ))
                             .unwrap(),
-                        ),
+                        )
+                        .as_bytes()
+                        .try_into()
+                        .unwrap(),
                         rows: WatchRows::new(batches, order),
                     })
                 };
@@ -7501,12 +7504,17 @@ struct RouterCache {
 struct EarningsWatch {
     dirty: [u64; 4],
     slot: Option<u8>,
-    token: String,
+    token: [u8; 64],
     // Original ticket order, with each ticket's tracked part and fixed cost.
     rows: WatchRows,
 }
 
 impl EarningsWatch {
+    // deals::hash always produces 64 ASCII hex digits.
+    fn token(&self) -> &str {
+        std::str::from_utf8(&self.token).unwrap()
+    }
+
     fn changed(&self, part: usize) -> bool {
         self.dirty[part / 64] & (1 << (part % 64)) != 0
     }
@@ -7516,8 +7524,9 @@ impl EarningsWatch {
             return Value::Null;
         }
         self.dirty = [0; 4];
-        self.token = deals::hash(format!("{}:{revision}", self.token).as_bytes());
-        self.token.clone().into()
+        let token = deals::hash(format!("{}:{revision}", self.token()).as_bytes());
+        self.token.copy_from_slice(token.as_bytes());
+        token.into()
     }
 }
 
@@ -7539,7 +7548,7 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Resu
     for item in inputs {
         let slot = item["slot"].as_u64().unwrap() as usize;
         let index = std::mem::replace(&mut by_slot[slot], usize::MAX);
-        if !receipt.watches.get(index).is_some_and(|w| item["watch"] == w.token) {
+        if !receipt.watches.get(index).is_some_and(|w| item["watch"] == w.token()) {
             return Err(format!("slot {slot}: {expired}"));
         }
         selected.push(index);
@@ -7649,7 +7658,7 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
     let expired = "earnings_watch_expired: repeat earnings with the original IDs and costs";
     let receipt = cache.receipt.as_mut().ok_or(expired)?;
     let source =
-        receipt.watches.iter().find(|w| w.slot == Some(slot as u8) && args["watch"] == w.token).ok_or(expired)?;
+        receipt.watches.iter().find(|w| w.slot == Some(slot as u8) && args["watch"] == w.token()).ok_or(expired)?;
     let mut busy = [false; 256];
     // Different first parts cannot share rows. Keep one candidate per first
     // part and compare at most one full list per target, even for long prefixes.
@@ -7713,9 +7722,16 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
                 *candidate = Some(values.clone());
             }
         }
-        let token = deals::hash(format!("fork:{}:{generation}:{index}:{target}", source.token).as_bytes());
-        watches.push(json!({"slot":index,"watch":token}));
-        pending.push(EarningsWatch { slot: Some(index as u8), dirty: source.dirty, rows, token });
+        let token = deals::hash(format!("fork:{}:{generation}:{index}:{target}", source.token()).as_bytes());
+        pending.push(EarningsWatch {
+            slot: Some(index as u8),
+            dirty: source.dirty,
+            rows,
+            token: token.as_bytes().try_into().unwrap(),
+        });
+        let mut item = json!({"slot":index});
+        item["watch"] = token.into();
+        watches.push(item);
     }
     cache.watch_generation = generation;
     receipt.watches.extend(pending);
@@ -7729,13 +7745,21 @@ enum WatchRows {
     Run { first: u8, step: u8, cost: i64, delta: i64, start: u8 },
     Exact(Rc<[u64]>, u8),
     Priced { rows: Rc<[u64]>, origin: u8, start: u8, cost: i64, delta: i64 },
+    Sparse(Rc<SparseCosts>, u8),
+}
+
+// The base is always a Run or Priced schedule, never another Sparse view.
+struct SparseCosts {
+    base: WatchRows,
+    exceptions: Box<[(u8, i64)]>,
 }
 
 impl WatchRows {
     // Keep the cost paired with its part even across nested forks and wraparound.
     fn rotated(&self, rotate: usize, n: usize) -> Self {
         let mut rows = self.clone();
-        let (Self::Run { start, .. } | Self::Exact(_, start) | Self::Priced { start, .. }) = &mut rows;
+        let (Self::Run { start, .. } | Self::Exact(_, start) | Self::Sparse(_, start) | Self::Priced { start, .. }) =
+            &mut rows;
         *start = ((usize::from(*start) + rotate) % n) as u8;
         rows
     }
@@ -7743,6 +7767,7 @@ impl WatchRows {
     fn order(&self) -> Option<&Rc<[u64]>> {
         match self {
             Self::Run { .. } => None,
+            Self::Sparse(data, _) => data.base.order(),
             Self::Exact(rows, _) | Self::Priced { rows, .. } => Some(rows),
         }
     }
@@ -7752,6 +7777,7 @@ impl WatchRows {
     fn priced(self, n: usize, cost: i64, delta: i64) -> Self {
         match self {
             Self::Run { step, .. } => Self::Run { first: self.at(0, n).0 as u8, step, cost, delta, start: 0 },
+            Self::Sparse(data, start) => data.base.rotated(usize::from(start), n).priced(n, cost, delta),
             Self::Exact(rows, origin) => Self::Priced { rows, origin, start: 0, cost, delta },
             Self::Priced { rows, origin, start, .. } => Self::Priced {
                 rows,
@@ -7767,10 +7793,35 @@ impl WatchRows {
         let cost = value(0);
         let delta = value(1 % n) - cost;
         if (2..n).all(|i| value(i) == cost + i as i64 * delta) {
-            self.priced(n, cost, delta)
-        } else {
-            Self::pack(n, |i| (self.at(i, n).0, value(i)))
+            return self.priced(n, cost, delta);
         }
+        if n >= 32 {
+            // Try disjoint pairs so an outlier in either opening row can be
+            // recovered. Verify every prediction before keeping a schedule.
+            for j in [0, n / 2, n - 2] {
+                let delta = value(j + 1) - value(j);
+                let cost = value(j) - j as i64 * delta;
+                let mut exceptions = [(0u8, 0i64); 8];
+                let mut count = 0;
+                for i in 0..n {
+                    let actual = value(i);
+                    if actual != cost + i as i64 * delta {
+                        if count == exceptions.len() {
+                            count += 1;
+                            break;
+                        }
+                        exceptions[count] = (i as u8, actual);
+                        count += 1;
+                    }
+                }
+                if count <= exceptions.len() {
+                    let data =
+                        SparseCosts { base: self.priced(n, cost, delta), exceptions: exceptions[..count].into() };
+                    return Self::Sparse(Rc::new(data), 0);
+                }
+            }
+        }
+        Self::pack(n, |i| (self.at(i, n).0, value(i)))
     }
 
     // The first local row determines the only possible offset. Two validated
@@ -7831,7 +7882,8 @@ impl WatchRows {
     }
 
     fn at(&self, i: usize, n: usize) -> (usize, i64) {
-        let (Self::Run { start, .. } | Self::Exact(_, start) | Self::Priced { start, .. }) = self;
+        let (Self::Run { start, .. } | Self::Exact(_, start) | Self::Sparse(_, start) | Self::Priced { start, .. }) =
+            self;
         let i = i + usize::from(*start);
         let i = if i >= n { i - n } else { i };
         match self {
@@ -7842,6 +7894,11 @@ impl WatchRows {
                 let j = i + usize::from(*origin);
                 let part = rows[if j >= n { j - n } else { j }] & 255;
                 (part as usize, cost + i as i64 * delta)
+            }
+            Self::Sparse(data, _) => {
+                let (part, cost) = data.base.at(i, n);
+                let price = data.exceptions.iter().find(|(row, _)| usize::from(*row) == i).map_or(cost, |&(_, v)| v);
+                (part, price)
             }
             Self::Exact(rows, _) => ((rows[i] & 255) as usize, (rows[i] >> 8) as i64),
         }
@@ -7859,7 +7916,7 @@ impl RouterCache {
 
     fn start_earnings(&mut self, watch: Option<EarningsWatch>, result: &mut Value) {
         if let Some(mut w) = watch {
-            result["watch"] = Value::String(w.token.clone());
+            result["watch"] = Value::String(w.token().to_owned());
             let watches = &mut self.receipt.as_mut().unwrap().watches;
             watches.retain(|old| old.slot != w.slot);
             if let WatchRows::Exact(rows, _) = &mut w.rows {
@@ -11306,5 +11363,29 @@ fn earnings_repricing_resets_cost_origin_without_copying_permutations() {
         let last = rows.with_costs(n, |i| i64::from(i == n - 1));
         assert_eq!(last.at(n - 1, n).1, 1);
         assert_eq!(last.at(n - 2, n).1, 0);
+    }
+}
+
+#[test]
+fn earnings_sparse_exceptions_follow_rotations_and_reset_on_repricing() {
+    for n in [31, 32, 63, 64, 65, 127, 128, 129, 255, 256] {
+        for irregular in [false, true] {
+            let base = WatchRows::pack(n, |i| (if irregular && i < 2 { 1 - i } else { i }, 0));
+            for count in [1, 2, 8, 9] {
+                let price = |i: usize| if i < count { MAX_BATCH_COST as i64 } else { 500 - i as i64 };
+                let mut rows = base.clone();
+                for shift in [1, n - 1, n / 2] {
+                    rows = rows.with_costs(n, price).rotated(shift, n);
+                    assert_eq!(matches!(rows, WatchRows::Sparse(..)), n >= 32 && count <= 8);
+                    for i in 0..n {
+                        assert_eq!(rows.at(i, n).1, price((i + shift) % n));
+                    }
+                }
+                let fresh = rows.clone().priced(n, 7, 2);
+                for i in 0..n {
+                    assert_eq!(fresh.at(i, n), (rows.at(i, n).0, 7 + 2 * i as i64));
+                }
+            }
+        }
     }
 }
