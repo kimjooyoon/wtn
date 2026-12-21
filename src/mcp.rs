@@ -2155,18 +2155,37 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Valu
     // Capture the exact post-payment state under the lock. Allocate and
     // encode JSON only after the write has succeeded and the lock is released.
     let mut receipts = Vec::with_capacity(parts.len());
-    let write = m.deals.add_parts_at_with(&parts, &revision, |ledger| {
-        let mut read = ledger.claim_views();
-        for text in &parts {
-            let mut amounts = Earnings::default();
-            let mut counts = ClaimCounts::default();
-            for id in published_ids(text) {
-                counts.add(amounts.record(read(id), who));
+    let maker = deals::Place::Person(who.into());
+    let reviewed = slots.iter().any(|&(slot, _, _)| sessions[slot].pending.as_ref().unwrap().settlement.is_some());
+    let write = m.deals.add_parts_observed(
+        &parts,
+        &revision,
+        |ledger| reviewed.then(|| (ledger.purse(&maker), ledger.fees.sum())),
+        |ledger, balances| {
+            let mut read = ledger.claim_views();
+            for (i, (&(slot, _, jobs), text)) in slots.iter().zip(&parts).enumerate() {
+                // Compare each ticket separately. Errors in adjacent previews must never cancel.
+                if let Some(review) = &sessions[slot].pending.as_ref().unwrap().settlement
+                    && balances[0] == Some((review.before, review.fees))
+                    && jobs == review.count
+                    && let (Some(start), Some(end)) = (balances[i], balances[i + 1])
+                    && let Some(amounts) = review.delta(start, end)
+                {
+                    let mut counts = ClaimCounts::default();
+                    counts.0[ClaimLabel::Paid as usize] = jobs as u16;
+                    receipts.push((amounts, counts));
+                    continue;
+                }
+                let mut amounts = Earnings::default();
+                let mut counts = ClaimCounts::default();
+                for id in published_ids(text) {
+                    counts.add(amounts.record(read(id), who));
+                }
+                receipts.push((amounts, counts));
             }
-            receipts.push((amounts, counts));
-        }
-        ledger.day
-    });
+            ledger.day
+        },
+    );
     let (next, day) = match write {
         Ok(pair) => pair,
         Err(error) => {
@@ -5295,16 +5314,18 @@ impl Settlement {
 
     // Called only after Deals accepted every positive-margin reuse in order
     // under the revision lock. On disagreement read every claim as usual.
+    fn delta(&self, (before, fees): (deals::Purse, u64), (after, total): (deals::Purse, u64)) -> Option<Earnings> {
+        let earned = after.earned.checked_sub(before.earned)?;
+        let free = after.free.checked_sub(before.free)?;
+        let fee = total.checked_sub(fees)?;
+        let gross = earned.checked_add(free)?.checked_add(fee)?;
+        ((gross, fee, earned) == (self.gross, self.fee, self.earned)).then_some(Earnings { gross, earned, free })
+    }
+
     fn receipt(&self, ledger: &deals::Ledger, who: &str, cost: i64) -> Option<Value> {
         let after = ledger.purse(&deals::Place::Person(who.into()));
-        let earned = after.earned.checked_sub(self.before.earned)?;
-        let free = after.free.checked_sub(self.before.free)?;
-        let fee = ledger.fees.sum().checked_sub(self.fees)?;
-        let gross = earned + free + fee;
-        if (gross, fee, earned) != (self.gross, self.fee, self.earned) {
-            return None;
-        }
-        let mut result = Earnings { gross, earned, free }.totals(who, ledger.day, cost);
+        let amounts = self.delta((self.before, self.fees), (after, ledger.fees.sum()))?;
+        let mut result = amounts.totals(who, ledger.day, cost);
         result["count"] = json!(self.count);
         result["counts"] = json!({"paid":self.count});
         Some(result)
@@ -9845,5 +9866,20 @@ fn router_candidates_round_trip_exactly_or_keep_the_original_array() {
     for (prefix, count) in [("a".repeat(498), 32), ("bad#".into(), 30), ("x".into(), 1025), ("짧".into(), 2)] {
         let ids = (0..count).map(|i| format!("{prefix}{i:04}")).collect::<Vec<_>>();
         assert_eq!(encode(&ids), json!(ids));
+    }
+}
+
+#[test]
+fn settlement_checks_each_ticket_even_when_group_totals_match() {
+    let balance = |earned, free, fee| (deals::Purse { earned, free }, fee);
+    let a = balance(50, 10, 5);
+    let b = balance(350, 12, 8);
+    let c = balance(650, 14, 11);
+    let review = Settlement { before: a.0, fees: a.1, count: 256, gross: 305, earned: 300, fee: 3 };
+    assert_eq!(review.delta(a, b).unwrap().free, 2);
+    assert_eq!(review.delta(b, c).unwrap().earned, 300);
+    for wrong in [balance(349, 13, 8), balance(350, 11, 9), balance(351, 12, 8), balance(49, 12, 8)] {
+        assert!(review.delta(a, wrong).is_none());
+        assert!(review.delta(wrong, c).is_none());
     }
 }
