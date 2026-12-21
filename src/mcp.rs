@@ -64,6 +64,13 @@ const MAX_COST: u64 = 256_000_000_000;
 const COST: Kind = Cost(MAX_COST);
 const BATCH_TOTAL: Kind = Cost(32_768_000_000_000);
 
+const OBSERVE_ON_ERROR: (&str, Kind) = (
+    "observe_on_error",
+    Flag(
+        "On verify_ids also read earnings once at the latest revision. observed is visibility only, never durability or permission to retry. On reuse_exact requires commit_revision.",
+    ),
+);
+
 const SUMMARY: (&str, Kind) = (
     "summary",
     Flag(
@@ -583,6 +590,7 @@ const TOOLS: &[Tool] = &[
         "Publish 2–256 reviewed groupable tickets from this trusted router at one revision in ticket order. Disjoint jobs only. Up to 32768 jobs and 1048576 event bytes total. Returns results with earnings per ticket. On verify_ids reconcile without resubmitting.",
         &[
             ("tickets", Tickets),
+            OBSERVE_ON_ERROR,
             (
                 "compact",
                 Flag(
@@ -599,6 +607,7 @@ const TOOLS: &[Tool] = &[
             ("ticket", Name),
             RANGE_IDS,
             WITH_EARNINGS,
+            OBSERVE_ON_ERROR,
             SUMMARY,
             (
                 "prepare_next",
@@ -677,6 +686,7 @@ const TOOLS: &[Tool] = &[
             ("max_event_bytes", EventBytes),
             SUMMARY,
             WITH_EARNINGS,
+            OBSERVE_ON_ERROR,
         ],
         true,
     ),
@@ -1021,7 +1031,7 @@ impl Tool {
             let formats =
                 ["compact", "packed", "range_ids", "summary"].iter().filter(|&&field| args[field] == true).count();
             if (args.get("max_event_bytes").is_some() && (args["prepare"] != true || (since && !retain)))
-                || (args["with_earnings"] == true && args.get("commit_revision").is_none())
+                || ((args["with_earnings"] == true || args["observe_on_error"] == true) && args.get("commit_revision").is_none())
                 || (retain && !watch && !since && args.get("candidates").is_none())
                 || (retain && args["prepare"] != true)
                 || (watch && (since || resume))
@@ -2060,6 +2070,8 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Valu
             let mut result = uncertain_receipt(error, &revision, who, cost, || {
                 joined_ids(parts.iter().flat_map(|text| published_ids(text)))
             })?;
+            result["verify_costs"] =
+                Value::Array(slots.iter().map(|&(_, cost, count)| json!({"count":count,"cost":cost})).collect());
             result["tickets"] = Value::Array(
                 slots
                     .into_iter()
@@ -2178,7 +2190,7 @@ fn uncertain_receipt(
         return Err(error);
     };
     let mut result = json!({"status":status,"previous_revision":revision,"who":who,"cost":cost,
-        "retry":false,"error":format!("{error}. Check earnings for verify_ids at the latest revision. Do not resubmit.")});
+        "retry":false,"error":error});
     result["verify_ids"] = ids();
     Ok(result)
 }
@@ -2190,6 +2202,21 @@ fn published_names(events: &str, range: bool) -> Value {
         return ids;
     }
     joined_ids(published_ids(events))
+}
+
+// This read happens after the append lock is released. A later writer may already
+// have advanced the ledger. Never promote this observation to a payment receipt.
+fn observe_uncertain(m: &mut Market, result: &Value) -> Result<Value, String> {
+    let (ledger, revision) = m.deals.read_versioned()?;
+    let ids = &result["verify_ids"];
+    let who = result["who"].as_str().unwrap();
+    let mut observed = if let Some(batches) = result["verify_costs"].as_array() {
+        batch_earnings(ledger, who, ids, batches.clone(), true)?
+    } else {
+        earnings(ledger, who, Jobs::Input(ids), result["cost"].as_i64().unwrap(), true)?
+    };
+    observed["revision"] = revision.into();
+    Ok(observed)
 }
 
 fn joined_ids<'a>(names: impl Iterator<Item = &'a str>) -> Value {
@@ -7272,10 +7299,24 @@ fn reply(
                 tool.run(m, actor, args, current, (left, right), &mut cache.receipt)
             };
             match response {
-                Ok(value)
+                Ok(mut value)
                     if matches!(tool.0, "commit_exact" | "reuse_exact" | "commit_group")
                         && value.get("verify_ids").is_some() =>
                 {
+                    if args["observe_on_error"] == true {
+                        match observe_uncertain(m, &value) {
+                            Ok(observed) => value["observed"] = observed,
+                            Err(error) => value["observation_error"] = error.into(),
+                        }
+                    }
+                    let action = if value.get("observed").is_some() {
+                        "Observed earnings do not confirm durability"
+                    } else {
+                        "Check earnings for verify_ids at the latest revision"
+                    };
+                    if let Value::String(error) = &mut value["error"] {
+                        error.push_str(&format!(". {action}. Do not resubmit."));
+                    }
                     let text = if structured_only { value["error"].clone() } else { Value::String(value.to_string()) };
                     let mut result = json!({"isError":true,"content":[{"type":"text","text":text}]});
                     result["structuredContent"] = value;
@@ -7762,6 +7803,44 @@ fn exact_ranges_reproduce_order_padding_and_growth_or_keep_the_text() {
         assert!(ordered_range(base.iter().map(String::as_str).chain([last.as_str()])).is_none());
     }
     assert!(ordered_range(["x1", "x2"].into_iter()).is_none());
+}
+
+#[test]
+fn uncertain_observations_bind_visible_jobs_to_the_read_revision_only() {
+    let dir = std::env::temp_dir().join(format!("wtn-observe-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let hash = format!("sha256-{}", deals::hash(b"x"));
+    let initial = format!("deposit p 500\noffer a p 20 {hash}\noffer b p 30 {hash}\nprove b m 78\n");
+    std::fs::write(&path, &initial).unwrap();
+    let mut m = Market::connect(dir.to_str().unwrap());
+    let mut result = uncertain_exact(
+        "written but revision uncertain: test".into(),
+        "old",
+        "m",
+        "reuse b m src\nreuse a m src\nreuse c m src\n",
+        7,
+        false,
+    )
+    .unwrap();
+    let first = observe_uncertain(&mut m, &result).unwrap();
+    assert_eq!(first["counts"], json!({"paid":1,"offered":1,"missing":1}));
+    assert_eq!(first["cost"], 7);
+    assert_eq!(first["gross"], 30);
+    result["verify_costs"] = json!([{"count":1,"cost":2},{"count":2,"cost":5}]);
+    let grouped = observe_uncertain(&mut m, &result).unwrap();
+    assert_eq!(grouped["revision"], first["revision"]);
+    assert_eq!(grouped["rows"][0][8], json!({"paid":1}));
+    assert_eq!(grouped["rows"][1][8], json!({"offered":1,"missing":1}));
+    let changed = format!("{initial}reuse a m b\n");
+    std::fs::write(&path, &changed).unwrap();
+    let later = observe_uncertain(&mut m, &result).unwrap();
+    assert_ne!(later["revision"], first["revision"]);
+    assert_eq!(later["rows"][1][8], json!({"paid":1,"missing":1}));
+    assert_eq!(result["retry"], false);
+    assert_eq!(result["status"], "revision_uncertain");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), changed);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
