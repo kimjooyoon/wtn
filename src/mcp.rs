@@ -480,6 +480,12 @@ const TOOLS: &[Tool] = &[
                     "Include windows.pending for retained phase queries at an older revision, even on unrelated edits. Poll those slots with their own ids.poll links. windows.inactive has initialized slots without a retained query.",
                 ),
             ),
+            (
+                "affected_only",
+                Flag(
+                    "Requires with_windows. Skip retained ranges with no phase edits since their poll. Refresh on history loss. Always use alert day and revision for unchanged rows.",
+                ),
+            ),
             ("with_activity", Flag("Include activity.pending and activity.inactive slot numbers for payer watches.")),
             (
                 "with_offers",
@@ -1130,6 +1136,9 @@ impl Tool {
                 return false;
             }
         }
+        if self.0 == "phase_alerts" && args["affected_only"] == true && args["with_windows"] != true {
+            return false;
+        }
         if self.0 == "earnings_group" && args["keyed"] == true && args["compact"] == true {
             return false;
         }
@@ -1753,6 +1762,7 @@ impl Tool {
                         let token = deals::hash(format!("windows:{:?}:{version}:{binding}", session.slot).as_bytes());
                         result["poll"] = Value::String(token.clone());
                         result["revision"] = Value::String(version.clone());
+                        let marker = session.slot.map(|_| ledger.phase_marker());
                         if let Some(order) = order {
                             use std::hash::{DefaultHasher, Hash, Hasher};
                             let mut hasher = DefaultHasher::new();
@@ -1766,10 +1776,12 @@ impl Tool {
                                 .find(|p| p.key == key && p.order == order && p.ids == *ids)
                                 .cloned()
                                 .unwrap_or_else(|| Rc::new(WindowPlan { key, ids: ids.clone(), order }));
-                            session.window_poll = Some(Box::new(WindowPoll { plan, repeat, revision: version, token }));
+                            session.window_poll =
+                                Some(Box::new(WindowPoll { plan, repeat, revision: version, token, marker }));
                         } else {
                             let poll = session.window_poll.as_mut().unwrap();
                             poll.token = token;
+                            poll.marker = marker;
                             poll.revision = version;
                         }
                     } else if !expected.is_empty() {
@@ -7509,6 +7521,7 @@ struct WindowPlan {
 }
 
 struct WindowPoll {
+    marker: Option<deals::PhaseMarker>,
     plan: Rc<WindowPlan>,
     repeat: usize,
     revision: String,
@@ -8889,8 +8902,20 @@ fn phase_alerts(m: &mut Market, sessions: &[Session], args: &Value, cache: &mut 
     let mut result = group(ledger.phase_alerts(), true);
     if args["with_windows"] == true {
         let mut alerts = [None; 256];
+        let affected = args["affected_only"] == true;
         for (i, s) in ready.clone() {
-            alerts[i] = s.window_poll.as_ref().map(|p| p.revision != revision);
+            alerts[i] = s.window_poll.as_ref().map(|p| {
+                if p.revision == revision {
+                    return false;
+                }
+                if affected
+                    && let Some(marker) = &p.marker
+                    && let Some((prefix, width, JobNumbers::Range(numbers))) = job_range(&p.plan.ids)
+                {
+                    return !ledger.phase_range_unchanged(marker, prefix, width, numbers);
+                }
+                true
+            });
         }
         result["windows"] = group(alerts, false);
     }

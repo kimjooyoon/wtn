@@ -32,7 +32,7 @@ pub(super) fn entry(slot: Option<usize>, choices: Value, linked: bool) -> Value 
             }
             let args = match name {
                 "offers" => json!({"revision":"snapshot"}),
-                "phase_alerts" => json!({"with_windows":true}),
+                "phase_alerts" => json!({"with_windows":true,"affected_only":true}),
                 _ => json!({}),
             };
             links[name] = read_link(slot, name, args, true);
@@ -482,7 +482,15 @@ mod tests {
         let init = entry(Some(0), json!({}), true);
         let alerts = &init["_links"]["phase_alerts"];
         assert!(links.get("alerts").is_none());
-        assert_eq!(alerts, &read_link(Some(0), "phase_alerts", json!({"with_windows":true}), true));
+        assert_eq!(
+            alerts,
+            &read_link(Some(0), "phase_alerts", json!({"with_windows":true,"affected_only":true}), true)
+        );
+        let all = read_link(Some(0), "phase_alerts", json!({"with_windows":true}), true);
+        assert_eq!(
+            call(&mut slots, &read_link(Some(0), "phase_alerts", json!({"affected_only":true}), true))["error"]["code"],
+            -32602
+        );
         let idle = call(&mut slots, alerts);
         assert_eq!(idle["result"]["structuredContent"]["windows"], json!({"pending":[],"inactive":[2]}));
         assert_eq!(&idle["result"]["_meta"][KEY]["_links"]["poll"], alerts);
@@ -498,9 +506,13 @@ mod tests {
         std::fs::write(&path, format!("{initial}offer j001 p 10\n")).unwrap();
         let changed = call(&mut slots, alerts);
         assert_eq!(changed, call(&mut slots, alerts));
-        assert_eq!(changed["result"]["structuredContent"]["windows"], json!({"pending":[0,1,3],"inactive":[2]}));
+        assert_eq!(
+            call(&mut slots, &all)["result"]["structuredContent"]["windows"],
+            json!({"pending":[0,1,3],"inactive":[2]})
+        );
+        assert_eq!(changed["result"]["structuredContent"]["windows"], json!({"pending":[0,1],"inactive":[2]}));
         assert_eq!(call(&mut slots, &links["poll"])["result"]["structuredContent"]["rows"][0], json!([2, 254]));
-        assert_eq!(call(&mut slots, alerts)["result"]["structuredContent"]["windows"]["pending"], json!([1, 3]));
+        assert_eq!(call(&mut slots, alerts)["result"]["structuredContent"]["windows"]["pending"], json!([1]));
         let other = call(&mut slots, &b["result"]["_meta"][KEY]["_links"]["poll"]);
         assert_eq!(other["result"]["structuredContent"]["rows"][0], json!([4, 508]));
         assert_eq!(
@@ -513,6 +525,15 @@ mod tests {
         assert_eq!(
             call(&mut slots, alerts)["result"]["structuredContent"]["windows"],
             json!({"pending":[],"inactive":[1,2]})
+        );
+        let mut text = format!("{initial}offer j001 p 10\ndeposit p 10000\n");
+        for i in 0..257 {
+            text.push_str(&format!("offer other{i} p 10\n"));
+        }
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(
+            call(&mut slots, alerts)["result"]["structuredContent"]["windows"],
+            json!({"pending":[0,3],"inactive":[1,2]})
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
