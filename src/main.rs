@@ -53,6 +53,11 @@ fn main() -> ExitCode {
     )
 }
 
+fn write_answer(output: &mut impl Write, answer: &impl serde::Serialize) -> io::Result<()> {
+    serde_json::to_writer(&mut *output, answer)?;
+    output.write_all(b"\n")
+}
+
 fn stream(
     ledger: &deals::Ledger,
     quotes: Option<&needs::Document>,
@@ -61,6 +66,7 @@ fn stream(
 ) -> io::Result<()> {
     let mut input = io::BufReader::new(input);
     let mut output = io::BufWriter::new(output);
+    let mut claims = ledger.claim_views();
     let mut line = String::new();
     while input.read_line(&mut line)? != 0 {
         for (name, argument) in lines::calls(&line).filter(|(name, _)| !name.starts_with('#')) {
@@ -70,6 +76,13 @@ fn stream(
                 } else {
                     market::quote(document, ledger, name)
                 }
+            } else if name == "claim" && !argument.is_empty() {
+                let id = argument.trim();
+                if let Some(claim) = claims(id) {
+                    write_answer(&mut output, &claim.answer(id, Some(ledger.day)))?;
+                    continue;
+                }
+                Err(format!("there is no claim {id}"))
             } else {
                 match deals::TOOL.questions.iter().find(|q| q.name == name) {
                     None => Err(format!("{name} is not a ledger question")),
@@ -80,7 +93,7 @@ fn stream(
                 }
             };
             let value = answer.unwrap_or_else(|error| lines::json!({"error": error}));
-            writeln!(output, "{value}")?;
+            write_answer(&mut output, &value)?;
         }
         line.clear();
         if !input.buffer().contains(&b'\n') {

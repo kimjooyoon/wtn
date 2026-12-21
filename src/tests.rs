@@ -2529,3 +2529,21 @@ fn idle_poll_routes_recheck_each_recipient_and_prune_stale_notes() {
         assert_eq!(market.ask(tool, args).unwrap(), empty);
     }
 }
+
+#[test]
+fn streamed_claims_match_inspection_across_pages_and_errors() {
+    let folder = Folder::new("stream-claims");
+    let mut market = folder.market("", "grant 갑 3\ndeposit 갑 200\ngrant 을 80\ndeposit 을 200\noffer a 갑 10 을\nclaim a 을\noffer b 갑 10\npay 갑 을 5 gift\noffer c 갑 5 을\nclaim c 을\naccept c 갑");
+    let ledger = market.ledger();
+    let mut input = String::new();
+    let mut expected = String::new();
+    for id in ["c", "a", "gift", "b", "누락", "bad\"id", "c", "a"].into_iter().cycle().take(1025) {
+        input.push_str(&format!("claim  {id}\r\n"));
+        let value = ledger.inspect(id).map(|(_, answer)| answer).unwrap_or_else(|error| lines::json!({"error": error}));
+        expected.push_str(&format!("{value}\n"));
+    }
+    let mut out = Vec::new();
+    crate::stream(ledger, None, input.trim_end().as_bytes(), &mut out).unwrap();
+    assert_eq!(out.len(), expected.len());
+    assert!(out == expected.as_bytes());
+}
