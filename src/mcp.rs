@@ -49,6 +49,7 @@ enum Kind {
     MinEarned(u64),
     Tickets,
     EarningsWatches,
+    EarningsTargets,
     GroupPlans,
     Names(usize),
     Candidates,
@@ -64,7 +65,8 @@ use Kind::*;
 
 const MAX_COST: u64 = 256_000_000_000;
 const COST: Kind = Cost(MAX_COST);
-const BATCH_TOTAL: Kind = Cost(32_768_000_000_000);
+const MAX_BATCH_COST: u64 = 32_768_000_000_000;
+const BATCH_TOTAL: Kind = Cost(MAX_BATCH_COST);
 
 const OBSERVE_ON_ERROR: (&str, Kind) = (
     "observe_on_error",
@@ -400,6 +402,12 @@ const TOOLS: &[Tool] = &[
                 ),
             ),
         ],
+        false,
+    ),
+    Tool(
+        "earnings_fork",
+        "Router only. Copy this slot's saved earnings snapshot and pending changes to initialized slots without watches. No fresh read. Target row i copies source row (i+rotate) mod row count. Keep its cost or replace with costs[i] or first+i*step, recompute margin=earned-cost. Returns watches for earnings_group in target order. Source watch stays valid. On lost reply repeat full earnings for targets.",
+        &[("watch", Name), ("targets", EarningsTargets)],
         false,
     ),
     Tool(
@@ -912,6 +920,16 @@ impl Tool {
                         json!("Rank only these IDs, up to 1024 per slot.");
                     json!({"type":"array","minItems":2,"maxItems":256,"items":item})
                 }
+                EarningsTargets => {
+                    let cost = json!({"type":"integer","minimum":0,"maximum":MAX_BATCH_COST});
+                    json!({"type":"array","minItems":1,"maxItems":255,"items":{
+                        "type":"object","additionalProperties":false,"required":["slot"],
+                        "properties":{"slot":{"type":"integer","minimum":0,"maximum":255},
+                            "rotate":{"type":"integer","minimum":0,"maximum":255,"default":0},
+                            "costs":{"oneOf":[{"type":"array","minItems":1,"maxItems":256,"items":cost},
+                              {"type":"object","additionalProperties":false,"required":["first","step"],
+                               "properties":{"first":cost,"step":cost}}]}}}})
+                }
                 EarningsWatches => json!({"type":"array","minItems":1,"maxItems":256,"items":{
                     "type":"object","additionalProperties":false,"required":["slot","watch"],
                     "properties":{"slot":{"type":"integer","minimum":0,"maximum":255},"watch":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}}),
@@ -1229,18 +1247,25 @@ impl Tool {
                                     && name(id)
                             })
                     }),
-                    EarningsWatches => v.as_array().is_some_and(|items| {
+                    EarningsWatches | EarningsTargets => v.as_array().is_some_and(|items| {
+                        let fork = matches!(kind, EarningsTargets);
                         let mut seen = [false; 256];
-                        (1..=256).contains(&items.len())
+                        (1..=if fork { 255 } else { 256 }).contains(&items.len())
                             && items.iter().all(|item| {
-                                item.as_object().is_some_and(|o| o.len() == 2)
-                                    && item["slot"]
-                                        .as_u64()
-                                        .is_some_and(|i| i < 256 && !std::mem::replace(&mut seen[i as usize], true))
-                                    && item["watch"].as_str().is_some_and(|key| {
-                                        key.len() == 64
-                                            && key.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-                                    })
+                                item["slot"]
+                                    .as_u64()
+                                    .is_some_and(|i| i < 256 && !std::mem::replace(&mut seen[i as usize], true))
+                                    && if fork {
+                                        valid_earnings_target(item)
+                                    } else {
+                                        item.as_object().is_some_and(|o| o.len() == 2)
+                                            && item["watch"].as_str().is_some_and(|key| {
+                                                key.len() == 64
+                                                    && key
+                                                        .bytes()
+                                                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                                            })
+                                    }
                             })
                     }),
                     Tickets if v.is_string() => v.as_str().is_some_and(|key| {
@@ -7531,6 +7556,74 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, inputs: &[Value]) -> 
     Ok(result)
 }
 
+fn valid_earnings_target(item: &Value) -> bool {
+    let cost = |v: &Value| v.as_u64().is_some_and(|c| c <= MAX_BATCH_COST);
+    item.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "slot" | "rotate" | "costs")))
+        && item.get("rotate").is_none_or(|v| v.as_u64().is_some_and(|n| n < 256))
+        && item.get("costs").is_none_or(|v| match v {
+            Value::Array(a) => (1..=256).contains(&a.len()) && a.iter().all(cost),
+            Value::Object(o) => o.len() == 2 && cost(&v["first"]) && cost(&v["step"]),
+            _ => false,
+        })
+}
+
+// A fork shares the caller's last delivered snapshot. Pending parts belong
+// to every copy until its own next poll, even if the source polls first.
+fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, args: &Value) -> Result<Value, String> {
+    let expired = "earnings_watch_expired: repeat earnings with the original IDs and costs";
+    let receipt = cache.receipt.as_mut().ok_or(expired)?;
+    let source =
+        receipt.watches.iter().find(|w| w.slot == Some(slot as u8) && args["watch"] == w.token).ok_or(expired)?;
+    let mut busy = [false; 256];
+    for w in &receipt.watches {
+        busy[usize::from(w.slot.unwrap())] = true;
+    }
+    let n = receipt.parts.len();
+    let generation = cache.watch_generation.checked_add(1).ok_or(expired)?;
+    let targets = args["targets"].as_array().unwrap();
+    let mut pending = Vec::with_capacity(targets.len());
+    let mut watches = Vec::with_capacity(targets.len());
+    for target in targets {
+        let index = target["slot"].as_u64().unwrap() as usize;
+        if busy[index] || !sessions.get(index).is_some_and(|s| s.ready) {
+            return Err(format!("slot {index}: need an initialized slot without an earnings watch"));
+        }
+        let rotate = target["rotate"].as_u64().unwrap_or(0) as usize;
+        let costs = target.get("costs");
+        if rotate >= n || costs.and_then(Value::as_array).is_some_and(|list| list.len() != n) {
+            return Err(format!("slot {index}: rotate must be below {n} and costs must cover {n} rows"));
+        }
+        let original = |i: usize| source.rows.at((i + rotate) % n, n);
+        let rows = match costs {
+            None if rotate == 0 => source.rows.clone(),
+            None => WatchRows::pack(n, original),
+            Some(Value::Array(list)) => WatchRows::pack(n, |i| (original(i).0, list[i].as_i64().unwrap())),
+            Some(c) => {
+                let cost = c["first"].as_i64().unwrap();
+                let delta = c["step"].as_i64().unwrap();
+                if cost + (n - 1) as i64 * delta > MAX_BATCH_COST as i64 {
+                    return Err(format!("slot {index}: cost exceeds {MAX_BATCH_COST}"));
+                }
+                // A cyclic shift of a modular progression preserves its step.
+                if let WatchRows::Run { step, .. } = source.rows {
+                    WatchRows::Run { first: original(0).0 as u8, step, cost, delta }
+                } else {
+                    WatchRows::pack(n, |i| (original(i).0, cost + i as i64 * delta))
+                }
+            }
+        };
+        let token = deals::hash(format!("fork:{}:{generation}:{index}:{target}", source.token).as_bytes());
+        watches.push(json!({"slot":index,"watch":token}));
+        pending.push(EarningsWatch { slot: Some(index as u8), dirty: source.dirty, rows, token });
+    }
+    cache.watch_generation = generation;
+    receipt.watches.extend(pending);
+    let mut result = json!({});
+    result["watches"] = Value::Array(watches);
+    Ok(result)
+}
+
+#[derive(Clone)]
 enum WatchRows {
     Run { first: u8, step: u8, cost: i64, delta: i64 },
     Exact(Rc<[u64]>),
@@ -7546,6 +7639,10 @@ impl WatchRows {
             parts[order.get(i).copied().unwrap_or(i)] = i as u8;
         }
         let row = |i: usize| (usize::from(parts[i]), batches[i]["cost"].as_i64().unwrap());
+        Self::pack(n, row)
+    }
+
+    fn pack(n: usize, row: impl Fn(usize) -> (usize, i64)) -> Self {
         let (first, cost) = row(0);
         let (next, second) = row(1 % n);
         let run = Self::Run { first: first as u8, step: ((next + n - first) % n) as u8, cost, delta: second - cost };
@@ -7794,7 +7891,7 @@ fn reply(
     const SLOTS: &str = "io.github.kimjooyoon/initializeSlots";
     const NAMES: &str = "io.github.kimjooyoon/toolNames";
     let tools = TOOLS.iter().filter(|t| match t.0 {
-        "phase_alerts" | "earnings_group" => multiplex,
+        "phase_alerts" | "earnings_group" | "earnings_fork" => multiplex,
         "prepare_group" | "commit_group" => multiplex && actor.is_some() && !sponsor,
         "review_reward" | "reward_demand" => sponsor,
         _ => !t.3 || (actor.is_some() && !sponsor),
@@ -7871,6 +7968,8 @@ fn reply(
             }
             let response = if tool.0 == "phase_alerts" {
                 phase_alerts(m, sessions, args, cache)
+            } else if tool.0 == "earnings_fork" {
+                earnings_fork(cache, sessions, slot, args)
             } else if tool.0 == "earnings_group" {
                 earnings_group(m, cache, args["watches"].as_array().unwrap())
             } else if tool.0 == "prepare_group" {
@@ -8120,7 +8219,9 @@ fn discovery_uses_the_same_authority_and_limits_as_tool_calls() {
             ] {
                 assert_eq!(ask("tools/list", Some(bad))["error"]["code"], -32602);
             }
-            for name in ["prepare_group", "commit_exact", "review_reward", "phase_alerts", "earnings_group"] {
+            for name in
+                ["prepare_group", "commit_exact", "review_reward", "phase_alerts", "earnings_group", "earnings_fork"]
+            {
                 let out = ask("tools/list", Some(json!(["work", name])));
                 if let Some(tool) = tools.iter().find(|t| t["name"] == name) {
                     assert_eq!(out["result"]["tools"][1], *tool);
@@ -10661,6 +10762,70 @@ fn earnings_watch_rows_preserve_full_costs_permutations_and_late_exceptions() {
             check(&order, &batches, false);
         }
     }
+}
+
+#[test]
+fn earnings_fork_preserves_pending_changes_and_rejects_partial_registration() {
+    let dir = std::env::temp_dir().join(format!("wtn-earnings-fork-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let text = "deposit p 200\n";
+    std::fs::write(&path, text).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions = [0, 1, 2, 3].map(|slot| Session { slot: Some(slot), ready: slot != 3, ..Session::default() });
+    let mut cache = RouterCache::default();
+    let mut ask = |slot: usize, name: &str, args: Value| {
+        let req = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":name,"arguments":args,"_meta":{"io.github.kimjooyoon/session":slot}}});
+        reply(&mut market, None, false, &mut sessions, &mut cache, req).unwrap()
+    };
+    let args = json!({"who":"m","summary":true,"revision":"latest","watch":true,
+        "ids":{"ranges":[{"prefix":"j","first":"001","count":128,"step":2},{"prefix":"j","first":"000","count":128,"step":2}]},
+        "cost":[{"count":128,"cost":7},{"count":128,"cost":3}]});
+    let a = ask(0, "earnings", args)["result"]["structuredContent"]["watch"].take();
+    std::fs::write(&path, format!("{text}offer j001 p 10\n")).unwrap();
+    let alerts = json!({"with_earnings":true});
+    assert_eq!(
+        ask(0, "phase_alerts", alerts.clone())["result"]["structuredContent"]["earnings"]["pending"],
+        json!([0])
+    );
+    let fork = |targets: Value| json!({"watch":a,"targets":targets});
+    for bad in [
+        json!({"slot":1}),
+        json!({"slot":2,"rotate":-1}),
+        json!({"slot":2,"costs":[0,null]}),
+        json!({"slot":2,"extra":0}),
+    ] {
+        assert_eq!(ask(0, "earnings_fork", fork(json!([{"slot":1},bad])))["error"]["code"], -32602);
+    }
+    for bad in [
+        json!({"slot":0}),
+        json!({"slot":3}),
+        json!({"slot":255}),
+        json!({"slot":2,"rotate":2}),
+        json!({"slot":2,"costs":[1]}),
+        json!({"slot":2,"costs":{"first":MAX_BATCH_COST,"step":1}}),
+    ] {
+        assert_eq!(ask(0, "earnings_fork", fork(json!([{"slot":1},bad])))["result"]["isError"], true);
+    }
+    let targets =
+        fork(json!([{"slot":2,"rotate":1,"costs":{"first":MAX_BATCH_COST-1,"step":1}},{"slot":1,"costs":[19,2]}]));
+    assert_eq!(ask(1, "earnings_fork", targets.clone())["result"]["isError"], true);
+    let out = ask(0, "earnings_fork", targets.clone())["result"]["structuredContent"]["watches"].take();
+    assert_eq!(out[0]["slot"], 2);
+    assert_eq!(out[1]["slot"], 1);
+    assert_eq!(ask(0, "earnings_fork", targets.clone())["result"]["isError"], true);
+    let poll = |watch: &Value| json!({"watch":watch});
+    assert_eq!(ask(0, "earnings_changes", poll(&a))["result"]["structuredContent"]["changes"][0][1][5], 7);
+    assert_eq!(ask(0, "earnings_fork", targets)["result"]["isError"], true);
+    assert_eq!(ask(0, "phase_alerts", alerts)["result"]["structuredContent"]["earnings"]["pending"], json!([1, 2]));
+    let rotated = ask(2, "earnings_changes", poll(&out[0]["watch"]))["result"]["structuredContent"]["changes"].take();
+    assert_eq!(rotated[0][0], 1);
+    assert_eq!(rotated[0][1][5], MAX_BATCH_COST);
+    assert_eq!(
+        ask(1, "earnings_changes", poll(&out[1]["watch"]))["result"]["structuredContent"]["changes"][0][1][5],
+        19
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
