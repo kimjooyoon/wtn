@@ -422,6 +422,12 @@ const TOOLS: &[Tool] = &[
         "Router only. Poll distinct slot watches at one revision. Returns slots in request order as [slot,nextWatch,positions]. Split nonempty positions on spaces. For shared rows[j], '-' skips, otherwise replace the indicated zero-based local row using columns, keeping its cost and recomputing margin=earned-cost. Save every nextWatch, day and revision together. On lost reply repeat full earnings.",
         &[
             ("watches", EarningsWatches),
+            (
+                "keyed",
+                Flag(
+                    "Without compact, return [slot,nextWatch] pairs. For every selected slot overwrite each rows[j] by batch_ends[j] (numeric last ID within this partition), retaining local order and cost. Recompute margin=earned-cost.",
+                ),
+            ),
             RELEASE_EARNINGS,
             (
                 "compact",
@@ -1056,6 +1062,9 @@ impl Tool {
     }
 
     fn accepts(&self, args: &mut Value) -> bool {
+        if self.0 == "earnings_group" && args["keyed"] == true && args["compact"] == true {
+            return false;
+        }
         if args["summary"] == true && args["with_earnings"] == false {
             return false;
         }
@@ -7557,6 +7566,8 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Resu
         .collect();
     let mut slots = Vec::with_capacity(selected.len());
     let n = receipt.parts.len();
+    let ends =
+        (args["keyed"] == true).then(|| Value::Array(parts.iter().map(|&i| receipt.parts[i].last.into()).collect()));
     let compact = args["compact"] == true && parts.len() > 1 && selected.len() > 1;
     let mut base = [0u8; 256];
     let first = &receipt.watches[selected[0]];
@@ -7564,6 +7575,10 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Resu
     let first_step = first.rows.step();
     for i in selected {
         let watch = &mut receipt.watches[i];
+        if ends.is_some() {
+            slots.push(Value::Array(vec![watch.slot.unwrap().into(), watch.next_token(&revision, release)]));
+            continue;
+        }
         let positions = if compact
             && !slots.is_empty()
             && watch.dirty == first_dirty
@@ -7604,6 +7619,9 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Resu
         json!({"revision":revision,"day":ledger.day,"columns":["gross","fee","net","free","earned","count","counts"]});
     result["rows"] = Value::Array(rows);
     result["slots"] = Value::Array(slots);
+    if let Some(ends) = ends {
+        result["batch_ends"] = ends;
+    }
     Ok(result)
 }
 
@@ -11145,6 +11163,42 @@ fn compact_earnings_keep_skips_and_do_not_merge_different_pending_sets() {
     );
     assert_eq!(out["slots"], json!([[0, null, "0 - 4"], [2, null, 2], [1, null, "0 1 4"], [3, null, 0]]));
     assert_eq!(out["rows"].as_array().unwrap().len(), 3);
+    assert!(cache.receipt.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn keyed_earnings_share_absolute_rows_across_uneven_lanes() {
+    let dir = std::env::temp_dir().join(format!("wtn-keyed-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let text = "deposit p 200\n";
+    std::fs::write(&path, text).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions = [0, 1, 2, 3].map(|slot| Session { slot: Some(slot), ready: true, ..Session::default() });
+    let mut cache = RouterCache::default();
+    let mut ask = |slot: usize, name: &str, args: Value| {
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args,"_meta":{"io.github.kimjooyoon/session":slot}}});
+        reply(&mut market, None, false, &mut sessions, &mut cache, req).unwrap()["result"]["structuredContent"].take()
+    };
+    let args = json!({"who":"m","summary":true,"revision":"latest","watch":true,
+        "ids":{"ranges":[{"prefix":"j","first":"001","count":128,"step":2},{"prefix":"j","first":"000","count":129,"step":2}]},
+        "cost":[{"count":128,"cost":3},{"count":129,"cost":4}]});
+    let a = ask(0, "earnings", args)["watch"].take();
+    let copies =
+        ask(0, "earnings_fork", json!({"watch":a,"targets":[{"slot":1,"rotate":1},{"slot":2}]}))["watches"].take();
+    std::fs::write(&path, format!("{text}offer j001 p 10\n")).unwrap();
+    let b = ask(0, "earnings_changes", json!({"watch":a}))["watch"].take();
+    std::fs::write(&path, format!("{text}offer j001 p 10\noffer j000 p 20\n")).unwrap();
+    let watches = json!([copies[0],{"slot":0,"watch":b}]);
+    assert!(ask(0, "earnings_group", json!({"watches":watches,"keyed":true,"compact":true}))["slots"].is_null());
+    let out = ask(0, "earnings_group", json!({"watches":watches,"keyed":true,"release":true}));
+    assert_eq!(out["slots"], json!([[1, null], [0, null]]));
+    assert_eq!(out["batch_ends"], json!([256, 255]));
+    assert_eq!(out["rows"][0][5], 129);
+    assert_eq!(out["rows"][1][5], 128);
+    let other = ask(2, "earnings_group", json!({"watches":[copies[1]],"keyed":true,"release":true}));
+    assert_eq!(other["rows"], out["rows"]);
     assert!(cache.receipt.is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }
