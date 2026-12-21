@@ -6194,3 +6194,42 @@ fn repeated_quotes_follow_both_documents_and_preserve_request_order() {
     assert_eq!(result(7)["structuredContent"]["items"][1], result(4)["structuredContent"]);
     assert_eq!(result(8)["isError"], true);
 }
+
+#[test]
+fn exact_ranges_keep_tickets_and_feed_earnings_across_retained_pages() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-range-ticket-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let hash = format!("sha256-{}", deals::hash(b"x"));
+    let mut initial = format!("deposit p 5000\noffer src p 10 {hash}\nprove src m 78\n");
+    let ids: Vec<_> = (0..128).step_by(2).map(|i| format!("job{i:03}")).collect();
+    for id in &ids {
+        initial.push_str(&format!("offer {id} p 20 {hash}\n"));
+    }
+    fs::write(&path, &initial).unwrap();
+    let run = |calls| session(&dir.0, &["--as", "m"], calls);
+    let mut args = json!({"prepare":true,"retain":true,"candidates":ids,"unit_cost":2,"min_margin":1,"limit":32});
+    let original = run(vec![("reuse_exact", args.clone())]);
+    let ticket = &original[0]["result"]["structuredContent"]["ticket"];
+    args["range_ids"] = json!(true);
+    let first = json!({"prefix":"job","first":"000","step":2,"count":32});
+    let result = run(vec![
+        ("reuse_exact", args),
+        ("commit_exact", json!({"ticket":ticket,"range_ids":true,"prepare_next":true,"summary":true})),
+        ("earnings", json!({"ids":first,"who":"m","cost":64,"summary":true})),
+    ]);
+    let preview = &result[0]["result"]["structuredContent"];
+    assert_eq!(preview["ticket"], *ticket);
+    assert_eq!(preview["ids"], first);
+    assert_eq!(preview["source"], "src");
+    let paid = &result[1]["result"]["structuredContent"];
+    assert_eq!(paid["next"]["ids"], json!({"prefix":"job","first":"064","step":2,"count":32}));
+    assert_eq!(paid["earnings"]["counts"]["paid"], 32);
+    let mut receipt = paid["earnings"].clone();
+    assert_eq!(receipt.as_object_mut().unwrap().remove("revision").unwrap(), paid["next_revision"]);
+    assert_eq!(receipt, result[2]["result"]["structuredContent"]);
+    for id in &ids[..32] {
+        initial.push_str(&format!("reuse {id} m src\n"));
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), initial);
+}

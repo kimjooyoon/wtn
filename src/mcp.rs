@@ -68,6 +68,13 @@ const SUMMARY: (&str, Kind) = (
     ),
 );
 
+const RANGE_IDS: (&str, Kind) = (
+    "range_ids",
+    Flag(
+        "Encode ordered ids or verify_ids as an earnings range when shorter, else as a space-separated string. Pair preview IDs with source or space-separated sources. On reuse_exact choose this instead of compact, packed or summary.",
+    ),
+);
+
 const WITH_EARNINGS: (&str, Kind) = (
     "with_earnings",
     Flag(
@@ -539,12 +546,13 @@ const TOOLS: &[Tool] = &[
         "Publish only the prepared reuse_exact events at their reviewed revision. Supply the preview ticket once in this session. On verify_ids check earnings without resubmitting.",
         &[
             ("ticket", Name),
+            RANGE_IDS,
             WITH_EARNINGS,
             SUMMARY,
             (
                 "prepare_next",
                 Flag(
-                    "Retained tickets only. Return a packed next preview at next_revision with the same unit cost, minimum margin, limit and byte budget. Review each new ticket. A next_error never reverses payment.",
+                    "Retained tickets only. Return a packed or range_ids next preview at next_revision with the same unit cost, minimum margin, limit and byte budget. Review each new ticket. A next_error never reverses payment.",
                 ),
             ),
         ],
@@ -564,7 +572,7 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "reuse_exact",
-        "Rank profitable exact-hash jobs across paid sources. Optionally compare 1–256 costs in comparison at the same revision and scope (limit up to 512). With scalar unit_cost only that cost selects the preview and ticket. To prepare the highest eligible margin instead, pass aligned unit_cost and min_margin arrays (1-256, first wins ties, prepare=true, limit up to 512, no costs). Set winner_only=true with aligned arrays to skip comparison. Use save_policy=true with arrays, then prepare=true with the returned policy instead of both arrays in this session for winner-only selection. Review policy_index and the single ticket before commit_exact. if_revision rejects stale previews. Both options exclude commit_revision. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact, packed or summary. Choose only one. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. Alternatively pass resume from a retained poll to reprice only that set at the latest revision with prepare=true. Both exclude candidates. With watch, resume or retain, limits above 512 require max_event_bytes and no costs. Unretained since caps at 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
+        "Rank profitable exact-hash jobs across paid sources. Optionally compare 1–256 costs in comparison at the same revision and scope (limit up to 512). With scalar unit_cost only that cost selects the preview and ticket. To prepare the highest eligible margin instead, pass aligned unit_cost and min_margin arrays (1-256, first wins ties, prepare=true, limit up to 512, no costs). Set winner_only=true with aligned arrays to skip comparison. Use save_policy=true with arrays, then prepare=true with the returned policy instead of both arrays in this session for winner-only selection. Review policy_index and the single ticket before commit_exact. if_revision rejects stale previews. Both options exclude commit_revision. Limit defaults to 10. Maximum 256 for arrays or 32768 with compact, packed, range_ids or summary. Choose only one. Preview by default. With prepare=true, since consumes the offer_changes watch and ranks only new arrivals. Save the returned revision. Alternatively pass resume from a retained poll to reprice only that set at the latest revision with prepare=true. Both exclude candidates. With watch, resume or retain, limits above 512 require max_event_bytes and no costs. Unretained since caps at 512. Set commit_revision to a reviewed revision or ledger_head to deliver all selected orders if total earned margin meets min_margin. No check programs or new content. Local ledger units.",
         &[
             ("unit_cost", COST),
             ("min_margin", BATCH_TOTAL),
@@ -593,6 +601,7 @@ const TOOLS: &[Tool] = &[
                     "Save one eligible preview in this session for commit_exact. Replaces the previous preparation. Cannot combine with commit_revision.",
                 ),
             ),
+            RANGE_IDS,
             (
                 "compact",
                 Flag(
@@ -923,7 +932,8 @@ impl Tool {
             {
                 return false;
             }
-            let formats = ["compact", "packed", "summary"].iter().filter(|&&field| args[field] == true).count();
+            let formats =
+                ["compact", "packed", "range_ids", "summary"].iter().filter(|&&field| args[field] == true).count();
             if (args.get("max_event_bytes").is_some() && (args["prepare"] != true || (since && !retain)))
                 || (args["with_earnings"] == true && args.get("commit_revision").is_none())
                 || (retain && !watch && !since && args.get("candidates").is_none())
@@ -1526,9 +1536,10 @@ impl Tool {
                     set.revision = next;
                     if prepare_next && result.get("earnings_error").is_none() && result.get("reconcile_ids").is_none() {
                         // Never publish a second batch or turn a failed preview into a failed payment.
+                        let range = args["range_ids"] == true;
                         let mut request = json!({"resume":set.token,"if_revision":set.revision,
                             "unit_cost":terms.unit,"min_margin":terms.minimum,"limit":terms.limit,
-                            "max_event_bytes":terms.budget,"packed":true,"prepare":true});
+                            "max_event_bytes":terms.budget,"packed":!range,"range_ids":range,"prepare":true});
                         match reuse_exact(m, who, &mut request, session, peers) {
                             Ok(plan) => result["next"] = plan,
                             Err(error) => result["next_error"] = Value::String(error),
@@ -1644,7 +1655,7 @@ fn publish_exact(
     let next = match write {
         Ok(next) => next,
         Err(error) => {
-            *result = uncertain_exact(error, revision, who, events, cost)?;
+            *result = uncertain_exact(error, revision, who, events, cost, args["range_ids"] == true)?;
             return Ok(None);
         }
     };
@@ -1654,7 +1665,14 @@ fn publish_exact(
 }
 
 // Only the attempted prefix belongs here. Never advance retained work or claim a paid revision.
-fn uncertain_exact(error: String, revision: &str, who: &str, events: &str, cost: i64) -> Result<Value, String> {
+fn uncertain_exact(
+    error: String,
+    revision: &str,
+    who: &str,
+    events: &str,
+    cost: i64,
+    range: bool,
+) -> Result<Value, String> {
     let status = if error.starts_with("written but durability uncertain:") {
         "durability_uncertain"
     } else if error.starts_with("written but revision uncertain:") {
@@ -1664,11 +1682,58 @@ fn uncertain_exact(error: String, revision: &str, who: &str, events: &str, cost:
     };
     let mut result = json!({"status":status,"previous_revision":revision,"who":who,"cost":cost,
         "retry":false,"error":format!("{error}. Check earnings for verify_ids at the latest revision. Do not resubmit.")});
-    result["verify_ids"] = published_names(events);
+    result["verify_ids"] = published_names(events, range);
     Ok(result)
 }
 
-fn published_names(events: &str) -> Value {
+// Prove the original order and padding, including a possible increase in digit width.
+// Sorting the IDs here would break their correspondence with the payment sources.
+fn ordered_range<'a>(mut ids: impl Iterator<Item = &'a str>) -> Option<Value> {
+    let head = ids.next()?;
+    let width = head.bytes().rev().take(9).take_while(u8::is_ascii_digit).count();
+    let (prefix, first) = head.split_at(head.len() - width);
+    let mut previous = first.parse::<u32>().ok()?;
+    let mut count = 1;
+    let mut step = 0;
+    let mut grow = false;
+    for id in ids {
+        let digits = id.strip_prefix(prefix)?;
+        if !(width..=9).contains(&digits.len()) || !digits.as_bytes()[0].is_ascii_digit() {
+            return None;
+        }
+        if digits.len() > width {
+            if digits.starts_with('0') {
+                return None;
+            }
+            grow = true;
+        }
+        let n = digits.parse::<u32>().ok()?;
+        let delta = n.checked_sub(previous)?;
+        if delta == 0 || (count > 1 && delta != step) {
+            return None;
+        }
+        step = delta;
+        previous = n;
+        count += 1;
+    }
+    if (count - 1) * (head.len() + 1) < 80 {
+        return None;
+    }
+    let mut range = json!({"prefix":prefix,"first":first,"count":count});
+    if step != 1 {
+        range["step"] = json!(step);
+    }
+    if grow {
+        range["grow"] = json!(true);
+    }
+    job_range(&range)?;
+    Some(range)
+}
+
+fn published_names(events: &str, range: bool) -> Value {
+    if range && let Some(ids) = ordered_range(published_ids(events)) {
+        return ids;
+    }
     let mut ids = String::new();
     for id in published_ids(events) {
         if !ids.is_empty() {
@@ -1683,7 +1748,7 @@ fn attach_earnings(result: &mut Value, next: &str, events: &str, summary: bool, 
     // Keep the successful path small. On any discrepancy the caller still
     // needs the exact paid batch for a revision-pinned reconciliation.
     if summary && !receipt.as_ref().is_ok_and(|totals| totals["counts"]["paid"] == totals["count"]) {
-        result["reconcile_ids"] = published_names(events);
+        result["reconcile_ids"] = published_names(events, false);
     }
     match receipt {
         Ok(mut totals) => {
@@ -5260,6 +5325,8 @@ fn reuse_exact(
     } else {
         None
     };
+    let range = args["range_ids"] == true;
+    let from_events = range && (prepare || commit.is_some());
     let packed = args["packed"] == true;
     // Only a literal candidate prefix is guaranteed to apply to every selected ID.
     let prefix = if packed {
@@ -5420,15 +5487,17 @@ fn reuse_exact(
         if summary {
             continue;
         }
-        if compact || packed {
-            // Events and ticket hashes above always use full names.
-            let suffix = &id[prefix.len()..];
-            reserve_record(&mut id_text, suffix.len() + 1, i, total);
-            if i != 0 {
-                id_text.push(' ');
+        if compact || packed || range {
+            if !from_events {
+                // Events and ticket hashes above always use full names.
+                let suffix = &id[prefix.len()..];
+                reserve_record(&mut id_text, suffix.len() + 1, i, total);
+                if i != 0 {
+                    id_text.push(' ');
+                }
+                id_text.push_str(suffix);
             }
-            id_text.push_str(suffix);
-            if packed && i == 0 {
+            if (packed || range) && i == 0 {
                 shared = Some(source.into_owned());
                 continue;
             }
@@ -5458,9 +5527,15 @@ fn reuse_exact(
     let (mut result, cost, margin, eligible) = facts.preview(who, &revision, day, unit, minimum);
     if summary {
         result["count"] = json!(count);
-    } else if packed {
-        result["prefix"] = Value::String(prefix);
-        result["suffixes"] = Value::String(id_text);
+    } else if packed || range {
+        if packed {
+            result["prefix"] = Value::String(prefix);
+            result["suffixes"] = Value::String(id_text);
+        } else if from_events {
+            result["ids"] = published_names(&events, true);
+        } else {
+            result["ids"] = ordered_range(id_text.split(' ')).unwrap_or(Value::String(id_text));
+        }
         if let Some(source) = shared {
             result["source"] = Value::String(source.into_string());
         } else {
@@ -6609,11 +6684,33 @@ fn removing_tied_and_displaced_rewards_never_exposes_an_unknown_tail() {
 }
 
 #[test]
+fn exact_ranges_reproduce_order_padding_and_growth_or_keep_the_text() {
+    for (prefix, first, step, count) in [("한-7-", "0098", 7, 32), ("", "999", 1, 512), ("x000", "00000", 2, 32768)] {
+        let names = (0..count)
+            .map(|i| format!("{prefix}{:0width$}", first.parse::<usize>().unwrap() + i * step, width = first.len()))
+            .collect::<Vec<_>>();
+        let encoded = ordered_range(names.iter().map(String::as_str)).unwrap();
+        let (_, mut ids) = compact_jobs(&encoded).unwrap();
+        for name in &names {
+            assert_eq!(ids.next(), Some(name.as_str()));
+        }
+        assert!(ids.next().is_none());
+    }
+    let base = (0..100).map(|i| format!("job{i:03}")).collect::<Vec<_>>();
+    for end in ["099", "098", "102", "0100", "+100", "10", "100a", "1000000000"] {
+        let last = format!("job{end}");
+        assert!(ordered_range(base.iter().map(String::as_str).chain([last.as_str()])).is_none());
+    }
+    assert!(ordered_range(["x1", "x2"].into_iter()).is_none());
+}
+
+#[test]
 fn uncertain_writes_identify_only_attempted_ids_and_never_signal_payment() {
     let events = "reuse x m src\nreuse 누락 m src\nreuse later m src\n";
     for status in ["durability", "revision"] {
         let message = format!("written but {status} uncertain: test");
-        let value = uncertain_exact(message, "old", "m", &events[..events.find("reuse later").unwrap()], 5).unwrap();
+        let value =
+            uncertain_exact(message, "old", "m", &events[..events.find("reuse later").unwrap()], 5, true).unwrap();
         assert_eq!(value["status"], format!("{status}_uncertain"));
         assert_eq!(value["previous_revision"], "old");
         assert_eq!(value["verify_ids"], "x 누락");
@@ -6625,7 +6722,7 @@ fn uncertain_writes_identify_only_attempted_ids_and_never_signal_payment() {
         }
     }
     for error in ["ledger_changed", "statement 2: written but durability uncertain: test"] {
-        assert_eq!(uncertain_exact(error.into(), "old", "m", events, 5).unwrap_err(), error);
+        assert_eq!(uncertain_exact(error.into(), "old", "m", events, 5, true).unwrap_err(), error);
     }
 }
 
