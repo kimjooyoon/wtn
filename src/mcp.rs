@@ -1204,7 +1204,7 @@ impl Tool {
         args: &mut Value,
         session: &mut Session,
         peers: (&[Session], &[Session]),
-        receipt: &mut Option<RangeReceipt>,
+        cache: &mut RouterCache,
     ) -> Result<Value, String> {
         let arg = |key: &str| args[key].as_str().unwrap_or_default();
         let first = self.2.first().map_or("", |p| arg(p.0));
@@ -1249,7 +1249,7 @@ impl Tool {
                     && who.len() <= lines::events::LONG_NAME
                     && ids.get("count").and_then(Value::as_u64).is_some_and(|n| n >= min as u64)
                 {
-                    RangeReceipt::read(receipt, ledger, who, ids, cost)
+                    RangeReceipt::read(&mut cache.receipt, ledger, who, ids, cost)
                 } else if let Value::Array(batches) = cost {
                     batch_earnings(ledger, who, ids, batches, summary)
                 } else {
@@ -1639,7 +1639,7 @@ impl Tool {
                 };
                 if self.0 == "preview" { preview(first) } else { many(&args["ids"], preview) }
             }
-            "reuse_costs" => reuse_costs(m, actor, args, session),
+            "reuse_costs" => reuse_costs(m, actor, args, session, &mut cache.market_curve),
             "reuse_exact" => reuse_exact(m, actor.ok_or("read-only session")?, args, session, peers),
             "commit_exact" => {
                 let batch = session
@@ -5136,6 +5136,7 @@ impl RetainedIds {
 
 #[derive(Default)]
 struct Arrivals {
+    curve: Option<Box<RewardCurve>>,
     token: String,
     prefix: String,
     ids: RetainedIds,
@@ -5650,16 +5651,24 @@ fn retained_set<'a>(retained: &'a mut Option<Arrivals>, token: &str) -> Result<&
         .ok_or_else(|| "arrivals_expired: reconcile outstanding offers before restarting the watch".into())
 }
 
-// One descending prefix per session. No order IDs, sources or prepared events.
+// Only the market prefix is shared. Retained prefixes live with their own arrivals.
 struct RewardCurve {
     marker: deals::ExactMarker,
-    resume: Option<String>,
     floor: u64,
     limit: usize,
     totals: Vec<u64>,
 }
 
 impl RewardCurve {
+    fn new(marker: deals::ExactMarker, floor: u64, limit: usize, mut totals: Vec<u64>) -> Self {
+        let mut sum = 0;
+        for reward in &mut totals {
+            sum += *reward;
+            *reward = sum;
+        }
+        Self { marker, floor, limit, totals }
+    }
+
     // Insert a single earned amount into the descending prefix without retaining IDs.
     fn insert(&mut self, earned: u64) {
         if earned <= self.floor {
@@ -5703,7 +5712,13 @@ impl RewardCurve {
     }
 }
 
-fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &mut Session) -> Result<Value, String> {
+fn reuse_costs(
+    m: &mut Market,
+    actor: Option<&str>,
+    args: &mut Value,
+    session: &mut Session,
+    market: &mut Option<RewardCurve>,
+) -> Result<Value, String> {
     // An explicit curve must cover all positive rewards, even after a high-cost query.
     let costs = args["costs"].take();
     let who = args["who"].as_str().unwrap();
@@ -5712,44 +5727,13 @@ fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &
     let limit = args["limit"].as_u64().unwrap_or(10) as usize;
     let minimum = args["min_margin"].as_u64().unwrap_or(0);
     let (ledger, revision) = m.deals.read_versioned()?;
-    let resume = args["resume"].as_str();
-    let retained = if let Some(token) = resume {
+    let curve = if let Some(token) = args["resume"].as_str() {
         if actor != Some(who) {
             return Err("Use resume only for this session's maker".into());
         }
-        Some(retained_set(&mut session.retained, token)?)
-    } else {
-        None
-    };
-    let marker = ledger.exact_marker(who);
-    let mut search_limit = limit;
-    // Only the market curve can apply changes without knowing individual IDs.
-    if resume.is_none()
-        && let Some(curve) = session.curve.as_mut()
-        && curve.resume.is_none()
-        && curve.marker != marker
-        && let Some(changes) = ledger.exact_changes_since(&curve.marker)
-    {
-        let covered = curve.covers(floor, limit);
-        for change in changes {
-            match change {
-                deals::ExactChange::Added(v) => curve.insert(u64::from(v)),
-                deals::ExactChange::Removed(v) => curve.remove(u64::from(v)),
-            }
-        }
-        if covered && !curve.covers(floor, limit) {
-            // Only pay for a small reserve after exits actually exhaust the known prefix.
-            search_limit += 16;
-        }
-        curve.marker = marker.clone();
-    }
-    if !session
-        .curve
-        .as_ref()
-        .is_some_and(|c| c.marker == marker && c.resume.as_deref() == resume && c.covers(floor, limit))
-    {
-        session.curve = None;
-        let mut totals: Vec<u64> = if let Some(set) = retained {
+        let set = retained_set(&mut session.retained, token)?;
+        let marker = ledger.exact_marker(who);
+        if !set.curve.as_ref().is_some_and(|c| c.marker == marker && c.covers(floor, limit)) {
             let mut rewards = Vec::new();
             let mut buffer = lines::Name::default();
             for id in set.rank(ledger, &revision, who).take(limit) {
@@ -5759,24 +5743,39 @@ fn reuse_costs(m: &mut Market, actor: Option<&str>, args: &mut Value, session: &
                 }
                 rewards.push(reward);
             }
-            rewards
-        } else {
-            ledger.exact_rewards(who, floor, search_limit).collect()
-        };
-        let mut sum = 0;
-        for reward in &mut totals {
-            sum += *reward;
-            *reward = sum;
+            set.curve = Some(Box::new(RewardCurve::new(marker, floor, limit, rewards)));
         }
-        session.curve = Some(Box::new(RewardCurve {
-            marker,
-            resume: resume.map(str::to_owned),
-            floor,
-            limit: search_limit,
-            totals,
-        }));
-    }
-    let totals = &session.curve.as_ref().unwrap().totals;
+        set.curve.as_deref().unwrap()
+    } else {
+        let marker = ledger.exact_marker(who);
+        let mut search_limit = limit;
+        // Only the market curve can apply changes without knowing individual IDs.
+        if let Some(curve) = market.as_mut()
+            && curve.marker != marker
+            && let Some(changes) = ledger.exact_changes_since(&curve.marker)
+        {
+            let covered = curve.covers(floor, limit);
+            for change in changes {
+                match change {
+                    deals::ExactChange::Added(v) => curve.insert(u64::from(v)),
+                    deals::ExactChange::Removed(v) => curve.remove(u64::from(v)),
+                }
+            }
+            if covered && !curve.covers(floor, limit) {
+                // Only pay for a small reserve after exits actually exhaust the known prefix.
+                search_limit += 16;
+            }
+            curve.marker = marker.clone();
+        }
+        let prior = market.as_ref().filter(|c| c.marker == marker);
+        if !prior.is_some_and(|c| c.covers(floor, limit)) {
+            // Keep coverage for earlier slots when another asks for a cheaper or longer prefix.
+            let (low, n) = prior.map_or((floor, search_limit), |c| (floor.min(c.floor), search_limit.max(c.limit)));
+            *market = Some(RewardCurve::new(marker, low, n, ledger.exact_rewards(who, low, n).collect()));
+        }
+        market.as_ref().unwrap()
+    };
+    let totals = &curve.totals;
     let totals = &totals[..limit.min(totals.len())];
     let mut result = json!({"who":who,"revision":revision,"day":ledger.day,"limit":limit,"min_margin":minimum});
     if let Value::Array(costs) = costs {
@@ -7062,6 +7061,7 @@ type PackedQuote = Result<Box<str>, Box<str>>;
 struct RouterCache {
     quotes: Quotes,
     receipt: Option<RangeReceipt>,
+    market_curve: Option<RewardCurve>,
 }
 
 #[derive(Default)]
@@ -7157,7 +7157,6 @@ struct Session {
     pending: Option<Prepared>,
     declined: Option<Rc<BatchSummary>>,
     retained: Option<Arrivals>,
-    curve: Option<Box<RewardCurve>>,
     policy: Option<Rc<SavedPolicy>>,
     demand: Option<Box<Demand>>,
     draft: DraftCache,
@@ -7290,7 +7289,7 @@ fn reply(
             } else {
                 let (left, rest) = sessions.split_at_mut(slot);
                 let (current, right) = rest.split_first_mut().unwrap();
-                tool.run(m, actor, args, current, (left, right), &mut cache.receipt)
+                tool.run(m, actor, args, current, (left, right), cache)
             };
             match response {
                 Ok(mut value)
@@ -7497,8 +7496,7 @@ fn covered_prices_match_a_fresh_search() {
                     sum
                 })
                 .collect();
-            let curve =
-                RewardCurve { marker: deals::Ledger::default().exact_marker("m"), resume: None, floor, limit, totals };
+            let curve = RewardCurve { marker: deals::Ledger::default().exact_marker("m"), floor, limit, totals };
             for price in 0..=16 {
                 for n in 1..=6 {
                     if curve.covers(price, n) {
@@ -7575,6 +7573,46 @@ fn retained_rank_keeps_the_last_position_and_rebuilds_after_cancellation() {
 }
 
 #[test]
+fn router_shares_market_prices_but_retained_prices_follow_their_own_set() {
+    let dir = std::env::temp_dir().join(format!("wtn-market-curve-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let hash = format!("sha256-{}", deals::hash(b"x"));
+    let text =
+        format!("deposit p 500\noffer src p 10 {hash}\nprove src m 78\noffer a p 20 {hash}\noffer b p 30 m {hash}\n");
+    std::fs::write(&path, &text).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions: [Session; 2] =
+        std::array::from_fn(|i| Session { ready: true, slot: Some(i as u8), ..Session::default() });
+    let mut cache = RouterCache::default();
+    let mut ask = |slot: usize, name: &str, args: Value| {
+        let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":name,"arguments":args,"_meta":{"io.github.kimjooyoon/session":slot}}});
+        reply(&mut market, Some("m"), false, &mut sessions, &mut cache, request).unwrap()["result"].take()
+    };
+    let costs = json!({"who":"m","costs":"curve","limit":512});
+    let mut retained = Vec::new();
+    for (i, id) in ["a", "b"].into_iter().enumerate() {
+        let preview =
+            ask(i, "reuse_exact", json!({"candidates":[id],"prepare":true,"retain":true,"unit_cost":0,"min_margin":1}));
+        let mut query = costs.clone();
+        query["resume"] = preview["structuredContent"]["resume"].clone();
+        assert!(query["resume"].is_string());
+        retained.push(query);
+    }
+    for (i, expected) in [19, 28].into_iter().enumerate() {
+        assert_eq!(ask(i, "reuse_costs", costs.clone())["structuredContent"]["totals"], json!([28, 47]));
+        assert_eq!(ask(i, "reuse_costs", retained[i].clone())["structuredContent"]["totals"], json!([expected]));
+        assert_eq!(ask(i, "reuse_costs", retained[1 - i].clone())["isError"], true);
+    }
+    std::fs::write(&path, format!("{text}cancel b p\n")).unwrap();
+    assert_eq!(ask(1, "reuse_costs", costs.clone())["structuredContent"]["totals"], json!([19]));
+    assert_eq!(ask(1, "reuse_costs", retained[1].clone())["structuredContent"]["totals"], json!([]));
+    assert_eq!(ask(0, "reuse_costs", json!({"who":"rival","costs":"curve"}))["structuredContent"]["totals"], json!([]));
+    assert_eq!(ask(0, "reuse_costs", costs)["structuredContent"]["totals"], json!([19]));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn profitable_prefix_matches_every_linear_cut_including_equal_rewards() {
     let mut totals = Vec::new();
     let mut rewards = Vec::new();
@@ -7623,7 +7661,7 @@ fn incremental_rewards_match_fresh_prefixes_with_ties_and_changing_prices() {
     let marker = deals::Ledger::default().exact_marker("maker");
     for floor in [0, 5, 20, 99] {
         for limit in [1, 2, 10, 512] {
-            let mut curve = RewardCurve { marker: marker.clone(), resume: None, floor, limit, totals: vec![] };
+            let mut curve = RewardCurve { marker: marker.clone(), floor, limit, totals: vec![] };
             let mut rewards = Vec::new();
             for i in 0..530 {
                 let value = (i * 37) % 101;
@@ -7652,7 +7690,7 @@ fn removing_tied_and_displaced_rewards_never_exposes_an_unknown_tail() {
     let marker = deals::Ledger::default().exact_marker("m");
     for limit in 1..=8 {
         for floor in 0..=5 {
-            let mut curve = RewardCurve { marker: marker.clone(), resume: None, floor, limit, totals: vec![] };
+            let mut curve = RewardCurve { marker: marker.clone(), floor, limit, totals: vec![] };
             let mut all = vec![];
             for i in 0..300 {
                 if i % 5 < 3 || all.is_empty() {
@@ -8308,7 +8346,7 @@ fn warm_batches_reuse_disjoint_pages_and_rebuild_after_cancellations() {
     let mut session = Session::default();
     let mut read = |start: usize, changed: bool, best: bool| {
         let mut args = json!({"who":"m","plans":&plans[start..start+64],"best_only":best});
-        let r = tool.run(&mut market, None, &mut args, &mut session, (&[], &[]), &mut None).unwrap();
+        let r = tool.run(&mut market, None, &mut args, &mut session, (&[], &[]), &mut RouterCache::default()).unwrap();
         if best {
             assert_eq!(r["index"], 0);
             assert_eq!(r["item"]["ids"], json!([format!("j{start}-00")]));
