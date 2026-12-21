@@ -1606,7 +1606,6 @@ impl Tool {
                     encode_labels(&mut result, phases.into_iter());
                 } else {
                     let items = args["ids"].as_array_mut().unwrap();
-                    items.resize_with(phases.len(), || Value::String(String::new()));
                     for (item, phase) in items.iter_mut().zip(phases) {
                         set_phase(item, phase);
                     }
@@ -1721,10 +1720,6 @@ impl Tool {
                     let items = args["ids"].as_array_mut().unwrap();
                     for item in &mut *items {
                         set_phase(item, phase(item.as_str().unwrap()));
-                    }
-                    let len = items.len() * repeat;
-                    while items.len() < len {
-                        items.extend_from_within(..items.len().min(len - items.len()));
                     }
                     result["phases"] = args["ids"].take();
                 }
@@ -6028,6 +6023,31 @@ impl MarketCurves {
 enum Payload {
     Plain(Value),
     Columns(Box<Ceilings>),
+    Repeated(RepeatedPhases),
+}
+
+struct RepeatedPhases(Value, usize);
+
+impl serde::Serialize for RepeatedPhases {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        struct Rows<'a>(&'a [Value], usize);
+        impl serde::Serialize for Rows<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq(std::iter::repeat_n(self.0, self.1).flatten())
+            }
+        }
+        let fields = self.0.as_object().unwrap();
+        let mut map = serializer.serialize_map(Some(fields.len()))?;
+        for (key, value) in fields {
+            if key == "phases" {
+                map.serialize_entry(key, &Rows(value.as_array().unwrap(), self.1))?;
+            } else {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -8578,7 +8598,16 @@ fn dispatch(
                     let (current, right) = rest.split_first_mut().unwrap();
                     tool.run(m, actor, args, current, (left, right), cache)
                 }
-                .map(Payload::Plain)
+                .map(|value| {
+                    if matches!(tool.0, "phases" | "watch_phases")
+                        && value["phases"].is_array()
+                        && let Some(repeat @ 2..) = args["repeat"].as_u64()
+                    {
+                        Payload::Repeated(RepeatedPhases(value, repeat as usize))
+                    } else {
+                        Payload::Plain(value)
+                    }
+                })
             };
             match response {
                 Ok(Payload::Plain(mut value))
@@ -8606,7 +8635,7 @@ fn dispatch(
                 }
                 Ok(value) => {
                     let fields = match &value {
-                        Payload::Plain(v) => v,
+                        Payload::Plain(v) | Payload::Repeated(RepeatedPhases(v, _)) => v,
                         Payload::Columns(_) => &Value::Null,
                     };
                     if multiplex && tool.0 == "reuse_exact" && args["save_policy"] == true {

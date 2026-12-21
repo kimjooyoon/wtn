@@ -6586,3 +6586,29 @@ fn ceiling_columns_match_scalar_queries_and_reject_partial_inputs() {
     assert!(session(&dir.0, &[], bad).iter().all(|r| r["error"]["code"] == -32602));
     assert_eq!(fs::read_to_string(file).unwrap(), data);
 }
+
+#[test]
+fn repeated_phase_arrays_preserve_order_counts_and_text() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-phase-rows-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    fs::write(dir.0.join("market.deals"), "deposit p 100\noffer a p 10\n").unwrap();
+    let ids = json!(["a", "미등록", "a", "b"]);
+    let replies = session(
+        &dir.0,
+        &[],
+        vec![
+            ("phases", json!({"ids":ids,"repeat":8192,"revision":"latest"})),
+            ("watch_phases", json!({"ids":ids,"repeat":8192,"with_counts":true})),
+            ("phases", json!({"ids":ids,"repeat":8193})),
+        ],
+    );
+    for reply in &replies[..2] {
+        let result = &reply["result"];
+        let page = &result["structuredContent"];
+        assert_eq!(serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap(), *page);
+        assert_eq!(page["phases"], json!((0..32768).map(|i| (i % 2 == 0).then_some("offered")).collect::<Vec<_>>()));
+        assert!(page["revision"].is_string());
+    }
+    assert_eq!(replies[1]["result"]["structuredContent"]["counts"], json!({"offered":16384,"missing":16384}));
+    assert_eq!(replies[2]["error"]["code"], -32602);
+}
