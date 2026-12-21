@@ -33,6 +33,8 @@ For shared offers, use `wtn FOLDER poll-groups ann bob cy eve`. The result is a 
 
 Use `wtn FOLDER poll-pages 5 ann bob` to receive up to 100 new instruction lines per agent in one grouped response. Choose 1 to 50 pages of 20 lines. Each name gets one combined message, in order, with the same delivery history as `poll-groups`. This consumes the returned instructions. Use a small count when responses are expensive to recover. A call reads each agent's current window once. As with `poll`, different agents can see different revisions.
 
+When pages overlap but differ by recipient, a trusted coordinator can use `wtn FOLDER poll-index 5 ann bob` with the same count and delivery rules. It returns `[words,groups]` or `[[],[]]` when quiet. Each group is `[ranges,names]`. In JavaScript recover `const parts = ranges.flatMap(([start,count]) => words.slice(start,start+count))` and send only `parts.join(name)` to each name in that group. Preserve range order and repetitions. Indices start at zero and apply only to this response. Keep the dictionary private. Identical pages usually cost less with `poll-pages`.
+
 Keep conditional lines starting with `#` for review. Batch independent reads, inspect the returned data, and only then decide what to deliver or approve. Inside a batch, `then COMMAND` runs only after the preceding call succeeds. A skipped command also blocks the next `then`. Ordinary commands still run independently. Failure prevents a final wait and does not roll back earlier writes.
 
 ### Connect an agent over MCP

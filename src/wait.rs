@@ -4,7 +4,7 @@
 //! waits for it costs nothing, and its end is what wakes the agent. So an agent costs as much as what happens, and not
 //! as much as the time that passes (Gavrilov, arXiv:2612.25264).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::os::unix::process::parent_id;
 use std::thread::sleep;
@@ -105,16 +105,65 @@ fn same_history(template: &mut Vec<String>, who: &str, note: &str) -> bool {
     template.join(who) == note
 }
 
-impl Market {
-    pub fn poll_pages(&mut self, argument: &str) -> Result<String, String> {
-        let usage = "poll-pages COUNT WHO ... requires 1 to 50 pages and at least one name";
-        let (count, names) = argument.split_once(char::is_whitespace).ok_or(usage)?;
-        let count = count.parse::<usize>().ok().filter(|n| (1..=LOOKED_AT / SHOWN).contains(n)).ok_or(usage)?;
-        self.poll(names, true, count * SHOWN)
+type Ranges = Vec<[usize; 2]>;
+type Groups<'a> = Vec<(Ranges, Vec<&'a str>)>;
+
+// Keep the original maker boundaries. One private offer often changes
+// just a few parts of a long public page.
+#[derive(Default)]
+struct Index<'a> {
+    ids: HashMap<String, usize>,
+    groups: BTreeMap<Ranges, Vec<&'a str>>,
+}
+
+impl<'a> Index<'a> {
+    fn add(&mut self, parts: Vec<String>, names: &[&'a str]) {
+        let mut ranges = Ranges::new();
+        for part in parts {
+            let next = self.ids.len();
+            let id = *self.ids.entry(part).or_insert(next);
+            if let Some([start, count]) = ranges.last_mut()
+                && *start + *count == id
+            {
+                *count += 1;
+            } else {
+                ranges.push([id, 1]);
+            }
+        }
+        self.groups.entry(ranges).or_default().extend_from_slice(names);
     }
 
+    fn finish(self) -> (Vec<String>, Groups<'a>) {
+        let mut words = vec![String::new(); self.ids.len()];
+        for (word, id) in self.ids {
+            words[id] = word;
+        }
+        let groups = self
+            .groups
+            .into_iter()
+            .map(|(ranges, mut names)| {
+                names.sort_unstable();
+                (ranges, names)
+            })
+            .collect();
+        (words, groups)
+    }
+}
+
+impl Market {
     /// One coordinator checks its agents after a document change. A quiet agent costs no write.
-    pub fn poll(&mut self, names: &str, grouped: bool, limit: usize) -> Result<String, String> {
+    pub fn poll(&mut self, tool: &str, argument: &str) -> Result<String, String> {
+        let grouped = tool != "poll";
+        let indexed = tool == "poll-index";
+        let (names, limit) = if indexed || tool == "poll-pages" {
+            let usage = || format!("{tool} COUNT WHO ... requires 1 to 50 pages and at least one name");
+            let (count, names) = argument.split_once(char::is_whitespace).ok_or_else(usage)?;
+            let count =
+                count.parse::<usize>().ok().filter(|n| (1..=LOOKED_AT / SHOWN).contains(n)).ok_or_else(usage)?;
+            (names, count * SHOWN)
+        } else {
+            (argument, SHOWN)
+        };
         let names: BTreeSet<_> = names.split_whitespace().collect();
         if names.is_empty() {
             return Err("poll needs at least one name".into());
@@ -126,6 +175,10 @@ impl Market {
         let mut ready = (!grouped).then(|| json.serialize_map(None)).transpose().map_err(|e| e.to_string())?;
         let mut pages = BTreeMap::<_, Vec<&str>>::new();
         let mut notes_by_text = BTreeMap::<_, Vec<&str>>::new();
+        // Delivery histories may include private, previously seen deeds.
+        // Never put their fragments in the response dictionary.
+        let mut response = Index::default();
+        let mut history = Index::default();
         let mut updates = Vec::new();
         // Bound the number of delivery histories held while borrowing both documents.
         let read_note = self.deals.note_reader();
@@ -175,6 +228,9 @@ impl Market {
                     if let Some(ready) = &mut ready {
                         ready.serialize_entry(who, &new.join("\n")).map_err(|e| e.to_string())?;
                         updates.push((who, note.collect::<Vec<_>>().join("\n")));
+                    } else if indexed {
+                        response.add(parts(who, new.iter().map(String::as_str)), recipients);
+                        history.add(parts(who, note), recipients);
                     } else {
                         pages
                             .entry(parts(who, new.iter().map(String::as_str)))
@@ -194,6 +250,8 @@ impl Market {
         let answer = if let Some(ready) = ready {
             ready.end().map_err(|e| e.to_string())?;
             String::from_utf8(output).map_err(|e| e.to_string())?
+        } else if indexed {
+            serde_json::to_string(&response.finish()).map_err(|e| e.to_string())?
         } else {
             // An individual reply can match a shared page between two of its names.
             for names in pages.values_mut() {
@@ -203,6 +261,15 @@ impl Market {
         };
         // Delivery histories can differ even when the new pages are identical.
         // Commit only after every lookup and the complete response succeeded.
+        let (words, groups) = history.finish();
+        for (ranges, names) in groups {
+            let parts: Vec<_> = ranges
+                .into_iter()
+                .flat_map(|[start, count]| &words[start..start + count])
+                .map(String::as_str)
+                .collect();
+            self.deals.remember_many(names.into_iter().map(|who| (who, parts.join(who))));
+        }
         for (parts, names) in notes_by_text {
             self.deals.remember_many(names.into_iter().map(|who| (who, parts.join(who))));
         }

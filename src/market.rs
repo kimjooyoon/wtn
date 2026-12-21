@@ -26,6 +26,7 @@ trade: one from start to end. Bob sells, and needs 4 times the price as a bond: 
 
 const HELP: &str = r#"next WHO: all that somebody can do now, also what `wait` has told already
 poll WHO ...: after a change, get new instructions for several agents as a JSON object. Quiet agents are omitted. Shares delivery history with wait. Check # conditions yourself
+poll-index COUNT WHO ...: [words,groups] for overlapping pages. For each [ranges,names], concatenate words.slice(start,start+count) for each [start,count], then join with each name. Route only its own message
 poll-pages COUNT WHO ...: like poll-groups, combining 1 to 50 pages of up to 20 new lines each per agent
 poll-groups WHO ...: like poll, returning [[parts,names],...]. For each name join parts with that name to recover its instructions. Keep # conditions
 wait WHO: what is new to do for WHO, as soon as there is something; run it in the background, and its end wakes you. `wait WHO SECONDS` gives up then
@@ -144,8 +145,7 @@ impl Market {
                 Ok(answer)
             }
             "wait" => self.wait(one()),
-            "poll" | "poll-groups" => self.poll(one(), tool == "poll-groups", SHOWN),
-            "poll-pages" => self.poll_pages(one()),
+            "poll" | "poll-groups" | "poll-pages" | "poll-index" => self.poll(tool, one()),
             "help" => help(one()),
             "snapshot" => Err("run wtn FOLDER snapshot - with ledger questions on stdin".into()),
             "quote" => quote(self.needs.read()?, self.deals.read()?, one()).map(|value| value.to_string()),

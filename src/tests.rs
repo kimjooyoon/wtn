@@ -1956,6 +1956,68 @@ fn shared_rule_hints_preserve_unicode_rewards_and_recipient_boundaries() {
 }
 
 #[test]
+fn indexed_pages_round_trip_without_disclosing_previous_deeds() {
+    type Reply = (Vec<String>, Vec<(Vec<[usize; 2]>, Vec<String>)>);
+    let a = Folder::new("index-poll");
+    let b = Folder::new("normal-poll");
+    let ledger = "deposit payer 1000000\ndeposit buyer 100\ndeposit seller 100\n";
+    let needs = "need n by buyer wants x\nproduct p by seller gives x cost=10\n";
+    let mut plain = a.market(needs, ledger);
+    let mut indexed = b.market(needs, ledger);
+    for m in [&mut plain, &mut indexed] {
+        m.want("secret payer 70 starts private", Some("a01")).unwrap();
+        m.ask("poll", "a01").unwrap();
+        for i in 0..45 {
+            m.ask("want", &format!("j{i} payer 30 starts a01 한글")).unwrap();
+        }
+        m.want("assigned payer 50 starts a02", Some("a02")).unwrap();
+        m.want("low payer 4 starts a01", Some("a03")).unwrap();
+    }
+    let names = (0..67).map(|i| format!("a{i:02} ")).collect::<String>() + "buyer a01 payer";
+    for bad in ["", "1", "0 a01", "51 a01", "abc a01"] {
+        assert!(indexed.ask("poll-index", bad).is_err());
+    }
+    for pages in [2, 1, 50] {
+        let mut expected = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for _ in 0..pages {
+            let page: std::collections::BTreeMap<String, String> =
+                serde_json::from_str(&plain.ask("poll", &names).unwrap()).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            for (who, text) in page {
+                expected.entry(who).or_default().push(text);
+            }
+        }
+        let reply = indexed.ask("poll-index", &format!("{pages} {names}")).unwrap();
+        assert!(!reply.contains("secret"));
+        let (words, groups): Reply = serde_json::from_str(&reply).unwrap();
+        if pages == 50 {
+            assert_eq!(reply, "[[],[]]");
+        }
+        if pages == 2 {
+            assert!(words.len() < 60);
+        }
+        for (ranges, agents) in groups {
+            assert!(agents.is_sorted());
+            let mut parts = Vec::new();
+            for [start, len] in ranges {
+                assert!(len > 0);
+                parts.extend(words[start..start + len].iter().map(String::as_str));
+            }
+            for who in agents {
+                assert_eq!(parts.join(&who), expected.remove(&who).unwrap().join("\n"));
+            }
+        }
+        assert!(expected.is_empty());
+        for who in names.split_whitespace() {
+            assert_eq!(indexed.deals.remembered(who), plain.deals.remembered(who));
+        }
+    }
+    assert_eq!(indexed.ask("wait", "a01 0").unwrap(), "# nothing new for a01");
+}
+
+#[test]
 fn repeat_poll_checks_late_payers_and_prunes_every_matching_history() {
     let folder = Folder::new("repeat-public");
     let mut m = folder.market("", "deposit payer 100000\ndeposit bob 100\ndeposit cy 100\ndeposit seller 100\n");
