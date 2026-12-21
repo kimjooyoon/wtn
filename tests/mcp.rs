@@ -6618,3 +6618,54 @@ fn repeated_phase_arrays_preserve_order_counts_and_text() {
     assert_eq!(compact["counts"], array["counts"]);
     assert_eq!(compact["codes"], "AB".repeat(16384));
 }
+
+#[test]
+fn phase_windows_share_one_revision_and_preserve_overlapping_rows() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-phase-windows-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    fs::write(&path, "deposit p 100\noffer j08 p 10\noffer j14 p 10\n").unwrap();
+    let ids = json!({"prefix":"j","first":"08","step":2,"count":6});
+    let call = |rev: &str| {
+        ("phases", json!({"ids":ids,"windows":[[0,6],[1,3],[0,3,2],[5,1],[1,3]],"repeat":2,"revision":rev}))
+    };
+    let first = session(&dir.0, &[], vec![call("snapshot"), call("latest")]);
+    let token = first[0]["result"]["structuredContent"]["revision"].as_str().unwrap();
+    let rev = first[1]["result"]["structuredContent"]["revision"].as_str().unwrap();
+    let result = session_after(&dir.0, &[], vec![call("snapshot"), call(token), call(rev), call("latest")], |i| {
+        if i == 0 {
+            writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "cancel j08 p").unwrap();
+        }
+    });
+    let page = |i: usize| &result[i]["result"]["structuredContent"];
+    assert_eq!(page(0), page(1));
+    assert_eq!(page(0)["columns"], json!(["offered", "missing"]));
+    assert_eq!(page(0)["rows"], json!([[4, 8], [2, 4], [2, 4], [0, 2], [2, 4]]));
+    assert!(result[2]["result"]["content"][0]["text"].as_str().unwrap().starts_with("ledger_changed"));
+    assert_eq!(page(3)["columns"], json!(["cancelled", "missing", "offered"]));
+    assert_eq!(page(3)["rows"][0], json!([2, 8, 2]));
+    let mut cases = vec![("phases", json!({"ids":ids,"windows":vec![[0,1];256]}))];
+    for windows in [
+        json!([]),
+        json!(vec![[0, 1]; 257]),
+        json!([[0, 1], [0, 4, 2]]),
+        json!([[6, 1]]),
+        json!([[0, 0]]),
+        json!([[0, 1, 0]]),
+        json!([[-1, 2]]),
+        json!([[0, 1, 1, 1]]),
+        json!([[u64::MAX, 1]]),
+        json!([[0, u64::MAX]]),
+        json!([[0, 1, u64::MAX]]),
+        json!([null]),
+    ] {
+        cases.push(("phases", json!({"ids":ids,"windows":windows})));
+    }
+    cases.push(("phases", json!({"ids":["j08"],"windows":[[0,1]]})));
+    cases.push(("phases", json!({"ids":ids,"windows":[[0,1]],"counts_only":false})));
+    let replies = session(&dir.0, &[], cases);
+    assert_eq!(replies[0]["result"]["structuredContent"]["rows"].as_array().unwrap().len(), 256);
+    for r in &replies[1..] {
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+    }
+}

@@ -57,6 +57,7 @@ enum Kind {
     Candidates,
     CompactIds(usize),
     Repeat,
+    Windows,
     Cursor,
     OptionalName,
     Flag(&'static str),
@@ -448,7 +449,7 @@ const TOOLS: &[Tool] = &[
     Tool(
         "phases",
         "Poll 1–32768 claim IDs within the 1 MiB request limit. For ID arrays returns day and phases in input order, null for missing IDs. Use claims for details.",
-        &[("ids", CompactIds(32768)), ("revision", Revision), COUNTS_ONLY, ("repeat", Repeat)],
+        &[("ids", CompactIds(32768)), ("revision", Revision), COUNTS_ONLY, ("repeat", Repeat), ("windows", Windows)],
         false,
     ),
     Tool(
@@ -915,6 +916,10 @@ impl Tool {
                     "description":"With prepare=true, fit the longest ranked prefix within this unsigned event byte budget. Applies to cost comparisons too. Read event_bytes and optional next_event_bytes. With since also set retain=true."}),
                 ItemBytes => json!({"type":"integer","minimum":1,"maximum":LIMIT,
                     "description":"Byte budget for the compact JSON items array only. Try 131072. Omit to require all items."}),
+                Windows => {
+                    json!({"type":"array","minItems":1,"maxItems":256,"items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0,"maximum":32768}},
+                    "description":"Numeric ID range only. Count each [offset,count,stride=1] in order at one revision. Zero-based offset, positive count and stride within the base block. Returns phase columns and rows. Overlaps independent. repeat scales counts."})
+                }
                 Repeat => json!({"type":"integer","minimum":1,"maximum":32768,"default":1,
                     "description":"Repeat this block in order. Max 32768 positions total, 500 bytes per ID if repeated."}),
                 Scan => json!({"type":"integer","minimum":1,"maximum":256,"default":256}),
@@ -1066,8 +1071,13 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         let mut schema = json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|Policy|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
+            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|Policy|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
         schema["inputSchema"]["properties"] = props;
+        if self.0 == "phases" {
+            let input = &mut schema["inputSchema"];
+            input["if"] = json!({"required":["windows"]});
+            input["then"] = json!({"properties":{"ids":{"type":"object","required":["first","count"]},"counts_only":{"const":true}}});
+        }
         if self.0 == "reuse_costs" {
             let input = &mut schema["inputSchema"];
             input["if"] = json!({"properties":{"costs":{"const":"ceiling"}}});
@@ -1250,6 +1260,17 @@ impl Tool {
                     }
                     ItemBytes | EventBytes => {
                         args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=LIMIT as u64).contains(&n))
+                    }
+                    Windows => {
+                        args.get(field).is_none()
+                            || (args["counts_only"] != false
+                                && args["ids"].get("first").is_some()
+                                && args["ids"]["count"].as_u64().is_some_and(|size| {
+                                    v.as_array().is_some_and(|items| {
+                                        (1..=256).contains(&items.len())
+                                            && items.iter().all(|item| PhaseWindow::parse(item, size).is_some())
+                                    })
+                                }))
                     }
                     Repeat => {
                         args.get(field).is_none()
@@ -1632,7 +1653,8 @@ impl Tool {
             "phases" => {
                 let expected = arg("revision");
                 let repeat = args["repeat"].as_u64().unwrap_or(1) as usize;
-                if args["ids"]["count"].as_u64().is_some_and(|n| n >= 256)
+                let windows = args["windows"].as_array();
+                if args["ids"]["count"].as_u64().is_some_and(|n| n >= 256 || windows.is_some())
                     && let Some((prefix, width, JobNumbers::Range(numbers))) = job_range(&args["ids"])
                 {
                     let mut version = None;
@@ -1640,10 +1662,15 @@ impl Tool {
                     let version = version.unwrap();
                     let page = &mut cache.phases;
                     let totals = args["counts_only"] == true;
-                    let mut result = if let Some(saved) = page.as_ref().filter(|p| p.version == version)
+                    let render = |saved: &PhasePage, window| match windows {
+                        Some(items) => saved.rows(ledger.day, repeat, items),
+                        None => saved.render(ledger.day, repeat, totals, window),
+                    };
+                    let mut result = if let Some(saved) =
+                        page.as_ref().filter(|p| p.version == version && (windows.is_none() || p.ids == args["ids"]))
                         && let Some(window) = saved.window(&args["ids"])
                     {
-                        saved.render(ledger.day, repeat, totals, window)
+                        render(saved, window)
                     } else {
                         let mut read = ledger.claim_views();
                         let mut id = String::with_capacity(prefix.len() + 9);
@@ -1654,7 +1681,7 @@ impl Tool {
                             read(&id).map(|c| c.phase_name())
                         });
                         let saved = Box::new(PhasePage::new(version.clone(), args["ids"].clone(), codes));
-                        let result = saved.render(ledger.day, repeat, totals, None);
+                        let result = render(&saved, None);
                         *page = Some(saved);
                         result
                     };
@@ -7395,6 +7422,7 @@ struct PhasePage {
     counts: Vec<(Option<&'static str>, usize)>,
 }
 
+#[derive(Clone, Copy)]
 struct PhaseWindow {
     offset: usize,
     stride: usize,
@@ -7402,6 +7430,26 @@ struct PhaseWindow {
 }
 
 impl PhaseWindow {
+    fn parse(item: &Value, size: u64) -> Option<Self> {
+        let fields = item.as_array()?;
+        let [offset, count, rest @ ..] = fields.as_slice() else { return None };
+        let offset = offset.as_u64()?;
+        let count = count.as_u64()?;
+        let stride = match rest {
+            [] => 1,
+            [s] => s.as_u64()?,
+            _ => return None,
+        };
+        if !(1..=32768).contains(&count)
+            || !(1..=32768).contains(&stride)
+            || offset >= size
+            || (count - 1) * stride >= size - offset
+        {
+            return None;
+        }
+        Some(Self { offset: offset as usize, count: count as usize, stride: stride as usize })
+    }
+
     fn bits<'a>(&self, bits: &'a [u64]) -> impl Iterator<Item = u8> + use<'a> {
         (self.offset..).step_by(self.stride).take(self.count).map(move |i| ((bits[i / 64] >> (i % 64)) & 1) as u8)
     }
@@ -7527,36 +7575,80 @@ impl PhasePage {
         }
     }
 
+    fn tally(&self, w: PhaseWindow, values: &mut [usize]) {
+        values.fill(0);
+        if let PhaseData::Bits(bits) = &self.data
+            && w.stride <= 2
+        {
+            let end = w.offset + (w.count - 1) * w.stride;
+            let mask = if w.stride == 1 { u64::MAX } else { (u64::MAX / 3) << (w.offset % 2) };
+            let mut ones = 0;
+            for (i, &word) in bits.iter().enumerate().take(end / 64 + 1).skip(w.offset / 64) {
+                let lo = w.offset.saturating_sub(i * 64);
+                let hi = (end - i * 64).min(63);
+                ones += (word & mask & (u64::MAX << lo) & (u64::MAX >> (63 - hi))).count_ones() as usize;
+            }
+            values[0] = w.count - ones;
+            values[1] = ones;
+        } else {
+            self.visit(w, |c, n| values[usize::from(c)] += n);
+        }
+    }
+
+    fn rows(&self, day: u64, repeat: usize, items: &[Value]) -> Value {
+        let size = self.ids["count"].as_u64().unwrap();
+        let mut values = vec![0; self.counts.len()];
+        let mut result = json!({"day":day});
+        result["columns"] = self.counts.iter().map(|(label, _)| Value::from(label.unwrap_or("missing"))).collect();
+        let mut order: Vec<_> =
+            items.iter().enumerate().map(|(i, item)| (i, PhaseWindow::parse(item, size).unwrap())).collect();
+        let group = |w: PhaseWindow| (w.stride, w.count, w.offset % w.stride);
+        let slide = !matches!(&self.data,PhaseData::Runs(runs) if runs.len()<64);
+        if slide {
+            order.sort_unstable_by_key(|&(_, w)| (group(w), w.offset));
+        }
+        let mut rows = vec![Value::Null; items.len()];
+        let mut previous = None;
+        for (i, w) in order {
+            if slide
+                && let Some(old) = previous
+                && group(old) == group(w)
+                && let shift = (w.offset - old.offset) / w.stride
+                && shift * 2 < w.count
+            {
+                if shift != 0 {
+                    self.visit(PhaseWindow { count: shift, ..old }, |c, n| values[usize::from(c)] -= n);
+                    self.visit(
+                        PhaseWindow { offset: old.offset + old.count * old.stride, count: shift, ..old },
+                        |c, n| values[usize::from(c)] += n,
+                    );
+                }
+            } else {
+                self.tally(w, &mut values);
+            }
+            rows[i] = Value::Array(values.iter().map(|n| Value::from(n * repeat)).collect());
+            previous = Some(w);
+        }
+        result["rows"] = Value::Array(rows);
+        result
+    }
+
     fn render(&self, day: u64, repeat: usize, totals: bool, window: Option<PhaseWindow>) -> Value {
         let mut out = json!({"day":day});
         if totals {
-            let mut values = self.counts.clone();
-            if let Some(w) = window {
-                for (_, n) in &mut values {
-                    *n = 0;
-                }
-                if let PhaseData::Bits(bits) = &self.data
-                    && w.stride <= 2
-                {
-                    let end = w.offset + (w.count - 1) * w.stride;
-                    let mask = if w.stride == 1 { u64::MAX } else { (u64::MAX / 3) << (w.offset % 2) };
-                    let mut ones = 0;
-                    for (i, &word) in bits.iter().enumerate().take(end / 64 + 1).skip(w.offset / 64) {
-                        let lo = w.offset.saturating_sub(i * 64);
-                        let hi = (end - i * 64).min(63);
-                        ones += (word & mask & (u64::MAX << lo) & (u64::MAX >> (63 - hi))).count_ones() as usize;
-                    }
-                    values[0].1 = w.count - ones;
-                    values[1].1 = ones;
-                } else {
-                    self.visit(w, |c, n| values[usize::from(c)].1 += n);
-                }
-            }
-            out["counts"] = Value::Object(
+            let values = window.map(|w| {
+                let mut values = vec![0; self.counts.len()];
+                self.tally(w, &mut values);
                 values
-                    .into_iter()
-                    .filter(|(_, n)| *n > 0)
-                    .map(|(label, n)| (label.unwrap_or("missing").to_owned(), Value::from(n * repeat)))
+            });
+            out["counts"] = Value::Object(
+                self.counts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &(label, total))| {
+                        let n = values.as_ref().map_or(total, |v| v[i]);
+                        (n > 0).then(|| (label.unwrap_or("missing").to_owned(), Value::from(n * repeat)))
+                    })
                     .collect(),
             );
         } else if window.is_none()
@@ -13027,6 +13119,29 @@ fn phase_bits_match_word_edges_partial_tails_and_late_third_labels() {
                         );
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn sliding_phase_rows_match_independent_counts_for_shuffled_ranges() {
+    for (period, kinds) in [(1, 2), (1, 3), (65, 3), (32768, 2)] {
+        let label = |i: usize| [None, Some("given"), Some("cancelled")][(i / period + i / 173) % kinds];
+        let page = PhasePage::new("v".into(), json!({"count":32768}), (0..32768).map(label));
+        let mut windows = vec![json!([32767, 1]), json!([0, 1]), json!([0, 32768]), json!([0, 32768])];
+        for i in (0..252).rev() {
+            windows.push(json!([(i * 47) % 3000, if i % 7 == 0 { 30 } else { 4000 }, 1 + i % 7]));
+        }
+        let result = page.rows(0, 1, &windows);
+        for (i, item) in windows.iter().enumerate() {
+            let w = PhaseWindow::parse(item, 32768).unwrap();
+            let mut counts = std::collections::BTreeMap::new();
+            for pos in 0..w.count {
+                *counts.entry(label(w.offset + pos * w.stride)).or_insert(0usize) += 1;
+            }
+            for (j, (l, _)) in page.counts.iter().enumerate() {
+                assert_eq!(result["rows"][i][j], counts.get(l).copied().unwrap_or_default());
             }
         }
     }

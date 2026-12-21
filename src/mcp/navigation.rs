@@ -69,6 +69,9 @@ pub(super) fn poll(slot: Option<usize>, name: &str, args: &Value, page: &Value, 
             options["since"] = page["revision"].as_str()?.into();
             return Some(read_link(slot, name, options, structured));
         }
+        "phases" if args["windows"].is_array() && (args.get("revision").is_none() || args["revision"] == "latest") => {
+            return Some(read_link(slot, name, args.clone(), structured));
+        }
         "phase_alerts" => return Some(read_link(slot, name, args.clone(), structured)),
         _ => return None,
     };
@@ -284,6 +287,19 @@ mod tests {
             assert!(reply.get("error").is_none(), "{reply}");
             reply["result"].clone()
         };
+        let windows = read_link(
+            Some(1),
+            "phases",
+            json!({"ids":{"prefix":"j","first":"000","count":256},"windows":[[0,128],[1,128,2]],"revision":"latest"}),
+            true,
+        );
+        let rows = follow(&windows);
+        let poll = &rows["_meta"][KEY]["_links"]["poll"];
+        assert_eq!(poll, &windows);
+        assert_eq!(follow(poll)["structuredContent"]["rows"], json!([[128], [128]]));
+        let mut fixed = windows;
+        fixed["params"]["arguments"]["revision"] = "snapshot".into();
+        assert!(follow(&fixed)["_meta"][KEY]["_links"].get("poll").is_none());
         let start =
             read_link(Some(1), "watch_phases", json!({"ids":["a","b"],"repeat":16384,"counts_only":true}), true);
         let page = follow(&start);
