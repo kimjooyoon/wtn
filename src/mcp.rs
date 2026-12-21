@@ -1197,7 +1197,8 @@ impl Tool {
                     let costs = args["costs"].as_array();
                     let floor = costs.into_iter().flatten().fold(unit, |low, c| low.min(c.as_u64().unwrap()));
                     let ranked =
-                        rank_arrivals(ledger, who, floor, limit, "", added.iter().map(|id| id.as_str()), false);
+                        rank_arrivals(ledger, who, floor, limit, "", added.iter().map(|id| id.as_str()), false)
+                            .map(|(order, _)| order);
                     page["reuse"] = if let Some(costs) = costs {
                         // All positive-margin selections are prefixes of this one ranking.
                         let mut orders: Vec<_> = ranked.collect();
@@ -1747,7 +1748,8 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
 // Keep the reviewed order and use one revision check under the writer lock.
 fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], tickets: &[Value]) -> Result<Value, String> {
     let mut slots = Vec::with_capacity(tickets.len());
-    let mut events = String::new();
+    let mut events = Vec::with_capacity(tickets.len());
+    let mut bytes = 0;
     let mut revision = None;
     let mut cost = 0;
     let mut count = 0;
@@ -1765,7 +1767,8 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], tickets: &[
         if *revision.get_or_insert(&batch.revision) != &batch.revision {
             return Err("preview_expired: group revisions differ".into());
         }
-        if batch.end > LIMIT - events.len() {
+        bytes += batch.end;
+        if bytes > LIMIT {
             return Err("Group exceeds 1048576 event bytes".into());
         }
         let text = batch.events.materialize(batch.end, who)?;
@@ -1773,22 +1776,27 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], tickets: &[
         if count > 32768 {
             return Err("Group exceeds 32768 jobs".into());
         }
-        slots.push((slot, events.len()..events.len() + batch.end, batch.cost));
-        events.push_str(&text);
+        slots.push((slot, batch.cost));
+        events.push(text);
         cost += batch.cost;
     }
     let revision = revision.unwrap().clone();
-    let write = m.deals.add_at_with(&events, &revision, |ledger| {
+    // Keep borrowed previews and expanded ranges alive through receipt projection.
+    let parts: Vec<&str> = events.iter().map(|text| text.as_ref()).collect();
+    let write = m.deals.add_parts_at_with(&parts, &revision, |ledger| {
         slots
             .iter()
-            .map(|(_, span, cost)| earnings(ledger, who, Jobs::Published(&events[span.clone()]), *cost, true))
+            .zip(&parts)
+            .map(|((_, cost), text)| earnings(ledger, who, Jobs::Published(text), *cost, true))
             .collect::<Vec<_>>()
     });
     let (next, receipts) = match write {
         Ok(pair) => pair,
         Err(error) => {
-            let mut result = uncertain_exact(error, &revision, who, &events, cost, false)?;
-            for (slot, _, _) in slots {
+            let mut result = uncertain_receipt(error, &revision, who, cost, || {
+                joined_ids(parts.iter().flat_map(|text| published_ids(text)))
+            })?;
+            for (slot, _) in slots {
                 sessions[slot].pending = None;
             }
             result["tickets"] = json!(tickets);
@@ -1796,7 +1804,12 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], tickets: &[
         }
     };
     let mut results = Vec::with_capacity(slots.len());
-    for ((slot, span, _), receipt) in slots.into_iter().zip(receipts) {
+    for ((&(slot, _), text), receipt) in slots.iter().zip(parts).zip(receipts) {
+        let mut item = json!({"slot":slot});
+        attach_earnings(&mut item, &next, text, true, receipt);
+        results.push(item);
+    }
+    for ((slot, _), item) in slots.into_iter().zip(&mut results) {
         let session = &mut sessions[slot];
         let batch = session.pending.take().unwrap();
         if let Some(terms) = batch.retained
@@ -1806,9 +1819,7 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], tickets: &[
             set.paid += terms.count;
             set.revision.clone_from(&next);
         }
-        let mut item = json!({"ticket":batch.ticket,"slot":slot});
-        attach_earnings(&mut item, &next, &events[span], true, receipt);
-        results.push(item);
+        item["ticket"] = Value::String(batch.ticket);
     }
     let mut reply = json!({"status":"paid","next_revision":next});
     reply["results"] = Value::Array(results);
@@ -1861,6 +1872,16 @@ fn uncertain_exact(
     cost: i64,
     range: bool,
 ) -> Result<Value, String> {
+    uncertain_receipt(error, revision, who, cost, || published_names(events, range))
+}
+
+fn uncertain_receipt(
+    error: String,
+    revision: &str,
+    who: &str,
+    cost: i64,
+    ids: impl FnOnce() -> Value,
+) -> Result<Value, String> {
     let status = if error.starts_with("written but durability uncertain:") {
         "durability_uncertain"
     } else if error.starts_with("written but revision uncertain:") {
@@ -1870,7 +1891,7 @@ fn uncertain_exact(
     };
     let mut result = json!({"status":status,"previous_revision":revision,"who":who,"cost":cost,
         "retry":false,"error":format!("{error}. Check earnings for verify_ids at the latest revision. Do not resubmit.")});
-    result["verify_ids"] = published_names(events, range);
+    result["verify_ids"] = ids();
     Ok(result)
 }
 
@@ -1922,8 +1943,12 @@ fn published_names(events: &str, range: bool) -> Value {
     if range && let Some(ids) = ordered_range(published_ids(events)) {
         return ids;
     }
+    joined_ids(published_ids(events))
+}
+
+fn joined_ids<'a>(names: impl Iterator<Item = &'a str>) -> Value {
     let mut ids = String::new();
-    for id in published_ids(events) {
+    for id in names {
         if !ids.is_empty() {
             ids.push(' ');
         }
@@ -2804,10 +2829,12 @@ fn rank_arrivals<'a>(
     prefix: &'a str,
     added: impl IntoIterator<Item = &'a str>,
     exact: bool,
-) -> impl ExactSizeIterator<Item = ReuseOrder> + 'a {
+) -> impl ExactSizeIterator<Item = (ReuseOrder, u64)> + 'a {
     use std::cmp::Reverse;
     let mut best = std::collections::BinaryHeap::new();
     let mut buffer = prefix.to_owned();
+    // A maker and revision are fixed for this scan. Repeated proofs share a paid source.
+    let mut last: Option<(&str, lines::Name)> = None;
     for id in added {
         let Some(c) = available_offer(ledger, lookup_id(&mut buffer, prefix, id), who) else { continue };
         let earned = c.reward.split_fee().1.earned;
@@ -2818,15 +2845,23 @@ fn rank_arrivals<'a>(
         if best.len() == limit && best.peek().is_some_and(|Reverse((e, g, _, _, _))| (earned, c.amount) <= (*e, *g)) {
             continue;
         }
-        if let Some(source) = ledger.paid_source(who, c.proof) {
-            best.push(Reverse((earned, c.amount, Reverse(id), source, !c.by.is_empty())));
-            if best.len() > limit {
-                best.pop();
+        let source = match &last {
+            Some((proof, source)) if *proof == c.proof => source.clone(),
+            _ => {
+                let Some(source) = ledger.paid_source(who, c.proof) else { continue };
+                last = Some((c.proof, source.clone()));
+                source
             }
+        };
+        best.push(Reverse((earned, c.amount, Reverse(id), source, !c.by.is_empty())));
+        if best.len() > limit {
+            best.pop();
         }
     }
-    best.into_sorted_vec().into_iter().map(move |Reverse((earned, _, Reverse(id), src, assigned))| {
-        (src, lookup_id(&mut buffer, prefix, id).into(), earned, assigned)
+    let mut rows = best.into_vec();
+    rows.sort_unstable();
+    rows.into_iter().map(move |Reverse((earned, amount, Reverse(id), src, assigned))| {
+        ((src, lookup_id(&mut buffer, prefix, id).into(), earned, assigned), amount)
     })
 }
 
@@ -4685,8 +4720,8 @@ impl Arrivals {
     }
 }
 
-// Whole-market rankings already contain the gross amount and scan position.
-type ExactRow = (lines::Name, lines::Name, u64, Option<(u64, usize)>);
+// Preserve the reviewed amount. Only whole-market scans have an absolute position.
+type ExactRow = (lines::Name, lines::Name, u64, u64, usize);
 
 enum ExactOrder<'a> {
     Retained(RetainedId<'a>),
@@ -4694,8 +4729,8 @@ enum ExactOrder<'a> {
 }
 
 impl ExactOrder<'_> {
-    fn candidate((source, id, reward, _): ReuseOrder) -> Self {
-        Self::Ranked((source, id, reward, None))
+    fn candidate(((source, id, reward, _), amount): (ReuseOrder, u64)) -> Self {
+        Self::Ranked((source, id, reward, amount, 0))
     }
 }
 
@@ -5299,7 +5334,7 @@ fn policy_orders<'a>(
                     break;
                 }
                 let source = ledger.paid_source(who, claim.proof).ok_or("Retained proof unavailable")?;
-                (source, id.clone(), reward, None)
+                (source, id.clone(), reward, claim.amount, 0)
             }
         };
         bytes += "reuse   \n".len() + row.1.len() + who.len() + row.0.len();
@@ -5687,7 +5722,7 @@ fn exact_plan(
         )
     } else {
         let (scanned, orders) = ledger.exact_matches(who, floor, rank_limit);
-        (scanned, Box::new(orders.map(|m| ExactOrder::Ranked((m.source, m.id, m.earned, Some((m.amount, m.scanned)))))))
+        (scanned, Box::new(orders.map(|m| ExactOrder::Ranked((m.source, m.id, m.earned, m.amount, m.scanned)))))
     };
     let mut selection = None;
     let mut comparison = None;
@@ -5738,11 +5773,7 @@ fn exact_plan(
     let mut prefixes = (reusable && total >= 32 && scanned <= total * 4).then(|| Box::new(PrefixIndex::new(&revision)));
     for (i, order) in orders.enumerate() {
         let (id, source, reward, amount, position) = match order {
-            ExactOrder::Ranked((source, id, reward, detail)) => {
-                let (amount, position) = match detail {
-                    Some(pair) => pair,
-                    None => (proof_job(ledger, &id, who)?.amount, 0),
-                };
+            ExactOrder::Ranked((source, id, reward, amount, position)) => {
                 (Cow::Owned(id), Cow::Owned(source), reward, amount, position)
             }
             ExactOrder::Retained(key) => {
