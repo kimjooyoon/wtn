@@ -559,7 +559,16 @@ const TOOLS: &[Tool] = &[
     Tool(
         "prepare_group",
         "Trusted router only. Prepare 2–256 disjoint packed reuse_exact plans at one revision. Each initialized slot explicitly delegates its new ticket to this router. Replaces groupable tickets only, all or none. Review results in input order before commit_group.",
-        &[("plans", GroupPlans), ("if_revision", IfRevision)],
+        &[
+            ("plans", GroupPlans),
+            ("if_revision", IfRevision),
+            (
+                "group_ticket",
+                Flag(
+                    "Also return one group_ticket for commit_group.tickets in this exact results order. Review every result. Replacing any member expires the group.",
+                ),
+            ),
+        ],
         true,
     ),
     Tool(
@@ -843,7 +852,8 @@ impl Tool {
                     json!({"type":"array","minItems":2,"maxItems":256,"items":item})
                 }
                 Tickets => {
-                    json!({"type":"array","minItems":2,"maxItems":256,"uniqueItems":true,"items":{"type":"string","minLength":1}})
+                    json!({"oneOf":[{"type":"array","minItems":2,"maxItems":256,"uniqueItems":true,"items":{"type":"string","minLength":1}},
+                       {"type":"string","pattern":"^[0-9a-f]{64}$","description":"One group_ticket from prepare_group. Publishes all reviewed tickets in results order."}]})
                 }
                 Names(max) | CompactIds(max) => {
                     let array =
@@ -1138,6 +1148,9 @@ impl Tool {
                                     && (!v.is_object() || prefix.len() + id.len() <= lines::events::LONG_NAME)
                                     && name(id)
                             })
+                    }),
+                    Tickets if v.is_string() => v.as_str().is_some_and(|key| {
+                        key.len() == 64 && key.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
                     }),
                     Tickets => v.as_array().is_some_and(|list| {
                         let mut seen = std::collections::HashSet::new();
@@ -1768,36 +1781,102 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
     if ids.windows(2).any(|w| w[0] == w[1]) {
         return Err("Overlapping jobs in group".into());
     }
+    let mut reply = json!({"revision":revision});
+    if args["group_ticket"] == true {
+        let group = GroupTicket::issue(&staged);
+        reply["group_ticket"] = json!(group.key);
+        for (_, batch) in &mut staged {
+            batch.group = Some(group.clone());
+        }
+    }
     for (slot, batch) in staged {
         sessions[slot].pending = Some(batch);
         sessions[slot].declined = None;
     }
-    let mut reply = json!({"revision":revision});
     reply["results"] = Value::Array(results);
     Ok(reply)
+}
+
+// Slots share one immutable review. Replacing even one preparation breaks
+// membership, including when its economic terms happen to be identical.
+struct GroupTicket {
+    key: String,
+    slots: Box<[u8]>,
+}
+
+impl GroupTicket {
+    fn issue(staged: &[(usize, Prepared)]) -> Rc<Self> {
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let mut hash = Sha256::new();
+        hash.update(b"wtn group v1");
+        hash.update(std::process::id().to_le_bytes());
+        hash.update(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                .to_le_bytes(),
+        );
+        hash.update(SERIAL.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        let slots = staged
+            .iter()
+            .map(|(slot, batch)| {
+                hash.update(batch.ticket.as_bytes());
+                *slot as u8
+            })
+            .collect();
+        Rc::new(Self { key: lines::to_hex(&hash.finalize()), slots })
+    }
+
+    fn resolve<'a>(sessions: &'a [Session], tickets: &Value) -> Result<Cow<'a, [u8]>, String> {
+        let expired = "preview_expired: expected a pending groupable ticket";
+        if let Some(key) = tickets.as_str() {
+            let group = sessions
+                .iter()
+                .filter_map(|s| s.pending.as_ref()?.group.as_ref())
+                .find(|g| g.key == key)
+                .ok_or(expired)?;
+            for &slot in &group.slots {
+                let batch = sessions[usize::from(slot)].pending.as_ref().filter(|b| b.groupable).ok_or(expired)?;
+                if !batch.group.as_ref().is_some_and(|g| Rc::ptr_eq(g, group)) {
+                    return Err(expired.into());
+                }
+            }
+            return Ok(Cow::Borrowed(&group.slots));
+        }
+        let mut pending = sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, s)| {
+                let batch = s.pending.as_ref().filter(|b| b.groupable)?;
+                Some((batch.ticket.as_str(), slot as u8))
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        let slots = tickets
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|ticket| pending.remove(ticket.as_str().unwrap()).ok_or(expired))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Cow::Owned(slots))
+    }
 }
 
 // Only explicitly delegated tickets from this trusted router may cross slots.
 // Keep the reviewed order and use one revision check under the writer lock.
 fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Value) -> Result<Value, String> {
-    let tickets = args["tickets"].as_array().unwrap();
-    let mut slots = Vec::with_capacity(tickets.len());
-    let mut events = Vec::with_capacity(tickets.len());
+    let order = GroupTicket::resolve(sessions, &args["tickets"])?;
+    let mut slots = Vec::with_capacity(order.len());
+    let mut events = Vec::with_capacity(order.len());
     let mut bytes = 0;
     let mut revision = None;
     let mut cost = 0;
     let mut count = 0;
-    let mut pending = sessions
-        .iter()
-        .enumerate()
-        .filter_map(|(slot, s)| {
-            let batch = s.pending.as_ref().filter(|b| b.groupable)?;
-            Some((batch.ticket.as_str(), (slot, batch)))
-        })
-        .collect::<std::collections::HashMap<_, _>>();
-    for ticket in tickets {
-        let (slot, batch) =
-            pending.remove(ticket.as_str().unwrap()).ok_or("preview_expired: expected a pending groupable ticket")?;
+    for &index in order.iter() {
+        let slot = usize::from(index);
+        let batch = sessions[slot].pending.as_ref().unwrap();
         if *revision.get_or_insert(&batch.revision) != &batch.revision {
             return Err("preview_expired: group revisions differ".into());
         }
@@ -1839,10 +1918,12 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Valu
             let mut result = uncertain_receipt(error, &revision, who, cost, || {
                 joined_ids(parts.iter().flat_map(|text| published_ids(text)))
             })?;
-            for (slot, _, _) in slots {
-                sessions[slot].pending = None;
-            }
-            result["tickets"] = json!(tickets);
+            result["tickets"] = Value::Array(
+                slots
+                    .into_iter()
+                    .map(|(slot, _, _)| Value::String(sessions[slot].pending.take().unwrap().ticket))
+                    .collect(),
+            );
             return Ok(result);
         }
     };
@@ -5055,6 +5136,7 @@ impl Settlement {
 
 struct Prepared {
     groupable: bool,
+    group: Option<Rc<GroupTicket>>,
     settlement: Option<Box<Settlement>>,
     retained: Option<RetainedBatch>,
     cost: i64,
@@ -5779,6 +5861,7 @@ fn exact_plan(
                 result["ticket"] = json!(ticket);
                 session.pending = Some(Prepared {
                     groupable,
+                    group: None,
                     settlement: Settlement::review(ledger, who, &summary.totals),
                     retained: None,
                     ticket,
@@ -5804,6 +5887,7 @@ fn exact_plan(
             result["ticket"] = json!(ticket);
             session.pending = Some(Prepared {
                 groupable,
+                group: None,
                 settlement: Settlement::review(ledger, who, &summary.totals),
                 retained: None,
                 ticket,
@@ -6228,6 +6312,7 @@ fn exact_plan(
         result["ticket"] = json!(ticket);
         session.pending = Some(Prepared {
             groupable,
+            group: None,
             settlement,
             retained: from_retained.then_some(RetainedBatch { count, unit, minimum, limit, budget }),
             ticket,
@@ -8708,6 +8793,59 @@ fn interleaved_quotes_drop_aliases_on_eviction_or_revision() {
     std::fs::write(&file, format!("{data}product cheaper by bob gives x cost=2\n")).unwrap();
     let fresh = cache.answer(&mut m, &args, 1).unwrap();
     assert_eq!(fresh["items"][2]["offers"][0], "offer longer.cheaper ann 2 bob");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn group_ticket_binds_each_preparation_and_preserves_review_order() {
+    let dir = std::env::temp_dir().join(format!("wtn-one-ticket-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let h = format!("sha256-{}", deals::hash(b"x"));
+    let text = format!(
+        "deposit p 500\noffer src p 10 {h}\nprove src m 78\noffer a p 20 {h}\noffer b p 25 {h}\noffer c p 30 {h}\noffer d p 40 {h}\n"
+    );
+    std::fs::write(&path, &text).unwrap();
+    let mut m = Market::connect(dir.to_str().unwrap());
+    let mut sessions: [Session; 4] =
+        std::array::from_fn(|i| Session { ready: true, slot: Some(i as u8), ..Session::default() });
+    let mut ask = |name: &str, args: Value| {
+        let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":name,"arguments":args,"_meta":{"io.github.kimjooyoon/session":3}}});
+        reply(&mut m, Some("m"), false, &mut sessions, &mut RouterCache::default(), request).unwrap()
+    };
+    let plan = |slot: usize, id: &str| json!({"slot":slot,"candidates":[id],"unit_cost":slot+1,"min_margin":1});
+    let group = |a: Value, b: Value| json!({"plans":[a,b],"group_ticket":true});
+    let first = group(plan(2, "a"), plan(0, "b"));
+    let second = group(plan(1, "c"), plan(3, "d"));
+    let key = |v: Value| {
+        let k = v["result"]["structuredContent"]["group_ticket"].clone();
+        assert_eq!(k.as_str().unwrap().len(), 64);
+        k
+    };
+    let commit = |k: &Value| json!({"tickets":k,"compact":true});
+    let old = key(ask("prepare_group", first.clone()));
+    let unrelated = key(ask("prepare_group", second));
+    let partial = key(ask("prepare_group", group(plan(0, "b"), plan(1, "c"))));
+    for expired in [&old, &unrelated] {
+        assert_eq!(ask("commit_group", commit(expired))["result"]["isError"], true);
+    }
+    let current = key(ask("prepare_group", first));
+    assert_ne!(current, old);
+    for expired in [&old, &partial] {
+        assert_eq!(ask("commit_group", commit(expired))["result"]["isError"], true);
+    }
+    assert_eq!(ask("commit_group", commit(&json!("short")))["error"]["code"], -32602);
+    let other = key(ask("prepare_group", group(plan(1, "c"), plan(3, "d"))));
+    assert_eq!(ask("prepare_group", group(plan(2, "a"), plan(1, "a")))["result"]["isError"], true);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    let r = ask("commit_group", commit(&current));
+    let rows = &r["result"]["structuredContent"]["rows"];
+    assert_eq!(rows[0][8], 2);
+    assert_eq!(rows[1][8], 0);
+    for expired in [&current, &other] {
+        assert_eq!(ask("commit_group", commit(expired))["result"]["isError"], true);
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{text}reuse a m src\nreuse b m src\n"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
