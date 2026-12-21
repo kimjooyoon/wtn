@@ -20,7 +20,7 @@ pub fn ordered_range<'a>(ids: impl Iterator<Item = &'a str>) -> Option<Value> {
 }
 
 fn numeric_ids<'a>(mut ids: impl Iterator<Item = &'a str>, allow_gaps: bool) -> Option<Value> {
-    use std::fmt::Write;
+    let size = ids.size_hint().0.min(1024);
     let head = ids.next()?;
     let width = head.bytes().rev().take(9).take_while(u8::is_ascii_digit).count();
     let (prefix, first) = head.split_at(head.len() - width);
@@ -51,18 +51,23 @@ fn numeric_ids<'a>(mut ids: impl Iterator<Item = &'a str>, allow_gaps: bool) -> 
         if delta == 0 {
             return None;
         }
-        if count > 1 && delta != step && gaps.is_empty() {
+        if !gaps.is_empty() || (count > 1 && delta != step) {
             if !allow_gaps {
                 return None;
             }
-            // Only allocate once a constant step no longer represents the list.
-            gaps = step.to_string();
-            for _ in 2..count {
-                write!(gaps, " {step}").unwrap();
+            let mut buffer = itoa::Buffer::new();
+            if gaps.is_empty() {
+                // Only materialize the constant run once a different step appears.
+                gaps.reserve(2 * size);
+                let initial = buffer.format(step);
+                for _ in 1..count {
+                    gaps.push_str(initial);
+                    gaps.push(' ');
+                }
+            } else {
+                gaps.push(' ');
             }
-        }
-        if !gaps.is_empty() {
-            write!(gaps, " {delta}").unwrap();
+            gaps.push_str(buffer.format(delta));
         }
         step = delta;
         previous = n;
@@ -77,7 +82,9 @@ fn numeric_ids<'a>(mut ids: impl Iterator<Item = &'a str>, allow_gaps: bool) -> 
         if gaps.len() + 48 >= (count - 1) * (head.len() + 3) {
             return None;
         }
-        return Some(json!({"prefix":prefix,"first":first,"gaps":gaps}));
+        let mut range = json!({"prefix":prefix,"first":first});
+        range["gaps"] = Value::String(gaps);
+        return Some(range);
     }
     let mut range = json!({"prefix":prefix,"first":first,"count":count});
     if step != 1 {
@@ -102,5 +109,19 @@ impl<T: AsRef<str>> Serialize for Candidates<'_, T> {
             return range.serialize(serializer);
         }
         serializer.collect_seq(ids)
+    }
+}
+
+#[test]
+fn candidates_keep_every_gap_when_the_last_step_changes() {
+    for step in [1, 9, 10, 99, 100, 99999] {
+        let mut ids = (0..1023).map(|i| format!("job-{:09}", i * step)).collect::<Vec<_>>();
+        let last = 999_999_999 - step * 1022;
+        ids.push("job-999999999".into());
+        let packed = serde_json::to_value(Candidates(&ids)).unwrap();
+        assert_eq!(packed["gaps"], format!("{}{last}", format!("{step} ").repeat(1022)));
+        assert!(ordered_range(ids.iter().map(String::as_str)).is_none());
+        ids[1023] = ids[1022].clone();
+        assert_eq!(serde_json::to_value(Candidates(&ids)).unwrap(), json!(ids));
     }
 }
