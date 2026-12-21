@@ -420,7 +420,16 @@ const TOOLS: &[Tool] = &[
     Tool(
         "earnings_group",
         "Router only. Poll distinct slot watches at one revision. Returns slots in request order as [slot,nextWatch,positions]. Split nonempty positions on spaces. For shared rows[j], '-' skips, otherwise replace the indicated zero-based local row using columns, keeping its cost and recomputing margin=earned-cost. Save every nextWatch, day and revision together. On lost reply repeat full earnings.",
-        &[("watches", EarningsWatches), RELEASE_EARNINGS],
+        &[
+            ("watches", EarningsWatches),
+            RELEASE_EARNINGS,
+            (
+                "compact",
+                Flag(
+                    "An integer positions value d means reuse the first returned slot's positions string, keep '-' skips and replace each index p with (p+d) mod the saved local row count. Strings still apply directly.",
+                ),
+            ),
+        ],
         false,
     ),
     Tool(
@@ -7505,8 +7514,10 @@ impl EarningsWatch {
 
 // Validate every slot and cursor before refreshing or consuming any watch.
 // Each part appears once, even if all 256 slots have different ticket costs.
-fn earnings_group(m: &mut Market, cache: &mut RouterCache, inputs: &[Value], release: bool) -> Result<Value, String> {
+fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Result<Value, String> {
     use std::fmt::Write;
+    let inputs = args["watches"].as_array().unwrap();
+    let release = args["release"] == true;
     let expired = "earnings_watch_expired: repeat earnings with the original IDs and costs";
     let receipt = cache.receipt.as_mut().ok_or(expired)?;
     let mut by_slot = [usize::MAX; 256];
@@ -7545,27 +7556,45 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, inputs: &[Value], rel
         })
         .collect();
     let mut slots = Vec::with_capacity(selected.len());
+    let n = receipt.parts.len();
+    let compact = args["compact"] == true && parts.len() > 1 && selected.len() > 1;
+    let mut base = [0u8; 256];
+    let first = &receipt.watches[selected[0]];
+    let first_dirty = first.dirty;
+    let first_step = first.rows.step();
     for i in selected {
         let watch = &mut receipt.watches[i];
-        let mut positions = String::with_capacity(4 * parts.len());
-        if !parts.is_empty() {
-            let mut inverse = [0u8; 256];
-            for row in 0..receipt.parts.len() {
-                inverse[watch.rows.at(row, receipt.parts.len()).0] = row as u8;
-            }
-            for &part in &parts {
-                if !positions.is_empty() {
-                    positions.push(' ');
+        let positions = if compact
+            && !slots.is_empty()
+            && watch.dirty == first_dirty
+            && let Some(offset) = watch.rows.offset(&base[..n], first_step)
+        {
+            Value::from(offset)
+        } else {
+            let mut positions = String::with_capacity(4 * parts.len());
+            if !parts.is_empty() {
+                let mut inverse = [0u8; 256];
+                for row in 0..n {
+                    inverse[watch.rows.at(row, n).0] = row as u8;
                 }
-                if watch.changed(part) {
-                    write!(positions, "{}", inverse[part]).unwrap();
-                } else {
-                    positions.push('-');
+                if compact && slots.is_empty() {
+                    base = inverse;
+                }
+                for &part in &parts {
+                    if !positions.is_empty() {
+                        positions.push(' ');
+                    }
+                    if watch.changed(part) {
+                        write!(positions, "{}", inverse[part]).unwrap();
+                    } else {
+                        positions.push('-');
+                    }
                 }
             }
-        }
+            Value::String(positions)
+        };
         let next = watch.next_token(&revision, release);
-        slots.push(Value::Array(vec![watch.slot.unwrap().into(), next, positions.into()]));
+        slots.push(Value::Array(vec![watch.slot.unwrap().into(), next, positions]));
     }
     if release {
         // Validation replaced each selected slot's index with the sentinel.
@@ -7688,6 +7717,25 @@ enum WatchRows {
 }
 
 impl WatchRows {
+    fn step(&self) -> Option<u8> {
+        match self {
+            Self::Run { step, .. } => Some(*step),
+            Self::Exact(_) => None,
+        }
+    }
+
+    // The first local row determines the only possible offset. Two validated
+    // modular permutations with equal steps need no further comparison.
+    fn offset(&self, base: &[u8], first_step: Option<u8>) -> Option<usize> {
+        let n = base.len();
+        let first = usize::from(base[self.at(0, n).0]);
+        let offset = (n - first) % n;
+        if let (Some(a), Some(b)) = (first_step, self.step()) {
+            return (a == b).then_some(offset);
+        }
+        (1..n).all(|i| usize::from(base[self.at(i, n).0]) == (first + i) % n).then_some(offset)
+    }
+
     // Invert the validated ledger-to-ticket permutation before checking the
     // whole sequence. A matching prefix alone cannot authorize a different cost.
     fn new(batches: &[Value], order: &[usize]) -> Self {
@@ -8037,7 +8085,7 @@ fn reply(
             } else if tool.0 == "earnings_fork" {
                 earnings_fork(cache, sessions, slot, args)
             } else if tool.0 == "earnings_group" {
-                earnings_group(m, cache, args["watches"].as_array().unwrap(), args["release"] == true)
+                earnings_group(m, cache, args)
             } else if tool.0 == "prepare_group" {
                 prepare_group(m, actor.unwrap(), sessions, args)
             } else if tool.0 == "commit_group" {
@@ -11035,5 +11083,68 @@ fn earnings_final_poll_keeps_other_slots_pending_and_releases_the_last_receipt()
     assert_eq!(last["changes"][0][1][5], 7);
     assert!(cache.receipt.is_none());
     assert!(sessions.iter().all(|s| s.ready && !s.reset_watches));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn earnings_offsets_cover_non_power_of_two_lengths_and_late_permutation_changes() {
+    for n in 2..=256 {
+        let step = if n % 2 == 1 { 2 } else { n - 1 };
+        let part = |i: usize| (1 + step * i) % n;
+        let mut inverse = vec![0; n];
+        for row in 0..n {
+            inverse[part(row)] = row as u8;
+        }
+        let base = WatchRows::pack(n, |i| (part(i), 0));
+        for rotate in [0, 1, n / 2, n - 1] {
+            for exact in [false, true] {
+                let rows = WatchRows::pack(n, |i| (part(i + rotate), i64::from(exact && i == n - 1)));
+                let expected = Some((n - rotate) % n);
+                assert_eq!(rows.offset(&inverse, base.step()), expected);
+                assert_eq!(rows.offset(&inverse, None), expected);
+            }
+        }
+        if n > 2 {
+            inverse.swap(n - 1, n - 2);
+            assert_eq!(base.offset(&inverse, None), None);
+        }
+    }
+}
+
+#[test]
+fn compact_earnings_keep_skips_and_do_not_merge_different_pending_sets() {
+    let dir = std::env::temp_dir().join(format!("wtn-offsets-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let text = "deposit p 200\n";
+    std::fs::write(&path, text).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions = [0, 1, 2, 3].map(|slot| Session { slot: Some(slot), ready: true, ..Session::default() });
+    let mut cache = RouterCache::default();
+    let mut ask = |slot: usize, name: &str, args: Value| {
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args,"_meta":{"io.github.kimjooyoon/session":slot}}});
+        reply(&mut market, None, false, &mut sessions, &mut cache, req).unwrap()["result"]["structuredContent"].take()
+    };
+    let args = json!({"who":"m","summary":true,"revision":"latest","watch":true,
+      "ids":{"prefix":"j","first":"000","count":320},"cost":vec![json!({"count":64,"cost":3});5]});
+    let a = ask(0, "earnings", args)["watch"].take();
+    let old = ask(0, "earnings_fork", json!({"watch":a,"targets":[{"slot":1}]}))["watches"][0].take();
+    std::fs::write(&path, format!("{text}offer j064 p 10\n")).unwrap();
+    let b = ask(0, "earnings_changes", json!({"watch":a}))["watch"].take();
+    let copies = ask(
+        0,
+        "earnings_fork",
+        json!({"watch":b,"targets":[{"slot":2,"rotate":3,"costs":"0 1 2 3 0"},{"slot":3}]}),
+    )["watches"]
+        .take();
+    std::fs::write(&path, format!("{text}offer j064 p 10\noffer j000 p 10\noffer j256 p 10\n")).unwrap();
+    let out = ask(
+        1,
+        "earnings_group",
+        json!({"compact":true,"release":true,"watches":[{"slot":0,"watch":b},copies[0],old,copies[1]]}),
+    );
+    assert_eq!(out["slots"], json!([[0, null, "0 - 4"], [2, null, 2], [1, null, "0 1 4"], [3, null, 0]]));
+    assert_eq!(out["rows"].as_array().unwrap().len(), 3);
+    assert!(cache.receipt.is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }
