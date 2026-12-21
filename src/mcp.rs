@@ -536,7 +536,7 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "commit_exact",
-        "Publish only the prepared reuse_exact events at their reviewed revision. Supply the preview ticket once in this session. Reconcile with preview IDs and next_revision.",
+        "Publish only the prepared reuse_exact events at their reviewed revision. Supply the preview ticket once in this session. On verify_ids check earnings without resubmitting.",
         &[
             ("ticket", Name),
             WITH_EARNINGS,
@@ -1505,7 +1505,7 @@ impl Tool {
                 }
                 let batch = session.pending.take().unwrap();
                 let mut result = json!({"ticket":batch.ticket});
-                let next = publish_exact(
+                let Some(next) = publish_exact(
                     m,
                     &mut result,
                     &batch.revision,
@@ -1513,7 +1513,10 @@ impl Tool {
                     &batch.events.text[..batch.end],
                     batch.cost,
                     args,
-                )?;
+                )?
+                else {
+                    return Ok(result);
+                };
                 // Only this revision-checked payment advances the retained prefix.
                 if let Some(terms) = batch.retained
                     && let Some(set) = &mut session.retained
@@ -1626,27 +1629,61 @@ fn publish_exact(
     events: &str,
     cost: i64,
     args: &Value,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     let summary = args["summary"] == true;
-    let next = if summary || args["with_earnings"] == true {
-        let (next, receipt) = m
-            .deals
-            .add_at_with(events, revision, |ledger| earnings(ledger, who, Jobs::Published(events), cost, summary))?;
-        attach_earnings(result, &next, events, summary, receipt);
-        next
+    let write = if summary || args["with_earnings"] == true {
+        m.deals
+            .add_at_with(events, revision, |ledger| earnings(ledger, who, Jobs::Published(events), cost, summary))
+            .map(|(next, receipt)| {
+                attach_earnings(result, &next, events, summary, receipt);
+                next
+            })
     } else {
-        m.deals.add_at(events, revision)?
+        m.deals.add_at(events, revision)
+    };
+    let next = match write {
+        Ok(next) => next,
+        Err(error) => {
+            *result = uncertain_exact(error, revision, who, events, cost)?;
+            return Ok(None);
+        }
     };
     result["status"] = json!("paid");
     result["next_revision"] = json!(next);
-    Ok(next)
+    Ok(Some(next))
+}
+
+// Only the attempted prefix belongs here. Never advance retained work or claim a paid revision.
+fn uncertain_exact(error: String, revision: &str, who: &str, events: &str, cost: i64) -> Result<Value, String> {
+    let status = if error.starts_with("written but durability uncertain:") {
+        "durability_uncertain"
+    } else if error.starts_with("written but revision uncertain:") {
+        "revision_uncertain"
+    } else {
+        return Err(error);
+    };
+    let mut result = json!({"status":status,"previous_revision":revision,"who":who,"cost":cost,
+        "retry":false,"error":format!("{error}. Check earnings for verify_ids at the latest revision. Do not resubmit.")});
+    result["verify_ids"] = published_names(events);
+    Ok(result)
+}
+
+fn published_names(events: &str) -> Value {
+    let mut ids = String::new();
+    for id in published_ids(events) {
+        if !ids.is_empty() {
+            ids.push(' ');
+        }
+        ids.push_str(id);
+    }
+    Value::String(ids)
 }
 
 fn attach_earnings(result: &mut Value, next: &str, events: &str, summary: bool, receipt: Result<Value, String>) {
     // Keep the successful path small. On any discrepancy the caller still
     // needs the exact paid batch for a revision-pinned reconciliation.
     if summary && !receipt.as_ref().is_ok_and(|totals| totals["counts"]["paid"] == totals["count"]) {
-        result["reconcile_ids"] = Value::String(published_ids(events).collect::<Vec<_>>().join(" "));
+        result["reconcile_ids"] = published_names(events);
     }
     match receipt {
         Ok(mut totals) => {
@@ -6230,6 +6267,12 @@ fn reply(
                 tool.run(m, actor, args, current, (left, right))
             };
             match response {
+                Ok(value) if matches!(tool.0, "commit_exact" | "reuse_exact") && value.get("verify_ids").is_some() => {
+                    let text = if structured_only { value["error"].clone() } else { Value::String(value.to_string()) };
+                    let mut result = json!({"isError":true,"content":[{"type":"text","text":text}]});
+                    result["structuredContent"] = value;
+                    result
+                }
                 Ok(value) => {
                     // Only explicitly saved identical terms share storage. Tickets,
                     // watches and the decision to reuse stay local to each slot.
@@ -6562,6 +6605,27 @@ fn removing_tied_and_displaced_rewards_never_exposes_an_unknown_tail() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn uncertain_writes_identify_only_attempted_ids_and_never_signal_payment() {
+    let events = "reuse x m src\nreuse 누락 m src\nreuse later m src\n";
+    for status in ["durability", "revision"] {
+        let message = format!("written but {status} uncertain: test");
+        let value = uncertain_exact(message, "old", "m", &events[..events.find("reuse later").unwrap()], 5).unwrap();
+        assert_eq!(value["status"], format!("{status}_uncertain"));
+        assert_eq!(value["previous_revision"], "old");
+        assert_eq!(value["verify_ids"], "x 누락");
+        assert_eq!(value["who"], "m");
+        assert_eq!(value["cost"], 5);
+        assert_eq!(value["retry"], false);
+        for key in ["next", "next_revision", "earnings", "reconcile_ids", "ticket"] {
+            assert!(value.get(key).is_none());
+        }
+    }
+    for error in ["ledger_changed", "statement 2: written but durability uncertain: test"] {
+        assert_eq!(uncertain_exact(error.into(), "old", "m", events, 5).unwrap_err(), error);
     }
 }
 
