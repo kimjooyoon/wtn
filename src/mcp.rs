@@ -2833,8 +2833,7 @@ fn rank_arrivals<'a>(
     use std::cmp::Reverse;
     let mut best = std::collections::BinaryHeap::new();
     let mut buffer = prefix.to_owned();
-    // A maker and revision are fixed for this scan. Repeated proofs share a paid source.
-    let mut last: Option<(&str, lines::Name)> = None;
+    let mut sources = ledger.paid_sources(who);
     for id in added {
         let Some(c) = available_offer(ledger, lookup_id(&mut buffer, prefix, id), who) else { continue };
         let earned = c.reward.split_fee().1.earned;
@@ -2845,14 +2844,7 @@ fn rank_arrivals<'a>(
         if best.len() == limit && best.peek().is_some_and(|Reverse((e, g, _, _, _))| (earned, c.amount) <= (*e, *g)) {
             continue;
         }
-        let source = match &last {
-            Some((proof, source)) if *proof == c.proof => source.clone(),
-            _ => {
-                let Some(source) = ledger.paid_source(who, c.proof) else { continue };
-                last = Some((c.proof, source.clone()));
-                source
-            }
-        };
+        let Some(source) = sources.lookup(c.proof).cloned() else { continue };
         best.push(Reverse((earned, c.amount, Reverse(id), source, !c.by.is_empty())));
         if best.len() > limit {
             best.pop();
@@ -4655,7 +4647,7 @@ impl Arrivals {
         let marker = ledger.exact_marker(who);
         if self.revision != revision && self.marker.as_ref() != Some(&marker) {
             let mut keys = Vec::new();
-            let mut sources = [("", false); 4];
+            let mut sources = ledger.paid_sources(who);
             let mut buffer = lines::Name::default();
             for i in 0..self.ids.len() {
                 let id = self.ids.get(&self.prefix, i).resolve(&mut buffer);
@@ -4671,14 +4663,7 @@ impl Arrivals {
                     Reverse(u32::try_from(c.amount).unwrap()),
                     u16::try_from(i).unwrap(),
                 );
-                // Hits and misses expire together at the end of this maker's scan.
-                let paid = sources.iter().find(|p| p.0 == c.proof).map(|p| p.1).unwrap_or_else(|| {
-                    let paid = ledger.paid_source(who, c.proof).is_some();
-                    sources.rotate_right(1);
-                    sources[0] = (c.proof, paid);
-                    paid
-                });
-                if !paid {
+                if sources.lookup(c.proof).is_none() {
                     continue;
                 }
                 keys.push(key);
@@ -5318,6 +5303,7 @@ fn policy_orders<'a>(
     floor: u64,
     budget: Option<usize>,
 ) -> Result<(Vec<ExactRow>, Vec<u64>), String> {
+    let mut sources = ledger.paid_sources(who);
     let mut ranked = Vec::new();
     let mut totals = Vec::new();
     let mut buffer = lines::Name::default();
@@ -5333,7 +5319,7 @@ fn policy_orders<'a>(
                 if reward <= floor {
                     break;
                 }
-                let source = ledger.paid_source(who, claim.proof).ok_or("Retained proof unavailable")?;
+                let source = sources.lookup(claim.proof).cloned().ok_or("Retained proof unavailable")?;
                 (source, id.clone(), reward, claim.amount, 0)
             }
         };
@@ -5766,10 +5752,7 @@ fn exact_plan(
     let (mut id_text, mut source_text) = (String::new(), String::new());
     let (mut gross, mut fee, mut earned) = (0u64, 0u64, 0u64);
     let mut buffer = lines::Name::default();
-    // A single preview reads one ledger revision for one maker. Keep the
-    // two most recently resolved deliveries for repeated or alternating proofs.
-    let mut sources_by_proof = [("", lines::Name::default()), ("", lines::Name::default())];
-    let mut next_source = 0;
+    let mut paid_sources = ledger.paid_sources(who);
     let mut prefixes = (reusable && total >= 32 && scanned <= total * 4).then(|| Box::new(PrefixIndex::new(&revision)));
     for (i, order) in orders.enumerate() {
         let (id, source, reward, amount, position) = match order {
@@ -5784,19 +5767,8 @@ fn exact_plan(
                 if reward <= floor {
                     break;
                 }
-                // proof_job rejects empty proofs, so unused slots cannot match.
-                let index = if sources_by_proof[0].0 == claim.proof {
-                    0
-                } else if sources_by_proof[1].0 == claim.proof {
-                    1
-                } else {
-                    let source = ledger.paid_source(who, claim.proof).ok_or("Retained proof unavailable")?;
-                    let slot = next_source;
-                    sources_by_proof[slot] = (claim.proof, source);
-                    next_source ^= 1;
-                    slot
-                };
-                (Cow::Borrowed(id), Cow::Borrowed(&sources_by_proof[index].1), reward, claim.amount, 0)
+                let source = paid_sources.lookup(claim.proof).ok_or("Retained proof unavailable")?;
+                (Cow::Borrowed(id), Cow::Borrowed(source), reward, claim.amount, 0)
             }
         };
         let line_bytes = "reuse   \n".len() + id.len() + who.len() + source.len();
