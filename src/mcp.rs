@@ -1665,8 +1665,33 @@ impl Tool {
                 Ok(result)
             }
             "phases" => {
-                let ledger = snapshot(m, arg("revision"), &mut revision)?;
+                let expected = arg("revision");
                 let repeat = args["repeat"].as_u64().unwrap_or(1) as usize;
+                if args["ids"]["count"].as_u64().is_some_and(|n| n >= 256)
+                    && let Some((prefix, width, JobNumbers::Range(numbers))) = job_range(&args["ids"])
+                {
+                    let mut version = None;
+                    let ledger = snapshot(m, if expected.is_empty() { "latest" } else { expected }, &mut version)?;
+                    let version = version.unwrap();
+                    let page = &mut cache.phases;
+                    if !page.as_ref().is_some_and(|p| p.version == version && p.ids == args["ids"]) {
+                        let mut read = ledger.claim_views();
+                        let mut id = String::with_capacity(prefix.len() + 9);
+                        id.push_str(prefix);
+                        let codes = phase_codes(numbers.map(|n| {
+                            id.truncate(prefix.len());
+                            push_job_number(&mut id, n, width);
+                            read(&id).map(|c| c.phase_name())
+                        }));
+                        *page = Some(Box::new(PhasePage::new(version.clone(), args["ids"].clone(), codes)));
+                    }
+                    let mut result = page.as_ref().unwrap().render(ledger.day, repeat, args["counts_only"] == true);
+                    if !expected.is_empty() {
+                        result["revision"] = Value::String(version);
+                    }
+                    return Ok(result);
+                }
+                let ledger = snapshot(m, expected, &mut revision)?;
                 let mut read = ledger.claim_views();
                 let mut phase = |id: &str| read(id).map(|c| c.phase_name());
                 let mut result = json!({"day":ledger.day});
@@ -7264,6 +7289,47 @@ fn phase_codes(phases: impl Iterator<Item = Option<&'static str>>) -> PhaseCodes
     encoded
 }
 
+struct PhasePage {
+    version: String,
+    ids: Value,
+    codes: Box<str>,
+    legend: Value,
+    counts: Vec<(&'static str, usize)>,
+}
+
+impl PhasePage {
+    fn new(version: String, ids: Value, encoded: PhaseCodes) -> Self {
+        let PhaseCodes { codes, legend, labels } = encoded;
+        let mut counts: Vec<_> = labels.into_iter().map(|l| (l.unwrap_or("missing"), 0usize)).collect();
+        let codes = if counts.len() == 1 {
+            counts[0].1 = codes.len();
+            Box::default()
+        } else {
+            for c in codes.bytes() {
+                counts[usize::from(c - b'A')].1 += 1;
+            }
+            codes.into_boxed_str()
+        };
+        Self { version, ids, codes, legend, counts }
+    }
+    fn render(&self, day: u64, repeat: usize, totals: bool) -> Value {
+        let mut out = json!({"day":day});
+        if totals {
+            out["counts"] = Value::Object(
+                self.counts.iter().map(|&(label, n)| (label.to_owned(), Value::from(n * repeat))).collect(),
+            );
+        } else {
+            out["legend"] = self.legend.clone();
+            out["codes"] = Value::String(if self.counts.len() == 1 {
+                "A".repeat(self.counts[0].1 * repeat)
+            } else {
+                self.codes.repeat(repeat)
+            });
+        }
+        out
+    }
+}
+
 struct PhaseCodes {
     labels: Vec<Option<&'static str>>,
     legend: Value,
@@ -7386,6 +7452,7 @@ type PackedQuote = Result<Box<str>, Box<str>>;
 
 #[derive(Default)]
 struct RouterCache {
+    phases: Option<Box<PhasePage>>,
     quotes: Quotes,
     receipt: Option<RangeReceipt>,
     watch_generation: u64,
@@ -12458,4 +12525,44 @@ fn graph_covers_the_live_tools_and_their_write_scope() {
         assert!(closures.insert(id, inputs).is_none());
     }
     assert!(expected.is_empty(), "{expected:?}");
+}
+
+#[test]
+fn phase_page_rechecks_revision_and_preserves_repeat_counts_and_order() {
+    let dir = std::env::temp_dir().join(format!("wtn-phase-page-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let mut text = String::from("deposit p 1000000\ndeposit m 1000000\noffer j0990 p 10 m\noffer j1002 p 10 m\n");
+    std::fs::write(&path, &text).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let tool = TOOLS.iter().find(|t| t.0 == "phases").unwrap();
+    let mut cache = RouterCache::default();
+    let mut session = Session::default();
+    let mut query = |mut args: Value| tool.run(&mut market, None, &mut args, &mut session, (&[], &[]), &mut cache);
+    let ids = json!({"prefix":"j","first":"0990","step":3,"count":256});
+    let packed = (0..256).map(|i| format!("j{:04}", 990 + i * 3)).collect::<Vec<_>>().join(" ");
+    let mut check = |repeat, counts| {
+        let call = |ids: Value| json!({"ids":ids,"repeat":repeat,"counts_only":counts,"revision":"latest"});
+        let first = query(call(ids.clone())).unwrap();
+        assert_eq!(first, query(call(json!(packed))).unwrap());
+        first
+    };
+    let old = check(1, false);
+    check(128, true);
+    check(2, false);
+    text.push_str("claim j0990 m\n");
+    std::fs::write(&path, &text).unwrap();
+    let fresh = check(1, false);
+    assert_ne!(fresh["revision"], old["revision"]);
+    assert_ne!(fresh["codes"], old["codes"]);
+    assert!(query(json!({"ids":ids,"revision":old["revision"]})).unwrap_err().starts_with("ledger_changed"));
+    assert_eq!(query(json!({"ids":ids})).unwrap()["codes"], fresh["codes"]);
+    let other = json!({"prefix":"missing","first":"0000","count":256});
+    assert_eq!(
+        query(json!({"ids":other,"counts_only":true,"repeat":128})).unwrap()["counts"],
+        json!({"missing":32768})
+    );
+    assert_eq!(query(json!({"ids":other})).unwrap()["codes"], "A".repeat(256));
+    assert!(cache.phases.unwrap().codes.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
 }
