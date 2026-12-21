@@ -1263,8 +1263,23 @@ impl Tool {
                     && ids.get("count").and_then(Value::as_u64).is_some_and(|n| n >= min as u64)
                 {
                     RangeReceipt::read(&mut cache.receipt, ledger, who, ids, cost)
-                } else if let Value::Array(batches) = cost {
-                    batch_earnings(ledger, who, ids, batches, summary)
+                } else if let Value::Array(mut batches) = cost {
+                    if summary
+                        && who.len() <= lines::events::LONG_NAME
+                        && let Some((range, order)) = contiguous_batches(ids, &batches, min)
+                    {
+                        // Move the costs into ledger order, then reuse their storage
+                        // for rows in the original ticket order.
+                        let sorted = Value::Array(order.iter().map(|&i| batches[i].take()).collect());
+                        let mut result = RangeReceipt::read(&mut cache.receipt, ledger, who, &range, sorted)?;
+                        for (i, row) in order.into_iter().zip(result["rows"].as_array_mut().unwrap()) {
+                            batches[i] = row.take();
+                        }
+                        result["rows"] = Value::Array(batches);
+                        Ok(result)
+                    } else {
+                        batch_earnings(ledger, who, ids, batches, summary)
+                    }
                 } else {
                     earnings(ledger, who, Jobs::Input(ids), cost.as_i64().unwrap(), summary)
                 }
@@ -2415,6 +2430,50 @@ fn attach_earnings(result: &mut Value, next: &str, events: &str, summary: bool, 
         }
         Err(e) => result["earnings_error"] = json!(format!("Paid. Reconcile preview IDs before further action: {e}")),
     }
+}
+
+// A single ledger cursor can follow a permutation of adjacent batches.
+// Require the same spelling of every ID, including padding across powers of ten.
+fn contiguous_batches(ids: &Value, batches: &[Value], min: usize) -> Option<(Value, Vec<usize>)> {
+    let ranges = ids.get("ranges")?.as_array()?;
+    if ranges.len() != batches.len() {
+        return None;
+    }
+    let mut order = Vec::with_capacity(ranges.len());
+    let mut total = 0;
+    for (i, (range, batch)) in ranges.iter().zip(batches).enumerate() {
+        let (_, _, JobNumbers::Range(mut numbers)) = job_range(range)? else { return None };
+        if range["count"] != batch["count"] {
+            return None;
+        }
+        total += numbers.len();
+        order.push((numbers.next()?, i));
+    }
+    if !(min..=32768).contains(&total) {
+        return None;
+    }
+    order.sort_unstable();
+    let (mut next, first) = *order.first()?;
+    let base = &ranges[first];
+    let width = base["first"].as_str()?.len();
+    let step = base["step"].as_u64().unwrap_or(1);
+    let mut digits = String::with_capacity(9);
+    for (number, i) in order.iter().copied() {
+        let range = &ranges[i];
+        if number != next || range["prefix"] != base["prefix"] || range["step"].as_u64().unwrap_or(1) != step {
+            return None;
+        }
+        digits.clear();
+        push_job_number(&mut digits, number, width);
+        if range["first"].as_str()? != digits {
+            return None;
+        }
+        next = (u64::from(number) + step * range["count"].as_u64()?).try_into().ok()?;
+    }
+    let mut joined = base.clone();
+    joined["count"] = total.into();
+    joined["grow"] = true.into();
+    Some((joined, order.into_iter().map(|(_, i)| i).collect()))
 }
 
 // The ledger tracks one numeric range, so the router keeps one matching receipt. Costs are request-local and never cached.
@@ -10020,4 +10079,67 @@ fn reconciliation_ranges_match_flat_rows_and_reject_misaligned_batches() {
         batch_earnings(&ledger, "m", &large, vec![json!({"count":32768,"cost":1}), json!({"count":1,"cost":1})], true)
             .is_err()
     );
+}
+
+#[test]
+fn regrouped_batches_require_exact_spelling_spacing_and_counts() {
+    let a = json!({"prefix":"j","first":"098","count":3,"grow":true});
+    let b = json!({"prefix":"j","first":"101","count":2});
+    let costs = [json!({"count":2,"cost":9}), json!({"count":3,"cost":2})];
+    let join = |b: Value| contiguous_batches(&json!({"ranges":[b,a]}), &costs, 5);
+    let (range, order) = join(b.clone()).unwrap();
+    assert_eq!(range, json!({"prefix":"j","first":"098","count":5,"grow":true}));
+    assert_eq!(order, [1, 0]);
+    for (key, value) in [
+        ("prefix", json!("k")),
+        ("first", json!("0101")),
+        ("first", json!("102")),
+        ("first", json!("100")),
+        ("step", json!(2)),
+        ("count", json!(3)),
+    ] {
+        let mut wrong = b.clone();
+        wrong[key] = value;
+        assert!(join(wrong).is_none());
+    }
+    let ids = json!({"ranges":[{"prefix":"x","first":"100","count":2},{"prefix":"x","first":"97","count":3}]});
+    assert_eq!(contiguous_batches(&ids, &costs, 5).unwrap().0["first"], "97");
+    assert!(contiguous_batches(&ids, &costs, 6).is_none());
+    assert!(contiguous_batches(&ids, &costs[..1], 1).is_none());
+    let large =
+        json!({"ranges":[{"prefix":"a","first":"00000","count":32768},{"prefix":"a","first":"32768","count":1}]});
+    assert!(contiguous_batches(&large, &[json!({"count":32768}), json!({"count":1})], 1).is_none());
+}
+
+#[test]
+fn regrouped_receipts_refresh_changed_jobs_and_reprice_in_ticket_order() {
+    let dir = std::env::temp_dir().join(format!("wtn-regroup-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let text = "deposit p 200\ndeposit m 100\noffer j127 p 20\nclaim j127 m\n";
+    std::fs::write(&path, text).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions = [Session { ready: true, ..Session::default() }];
+    let mut cache = RouterCache::default();
+    let mut ask = |who: &str, cut: usize, cost: usize| {
+        let args = json!({"who":who,"ids":{"ranges":[{"prefix":"j","first":format!("{cut:03}"),"count":256-cut},{"prefix":"j","first":"000","count":cut}]},
+          "cost":[{"count":256-cut,"cost":cost},{"count":cut,"cost":3}],"summary":true,"revision":"latest"});
+        let req = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"earnings","arguments":args}});
+        let value = reply(&mut market, None, false, &mut sessions, &mut cache, req).unwrap();
+        assert!(cache.receipt.is_some());
+        value["result"]["structuredContent"]["rows"].clone()
+    };
+    let before = ask("m", 128, 7);
+    assert_eq!(before[1][8]["open"], 1);
+    assert_eq!(before[0][6], -7);
+    std::fs::write(&path, format!("{text}accept j127 p\noffer j128 p 10\n")).unwrap();
+    let after = ask("m", 128, 5);
+    assert_eq!(after[1][8]["paid"], 1);
+    assert_eq!(after[0][8]["offered"], 1);
+    assert_eq!(after[0][6], -5);
+    let shifted = ask("m", 127, 1);
+    assert_eq!(shifted[0][8], json!({"offered":1,"paid":1,"missing":127}));
+    assert_eq!(ask("other", 127, 1)[0][8]["other_maker"], 1);
+    assert_eq!(ask("m", 128, 5), after);
+    std::fs::remove_dir_all(dir).unwrap();
 }
