@@ -747,6 +747,14 @@ fn normalize_candidates(value: &mut Value, retain: bool) -> bool {
         if numbers.len() > 1024 {
             return false;
         }
+        // Fixed-width progressions already follow the lexical tie order. Keep
+        // the descriptor until ranking unless the session needs owned suffixes.
+        if !retain
+            && let JobNumbers::Range(seq) = &numbers
+            && seq.clone().next_back().unwrap() < 10u32.pow(width as u32)
+        {
+            return true;
+        }
         let expected = numbers.len() * (width + 1) - 1;
         let mut suffixes = String::with_capacity(expected);
         for n in numbers {
@@ -3220,14 +3228,33 @@ fn rank_changes<'a, 'id: 'a>(
     rank_arrivals(scratch, ledger, who, (unit, limit), ("", exact), names, std::convert::identity)
 }
 
-fn rank_arrivals<'s, 'a: 's, K: Ord>(
+// Rank both encodings with one lookup buffer. The heap only needs an ordered key.
+trait ArrivalId {
+    fn expand<'a>(&'a self, buffer: &'a mut String, prefix: &str) -> &'a str;
+}
+
+impl ArrivalId for &str {
+    fn expand<'a>(&'a self, buffer: &'a mut String, prefix: &str) -> &'a str {
+        lookup_id(buffer, prefix, self)
+    }
+}
+
+impl ArrivalId for (u32, usize) {
+    fn expand<'a>(&'a self, buffer: &'a mut String, prefix: &str) -> &'a str {
+        buffer.truncate(prefix.len());
+        push_job_number(buffer, self.0, self.1);
+        buffer
+    }
+}
+
+fn rank_arrivals<'s, K: Ord, I: ArrivalId + 's>(
     scratch: &'s mut Vec<ArrivalRow<K>>,
     ledger: &deals::Ledger,
     who: &str,
     terms: (u64, usize),
-    query: (&'a str, bool),
-    added: impl IntoIterator<Item = (K, &'a str)>,
-    resolve: impl Fn(K) -> &'a str + 's,
+    query: (&'s str, bool),
+    added: impl IntoIterator<Item = (K, I)>,
+    resolve: impl Fn(K) -> I + 's,
 ) -> impl ExactSizeIterator<Item = (ReuseOrder, u64)> + 's {
     use std::cmp::Reverse;
     let (prefix, exact) = query;
@@ -3236,7 +3263,7 @@ fn rank_arrivals<'s, 'a: 's, K: Ord>(
     let mut buffer = prefix.to_owned();
     let mut sources = ledger.paid_sources(who);
     for (key, id) in added {
-        let Some(c) = available_offer(ledger, lookup_id(&mut buffer, prefix, id), who) else { continue };
+        let Some(c) = available_offer(ledger, id.expand(&mut buffer, prefix), who) else { continue };
         let earned = c.reward.split_fee().1.earned;
         if earned <= unit || c.proof.is_empty() || (exact && !c.proof.starts_with("sha256-")) {
             continue;
@@ -3259,7 +3286,7 @@ fn rank_arrivals<'s, 'a: 's, K: Ord>(
     scratch.sort_unstable();
     // Dropping a partially consumed drain also discards the unreviewed tail.
     scratch.drain(..).map(move |Reverse((earned, amount, Reverse(key), src, assigned))| {
-        ((src, lookup_id(&mut buffer, prefix, resolve(key)).into(), earned, assigned), amount)
+        ((src, resolve(key).expand(&mut buffer, prefix).into(), earned, assigned), amount)
     })
 }
 
@@ -6112,6 +6139,11 @@ fn exact_plan(
     } else if let Some(added) = &local {
         let ranked = rank_changes(&mut arrivals, ledger, who, floor, rank_limit, added, true);
         (added.len(), Box::new(ranked.map(ExactOrder::candidate)))
+    } else if let Some((prefix, width, numbers)) = candidates.as_ref().and_then(job_range) {
+        let count = numbers.len();
+        let indexed = numbers.map(|n| (n as usize, (n, width)));
+        let ranked = rank_arrivals(ranking, ledger, who, terms, (prefix, true), indexed, move |n| (n as u32, width));
+        (count, Box::new(ranked.map(ExactOrder::candidate)))
     } else if let Some(Value::Object(fields)) = &candidates {
         let prefix = fields["prefix"].as_str().unwrap();
         let text = fields["suffixes"].as_str().unwrap();
@@ -7538,6 +7570,22 @@ fn job_numbers_preserve_padding_growth_and_utf8_prefixes() {
 }
 
 #[test]
+fn transient_fixed_ranges_keep_their_descriptor_and_preserve_tie_order() {
+    let mut input = json!({"prefix":"한-","first":"000000000","count":1024,"step":917});
+    let original = input.clone();
+    assert!(normalize_candidates(&mut input, false));
+    assert_eq!(input, original);
+    let (prefix, width, numbers) = job_range(&input).unwrap();
+    let mut buffer = prefix.to_owned();
+    for (i, n) in numbers.enumerate() {
+        assert_eq!((n, width).expand(&mut buffer, prefix), format!("한-{:09}", i * 917));
+    }
+    let mut growing = json!({"prefix":"한-","first":"8","count":4,"grow":true});
+    assert!(normalize_candidates(&mut growing, false));
+    assert_eq!(growing["suffixes"], "10 11 8 9");
+}
+
+#[test]
 fn candidate_ranges_keep_lexical_ties_at_digit_boundaries() {
     for (mut input, expected) in [
         (json!({"prefix":"한-","first":"008","count":3,"step":2}), "008 010 012"),
@@ -7545,7 +7593,7 @@ fn candidate_ranges_keep_lexical_ties_at_digit_boundaries() {
         (json!({"prefix":"한-","first":"09","gaps":"1 5"}), "09 10 15"),
         (json!({"prefix":"한-","first":"99","gaps":"1 9"}), "100 109 99"),
     ] {
-        assert!(normalize_candidates(&mut input, false));
+        assert!(normalize_candidates(&mut input, true));
         assert_eq!(input, json!({"prefix":"한-","suffixes":expected}));
     }
     for mut invalid in [
