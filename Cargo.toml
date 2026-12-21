@@ -9,6 +9,8 @@ default-run = "wtn"
 members = ["tools"]
 
 [dependencies]
+base64 = "0.22"
+miniz_oxide = "0.9"
 itoa = "1"
 ed25519-dalek = "3"
 serde = { version = "1", features = ["derive"] }

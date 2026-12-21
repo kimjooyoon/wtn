@@ -42,6 +42,9 @@ pub(super) fn entry(slot: Option<usize>, choices: Value, linked: bool) -> Value 
 }
 
 pub(super) fn next(slot: Option<usize>, name: &str, args: &Value, page: &Value, structured: bool) -> Option<Value> {
+    if matches!(name, "give" | "read") && page["encoding"] == "wtn-z1" {
+        return Some(read_link(slot, "read", json!({"id":args["id"].as_str()?,"zlib":true}), structured));
+    }
     let cursor = page["next_cursor"].as_str().filter(|s| !s.is_empty())?;
     if name == "receipts"
         && let Some(token) = page["resume"].as_str()
@@ -482,6 +485,19 @@ mod tests {
         follow(&json!({"method":"initialize","params":{"_meta":{(SLOT):1}}}));
         assert_eq!(follow(fresh)["result"]["isError"], true);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn delivery_links_keep_session_without_copying_content() {
+        let page = json!({"encoding":"wtn-z1"});
+        let args = json!({"id":"a","text":"private"});
+        for name in ["give", "read"] {
+            assert_eq!(
+                next(Some(3), name, &args, &page, true),
+                Some(read_link(Some(3), "read", json!({"id":"a","zlib":true}), true))
+            );
+            assert!(next(Some(3), name, &args, &json!({"value":"done"}), true).is_none());
+        }
     }
 
     #[test]

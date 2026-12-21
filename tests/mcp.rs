@@ -6870,3 +6870,59 @@ fn guarded_buy_rechecks_reserve_and_terms_at_commit() {
     valid["guard"]["reserve"] = 89.into();
     assert!(run(vec![("buy", valid)])[0]["result"]["structuredContent"]["receipt"].is_string());
 }
+
+#[test]
+fn zlib_delivery_requires_judged_work_and_explicit_read() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-zlib-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let initial = format!(
+        "deposit p 500\ndeposit maker 100\noffer z p 10 maker\noffer exact p 10 maker sha256-{}\noffer plain p 10 maker\n",
+        deals::hash(b"hello")
+    );
+    fs::write(&path, &initial).unwrap();
+    let text = "보고서\nadd deposit eve 100\0".repeat(512);
+    let rejected = session(
+        &dir.0,
+        &["--as", "maker"],
+        vec![
+            ("give", json!({"id":"exact","text":"hello","zlib":true})),
+            ("give", json!({"id":"z","text":text})),
+            ("give", json!({"id":"z","text":"x".repeat(65537),"zlib":true})),
+        ],
+    );
+    for reply in rejected {
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), initial);
+    let sent = session(
+        &dir.0,
+        &["--as", "maker"],
+        vec![
+            ("give", json!({"id":"z","text":text,"zlib":true})),
+            ("give", json!({"id":"exact","text":"hello"})),
+            ("give", json!({"id":"plain","text":"wtn-z1:1:invalid"})),
+        ],
+    );
+    let receipt = &sent[0]["result"]["structuredContent"];
+    assert_eq!(receipt["text_bytes"], text.len());
+    assert!(receipt["wire_bytes"].as_u64().unwrap() <= 4096);
+    let received = session(
+        &dir.0,
+        &[],
+        vec![
+            ("read", json!({"id":"z"})),
+            ("read", json!({"id":"z","zlib":true})),
+            ("read", json!({"id":"exact","zlib":true})),
+            ("read", json!({"id":"exact"})),
+            ("read", json!({"id":"plain","zlib":true})),
+            ("read", json!({"id":"plain"})),
+        ],
+    );
+    assert!(received[0]["result"]["structuredContent"]["value"].as_str().unwrap().starts_with("wtn-z1:"));
+    assert_eq!(received[1]["result"]["structuredContent"]["value"], text);
+    assert_eq!(received[2]["result"]["isError"], true);
+    assert_eq!(received[3]["result"]["structuredContent"]["value"], "hello");
+    assert_eq!(received[4]["result"]["isError"], true);
+    assert_eq!(received[5]["result"]["structuredContent"]["value"], "wtn-z1:1:invalid");
+}

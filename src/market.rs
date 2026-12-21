@@ -114,6 +114,18 @@ impl Market {
         Ok(format!("{} has a key here", about.split(' ').next().unwrap_or_default()))
     }
 
+    pub(crate) fn give(&mut self, name: &str, who: &str, text: &str, judged_only: bool) -> Result<String, String> {
+        let is_judged = self.deals.read()?.find(name).is_some_and(|claim| claim.proof.is_empty());
+        if judged_only && !is_judged {
+            return Err("zlib delivery requires a judged offer".into());
+        }
+        self.add(&format!("{} {name} {who} {}", if is_judged { "claim" } else { "prove" }, hex(text)))?;
+        Ok(match self.deals.read()?.find(name).filter(|_| is_judged) {
+            Some(claim) => format!("given; paid on day {}, unless disputed", Ledger::due(&claim)),
+            None => format!("{name} is paid to {who}"),
+        })
+    }
+
     pub fn ask(&mut self, tool: &str, argument: &str) -> Result<String, String> {
         let one = || argument.split('#').next().unwrap_or_default().trim();
         match tool {
@@ -139,12 +151,7 @@ impl Market {
                 let wrong = r#"give NAME WHO TEXT; in a batch on one line, as "LINE\nLINE" if it has many"#;
                 let (name, rest) = argument.trim_start().split_once([' ', '\n']).ok_or(wrong)?;
                 let (who, text) = rest.trim_start().split_once([' ', '\n']).ok_or(wrong)?;
-                let is_judged = self.deals.read()?.find(name).is_some_and(|claim| claim.proof.is_empty());
-                self.add(&format!("{} {name} {who} {}", if is_judged { "claim" } else { "prove" }, hex(text)))?;
-                Ok(match self.deals.read()?.find(name).filter(|_| is_judged) {
-                    Some(claim) => format!("given; paid on day {}, unless disputed", Ledger::due(&claim)),
-                    None => format!("{name} is paid to {who}"),
-                })
+                self.give(name, who, text, false)
             }
             "diff" => {
                 let statements: Vec<&str> =
