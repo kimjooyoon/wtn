@@ -7572,7 +7572,7 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Resu
     let mut base = [0u8; 256];
     let first = &receipt.watches[selected[0]];
     let first_dirty = first.dirty;
-    let first_step = first.rows.step();
+    let first_rows = compact.then(|| first.rows.clone());
     for i in selected {
         let watch = &mut receipt.watches[i];
         if ends.is_some() {
@@ -7582,7 +7582,7 @@ fn earnings_group(m: &mut Market, cache: &mut RouterCache, args: &Value) -> Resu
         let positions = if compact
             && !slots.is_empty()
             && watch.dirty == first_dirty
-            && let Some(offset) = watch.rows.offset(&base[..n], first_step)
+            && let Some(offset) = watch.rows.offset(&base[..n], first_rows.as_ref())
         {
             Value::from(offset)
         } else {
@@ -7675,10 +7675,10 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
         if rotate >= n || costs.and_then(Value::as_array).is_some_and(|list| list.len() != n) {
             return Err(format!("slot {index}: rotate must be below {n} and costs must cover {n} rows"));
         }
-        let original = |i: usize| source.rows.at((i + rotate) % n, n);
+        let rotated = source.rows.rotated(rotate, n);
         let mut rows = match costs {
-            None => source.rows.rotated(rotate, n),
-            Some(Value::Array(list)) => WatchRows::pack(n, |i| (original(i).0, list[i].as_i64().unwrap())),
+            None => rotated,
+            Some(Value::Array(list)) => rotated.with_costs(n, |i| list[i].as_i64().unwrap()),
             Some(Value::String(text)) => {
                 // Keep only one target's validated costs in scratch space.
                 let mut values = [0i64; 256];
@@ -7690,7 +7690,7 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
                 if len != n {
                     return Err(format!("slot {index}: costs must cover {n} rows"));
                 }
-                WatchRows::pack(n, |i| (original(i).0, values[i]))
+                rotated.with_costs(n, |i| values[i])
             }
             Some(c) => {
                 let cost = c["first"].as_i64().unwrap();
@@ -7698,12 +7698,7 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
                 if cost + (n - 1) as i64 * delta > MAX_BATCH_COST as i64 {
                     return Err(format!("slot {index}: cost exceeds {MAX_BATCH_COST}"));
                 }
-                // A cyclic shift of a modular progression preserves its step.
-                if let WatchRows::Run { step, .. } = source.rows {
-                    WatchRows::Run { first: original(0).0 as u8, step, cost, delta, start: 0 }
-                } else {
-                    WatchRows::pack(n, |i| (original(i).0, cost + i as i64 * delta))
-                }
+                rotated.priced(n, cost, delta)
             }
         };
         if costs.is_some()
@@ -7733,32 +7728,66 @@ fn earnings_fork(cache: &mut RouterCache, sessions: &[Session], slot: usize, arg
 enum WatchRows {
     Run { first: u8, step: u8, cost: i64, delta: i64, start: u8 },
     Exact(Rc<[u64]>, u8),
+    Priced { rows: Rc<[u64]>, origin: u8, start: u8, cost: i64, delta: i64 },
 }
 
 impl WatchRows {
     // Keep the cost paired with its part even across nested forks and wraparound.
     fn rotated(&self, rotate: usize, n: usize) -> Self {
         let mut rows = self.clone();
-        let (Self::Run { start, .. } | Self::Exact(_, start)) = &mut rows;
+        let (Self::Run { start, .. } | Self::Exact(_, start) | Self::Priced { start, .. }) = &mut rows;
         *start = ((usize::from(*start) + rotate) % n) as u8;
         rows
     }
 
-    fn step(&self) -> Option<u8> {
+    fn order(&self) -> Option<&Rc<[u64]>> {
         match self {
-            Self::Run { step, .. } => Some(*step),
-            Self::Exact(..) => None,
+            Self::Run { .. } => None,
+            Self::Exact(rows, _) | Self::Priced { rows, .. } => Some(rows),
+        }
+    }
+
+    // A replacement schedule starts at local row zero. Later inherited shifts
+    // rotate both the new schedule and the original part order.
+    fn priced(self, n: usize, cost: i64, delta: i64) -> Self {
+        match self {
+            Self::Run { step, .. } => Self::Run { first: self.at(0, n).0 as u8, step, cost, delta, start: 0 },
+            Self::Exact(rows, origin) => Self::Priced { rows, origin, start: 0, cost, delta },
+            Self::Priced { rows, origin, start, .. } => Self::Priced {
+                rows,
+                origin: ((usize::from(origin) + usize::from(start)) % n) as u8,
+                start: 0,
+                cost,
+                delta,
+            },
+        }
+    }
+
+    fn with_costs(self, n: usize, value: impl Fn(usize) -> i64) -> Self {
+        let cost = value(0);
+        let delta = value(1 % n) - cost;
+        if (2..n).all(|i| value(i) == cost + i as i64 * delta) {
+            self.priced(n, cost, delta)
+        } else {
+            Self::pack(n, |i| (self.at(i, n).0, value(i)))
         }
     }
 
     // The first local row determines the only possible offset. Two validated
     // modular permutations with equal steps need no further comparison.
-    fn offset(&self, base: &[u8], first_step: Option<u8>) -> Option<usize> {
+    fn offset(&self, base: &[u8], base_rows: Option<&Self>) -> Option<usize> {
         let n = base.len();
         let first = usize::from(base[self.at(0, n).0]);
         let offset = (n - first) % n;
-        if let (Some(a), Some(b)) = (first_step, self.step()) {
-            return (a == b).then_some(offset);
+        if let Some(base_rows) = base_rows {
+            if let (Self::Run { step: a, .. }, Self::Run { step: b, .. }) = (base_rows, self) {
+                return (a == b).then_some(offset);
+            }
+            if let (Some(a), Some(b)) = (base_rows.order(), self.order())
+                && Rc::ptr_eq(a, b)
+            {
+                return Some(offset);
+            }
         }
         (1..n).all(|i| usize::from(base[self.at(i, n).0]) == (first + i) % n).then_some(offset)
     }
@@ -7802,12 +7831,17 @@ impl WatchRows {
     }
 
     fn at(&self, i: usize, n: usize) -> (usize, i64) {
-        let (Self::Run { start, .. } | Self::Exact(_, start)) = self;
+        let (Self::Run { start, .. } | Self::Exact(_, start) | Self::Priced { start, .. }) = self;
         let i = i + usize::from(*start);
         let i = if i >= n { i - n } else { i };
         match self {
             Self::Run { first, step, cost, delta, .. } => {
                 ((usize::from(*first) + i * usize::from(*step)) % n, cost + i as i64 * delta)
+            }
+            Self::Priced { rows, origin, cost, delta, .. } => {
+                let j = i + usize::from(*origin);
+                let part = rows[if j >= n { j - n } else { j }] & 255;
+                (part as usize, cost + i as i64 * delta)
             }
             Self::Exact(rows, _) => ((rows[i] & 255) as usize, (rows[i] >> 8) as i64),
         }
@@ -11137,7 +11171,7 @@ fn earnings_offsets_cover_non_power_of_two_lengths_and_late_permutation_changes(
             for exact in [false, true] {
                 let rows = WatchRows::pack(n, |i| (part(i + rotate), i64::from(exact && i == n - 1)));
                 let expected = Some((n - rotate) % n);
-                assert_eq!(rows.offset(&inverse, base.step()), expected);
+                assert_eq!(rows.offset(&inverse, Some(&base)), expected);
                 assert_eq!(rows.offset(&inverse, None), expected);
             }
         }
@@ -11244,5 +11278,33 @@ fn earnings_inherited_rotations_share_storage_and_keep_costs_across_wraparound()
                 }
             }
         }
+    }
+}
+
+#[test]
+fn earnings_repricing_resets_cost_origin_without_copying_permutations() {
+    for n in [4, 5, 63, 64, 65, 127, 128, 129, 255, 256] {
+        let source = WatchRows::pack(n, |i| (if i < 2 { 1 - i } else { i }, 0));
+        let mut inverse = vec![0; n];
+        for i in 0..n {
+            inverse[source.at(i, n).0] = i as u8;
+        }
+        let mut rows = source.clone();
+        let mut origin = 0;
+        for shift in [n - 1, 0, n / 2, 1, n - 1] {
+            rows = rows.rotated(shift, n).with_costs(n, |i| MAX_BATCH_COST as i64 - i as i64).rotated(n - 1, n);
+            origin = (origin + shift + n - 1) % n;
+            assert!(Rc::ptr_eq(source.order().unwrap(), rows.order().unwrap()));
+            assert_eq!(rows.offset(&inverse, Some(&source)), Some((n - origin) % n));
+            for i in 0..n {
+                assert_eq!(
+                    rows.at(i, n),
+                    (source.at((i + origin) % n, n).0, MAX_BATCH_COST as i64 - ((i + n - 1) % n) as i64)
+                );
+            }
+        }
+        let last = rows.with_costs(n, |i| i64::from(i == n - 1));
+        assert_eq!(last.at(n - 1, n).1, 1);
+        assert_eq!(last.at(n - 2, n).1, 0);
     }
 }
