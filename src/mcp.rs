@@ -1764,11 +1764,17 @@ fn group_overlaps<'a>(events: impl ExactSizeIterator<Item = &'a str> + Clone, jo
                     high = id;
                 }
             }
+            // Neighboring slots often reveal interleaving before the full scan.
+            if bounds.last().is_some_and(|&(start, end)| low <= end && start <= high) {
+                break;
+            }
             bounds.push((low, high));
         }
-        bounds.sort_unstable();
-        if bounds.windows(2).all(|w| w[0].1 < w[1].0) {
-            return false;
+        if bounds.len() == events.len() {
+            bounds.sort_unstable();
+            if bounds.windows(2).all(|w| w[0].1 < w[1].0) {
+                return false;
+            }
         }
     }
     // Intersecting bounds alone do not prove a duplicate.
@@ -1810,12 +1816,11 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
             return Err(format!("slot {slot}: private ticket pending"));
         }
         let mut temp = Session { slot: session.slot, ..Session::default() };
-        let view = ExactView::Shared { ledger, revision: &revision, compact, ranking: &mut ranking };
+        let view = ExactView::Shared { ledger, revision: &revision, compact, ranking: &mut ranking, jobs: &mut jobs };
         let mut plan =
             exact_plan(view, who, &mut item, &mut temp, (&[], &[])).map_err(|e| format!("slot {slot}: {e}"))?;
         let batch = temp.pending.ok_or_else(|| format!("slot {slot}: no eligible batch"))?;
         bytes += batch.end;
-        jobs += batch.events.text.lines().count();
         if bytes > LIMIT || jobs > 32768 {
             return Err("Group exceeds 32768 jobs or 1048576 event bytes".into());
         }
@@ -5856,7 +5861,13 @@ fn reuse_exact(
 
 enum ExactView<'a> {
     Single(&'a mut Market),
-    Shared { ledger: &'a deals::Ledger, revision: &'a str, compact: bool, ranking: &'a mut Vec<ArrivalRow<usize>> },
+    Shared {
+        ledger: &'a deals::Ledger,
+        revision: &'a str,
+        compact: bool,
+        ranking: &'a mut Vec<ArrivalRow<usize>>,
+        jobs: &'a mut usize,
+    },
 }
 
 fn exact_plan(
@@ -6405,6 +6416,9 @@ fn exact_plan(
         if !eligible {
             session.declined = summary;
             return Ok(result);
+        }
+        if let ExactView::Shared { jobs, .. } = view {
+            *jobs += count;
         }
         // Bind the ticket to the exact ordered events and the reviewed economic terms.
         let hash = deals::hash(events.as_bytes());
@@ -8957,6 +8971,16 @@ fn interleaved_quotes_drop_aliases_on_eviction_or_revision() {
     let fresh = cache.answer(&mut m, &args, 1).unwrap();
     assert_eq!(fresh["items"][2]["offers"][0], "offer longer.cheaper ann 2 bob");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn interleaved_first_slots_still_check_all_later_jobs() {
+    let a = "reuse a m src\nreuse c m src\nreuse e m src\n";
+    let b = "reuse b m src\nreuse d m src\nreuse f m src\n";
+    let c = "reuse x m src\nreuse y m src\nreuse z m src\n";
+    assert!(!group_overlaps([a, b, c].into_iter(), 9));
+    assert!(group_overlaps([a, b, c, c].into_iter(), 12));
+    assert!(group_overlaps([a, b, c, a].into_iter(), 12));
 }
 
 #[test]
