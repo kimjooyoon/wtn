@@ -69,6 +69,9 @@ pub(super) fn poll(slot: Option<usize>, name: &str, args: &Value, page: &Value, 
             options["since"] = page["revision"].as_str()?.into();
             return Some(read_link(slot, name, options, structured));
         }
+        "phases" if page["poll"].is_string() => {
+            return Some(read_link(slot, name, json!({"ids":{"poll":page["poll"]}}), structured));
+        }
         "phases" if args["windows"].is_array() && (args.get("revision").is_none() || args["revision"] == "latest") => {
             return Some(read_link(slot, name, args.clone(), structured));
         }
@@ -372,5 +375,70 @@ mod tests {
         ] {
             assert!(denied.is_null());
         }
+    }
+    #[test]
+    fn retained_windows_recheck_revisions_and_isolate_slot_links() {
+        let dir = std::env::temp_dir().join(format!("wtn-window-poll-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("market.deals");
+        let initial = "deposit ann 100\noffer j001 ann 10\n";
+        std::fs::write(&path, initial).unwrap();
+        let mut market = Market::connect(dir.to_str().unwrap());
+        let mut slots =
+            [0, 1].map(|i| Session { slot: Some(i), ready: true, reset_watches: true, ..Session::default() });
+        let mut cache = Default::default();
+        let mut call = |link: &Value| {
+            let request = json!({"jsonrpc":"2.0","id":1,"method":link["method"],"params":link["params"]});
+            super::super::reply(&mut market, None, false, &mut slots, &mut cache, request).unwrap()
+        };
+        let start = read_link(
+            Some(1),
+            "phases",
+            json!({"ids":{"prefix":"j","first":"000","count":512},"windows":[[0,512],[1,256,2],[0,256,2]],"repeat":2,"retain":true}),
+            true,
+        );
+        let baseline = call(&start);
+        let poll = &baseline["result"]["_meta"][KEY]["_links"]["poll"];
+        let token = &baseline["result"]["structuredContent"]["poll"];
+        assert_eq!(baseline["result"]["structuredContent"]["rows"], json!([[1022, 2], [510, 2], [512, 0]]));
+        assert_eq!(poll, &read_link(Some(1), "phases", json!({"ids":{"poll":token}}), true));
+        let idle = call(poll);
+        assert_eq!(idle["result"]["structuredContent"]["unchanged"], true);
+        assert!(idle["result"]["structuredContent"].get("rows").is_none());
+        assert_eq!(&idle["result"]["_meta"][KEY]["_links"]["poll"], poll);
+        let mut other = start.clone();
+        other["params"]["_meta"][SLOT] = 0.into();
+        assert_ne!(&call(&other)["result"]["structuredContent"]["poll"], token);
+        let mut wrong = poll.clone();
+        wrong["params"]["_meta"][SLOT] = 0.into();
+        assert_eq!(call(&wrong)["result"]["isError"], true);
+        for args in [
+            json!({"ids":{"poll":token},"repeat":1}),
+            json!({"ids":{"poll":token,"count":1}}),
+            json!({"ids":{"poll":"bad"}}),
+            json!({"ids":["a"],"retain":true}),
+            json!({"ids":{"prefix":"j","first":"000","count":5},"windows":[[0,1]],"retain":true,"revision":"snapshot"}),
+        ] {
+            assert_eq!(call(&read_link(Some(1), "phases", args, true))["error"]["code"], -32602);
+        }
+        std::fs::write(&path, format!("{initial}cancel j001 ann\noffer j002 ann 10\n")).unwrap();
+        let changed = call(poll);
+        let page = &changed["result"]["structuredContent"];
+        assert_eq!(page["columns"], json!(["missing", "cancelled", "offered"]));
+        assert_eq!(page["rows"], json!([[1020, 2, 2], [510, 2, 0], [510, 0, 2]]));
+        let next = &changed["result"]["_meta"][KEY]["_links"]["poll"];
+        assert_ne!(next, poll);
+        assert_eq!(call(poll)["result"]["isError"], true);
+        assert_eq!(call(next)["result"]["structuredContent"]["unchanged"], true);
+        let mut overwrite = start;
+        overwrite["params"]["arguments"]["windows"] = json!([[2, 1]]);
+        let replacement = call(&overwrite);
+        assert_eq!(call(next)["result"]["isError"], true);
+        let latest = &replacement["result"]["_meta"][KEY]["_links"]["poll"];
+        assert_eq!(call(latest)["result"]["structuredContent"]["unchanged"], true);
+        let init = json!({"method":"initialize","params":{"_meta":metadata(Some(1))}});
+        assert!(call(&init).get("result").is_some());
+        assert_eq!(call(latest)["result"]["isError"], true);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

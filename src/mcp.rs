@@ -449,7 +449,19 @@ const TOOLS: &[Tool] = &[
     Tool(
         "phases",
         "Poll 1–32768 claim IDs within the 1 MiB request limit. For ID arrays returns day and phases in input order, null for missing IDs. Use claims for details.",
-        &[("ids", CompactIds(32768)), ("revision", Revision), COUNTS_ONLY, ("repeat", Repeat), ("windows", Windows)],
+        &[
+            ("ids", CompactIds(32768)),
+            ("revision", Revision),
+            COUNTS_ONLY,
+            ("repeat", Repeat),
+            ("windows", Windows),
+            (
+                "retain",
+                Flag(
+                    "With windows and latest or omitted revision, save one query per slot. Poll via ids.poll using the returned poll token. Keep rows on unchanged:true, otherwise replace columns and rows. On window_expired or lost reply resend original.",
+                ),
+            ),
+        ],
         false,
     ),
     Tool(
@@ -1075,6 +1087,13 @@ impl Tool {
         schema["inputSchema"]["properties"] = props;
         if self.0 == "phases" {
             let input = &mut schema["inputSchema"];
+            input["properties"]["ids"]["oneOf"].as_array_mut().unwrap().push(json!({
+                "type":"object","required":["poll"],"properties":{"poll":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"additionalProperties":false
+            }));
+            input["allOf"] = json!([
+                {"if":{"required":["retain"],"properties":{"retain":{"const":true}}},"then":{"required":["windows"],"properties":{"revision":{"const":"latest"}}}},
+                {"if":{"properties":{"ids":{"type":"object","required":["poll"]}}},"then":{"maxProperties":1}}
+            ]);
             input["if"] = json!({"required":["windows"]});
             input["then"] = json!({"properties":{"ids":{"type":"object","required":["first","count"]},"counts_only":{"const":true}}});
         }
@@ -1093,6 +1112,18 @@ impl Tool {
     }
 
     fn accepts(&self, args: &mut Value) -> bool {
+        if self.0 == "phases" {
+            if let Some(token) = args["ids"].get("poll") {
+                return args.as_object().is_some_and(|a| a.len() == 1)
+                    && args["ids"].as_object().is_some_and(|a| a.len() == 1)
+                    && token.as_str().is_some_and(watch_token);
+            }
+            if args["retain"] == true
+                && (args.get("windows").is_none() || args.get("revision").is_some_and(|r| r != "latest"))
+            {
+                return false;
+            }
+        }
         if self.0 == "earnings_group" && args["keyed"] == true && args["compact"] == true {
             return false;
         }
@@ -1653,25 +1684,45 @@ impl Tool {
             "phases" => {
                 let expected = arg("revision");
                 let repeat = args["repeat"].as_u64().unwrap_or(1) as usize;
-                let windows = args["windows"].as_array();
-                if args["ids"]["count"].as_u64().is_some_and(|n| n >= 256 || windows.is_some())
-                    && let Some((prefix, width, JobNumbers::Range(numbers))) = job_range(&args["ids"])
+                let poll = args["ids"]["poll"].as_str();
+                if poll.is_some()
+                    || args["ids"]["count"].as_u64().is_some_and(|n| n >= 256 || args["windows"].is_array())
                 {
+                    let retained = if let Some(token) = poll {
+                        Some(
+                            session
+                                .window_poll
+                                .as_deref()
+                                .filter(|p| p.token == token)
+                                .ok_or("window_expired: resend original phases windows")?,
+                        )
+                    } else {
+                        None
+                    };
                     let mut version = None;
                     let ledger = snapshot(m, if expected.is_empty() { "latest" } else { expected }, &mut version)?;
                     let version = version.unwrap();
+                    if let Some(saved) = retained
+                        && saved.revision == version
+                    {
+                        return Ok(json!({"day":ledger.day,"revision":version,"poll":saved.token,"unchanged":true}));
+                    }
+                    let ids = retained.map_or(&args["ids"], |p| &p.ids);
+                    let Some((prefix, width, JobNumbers::Range(numbers))) = job_range(ids) else {
+                        return Err("invalid phase range".into());
+                    };
+                    let repeat = retained.map_or(repeat, |p| p.repeat);
+                    let keep = args["retain"] == true;
+                    let windows = args["windows"].as_array();
                     let page = &mut cache.phases;
                     let totals = args["counts_only"] == true;
-                    let render = |saved: &PhasePage, window| match windows {
-                        Some(items) => saved.rows(ledger.day, repeat, items),
-                        None => saved.render(ledger.day, repeat, totals, window),
-                    };
-                    let mut result = if let Some(saved) =
-                        page.as_ref().filter(|p| p.version == version && (windows.is_none() || p.ids == args["ids"]))
-                        && let Some(window) = saved.window(&args["ids"])
-                    {
-                        render(saved, window)
-                    } else {
+                    let window = page
+                        .as_ref()
+                        .filter(|p| {
+                            p.version == version && ((windows.is_none() && retained.is_none()) || p.ids == *ids)
+                        })
+                        .and_then(|p| p.window(ids));
+                    if window.is_none() {
                         let mut read = ledger.claim_views();
                         let mut id = String::with_capacity(prefix.len() + 9);
                         id.push_str(prefix);
@@ -1680,12 +1731,36 @@ impl Tool {
                             push_job_number(&mut id, n, width);
                             read(&id).map(|c| c.phase_name())
                         });
-                        let saved = Box::new(PhasePage::new(version.clone(), args["ids"].clone(), codes));
-                        let result = render(&saved, None);
-                        *page = Some(saved);
-                        result
+                        *page = Some(Box::new(PhasePage::new(version.clone(), ids.clone(), codes)));
+                    }
+                    let saved = page.as_ref().unwrap();
+                    let order =
+                        windows.map(|items| window_order(items, ids["count"].as_u64().unwrap(), keep || saved.slide()));
+                    let mut result = if let Some(plan) = retained.map(|p| &*p.order).or(order.as_deref()) {
+                        saved.rows(ledger.day, repeat, plan)
+                    } else {
+                        saved.render(ledger.day, repeat, totals, window.flatten())
                     };
-                    if !expected.is_empty() {
+                    if keep || retained.is_some() {
+                        let binding = retained
+                            .map_or_else(|| deals::hash(&serde_json::to_vec(args).unwrap()), |p| p.token.clone());
+                        let token = deals::hash(format!("windows:{:?}:{version}:{binding}", session.slot).as_bytes());
+                        result["poll"] = Value::String(token.clone());
+                        result["revision"] = Value::String(version.clone());
+                        if let Some(order) = order {
+                            session.window_poll = Some(Box::new(WindowPoll {
+                                ids: ids.clone(),
+                                order,
+                                repeat,
+                                revision: version,
+                                token,
+                            }));
+                        } else {
+                            let poll = session.window_poll.as_mut().unwrap();
+                            poll.token = token;
+                            poll.revision = version;
+                        }
+                    } else if !expected.is_empty() {
                         result["revision"] = Value::String(version);
                     }
                     return Ok(result);
@@ -7415,6 +7490,29 @@ fn phase_codes(phases: impl Iterator<Item = Option<&'static str>>) -> PhaseCodes
     encoded
 }
 
+struct WindowPoll {
+    ids: Value,
+    order: Box<[[u16; 4]]>,
+    repeat: usize,
+    revision: String,
+    token: String,
+}
+
+fn window_order(items: &[Value], size: u64, sort: bool) -> Box<[[u16; 4]]> {
+    let mut order: Box<[_]> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let w = PhaseWindow::parse(item, size).unwrap();
+            [i as u16, w.offset as u16, w.count as u16, w.stride as u16]
+        })
+        .collect();
+    if sort {
+        order.sort_unstable_by_key(|&[_, offset, count, stride]| (stride, count, offset % stride, offset));
+    }
+    order
+}
+
 struct PhasePage {
     version: String,
     ids: Value,
@@ -7595,21 +7693,21 @@ impl PhasePage {
         }
     }
 
-    fn rows(&self, day: u64, repeat: usize, items: &[Value]) -> Value {
-        let size = self.ids["count"].as_u64().unwrap();
+    fn slide(&self) -> bool {
+        !matches!(&self.data,PhaseData::Runs(runs) if runs.len()<64)
+    }
+
+    fn rows(&self, day: u64, repeat: usize, order: &[[u16; 4]]) -> Value {
         let mut values = vec![0; self.counts.len()];
         let mut result = json!({"day":day});
         result["columns"] = self.counts.iter().map(|(label, _)| Value::from(label.unwrap_or("missing"))).collect();
-        let mut order: Vec<_> =
-            items.iter().enumerate().map(|(i, item)| (i, PhaseWindow::parse(item, size).unwrap())).collect();
         let group = |w: PhaseWindow| (w.stride, w.count, w.offset % w.stride);
-        let slide = !matches!(&self.data,PhaseData::Runs(runs) if runs.len()<64);
-        if slide {
-            order.sort_unstable_by_key(|&(_, w)| (group(w), w.offset));
-        }
-        let mut rows = vec![Value::Null; items.len()];
+        let slide = self.slide();
+        let mut rows = vec![Value::Null; order.len()];
         let mut previous = None;
-        for (i, w) in order {
+        for &[i, offset, count, stride] in order {
+            let i = usize::from(i);
+            let w = PhaseWindow { offset: offset.into(), count: count.into(), stride: stride.into() };
             if slide
                 && let Some(old) = previous
                 && group(old) == group(w)
@@ -8741,6 +8839,7 @@ struct Session {
     declined: Option<Rc<BatchSummary>>,
     retained: Option<Box<Arrivals>>,
     policy: Option<Rc<SavedPolicy>>,
+    window_poll: Option<Box<WindowPoll>>,
     demand: Option<Box<Demand>>,
     draft: DraftCache,
 }
@@ -13133,7 +13232,7 @@ fn sliding_phase_rows_match_independent_counts_for_shuffled_ranges() {
         for i in (0..252).rev() {
             windows.push(json!([(i * 47) % 3000, if i % 7 == 0 { 30 } else { 4000 }, 1 + i % 7]));
         }
-        let result = page.rows(0, 1, &windows);
+        let result = page.rows(0, 1, &window_order(&windows, 32768, true));
         for (i, item) in windows.iter().enumerate() {
             let w = PhaseWindow::parse(item, 32768).unwrap();
             let mut counts = std::collections::BTreeMap::new();
