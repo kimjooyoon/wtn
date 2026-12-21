@@ -73,13 +73,19 @@ pub(super) fn poll(slot: Option<usize>, name: &str, args: &Value, page: &Value, 
             options["since"] = page["revision"].as_str()?.into();
             return Some(read_link(slot, name, options, structured));
         }
-        "phases" if page["poll"].is_string() => {
-            return Some(read_link(slot, name, json!({"ids":{"poll":page["poll"]}}), structured));
+        "phases" | "window_group"
+            if page["poll"].is_string() || page["polls"].is_string() || page["polls"].is_array() =>
+        {
+            let mut next =
+                if name == "phases" { json!({"ids":{"poll":page["poll"]}}) } else { json!({"polls":page["polls"]}) };
+            if args["delta"] == true {
+                next["delta"] = true.into();
+            }
+            return Some(read_link(slot, name, next, structured));
         }
         "phases" if args["windows"].is_array() && (args.get("revision").is_none() || args["revision"] == "latest") => {
             return Some(read_link(slot, name, args.clone(), structured));
         }
-        "window_group" => return Some(read_link(slot, name, json!({"polls":page["polls"]}), structured)),
         "phase_alerts" => return Some(read_link(slot, name, args.clone(), structured)),
         _ => return None,
     };
@@ -541,6 +547,85 @@ mod tests {
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn window_delta_links_bind_rows_to_a_single_base() {
+        let dir = std::env::temp_dir().join(format!("wtn-window-delta-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("market.deals");
+        let mut log = "deposit p 1000\noffer j000 p 10\n".to_owned();
+        std::fs::write(&path, &log).unwrap();
+        let mut append = |event: &str| {
+            log.push_str(event);
+            std::fs::write(&path, &log).unwrap();
+        };
+        let mut market = Market::connect(dir.to_str().unwrap());
+        let mut slots =
+            [0, 1].map(|i| Session { slot: Some(i), ready: true, reset_watches: true, ..Session::default() });
+        let mut cache = Default::default();
+        let mut call = |link: &Value| {
+            let req = json!({"jsonrpc":"2.0","id":1,"method":link["method"],"params":link["params"]});
+            super::super::reply(&mut market, None, false, &mut slots, &mut cache, req).unwrap()
+        };
+        let start = |i| {
+            read_link(
+                Some(i),
+                "phases",
+                json!({"ids":{"prefix":"j","first":"000","count":256},"windows":[[5,4,2],[30,4],[0,2],[50,1],[1,6,2],[255,1]],"repeat":2,"retain":true,"delta":true}),
+                true,
+            )
+        };
+        let next = |r: &Value| r["result"]["_meta"][KEY]["_links"]["poll"].clone();
+        let page = |r: &Value| r["result"]["structuredContent"].clone();
+        let initial = call(&start(0));
+        let first = next(&initial);
+        assert_eq!(first["params"]["arguments"]["delta"], true);
+        for fields in [json!({"delta":1}), json!({"delta":true,"repeat":1}), json!({"foo":true})] {
+            let mut bad = first.clone();
+            bad["params"]["arguments"].as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            assert_eq!(call(&bad)["error"]["code"], -32602);
+        }
+        let mut bad = start(0);
+        bad["params"]["arguments"]["retain"] = false.into();
+        assert_eq!(call(&bad)["error"]["code"], -32602);
+        append("offer j007 p 10\n");
+        let changed = call(&first);
+        assert_eq!(page(&changed)["base"], page(&initial)["revision"]);
+        assert_eq!(page(&changed)["patch"], json!([[0, [2, 6]], [4, [2, 10]]]));
+        assert!(page(&changed).get("rows").is_none());
+        assert_eq!(call(&first)["result"]["isError"], true);
+        append("offer j008 p 10\n");
+        let idle = call(&next(&changed));
+        assert_eq!(page(&idle)["unchanged"], true);
+        assert_ne!(page(&idle)["poll"], page(&changed)["poll"]);
+        let group = |a: &Value, b: &Value| {
+            read_link(
+                Some(1),
+                "window_group",
+                json!({"polls":[page(a)["poll"],page(b)["poll"]],"delta":true,"compact":true}),
+                true,
+            )
+        };
+        let peer = call(&start(1));
+        append("offer j255 p 10\n");
+        let routed = call(&group(&idle, &peer));
+        assert_eq!(page(&routed)["patch"], json!([[5, [2, 0]]]));
+        assert_eq!(page(&routed)["base"], page(&idle)["revision"]);
+        assert_eq!(next(&routed)["params"]["arguments"]["delta"], true);
+        append("cancel j007 p\n");
+        let expanded = call(&next(&routed));
+        assert_eq!(page(&expanded)["columns"].as_array().unwrap().len(), 3);
+        assert_eq!(page(&expanded)["rows"].as_array().unwrap().len(), 6);
+        assert!(page(&expanded).get("patch").is_none());
+        let old = call(&start(0));
+        append("offer j031 p 10\n");
+        let new = call(&start(1));
+        append("offer j032 p 10\n");
+        let mixed = call(&group(&old, &new));
+        assert_eq!(page(&mixed)["rows"][1], json!([4, 4, 0]));
+        assert!(page(&mixed).get("patch").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn window_group_is_atomic_and_preserves_current_members() {
         let dir = std::env::temp_dir().join(format!("wtn-window-group-{}", std::process::id()));

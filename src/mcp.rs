@@ -113,6 +113,12 @@ const WITH_COUNTS: (&str, Kind) = (
     ),
 );
 
+const WINDOW_DELTA: (&str, Kind) = (
+    "delta",
+    Flag(
+        "Retained windows only. Always save revision and poll(s). On patch, require base to equal your saved revision and replace each [zero-based index, row] in place. Keep rows on unchanged. Otherwise replace columns and rows. Restart originals if base differs.",
+    ),
+);
 const COUNTS_ONLY: (&str, Kind) = (
     "counts_only",
     Flag(
@@ -456,10 +462,11 @@ const TOOLS: &[Tool] = &[
             COUNTS_ONLY,
             ("repeat", Repeat),
             ("windows", Windows),
+            WINDOW_DELTA,
             (
                 "retain",
                 Flag(
-                    "With windows and latest or omitted revision, save one query per slot. Poll via ids.poll using the returned poll token. Keep rows on unchanged:true, otherwise replace columns and rows. On window_expired or lost reply resend original.",
+                    "With windows and latest or omitted revision, save one query per slot. Poll via ids.poll using the returned poll token. Keep rows on unchanged:true. Replace columns and rows on full replies. On window_expired or lost reply resend original.",
                 ),
             ),
         ],
@@ -467,9 +474,10 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "window_group",
-        "Router only. Refresh distinct phases polls sharing range, windows and repeat at one revision. Save polls in input order. Keep rows on unchanged, otherwise replace columns and rows for all members. On expiry or lost reply resend original phases requests.",
+        "Router only. Refresh distinct phases polls sharing range, windows and repeat at one revision. Save polls in input order. Apply one result to every member. Keep rows on unchanged. Replace columns and rows on full replies. On expiry or lost reply resend original phases requests.",
         &[
             ("polls", WindowPolls),
+            WINDOW_DELTA,
             (
                 "compact",
                 Flag(
@@ -1122,7 +1130,7 @@ impl Tool {
             }));
             input["allOf"] = json!([
                 {"if":{"required":["retain"],"properties":{"retain":{"const":true}}},"then":{"required":["windows"],"properties":{"revision":{"const":"latest"}}}},
-                {"if":{"properties":{"ids":{"type":"object","required":["poll"]}}},"then":{"maxProperties":1}}
+                {"if":{"properties":{"ids":{"type":"object","required":["poll"]}}},"then":{"properties":{"ids":true,"delta":true},"additionalProperties":false},"else":{"if":{"required":["delta"]},"then":{"required":["retain"],"properties":{"retain":{"const":true}}}}}
             ]);
             input["if"] = json!({"required":["windows"]});
             input["then"] = json!({"properties":{"ids":{"type":"object","required":["first","count"]},"counts_only":{"const":true}}});
@@ -1144,9 +1152,13 @@ impl Tool {
     fn accepts(&self, args: &mut Value) -> bool {
         if self.0 == "phases" {
             if let Some(token) = args["ids"].get("poll") {
-                return args.as_object().is_some_and(|a| a.len() == 1)
+                return args.as_object().is_some_and(|a| a.keys().all(|k| matches!(k.as_str(), "ids" | "delta")))
+                    && args.get("delta").is_none_or(Value::is_boolean)
                     && args["ids"].as_object().is_some_and(|a| a.len() == 1)
                     && token.as_str().is_some_and(watch_token);
+            }
+            if args.get("delta").is_some() && args["retain"] != true {
+                return false;
             }
             if args["retain"] == true
                 && (args.get("windows").is_none() || args.get("revision").is_some_and(|r| r != "latest"))
@@ -1765,13 +1777,19 @@ impl Tool {
                             p.version == version && ((windows.is_none() && retained.is_none()) || p.ids == *ids)
                         })
                         .and_then(|p| p.window(ids));
-                    if window.is_none() {
-                        PhasePage::refresh_range(page, ledger, &version, ids)?;
-                    }
+                    let changes = if window.is_none() {
+                        let matches = args["delta"] == true
+                            && retained.is_some_and(|p| page.as_ref().is_some_and(|prev| prev.version == p.revision));
+                        PhasePage::refresh_range(page, ledger, &version, ids)?.filter(|_| matches)
+                    } else {
+                        None
+                    };
                     let saved = page.as_ref().unwrap();
                     let order =
                         windows.map(|items| window_order(items, ids["count"].as_u64().unwrap(), keep || saved.slide()));
-                    let mut result = if let Some(plan) = retained.map(|p| &*p.plan.order).or(order.as_deref()) {
+                    let mut result = if let Some(poll) = retained {
+                        saved.poll_rows(ledger.day, poll, changes.as_deref())
+                    } else if let Some(plan) = order.as_deref() {
                         saved.rows(ledger.day, repeat, plan)
                     } else {
                         saved.render(ledger.day, repeat, totals, window.flatten())
@@ -7743,7 +7761,7 @@ impl PhasePage {
         ledger: &deals::Ledger,
         version: &str,
         ids: &Value,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Vec<usize>>, String> {
         let Some((prefix, width, JobNumbers::Range(numbers))) = job_range(ids) else {
             return Err("invalid phase range".into());
         };
@@ -7759,6 +7777,7 @@ impl PhasePage {
             id.push_str(digits);
             read(&id).map(|c| c.phase_name())
         };
+        let mut touched = None;
         let mut page = if let Some(old) = cache.as_deref_mut()
             && old.ids == *ids
             && let Some(marker) = &old.marker
@@ -7768,15 +7787,15 @@ impl PhasePage {
                 old.version.clear();
                 old.version.push_str(version);
                 old.marker = Some(ledger.phase_marker());
-                return Ok(());
+                return Ok(Some(changes));
             }
             let mut page = Self::empty(version.to_owned(), ids.clone());
             let mut at = 0;
-            let mut changes = changes.into_iter().peekable();
+            let mut edits = changes.iter().copied().peekable();
             old.visit(PhaseWindow { offset: 0, count: size, stride: 1 }, |code, len| {
                 let end = at + len;
                 let original = old.counts[usize::from(code)].0;
-                while let Some(i) = changes.next_if(|&i| i < end) {
+                while let Some(i) = edits.next_if(|&i| i < end) {
                     if i > at {
                         page.append(at, i, original, size);
                     }
@@ -7789,13 +7808,16 @@ impl PhasePage {
                 }
                 at = end;
             });
+            if old.counts.iter().map(|x| x.0).eq(page.counts.iter().map(|x| x.0)) {
+                touched = Some(changes);
+            }
             page
         } else {
             Self::new(version.to_owned(), ids.clone(), numbers.map(lookup))
         };
         page.marker = (size >= 256).then(|| ledger.phase_marker());
         *cache = Some(Box::new(page));
-        Ok(())
+        Ok(touched)
     }
 
     fn empty(version: String, ids: Value) -> Self {
@@ -7938,6 +7960,49 @@ impl PhasePage {
 
     fn slide(&self) -> bool {
         !matches!(&self.data,PhaseData::Runs(runs) if runs.len()<64)
+    }
+
+    fn poll_rows(&self, day: u64, poll: &WindowPoll, changes: Option<&[usize]>) -> Value {
+        let order = &poll.plan.order;
+        if let Some(changes) = changes {
+            let mut touched = [0u8; 256];
+            let mut len = 0;
+            for (pos, &[_, offset, count, stride]) in order.iter().enumerate() {
+                let w = PhaseWindow { offset: offset.into(), count: count.into(), stride: stride.into() };
+                let start = changes.partition_point(|&p| p < w.offset);
+                let end = w.offset + (w.count - 1) * w.stride;
+                if changes[start..].iter().take_while(|&&p| p <= end).any(|&p| (p - w.offset).is_multiple_of(w.stride))
+                {
+                    touched[len] = pos as u8;
+                    len += 1;
+                    if len * 3 > order.len() {
+                        return self.rows(day, poll.repeat, order);
+                    }
+                }
+            }
+            if len == 0 {
+                return json!({"day":day,"base":poll.revision,"unchanged":true});
+            }
+            let touched = &mut touched[..len];
+            touched.sort_unstable_by_key(|&pos| order[usize::from(pos)][0]);
+            let mut values = vec![0; self.counts.len()];
+            let patch = touched
+                .iter()
+                .map(|&pos| {
+                    let [i, offset, count, stride] = order[usize::from(pos)];
+                    self.tally(
+                        PhaseWindow { offset: offset.into(), count: count.into(), stride: stride.into() },
+                        &mut values,
+                    );
+                    let row = Value::Array(values.iter().map(|n| Value::from(n * poll.repeat)).collect());
+                    Value::Array(vec![i.into(), row])
+                })
+                .collect();
+            let mut result = json!({"day":day,"base":poll.revision});
+            result["patch"] = Value::Array(patch);
+            return result;
+        }
+        self.rows(day, poll.repeat, order)
     }
 
     fn rows(&self, day: u64, repeat: usize, order: &[[u16; 4]]) -> Value {
@@ -9165,10 +9230,14 @@ fn window_group(
     let mut result = if slots.iter().all(|&i| poll(i).revision == revision) {
         json!({"day":ledger.day,"unchanged":true})
     } else {
-        if !cache.phases.as_ref().is_some_and(|p| p.version == revision && p.ids == first.plan.ids) {
-            PhasePage::refresh_range(&mut cache.phases, ledger, &revision, &first.plan.ids)?;
-        }
-        let result = cache.phases.as_ref().unwrap().rows(ledger.day, first.repeat, &first.plan.order);
+        let changes = if !cache.phases.as_ref().is_some_and(|p| p.version == revision && p.ids == first.plan.ids) {
+            let matches = args["delta"] == true
+                && cache.phases.as_ref().is_some_and(|prev| slots.iter().all(|&i| poll(i).revision == prev.version));
+            PhasePage::refresh_range(&mut cache.phases, ledger, &revision, &first.plan.ids)?.filter(|_| matches)
+        } else {
+            None
+        };
+        let result = cache.phases.as_ref().unwrap().poll_rows(ledger.day, first, changes.as_deref());
         for &i in &slots {
             let session = &mut sessions[i];
             let p = session.window_poll.as_mut().unwrap();
