@@ -20,26 +20,28 @@ fn catalog(slot: Option<usize>, names: &[&str]) -> Value {
     json!({"href":"wtn:tools","method":"tools/list","params":{"_meta":meta}})
 }
 
-pub(super) fn entry(slot: Option<usize>) -> Value {
-    json!({"_links":{"start":catalog(slot,&["work","demand","quote","reuse_costs","ledger_head"]),"catalog":catalog(slot,&[])} })
+pub(super) fn entry(slot: Option<usize>, choices: Value) -> Value {
+    let mut all = catalog(slot, &[]);
+    all["fields"] = json!([{"path":"/params/_meta/io.github.kimjooyoon~1toolNames","type":"array","minItems":1,"uniqueItems":true,"items":choices}]);
+    json!({"_links":{"start":catalog(slot,&["work","demand","quote","reuse_costs","ledger_head"]),"catalog":all} })
 }
 
 fn call(slot: Option<usize>, name: &str, args: Value) -> Value {
     json!({"href":format!("wtn:tool/{name}"),"method":"tools/call","params":{"name":name,"arguments":args,"_meta":metadata(slot)}})
 }
 
-pub(super) fn forms(result: &mut Value, slot: Option<usize>) {
-    for tool in result["tools"].as_array_mut().unwrap() {
-        let name = tool["name"].as_str().unwrap();
-        let mut links = json!({"self":catalog(slot,&[name])});
-        if tool["annotations"]["readOnlyHint"] == true {
-            let mut form = call(slot, name, json!({}));
-            form["inputSchema"] = json!("#/inputSchema");
-            links["form"] = form;
-        }
-        tool["_meta"][KEY]["_links"] = links;
+pub(super) fn tool_meta(name: &str, read: bool, slot: Option<usize>) -> Value {
+    let mut links = json!({"self":catalog(slot,&[name])});
+    if read {
+        let mut form = call(slot, name, json!({}));
+        form["inputSchema"] = json!("#/inputSchema");
+        links["form"] = form;
     }
-    result["_meta"][KEY]["_links"]["catalog"] = catalog(slot, &[]);
+    json!({(KEY):{"_links":links}})
+}
+
+pub(super) fn list_meta(slot: Option<usize>) -> Value {
+    json!({(KEY):{"_links":{"catalog":catalog(slot,&[])}}})
 }
 
 pub(super) fn transitions(

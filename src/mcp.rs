@@ -1,5 +1,7 @@
+mod catalog;
 mod navigation;
 use crate::market::{self, Market};
+use catalog::{Catalog, Response};
 use lines::Document as _;
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -8270,14 +8272,15 @@ fn phase_alerts(m: &mut Market, sessions: &[Session], args: &Value, cache: &mut 
     Ok(result)
 }
 
-fn reply(
+fn dispatch(
     m: &mut Market,
     actor: Option<&str>,
     sponsor: bool,
     sessions: &mut [Session],
     cache: &mut RouterCache,
     mut request: Value,
-) -> Option<Value> {
+) -> Option<Response> {
+    let error = |id: &Value, code, message: &str| Response::Json(error(id, code, message));
     let mut params = request.get_mut("params").map(Value::take).unwrap_or_default();
     let id = &request["id"];
     let method = request["method"].as_str();
@@ -8335,16 +8338,21 @@ fn reply(
             if all.is_some() {
                 result["_meta"][SLOTS] = Value::from(sessions.len());
             }
-            if params["_meta"][NAMES] == true {
-                result["_meta"][NAMES] = Value::Array(tools.map(|t| Value::from(t.0)).collect());
-            }
+            let names = Value::Array(tools.map(|t| Value::from(t.0)).collect());
+            let choices = if params["_meta"][NAMES] == true {
+                result["_meta"][NAMES] = names;
+                json!({"type":"string","optionsFrom":"/_meta/io.github.kimjooyoon~1toolNames"})
+            } else {
+                json!({"enum":names})
+            };
+            result["capabilities"]["experimental"][navigation::KEY] =
+                navigation::entry(multiplex.then_some(slot), choices);
             result
         }
         "ping" => json!({}),
         _ if !sessions[slot].ready => return Some(error(id, -32002, "Initialize first")),
         "tools/list" => {
-            let mut result = json!({});
-            result["tools"] = Value::Array(if let Some(names) = params["_meta"].get(NAMES) {
+            let tools = if let Some(names) = params["_meta"].get(NAMES) {
                 let invalid = || error(id, -32602, "Expected a nonempty array of distinct available tool names");
                 let Some(names) = names.as_array().filter(|v| !v.is_empty() && v.len() <= TOOLS.len()) else {
                     return Some(invalid());
@@ -8359,11 +8367,11 @@ fn reply(
                     }
                     selected.push(tool);
                 }
-                selected.into_iter().map(|t| t.schema(actor)).collect()
+                selected
             } else {
-                tools.map(|t| t.schema(actor)).collect()
-            });
-            result
+                tools.collect()
+            };
+            return Some(Response::List { id: id.clone(), tools, linked, route: multiplex.then_some(slot) });
         }
         "tools/call" => {
             let Some(tool) = tools.into_iter().find(|t| params["name"] == t.0) else {
@@ -8448,23 +8456,37 @@ fn reply(
         }
         _ => return Some(error(id, -32601, "Method not found")),
     };
-    let route = multiplex.then_some(slot);
-    match method {
-        Some("initialize") => result["capabilities"]["experimental"][navigation::KEY] = navigation::entry(route),
-        Some("tools/list") if linked => navigation::forms(&mut result, route),
-        Some("tools/call") if linked => navigation::transitions(
+    if linked && method == Some("tools/call") {
+        navigation::transitions(
             &mut result,
             params["name"].as_str().unwrap(),
             &sessions[slot],
-            route,
+            multiplex.then_some(slot),
             actor,
             sponsor,
-        ),
-        _ => {}
+        );
     }
     let mut response = json!({"jsonrpc":"2.0","id":id});
     response["result"] = result;
-    Some(response)
+    Some(Response::Json(response))
+}
+
+#[cfg(test)]
+fn reply(
+    m: &mut Market,
+    actor: Option<&str>,
+    sponsor: bool,
+    sessions: &mut [Session],
+    cache: &mut RouterCache,
+    request: Value,
+) -> Option<Value> {
+    let response = dispatch(m, actor, sponsor, sessions, cache, request)?;
+    if let Response::Json(value) = response {
+        return Some(value);
+    }
+    let mut bytes = Vec::new();
+    Catalog::new(actor).write(&mut bytes, response).unwrap();
+    Some(serde_json::from_slice(&bytes).unwrap())
 }
 
 fn write_reply(output: &mut impl Write, response: &Value) -> io::Result<()> {
@@ -8510,6 +8532,7 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
         (0..count).map(|i| Session { slot: (count > 1).then_some(i as u8), ..Session::default() }).collect();
     let mut line = Vec::new();
     let mut cache = RouterCache::default();
+    let mut catalog = Catalog::new(actor);
     let mut previous_large = false;
     loop {
         use io::Read;
@@ -8535,11 +8558,11 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
         let request = serde_json::from_slice::<Value>(&line);
         recycle_input(&mut line, &mut previous_large);
         let response = match request {
-            Ok(request) => reply(&mut m, actor, sponsor, &mut sessions, &mut cache, request),
-            Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
+            Ok(request) => dispatch(&mut m, actor, sponsor, &mut sessions, &mut cache, request),
+            Err(_) => Some(Response::Json(error(&Value::Null, -32700, "Parse error"))),
         };
         if let Some(response) = response {
-            write_reply(&mut output, &response).map_err(|e| e.to_string())?;
+            catalog.write(&mut output, response).map_err(|e| e.to_string())?;
         }
     }
 }
@@ -8682,6 +8705,12 @@ fn discovery_uses_the_same_authority_and_limits_as_tool_calls() {
             let tools = full["result"]["tools"].as_array().unwrap();
             let names: Vec<_> = tools.iter().map(|t| &t["name"]).collect();
             assert_eq!(init["result"]["_meta"]["io.github.kimjooyoon/toolNames"], json!(names));
+            let plain = ask("initialize", None);
+            let field = |v: &Value| {
+                v["result"]["capabilities"]["experimental"][navigation::KEY]["_links"]["catalog"]["fields"][0].clone()
+            };
+            assert_eq!(field(&plain)["items"]["enum"], json!(names));
+            assert_eq!(field(&init)["items"]["optionsFrom"], "/_meta/io.github.kimjooyoon~1toolNames");
             let reverse = names.into_iter().rev().collect::<Vec<_>>();
             let selected = ask("tools/list", Some(json!(reverse)));
             assert!(selected["result"]["tools"].as_array().unwrap().iter().eq(tools.iter().rev()));
