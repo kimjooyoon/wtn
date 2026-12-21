@@ -690,7 +690,6 @@ fn compact_ids(value: &Value) -> Option<(&str, &str)> {
 fn normalize_candidates(value: &mut Value, retain: bool) -> bool {
     // Reuse canonical lexical ordering for tickets even across digit boundaries.
     if value.get("first").is_some() {
-        use std::fmt::Write;
         let Some((prefix, width, numbers)) = job_range(value) else { return false };
         if numbers.len() > 1024 {
             return false;
@@ -700,7 +699,7 @@ fn normalize_candidates(value: &mut Value, retain: bool) -> bool {
             if !suffixes.is_empty() {
                 suffixes.push(' ');
             }
-            write!(suffixes, "{n:0width$}").unwrap();
+            push_job_number(&mut suffixes, n, width);
         }
         *value = json!({"prefix":prefix,"suffixes":suffixes});
     }
@@ -2811,9 +2810,20 @@ enum JobIds<'a> {
     Sequence { id: String, start: usize, width: usize, numbers: JobNumbers<'a>, present: Option<Box<[u64]>> },
 }
 
+// Range fields use at most nine decimal digits, including the minimum width.
+fn push_job_number(out: &mut impl std::fmt::Write, mut n: u32, width: usize) {
+    let mut digits = [b'0'; 10];
+    let mut start = digits.len();
+    while n != 0 {
+        start -= 1;
+        digits[start] += (n % 10) as u8;
+        n /= 10;
+    }
+    out.write_str(std::str::from_utf8(&digits[start.min(digits.len() - width)..]).unwrap()).unwrap();
+}
+
 impl JobIds<'_> {
     fn next(&mut self) -> Option<&str> {
-        use std::fmt::Write;
         match self {
             Self::Borrowed(ids) => ids.next(),
             Self::Sequence { id, start, width, numbers, present } => {
@@ -2824,7 +2834,7 @@ impl JobIds<'_> {
                     None => numbers.next()?,
                 };
                 id.truncate(*start);
-                write!(id, "{n:0width$}", width = *width).unwrap();
+                push_job_number(id, n, *width);
                 Some(id)
             }
         }
@@ -4377,17 +4387,9 @@ impl<'a> RetainedId<'a> {
                 buffer.push_str(prefix);
                 buffer.push_str(suffix);
             }
-            Self::Number(prefix, mut n, width) => {
-                // Numeric watches are bounded to nine digits, including padding.
-                let mut digits = [b'0'; 9];
-                let mut start = digits.len();
-                while n != 0 {
-                    start -= 1;
-                    digits[start] += (n % 10) as u8;
-                    n /= 10;
-                }
+            Self::Number(prefix, n, width) => {
                 buffer.push_str(prefix);
-                buffer.push_str(std::str::from_utf8(&digits[start.min(9 - width)..]).unwrap());
+                push_job_number(buffer, n, width);
             }
         }
         buffer
@@ -4583,13 +4585,16 @@ impl BatchEvents {
 
     // Rebuild only the reviewed sequence, never rerank against the current ledger.
     fn materialize(&self, end: usize, who: &str) -> Result<Cow<'_, str>, String> {
-        use std::fmt::Write;
         let Some(range) = &self.range else { return Ok(Cow::Borrowed(&self.text[..end])) };
         let mismatch = "preview_expired: stored range does not match the reviewed events";
         let (prefix, width, numbers) = job_range(&range.ids).ok_or(mismatch)?;
         let mut text = String::with_capacity(end);
+        let head = format!("reuse {prefix}");
+        let tail = format!(" {who} {}\n", range.source);
         for n in numbers {
-            writeln!(text, "reuse {prefix}{n:0width$} {who} {}", range.source).unwrap();
+            text.push_str(&head);
+            push_job_number(&mut text, n, width);
+            text.push_str(&tail);
         }
         if text.len() != end || deals::hash(text.as_bytes()) != self.hash {
             return Err(mismatch.into());
@@ -6733,6 +6738,20 @@ fn removing_tied_and_displaced_rewards_never_exposes_an_unknown_tail() {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn job_numbers_preserve_padding_growth_and_utf8_prefixes() {
+    for width in 1..=9 {
+        for exponent in 0..=9 {
+            let boundary = 10u32.pow(exponent);
+            for n in [0, boundary - 1, boundary, boundary + 1, u32::MAX] {
+                let mut id = String::from("한-7-");
+                push_job_number(&mut id, n, width);
+                assert_eq!(id, format!("한-7-{n:0width$}"));
             }
         }
     }
