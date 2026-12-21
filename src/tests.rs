@@ -1894,6 +1894,57 @@ fn blocked_tasks_do_not_spend_notification_slots() {
 }
 
 #[test]
+fn personal_backlog_resumes_across_priorities_cancellations_and_routes() {
+    let folder = Folder::new("personal-backlog");
+    let mut ledger = String::from("deposit payer 100000\ndeposit eve 1000\n");
+    for i in 0..1023 {
+        ledger.push_str(&format!("offer j{i:04} payer 5 eve\n"));
+    }
+    let mut m = folder.market("", &ledger);
+    let first: Vec<(Vec<String>, Vec<String>)> = serde_json::from_str(&m.ask("poll-pages", "50 eve").unwrap()).unwrap();
+    let text = first[0].0.join("eve");
+    assert_eq!(text.lines().count(), 1000);
+    assert!(text.lines().last().unwrap().starts_with("# give j0999 eve "));
+    m.ask("add", "cancel j0000 payer\ncancel j1002 payer\noffer urgent payer 10 eve").unwrap();
+    let page = m.ask("wait", "eve 0").unwrap();
+    let mut ids: Vec<_> = page.lines().map(|line| line.split_whitespace().nth(2).unwrap().to_owned()).collect();
+    let last: lines::Value = m.ask("poll", "eve").unwrap().parse().unwrap();
+    ids.extend(last["eve"].as_str().unwrap().lines().map(|line| line.split_whitespace().nth(2).unwrap().to_owned()));
+    let expected = std::iter::once("urgent".to_owned())
+        .chain((1000..1023).filter(|&i| i != 1002).map(|i| format!("j{i:04}")))
+        .collect::<Vec<_>>();
+    assert_eq!(ids, expected);
+    assert_eq!(m.ask("poll-groups", "eve").unwrap(), "[]");
+    let note = m.deals.remembered("eve");
+    assert_eq!(note.lines().count(), 1022);
+    assert!(!note.contains("j0000 "));
+}
+
+#[test]
+fn assigned_proofs_beyond_public_rank_are_private_and_delivered_once() {
+    let folder = Folder::new("assigned-tail");
+    let mut ledger = String::from("deposit payer 100000\n");
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    for i in 0..1002 {
+        ledger.push_str(&format!("offer j{i:04} payer 10 {proof}\n"));
+    }
+    for who in ["ann", "eve"] {
+        ledger.push_str(&format!("offer high{who} payer 20 {who} {proof}\noffer low{who} payer 5 {who} {proof}\n"));
+    }
+    let mut m = folder.market("", &ledger);
+    m.ask("poll-index", "50 ann eve bob").unwrap();
+    let tail: lines::Value = m.ask("poll", "ann eve bob").unwrap().parse().unwrap();
+    assert!(tail.get("bob").is_none());
+    for who in ["ann", "eve"] {
+        let page = tail[who].as_str().unwrap();
+        assert_eq!(page.lines().count(), 1);
+        assert!(page.starts_with(&format!("# add prove low{who} {who} HEX ")), "{page}");
+        assert_eq!(m.deals.remembered(who).lines().count(), 1001);
+    }
+    assert_eq!(m.ask("poll-index", "1 ann eve bob").unwrap(), "[[],[]]");
+}
+
+#[test]
 fn poll_pages_checks_bounds_before_delivery() {
     let folder = Folder::new("bounded-pages");
     let mut ledger = String::from("deposit payer 10000000\n");

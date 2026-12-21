@@ -21,15 +21,25 @@ fn deed(line: &str) -> Option<&str> {
     line.split(" #").next().filter(|deed| !deed.starts_with('#') && !deed.is_empty())
 }
 
-fn unseen(actions: &mut Actions<'_>, who: &str, told: &mut BTreeSet<&str>, limit: usize) -> Vec<String> {
-    let mut retained = BTreeSet::new();
+fn history_keys(note: &str) -> Vec<&str> {
+    let mut keys: Vec<_> = note.lines().collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+fn unseen(actions: &mut Actions<'_>, who: &str, told: &mut Vec<&str>, limit: usize) -> Vec<String> {
+    let mut live = vec![false; told.len()];
+    let mut remaining = told.len();
     let mut new = Vec::new();
     let mut earlier = HashSet::new();
     let _ = actions.for_agent(who, LOOKED_AT, Some(told), |action| {
         for line in action.lines() {
             let Some(key) = deed(line) else { continue };
-            if let Some(&old) = told.get(key) {
-                retained.insert(old);
+            if let Ok(i) = told.binary_search(&key) {
+                if !std::mem::replace(&mut live[i], true) {
+                    remaining -= 1;
+                }
             } else if new.len() < limit && !earlier.contains(key) {
                 new.push(line.to_owned());
                 if new.len() < limit && new.len().is_multiple_of(SHOWN) {
@@ -37,13 +47,12 @@ fn unseen(actions: &mut Actions<'_>, who: &str, told: &mut BTreeSet<&str>, limit
                 }
             }
         }
-        if new.len() == limit && retained.len() == told.len() {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
+        if new.len() == limit && remaining == 0 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
     });
-    *told = retained;
+    if remaining != 0 {
+        let mut live = live.into_iter();
+        told.retain(|_| live.next().unwrap());
+    }
     new
 }
 
@@ -177,11 +186,12 @@ impl Market {
             let mut notes = Vec::new();
             let mut bytes = 0;
             let mut template = Vec::new();
+            let share = grouped && names.len() > 1;
             for who in names.by_ref().take(64) {
                 let note = read_note(who);
                 let size = note.capacity();
                 let first = template.is_empty();
-                let repeated = grouped && size < 128 * 1024 && same_history(&mut template, who, &note);
+                let repeated = share && size < 128 * 1024 && same_history(&mut template, who, &note);
                 if first || !repeated {
                     bytes += size;
                 }
@@ -215,30 +225,38 @@ impl Market {
                     Err(_) => std::slice::from_ref(&who),
                 };
                 let remembered = remembered.unwrap_or_else(|| template.join(who));
-                let mut told = remembered.lines().collect();
+                let mut told = history_keys(&remembered);
                 let new = unseen(&mut actions, who, &mut told, limit);
                 if !new.is_empty() {
                     let previous = (new.len() - 1) / SHOWN * SHOWN;
-                    told.extend(new[..previous].iter().filter_map(|s| deed(s)));
-                    let note = told.into_iter().chain(new[previous..].iter().filter_map(|line| deed(line)));
+                    if previous != 0 {
+                        told.extend(new[..previous].iter().filter_map(|s| deed(s)));
+                        told.sort_unstable();
+                        told.dedup();
+                    }
+                    told.extend(new[previous..].iter().filter_map(|line| deed(line)));
                     if let Some(ready) = &mut ready {
                         ready.serialize_entry(who, &new.join("\n")).map_err(|e| e.to_string())?;
-                        updates.push((who, note.collect::<Vec<_>>().join("\n")));
                     } else if indexed {
                         response.add(parts(who, new.iter().map(String::as_str)), recipients);
-                        history.add(parts(who, note), recipients);
                     } else {
                         pages
                             .entry(parts(who, new.iter().map(String::as_str)))
                             .or_default()
                             .extend_from_slice(recipients);
-                        notes_by_text.entry(parts(who, note)).or_default().extend_from_slice(recipients);
+                    }
+                    if !share {
+                        updates.push((who, told.join("\n")));
+                    } else if indexed {
+                        history.add(parts(who, told.into_iter()), recipients);
+                    } else {
+                        notes_by_text.entry(parts(who, told.into_iter())).or_default().extend_from_slice(recipients);
                     }
                 } else if told.len() != remembered.lines().count() {
                     if recipients.len() > 1 {
                         notes_by_text.entry(parts(who, told.into_iter())).or_default().extend_from_slice(recipients);
                     } else {
-                        updates.push((who, told.into_iter().collect::<Vec<_>>().join("\n")));
+                        updates.push((who, told.join("\n")));
                     }
                 }
             }
@@ -283,7 +301,7 @@ impl Market {
             .transpose()?;
         let parent = parent_id();
         let remembered = self.deals.remembered(who);
-        let mut told: BTreeSet<&str> = remembered.lines().collect();
+        let mut told = history_keys(&remembered);
         let mut rested = Instant::now().checked_sub(SAVED).unwrap_or_else(Instant::now);
         loop {
             let stamps = (self.needs.stamp()?, self.deals.stamp()?);

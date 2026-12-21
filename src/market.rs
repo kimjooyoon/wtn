@@ -376,20 +376,19 @@ impl<'a> Actions<'a> {
     }
 
     pub(crate) fn proof_templates(&mut self, who: &str, assigned: bool, limit: usize) -> Vec<(u64, String)> {
-        let empty = BTreeSet::new();
         self.deals
             .proof_offers(who, assigned, u64::MAX)
             .take(limit)
-            .map(|(id, c)| (c.amount, self.proof_line(&id, "", &c, &empty)))
+            .map(|(id, c)| (c.amount, self.proof_line(&id, "", &c, &[])))
             .collect()
     }
 
-    fn proof_line(&mut self, id: &str, who: &str, claim: &deals::ClaimView<'_>, told: &BTreeSet<&str>) -> String {
+    fn proof_line(&mut self, id: &str, who: &str, claim: &deals::ClaimView<'_>, told: &[&str]) -> String {
         let deals = self.deals;
         let proof = claim.proof;
         if !told.is_empty() && proof.starts_with("check-") {
             let deed = format!("# give {id} {who} TEXT");
-            if told.contains(&deed[2..]) && deals.has_text_rules(proof) {
+            if told.binary_search(&&deed[2..]).is_ok() && deals.has_text_rules(proof) {
                 return deed;
             }
         }
@@ -426,13 +425,13 @@ impl<'a> Actions<'a> {
         &mut self,
         who: &str,
         shown: usize,
-        notifications: Option<&BTreeSet<&str>>,
+        notifications: Option<&[&str]>,
         mut emit: impl FnMut(String) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let (deals, needs) = (self.deals, self.needs);
+        let personal = if notifications.is_some() { usize::MAX } else { shown };
         let todo = deals::todo(deals, who);
-        let empty = BTreeSet::new();
-        let told = notifications.unwrap_or(&empty);
+        let told = notifications.unwrap_or_default();
         let mut prior = Inputs::default();
         let line = |(event, why): (String, String)| -> Vec<String> {
             let id = event.split(' ').nth(1).unwrap_or_default();
@@ -495,7 +494,7 @@ impl<'a> Actions<'a> {
             wanted().into_iter().chain(given).chain([line]).collect()
         };
         let mut cancelled = HashSet::new();
-        for action in todo.map(line).filter(|rows| notifications.is_none() || !rows.is_empty()).take(shown).flatten() {
+        for action in todo.take(personal).flat_map(line) {
             if let Some(id) = action.strip_prefix("add cancel ").and_then(|s| s.split(' ').next())
                 && let Some(claim) = deals.find(id)
             {
@@ -505,7 +504,7 @@ impl<'a> Actions<'a> {
         }
         let list = if deals.judges.contains(who) { "disputes".to_string() } else { format!("in {who}") };
         let disputes = deals.list(&list, "");
-        for (_, id, claim) in disputes.take(shown) {
+        for (_, id, claim) in disputes.take(personal) {
             let sides = BTreeSet::from([&claim.payer, &claim.by, &claim.disputed_by]);
             let mut silent = Vec::new();
             for side in sides {
@@ -529,15 +528,24 @@ impl<'a> Actions<'a> {
                 emit(format!("# {} said nothing of {id} yet", silent.join(" and ")))?;
             }
         }
+        let mut ranked = 0;
+        let mut assigned = 0;
         for (id, claim) in deals.ranked_proof_offers(who).take(shown) {
+            ranked += 1;
+            assigned += usize::from(claim.by == who);
             emit(self.proof_line(&id, who, &claim, told))?;
+        }
+        if notifications.is_some() && ranked == shown {
+            for (id, claim) in deals.proof_offers(who, true, u64::MAX).skip(assigned) {
+                emit(self.proof_line(&id, who, &claim, told))?;
+            }
         }
         let is_new = |claim: &Claim| deals.day < claim.since + ARRIVED;
         let came = deals
             .bought(who)
             .take_while(|(_, claim)| is_new(claim))
             .filter(|(_, claim)| claim.content.is_some() && !claim.proof.is_empty());
-        for (id, claim) in came.take(shown) {
+        for (id, claim) in came.take(personal) {
             emit(format!("read {id} # it came from {}", claim.by))?;
         }
 
@@ -545,7 +553,7 @@ impl<'a> Actions<'a> {
         let (mut buys, mut waits) = (0, Vec::new());
         let known = Known::default();
         for need in self.personal_needs(who) {
-            if buys == shown {
+            if buys == personal {
                 break;
             }
             let waiting = |waits: &mut Vec<String>, why: String| {
