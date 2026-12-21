@@ -570,6 +570,12 @@ const TOOLS: &[Tool] = &[
         &[
             ("plans", GroupPlans),
             (
+                "range_ids",
+                Flag(
+                    "Return ids instead of prefix and suffixes per plan. Expand {prefix,first,count,step?,grow?} in order or prepend prefix to each space-separated suffix in {prefix,suffixes}. Keep source order.",
+                ),
+            ),
+            (
                 "compact",
                 Flag(
                     "Review rows in plan order by columns instead of results. Shared status, eligible, revision, who and day. Ignore null source or sources.",
@@ -1882,8 +1888,14 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
     }
     let Value::Array(plans) = args["plans"].take() else { unreachable!() };
     let compact = args["compact"] == true;
+    let range_ids = args["range_ids"] == true;
     let columns = || {
-        Earnings::COLUMNS.into_iter().chain(["scanned", "slot", "prefix", "suffixes", "source", "sources", "ticket"])
+        let ids: &[&str] = if range_ids { &["ids"] } else { &["prefix", "suffixes"] };
+        Earnings::COLUMNS
+            .into_iter()
+            .chain(["scanned", "slot"])
+            .chain(ids.iter().copied())
+            .chain(["source", "sources", "ticket"])
     };
     let mut staged = Vec::with_capacity(plans.len());
     let mut results = Vec::with_capacity(plans.len());
@@ -1908,6 +1920,7 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
             ledger,
             revision: &revision,
             compact,
+            range_ids,
             ranking: &mut ranking,
             jobs: &mut jobs,
             active: active.as_deref(),
@@ -1938,7 +1951,13 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
             batch.group = Some(group.clone());
         }
     }
-    for (slot, batch) in staged {
+    for (slot, mut batch) in staged {
+        // Keep the full text through overlap validation, then retain only the reviewed range.
+        if let Some(events) = Rc::get_mut(&mut batch.events)
+            && events.range.is_some()
+        {
+            events.text = String::new();
+        }
         sessions[slot].pending = Some(batch);
         sessions[slot].declined = None;
     }
@@ -5958,6 +5977,7 @@ enum ExactView<'a> {
         ledger: &'a deals::Ledger,
         revision: &'a str,
         compact: bool,
+        range_ids: bool,
         ranking: &'a mut Vec<ArrivalRow<usize>>,
         jobs: &'a mut usize,
         active: Option<&'a [u32]>,
@@ -5974,6 +5994,7 @@ fn exact_plan(
     // Shared plans always prepare packed, delegated tickets. Keep these
     // internal flags out of the per-slot JSON objects.
     let grouped = matches!(view, ExactView::Shared { .. });
+    let group_ranges = matches!(view, ExactView::Shared { range_ids: true, .. });
     let active = match &view {
         ExactView::Shared { active, .. } => *active,
         _ => None,
@@ -6236,7 +6257,7 @@ fn exact_plan(
     } else {
         None
     };
-    let from_events = range && (prepare || commit.is_some());
+    let from_events = group_ranges || (range && (prepare || commit.is_some()));
     let packed = grouped || args["packed"] == true;
     // Only a literal candidate prefix is guaranteed to apply to every selected ID.
     let prefix = if packed {
@@ -6442,8 +6463,27 @@ fn exact_plan(
     } else {
         facts.preview(who, &revision, day, unit, minimum)
     };
+    let mut stored_range = None;
+    let group_ids = group_ranges.then(|| {
+        if let Some(ids) = ordered_range(published_ids(&events)) {
+            if event_bytes >= 4096
+                && let Some(source) = &shared
+            {
+                stored_range = Some(Box::new(RangeEvents { ids: ids.clone(), source: source.to_string() }));
+            }
+            return ids;
+        }
+        let mut ids = json!({"prefix":prefix});
+        ids["suffixes"] = joined_ids(published_ids(&events).map(|id| &id[prefix.len()..]));
+        ids
+    });
     if let Value::Array(fields) = &mut result {
-        fields.extend([scanned.into(), session.slot.unwrap().into(), prefix.into(), id_text.into()]);
+        fields.extend([scanned.into(), session.slot.unwrap().into()]);
+        if let Some(ids) = group_ids {
+            fields.push(ids);
+        } else {
+            fields.extend([prefix.into(), id_text.into()]);
+        }
         if let Some(source) = shared {
             fields.extend([source.into_string().into(), Value::Null]);
         } else {
@@ -6452,7 +6492,9 @@ fn exact_plan(
     } else if summary {
         result["count"] = json!(count);
     } else if packed || range {
-        if packed {
+        if let Some(ids) = group_ids {
+            result["ids"] = ids;
+        } else if packed {
             result["prefix"] = Value::String(prefix);
             result["suffixes"] = Value::String(id_text);
         } else if from_events {
@@ -6532,9 +6574,14 @@ fn exact_plan(
         let ticket = exact_ticket(&revision, unit, minimum, &hash, session.slot, groupable);
         debug_assert_eq!(events.len(), event_bytes);
         // Share only identical event representations, keeping economic terms local.
-        let range = compress.then(|| {
-            events = String::new();
-            Box::new(RangeEvents { ids: result["ids"].clone(), source: result["source"].as_str().unwrap().to_owned() })
+        let range = stored_range.or_else(|| {
+            compress.then(|| {
+                events = String::new();
+                Box::new(RangeEvents {
+                    ids: result["ids"].clone(),
+                    source: result["source"].as_str().unwrap().to_owned(),
+                })
+            })
         });
         let events = pending()
             .find(|b| b.events.hash == hash && b.events.range == range && b.events.text == events)
@@ -9387,6 +9434,61 @@ fn group_bounds_use_interior_extremes_and_resolve_interleaved_jobs() {
     assert!(group_overlaps([d, c, a].into_iter(), 10));
     assert!(group_overlaps([c, a, e].into_iter(), 10));
     assert!(group_overlaps([a, a].into_iter(), 8));
+}
+
+#[test]
+fn group_ranges_check_overlaps_before_releasing_events_and_preserve_review_order() {
+    let dir = std::env::temp_dir().join(format!("wtn-group-ranges-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let h = format!("sha256-{}", deals::hash(b"x"));
+    let mut text = format!("deposit p 50000\noffer src p 10 {h}\nprove src m 78\n");
+    for i in 0..600 {
+        text += &format!("offer j{i:04} p 20 {h}\n");
+    }
+    std::fs::write(&path, &text).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions: [Session; 2] =
+        std::array::from_fn(|i| Session { ready: true, slot: Some(i as u8), ..Session::default() });
+    let plan = |slot, first| json!({"slot":slot,"candidates":{"prefix":"j","first":first,"step":2,"count":300},"unit_cost":1,"min_margin":1,"limit":300});
+    let plans = json!([plan(1, "0001"), plan(0, "0000")]);
+    let ordinary = prepare_group(&mut market, "m", &mut sessions, &mut json!({"plans":plans})).unwrap();
+    let ranged = prepare_group(&mut market, "m", &mut sessions, &mut json!({"plans":plans,"range_ids":true})).unwrap();
+    for i in 0..2 {
+        assert_eq!(ranged["results"][i]["ids"], plans[i]["candidates"]);
+        assert_eq!(ranged["results"][i]["ticket"], ordinary["results"][i]["ticket"]);
+        let batch = sessions[i].pending.as_ref().unwrap();
+        assert_eq!(batch.events.text.capacity(), 0);
+        assert!(batch.events.range.is_some());
+    }
+    let compact = prepare_group(
+        &mut market,
+        "m",
+        &mut sessions,
+        &mut json!({"plans":plans,"range_ids":true,"compact":true,"group_ticket":true}),
+    )
+    .unwrap();
+    for (i, row) in compact["rows"].as_array().unwrap().iter().enumerate() {
+        let columns = compact["columns"].as_array().unwrap();
+        assert_eq!(columns.len(), row.as_array().unwrap().len());
+        for (key, value) in columns.iter().zip(row.as_array().unwrap()) {
+            assert_eq!(value, &ranged["results"][i][key.as_str().unwrap()]);
+        }
+    }
+    let mut conflict = json!({"plans":[plan(0,"0000"),plan(1,"0000")],"range_ids":true});
+    assert!(prepare_group(&mut market, "m", &mut sessions, &mut conflict).unwrap_err().contains("Overlapping"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    let args = json!({"tickets":compact["group_ticket"]});
+    let paid = commit_group(&mut market, "m", &mut sessions, &args).unwrap();
+    assert_eq!(paid["status"], "paid");
+    for start in [1, 0] {
+        for i in (start..600).step_by(2) {
+            text += &format!("reuse j{i:04} m src\n");
+        }
+    }
+    assert!(commit_group(&mut market, "m", &mut sessions, &args).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
