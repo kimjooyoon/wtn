@@ -1956,6 +1956,48 @@ fn shared_rule_hints_preserve_unicode_rewards_and_recipient_boundaries() {
 }
 
 #[test]
+fn repeat_poll_checks_late_payers_and_prunes_every_matching_history() {
+    let folder = Folder::new("repeat-public");
+    let mut m = folder.market("", "deposit payer 100000\ndeposit bob 100\ndeposit cy 100\ndeposit seller 100\n");
+    for i in 0..20 {
+        m.ask("want", &format!("j{i} payer 50 starts ann bob")).unwrap();
+    }
+    let names = "ann bob cy eve z";
+    m.ask("poll-groups", names).unwrap();
+    m.ask("add", "cancel j0 payer").unwrap();
+    assert_eq!(m.ask("poll-groups", names).unwrap(), "[]");
+    for who in names.split_whitespace() {
+        let note = m.deals.remembered(who);
+        assert_eq!(note.lines().count(), 19);
+        assert!(!note.contains("j0 "));
+    }
+    m.ask("want", "more payer 50 starts ann bob").unwrap();
+    m.ask("poll-groups", names).unwrap();
+    m.ask("want", "late bob 10 starts hello").unwrap();
+    m.ask("add", "need n by cy wants x").unwrap();
+    m.ask("add", "product p by seller gives x cost=10").unwrap();
+    m.deals.remember("z", &m.deals.remembered("ann"));
+    let groups: Vec<(Vec<String>, Vec<String>)> = serde_json::from_str(&m.ask("poll-groups", names).unwrap()).unwrap();
+    let mut received = std::collections::BTreeMap::new();
+    for (parts, agents) in groups {
+        for who in agents {
+            assert!(received.insert(who.clone(), parts.join(&who)).is_none());
+        }
+    }
+    assert_eq!(received.len(), 4);
+    assert!(!received.contains_key("bob"));
+    assert!(received["cy"].contains("buy n # costs 10"));
+    for who in ["ann", "eve"] {
+        assert_eq!(received[who].lines().count(), 1);
+        assert!(received[who].starts_with(&format!("# give late {who} TEXT")));
+        assert_eq!(m.deals.remembered(who).lines().count(), 21);
+    }
+    assert_eq!(received["z"].lines().count(), 20);
+    assert!(m.ask("wait", "z 0").unwrap().contains("give late z"));
+    assert_eq!(m.ask("poll", names).unwrap(), "{}");
+}
+
+#[test]
 fn short_public_page_preserves_personal_reads_and_purchases() {
     let folder = Folder::new("short-public");
     let needs = "product p by seller gives x cost=10\nneed n by buyer wants x\n";

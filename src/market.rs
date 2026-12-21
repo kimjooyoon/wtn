@@ -383,8 +383,13 @@ impl<'a> Actions<'a> {
 
     // A short public page leaves room for personal reads and purchases.
     // Exclude even potential recipients of those actions from sharing.
-    pub(crate) fn shared_page<'n>(&self, notes: &[(&'n str, String)], limit: usize) -> Vec<&'n str> {
-        if notes.iter().filter(|(_, note)| note.is_empty()).take(2).count() < 2 {
+    pub(crate) fn shared_page<'n>(
+        &self,
+        names: impl Iterator<Item = &'n str> + Clone,
+        limit: usize,
+        fresh: bool,
+    ) -> Vec<&'n str> {
+        if names.clone().nth(1).is_none() {
             return Vec::new();
         }
         let deals = self.deals;
@@ -397,18 +402,15 @@ impl<'a> Actions<'a> {
         if count == 0 {
             return Vec::new();
         }
-        notes
-            .iter()
-            .filter_map(|&(who, ref note)| {
-                (note.is_empty()
-                    && !payers.contains(who)
+        names
+            .filter(|&who| {
+                !payers.contains(who)
                     && !deals.judges.contains(who)
                     && deals.proof_offers(who, true, u64::MAX).next().is_none()
                     && deals.list(&format!("in {who}"), "").next().is_none()
                     && deals::todo(deals, who).next().is_none()
-                    && (count == limit
-                        || (deals.bought(who).next().is_none() && self.personal_needs(who).next().is_none())))
-                .then_some(who)
+                    && ((fresh && count == limit)
+                        || (deals.bought(who).next().is_none() && self.personal_needs(who).next().is_none()))
             })
             .collect()
     }

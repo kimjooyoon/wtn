@@ -89,6 +89,22 @@ fn parts<'a>(who: &str, lines: impl Iterator<Item = &'a str>) -> Vec<String> {
     parts
 }
 
+// Keep one exact template per batch. Only maker positions may change.
+// A literal line for another maker must never become a match.
+fn same_history(template: &mut Vec<String>, who: &str, note: &str) -> bool {
+    if note.is_empty() {
+        return false;
+    }
+    if template.is_empty() {
+        let candidate = parts(who, note.lines());
+        if candidate.len() != note.lines().count() + 1 {
+            return false;
+        }
+        *template = candidate;
+    }
+    template.join(who) == note
+}
+
 impl Market {
     pub fn poll_pages(&mut self, argument: &str) -> Result<String, String> {
         let usage = "poll-pages COUNT WHO ... requires 1 to 50 pages and at least one name";
@@ -118,22 +134,38 @@ impl Market {
             // Finish the last history intact even if it exceeds the batch budget.
             let mut notes = Vec::new();
             let mut bytes = 0;
+            let mut template = Vec::new();
             for who in names.by_ref().take(64) {
                 let note = read_note(who);
-                bytes += note.capacity();
-                notes.push((who, note));
+                let size = note.capacity();
+                let first = template.is_empty();
+                let repeated = grouped && size < 128 * 1024 && same_history(&mut template, who, &note);
+                if first || !repeated {
+                    bytes += size;
+                }
+                // None can always be reconstructed for an ineligible recipient.
+                notes.push((who, (!repeated).then_some(note)));
                 if bytes >= 128 * 1024 {
                     break;
                 }
             }
             let mut actions = Actions::new(self.deals.read()?, self.needs.ready(["gaps"])?);
-            let shared = if grouped { actions.shared_page(&notes, limit) } else { Vec::new() };
+            let (fresh, prior) = if grouped {
+                let fresh = notes.iter().filter_map(|(who, note)| (note.as_deref() == Some("")).then_some(*who));
+                let prior = notes.iter().filter_map(|(who, note)| note.is_none().then_some(*who));
+                // Known deeds can expose later payers and personal tasks.
+                (actions.shared_page(fresh, limit, true), actions.shared_page(prior, LOOKED_AT, false))
+            } else {
+                (Vec::new(), Vec::new())
+            };
             for (who, remembered) in notes {
+                let shared = if remembered.is_none() { &prior } else { &fresh };
                 let recipients = match shared.binary_search(&who) {
                     Ok(0) => shared.as_slice(),
                     Ok(_) => continue,
                     Err(_) => std::slice::from_ref(&who),
                 };
+                let remembered = remembered.unwrap_or_else(|| template.join(who));
                 let mut told = remembered.lines().collect();
                 let new = unseen(&mut actions, who, &mut told, limit);
                 if !new.is_empty() {
@@ -151,7 +183,11 @@ impl Market {
                         notes_by_text.entry(parts(who, note)).or_default().extend_from_slice(recipients);
                     }
                 } else if told.len() != remembered.lines().count() {
-                    updates.push((who, told.into_iter().collect::<Vec<_>>().join("\n")));
+                    if recipients.len() > 1 {
+                        notes_by_text.entry(parts(who, told.into_iter())).or_default().extend_from_slice(recipients);
+                    } else {
+                        updates.push((who, told.into_iter().collect::<Vec<_>>().join("\n")));
+                    }
                 }
             }
         }
