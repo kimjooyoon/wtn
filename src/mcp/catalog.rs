@@ -4,7 +4,36 @@ use std::io::{self, Write};
 
 pub(super) enum Response {
     Json(Value),
+    Call { id: Value, value: super::Payload, meta: Option<Value>, structured_only: bool },
     List { id: Value, tools: Vec<&'static Tool>, linked: bool, route: Option<usize> },
+}
+
+struct EscapeJson<W>(W);
+
+impl<W: Write> Write for EscapeJson<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut start = 0;
+        for (i, &byte) in bytes.iter().enumerate() {
+            if matches!(byte, b'"' | b'\\') {
+                self.0.write_all(&bytes[start..i])?;
+                self.0.write_all(b"\\")?;
+                start = i;
+            }
+        }
+        self.0.write_all(&bytes[start..])?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+fn begin<'a, W: Write>(output: &'a mut W, id: &Value) -> io::Result<io::BufWriter<&'a mut W>> {
+    let mut out = io::BufWriter::with_capacity(8192, output);
+    out.write_all(br#"{"id":"#)?;
+    serde_json::to_writer(&mut out, id)?;
+    out.write_all(br#","jsonrpc":"2.0","result":{"#)?;
+    Ok(out)
 }
 
 struct Entry {
@@ -24,12 +53,27 @@ impl<'a> Catalog<'a> {
     pub(super) fn write(&mut self, output: &mut impl Write, response: Response) -> io::Result<()> {
         let (id, tools, linked, route) = match response {
             Response::Json(value) => return write_reply(output, &value),
+            Response::Call { id, value, meta, structured_only } => {
+                let mut out = begin(output, &id)?;
+                if let Some(meta) = meta {
+                    out.write_all(br#""_meta":"#)?;
+                    serde_json::to_writer(&mut out, &meta)?;
+                    out.write_all(b",")?;
+                }
+                out.write_all(br#""content":["#)?;
+                if !structured_only {
+                    out.write_all(br#"{"text":""#)?;
+                    serde_json::to_writer(EscapeJson(&mut out), &value)?;
+                    out.write_all(br#"","type":"text"}"#)?;
+                }
+                out.write_all(br#"],"structuredContent":"#)?;
+                serde_json::to_writer(&mut out, &value)?;
+                out.write_all(b"}}\n")?;
+                return out.flush();
+            }
             Response::List { id, tools, linked, route } => (id, tools, linked, route),
         };
-        let mut out = io::BufWriter::with_capacity(8192, output);
-        out.write_all(br#"{"id":"#)?;
-        serde_json::to_writer(&mut out, &id)?;
-        out.write_all(br#","jsonrpc":"2.0","result":{"#)?;
+        let mut out = begin(output, &id)?;
         if linked {
             out.write_all(br#""_meta":"#)?;
             serde_json::to_writer(&mut out, &navigation::list_meta(route))?;
@@ -93,5 +137,40 @@ fn cached_schemas_preserve_wire_bytes_and_isolate_routes() {
         catalog.write(&mut actual, Response::List { id, tools, linked, route }).unwrap();
         assert_eq!(actual, format!("{expected}\n").into_bytes());
         assert_eq!(catalog.entries.len(), TOOLS.len());
+    }
+}
+
+#[test]
+fn streamed_calls_match_json_for_escaped_text_routes_and_compact_results() {
+    use serde_json::json;
+    let mut cache = Catalog::new(None);
+    let id = json!("한\n\"\\");
+    for value in
+        [json!(null), json!([0,-1,true,false,{"\t":"\u{0000}\\\"\r\n🦀".repeat(4000)}]), json!("일".repeat(350000))]
+    {
+        for structured_only in [false, true] {
+            for meta in [None, Some(navigation::list_meta(Some(255)))] {
+                let content =
+                    if structured_only { json!([]) } else { json!([{"text":value.to_string(),"type":"text"}]) };
+                let mut expected =
+                    json!({"jsonrpc":"2.0","id":id,"result":{"content":content,"structuredContent":value}});
+                if let Some(m) = &meta {
+                    expected["result"]["_meta"] = m.clone();
+                }
+                let mut bytes = Vec::new();
+                cache
+                    .write(
+                        &mut bytes,
+                        Response::Call {
+                            id: id.clone(),
+                            value: super::Payload::Plain(value.clone()),
+                            meta,
+                            structured_only,
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(bytes, format!("{expected}\n").as_bytes());
+            }
+        }
     }
 }

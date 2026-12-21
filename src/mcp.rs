@@ -1872,7 +1872,6 @@ impl Tool {
                 };
                 if self.0 == "preview" { preview(first) } else { many(&args["ids"], preview) }
             }
-            "reuse_costs" => reuse_costs(m, actor, args, session, &mut cache.market_curve),
             "reuse_exact" => reuse_exact(m, actor.ok_or("read-only session")?, args, session, peers),
             "commit_exact" => {
                 let batch = session
@@ -5998,13 +5997,33 @@ impl MarketCurves {
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum Payload {
+    Plain(Value),
+    Columns(Box<Ceilings>),
+}
+
+#[derive(serde::Serialize)]
+struct Ceilings {
+    count: Vec<u16>,
+    day: u64,
+    earned: Vec<u64>,
+    limit: Value,
+    margin: Vec<u64>,
+    max_unit_cost: Vec<Option<u64>>,
+    min_margin: Value,
+    revision: String,
+    who: String,
+}
+
 fn reuse_costs(
     m: &mut Market,
     actor: Option<&str>,
     args: &mut Value,
     session: &mut Session,
     market: &mut MarketCurves,
-) -> Result<Value, String> {
+) -> Result<Payload, String> {
     let costs = args["costs"].take();
     let who = args["who"].as_str().unwrap();
     lines::events::name(who, lines::events::LONG_NAME)?;
@@ -6041,46 +6060,57 @@ fn reuse_costs(
     };
     let totals = &curve.totals;
     let totals = &totals[..limit.min(totals.len())];
+    if let Some(rows) = limits.or(minima) {
+        let size = rows.len();
+        let mut columns = Box::new(Ceilings {
+            count: Vec::with_capacity(size),
+            day: ledger.day,
+            earned: Vec::with_capacity(size),
+            limit: limit.into(),
+            margin: Vec::with_capacity(size),
+            max_unit_cost: Vec::with_capacity(size),
+            min_margin: minimum.into(),
+            revision,
+            who: who.into(),
+        });
+        for i in 0..size {
+            let n = limits.map_or(limit, |xs| xs[i].as_u64().unwrap() as usize);
+            let min = minima.map_or(minimum, |xs| xs[i].as_u64().unwrap());
+            let (cost, count, earned, margin) = ceiling_row(&totals[..n.min(totals.len())], min);
+            columns.count.push(count);
+            columns.earned.push(earned);
+            columns.margin.push(margin);
+            columns.max_unit_cost.push(cost);
+        }
+        if limits.is_some() {
+            columns.limit = args["limit"].take();
+        }
+        if args["min_margin"].is_array() {
+            columns.min_margin = args["min_margin"].take();
+        }
+        return Ok(Payload::Columns(columns));
+    }
     let mut result = json!({"who":who,"revision":revision,"day":ledger.day,"limit":limit,"min_margin":minimum});
     if let Value::Array(costs) = costs {
         compare_costs(Some(&mut result), costs, totals, |_| minimum);
     } else if costs == "ceiling" {
-        if let Some(rows) = limits.or(minima) {
-            let mut columns = std::array::from_fn::<_, 4, _>(|_| Vec::with_capacity(rows.len()));
-            for i in 0..rows.len() {
-                let n = limits.map_or(limit, |xs| xs[i].as_u64().unwrap() as usize);
-                let min = minima.map_or(minimum, |xs| xs[i].as_u64().unwrap());
-                for (col, val) in columns.iter_mut().zip(ceiling_row(&totals[..n.min(totals.len())], min)) {
-                    col.push(val);
-                }
-            }
-            for key in ["limit", "min_margin"] {
-                if args[key].is_array() {
-                    result[key] = args[key].take();
-                }
-            }
-            for (key, col) in CEILING_FIELDS.into_iter().zip(columns) {
-                result[key] = Value::Array(col);
-            }
-        } else {
-            for (key, val) in CEILING_FIELDS.into_iter().zip(ceiling_row(totals, minimum)) {
-                result[key] = val;
-            }
-        }
+        let (cost, count, earned, margin) = ceiling_row(totals, minimum);
+        result["max_unit_cost"] = cost.into();
+        result["count"] = count.into();
+        result["earned"] = earned.into();
+        result["margin"] = margin.into();
     } else {
         result["totals"] = json!(totals);
     }
-    Ok(result)
+    Ok(Payload::Plain(result))
 }
 
-const CEILING_FIELDS: [&str; 4] = ["max_unit_cost", "count", "earned", "margin"];
-
-fn ceiling_row(totals: &[u64], minimum: u64) -> [Value; 4] {
+fn ceiling_row(totals: &[u64], minimum: u64) -> (Option<u64>, u16, u64, u64) {
     match wtn::ceiling_prefix(totals, minimum) {
-        Some((cost, count, earned)) => {
-            [cost.into(), count.into(), earned.into(), (earned - cost * count as u64).into()]
+        Some((unit, count, earned)) => {
+            (Some(unit), u16::try_from(count).unwrap(), earned, earned - unit * count as u64)
         }
-        None => [Value::Null, 0.into(), 0.into(), 0.into()],
+        None => (None, 0, 0, 0),
     }
 }
 
@@ -8442,25 +8472,30 @@ fn dispatch(
                     &format!("Invalid arguments for {}. Expected {}", tool.0, tool.schema(actor)["inputSchema"]),
                 ));
             }
-            let response = if tool.0 == "phase_alerts" {
-                phase_alerts(m, sessions, args, cache)
-            } else if tool.0 == "earnings_fork" {
-                earnings_fork(cache, sessions, slot, args)
-            } else if tool.0 == "earnings_group" {
-                earnings_group(m, cache, args)
-            } else if tool.0 == "prepare_group" {
-                prepare_group(m, actor.unwrap(), sessions, args)
-            } else if tool.0 == "commit_group" {
-                commit_group(m, actor.unwrap(), sessions, args)
-            } else if matches!(tool.0, "quote" | "quotes") {
-                cache.quotes.answer(m, args, sessions.len())
+            let response = if tool.0 == "reuse_costs" {
+                reuse_costs(m, actor, args, &mut sessions[slot], &mut cache.market_curve)
             } else {
-                let (left, rest) = sessions.split_at_mut(slot);
-                let (current, right) = rest.split_first_mut().unwrap();
-                tool.run(m, actor, args, current, (left, right), cache)
+                if tool.0 == "phase_alerts" {
+                    phase_alerts(m, sessions, args, cache)
+                } else if tool.0 == "earnings_fork" {
+                    earnings_fork(cache, sessions, slot, args)
+                } else if tool.0 == "earnings_group" {
+                    earnings_group(m, cache, args)
+                } else if tool.0 == "prepare_group" {
+                    prepare_group(m, actor.unwrap(), sessions, args)
+                } else if tool.0 == "commit_group" {
+                    commit_group(m, actor.unwrap(), sessions, args)
+                } else if matches!(tool.0, "quote" | "quotes") {
+                    cache.quotes.answer(m, args, sessions.len())
+                } else {
+                    let (left, rest) = sessions.split_at_mut(slot);
+                    let (current, right) = rest.split_first_mut().unwrap();
+                    tool.run(m, actor, args, current, (left, right), cache)
+                }
+                .map(Payload::Plain)
             };
             match response {
-                Ok(mut value)
+                Ok(Payload::Plain(mut value))
                     if matches!(tool.0, "commit_exact" | "reuse_exact" | "commit_group")
                         && value.get("verify_ids").is_some() =>
                 {
@@ -8484,27 +8519,34 @@ fn dispatch(
                     result
                 }
                 Ok(value) => {
+                    let fields = match &value {
+                        Payload::Plain(v) => v,
+                        Payload::Columns(_) => &Value::Null,
+                    };
                     if multiplex && tool.0 == "reuse_exact" && args["save_policy"] == true {
                         let other = sessions
                             .iter()
                             .enumerate()
                             .filter(|(i, _)| *i != slot)
                             .filter_map(|(_, s)| s.policy.as_ref())
-                            .find(|p| p.token == value["policy"])
+                            .find(|p| p.token == fields["policy"])
                             .cloned();
                         if let Some(shared) = other {
                             sessions[slot].policy = Some(shared);
                         }
                     }
-                    let mut result = if structured_only {
-                        json!({"content":[]})
-                    } else {
-                        let mut full = json!({"content":[{"type":"text"}]});
-                        full["content"][0]["text"] = Value::String(value.to_string());
-                        full
-                    };
-                    result["structuredContent"] = value;
-                    result
+                    let meta = linked.then(|| {
+                        navigation::transitions(
+                            fields,
+                            false,
+                            tool.0,
+                            &sessions[slot],
+                            multiplex.then_some(slot),
+                            actor,
+                            sponsor,
+                        )
+                    });
+                    return Some(Response::Call { id: id.clone(), value, meta, structured_only });
                 }
                 Err(message) => json!({"isError":true,"content":[{"type":"text","text":message}]}),
             }
@@ -8512,8 +8554,9 @@ fn dispatch(
         _ => return Some(error(id, -32601, "Method not found")),
     };
     if linked && method == Some("tools/call") {
-        navigation::transitions(
-            &mut result,
+        result["_meta"] = navigation::transitions(
+            &result["structuredContent"],
+            true,
             params["name"].as_str().unwrap(),
             &sessions[slot],
             multiplex.then_some(slot),

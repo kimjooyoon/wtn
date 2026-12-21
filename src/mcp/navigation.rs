@@ -45,21 +45,21 @@ pub(super) fn list_meta(slot: Option<usize>) -> Value {
 }
 
 pub(super) fn transitions(
-    result: &mut Value,
+    value: &Value,
+    failed: bool,
     name: &str,
     session: &Session,
     slot: Option<usize>,
     actor: Option<&str>,
     sponsor: bool,
-) {
-    let value = &result["structuredContent"];
+) -> Value {
+    let write = actor.is_some() && !sponsor;
     let mut links = json!({"catalog":catalog(slot,&[])});
-    if result["isError"] == true {
+    if failed {
         if value["verify_ids"].is_string() || value["verify_ids"].is_object() {
             links["reconcile"] = catalog(slot, &["earnings", "phases"]);
         }
     } else {
-        let write = actor.is_some() && !sponsor;
         match name {
             "quote"
                 if write
@@ -91,9 +91,9 @@ pub(super) fn transitions(
             {
                 links["review"] = call(slot, "commit_exact", json!({"ticket":value["ticket"]}));
             }
+            "reuse_costs" if write => links["inspect"] = catalog(slot, &["reuse_exact"]),
             "work" => links["inspect"] = catalog(slot, &["preview", "draft_plan", "match_work"]),
             "demand" => links["inspect"] = catalog(slot, &["plan_work", "draft_plan"]),
-            "reuse_costs" if write => links["inspect"] = catalog(slot, &["reuse_exact"]),
             "buy" | "commit_exact" | "commit_group" | "give" | "give_many" | "reward_demand" => {
                 links["reconcile"] = catalog(slot, &["activity", "earnings", "phases"])
             }
@@ -114,7 +114,7 @@ pub(super) fn transitions(
             links["poll"] = call(slot, tool, json!({"watch":value["watch"]}));
         }
     }
-    result["_meta"][KEY]["_links"] = links;
+    json!({(KEY):{"_links":links}})
 }
 
 #[cfg(test)]
@@ -154,9 +154,9 @@ mod tests {
     #[test]
     fn navigation_limits_review_to_matching_funded_actor() {
         let review = |actor, sponsor, shortfall, err| {
-            let mut res = json!({"isError":err,"structuredContent":{"need":"n","payer":"a","quote_id":"q","shortfall":shortfall}});
-            transitions(&mut res, "quote", &Session::default(), None, actor, sponsor);
-            res["_meta"][KEY]["_links"]["review"].clone()
+            let value = json!({"need":"n","payer":"a","quote_id":"q","shortfall":shortfall});
+            transitions(&value, err, "quote", &Session::default(), None, actor, sponsor)[KEY]["_links"]["review"]
+                .clone()
         };
         let link = review(Some("a"), false, 0, false);
         assert_eq!(link["requires_review"], true);
