@@ -1,5 +1,9 @@
 //! Permissioned replication of signed WTN markets. The transport is a JSON stream on stdin/stdout.
 //! Each validator owns one private directory and records its vote before releasing the signature.
+#[cfg(target_os = "macos")]
+#[path = "../pages.rs"]
+mod pages;
+
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};

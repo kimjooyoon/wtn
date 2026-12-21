@@ -17,6 +17,9 @@ deals = { git = "https://github.com/kimjooyoon/deals" }
 lines = { git = "https://github.com/kimjooyoon/lines" }
 needs = { git = "https://github.com/kimjooyoon/needs" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [profile.dev]
 opt-level = 1
 

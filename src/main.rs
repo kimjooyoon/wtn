@@ -2,6 +2,8 @@
 
 mod market;
 mod mcp;
+#[cfg(target_os = "macos")]
+mod pages;
 #[cfg(test)]
 mod tests;
 mod wait;
