@@ -1287,7 +1287,8 @@ impl Tool {
                 let watch = &mut receipt.watches[index];
                 let mut changes = Vec::new();
                 if watch.dirty != [0; 4] {
-                    for (i, &(part, cost)) in watch.rows.iter().enumerate() {
+                    for i in 0..receipt.parts.len() {
+                        let (part, cost) = watch.rows.at(i, receipt.parts.len());
                         if watch.dirty[part / 64] & (1 << (part % 64)) != 0 {
                             changes.push(Value::Array(vec![i.into(), receipt.parts[part].row(cost)]));
                         }
@@ -1307,7 +1308,7 @@ impl Tool {
                 let cost = args["cost"].take();
                 let who = args["who"].as_str().unwrap();
                 let ids = &args["ids"];
-                let mut start_watch = |batches: &[Value]| {
+                let mut start_watch = |batches: &[Value], order: &[usize]| {
                     let version = watch_revision?;
                     cache.watch_generation = cache.watch_generation.checked_add(1)?;
                     Some(EarningsWatch {
@@ -1325,7 +1326,7 @@ impl Tool {
                             ))
                             .unwrap(),
                         ),
-                        rows: batches.iter().enumerate().map(|(i, b)| (i, b["cost"].as_i64().unwrap())).collect(),
+                        rows: WatchRows::new(batches, order),
                     })
                 };
                 // Bound retained summaries to one per 64 jobs on average.
@@ -1334,7 +1335,7 @@ impl Tool {
                     && who.len() <= lines::events::LONG_NAME
                     && ids.get("count").and_then(Value::as_u64).is_some_and(|n| n >= min as u64)
                 {
-                    let watch = cost.as_array().and_then(|b| start_watch(b));
+                    let watch = cost.as_array().and_then(|b| start_watch(b, &[]));
                     let mut result = RangeReceipt::read(&mut cache.receipt, ledger, who, ids, cost, None)?;
                     cache.start_earnings(watch, &mut result);
                     Ok(result)
@@ -1345,15 +1346,9 @@ impl Tool {
                     {
                         // Move the costs into ledger order, then reuse their storage
                         // for rows in the original ticket order.
-                        let mut watch = start_watch(&batches);
+                        let watch = start_watch(&batches, &order);
                         let sorted = Value::Array(order.iter().map(|&i| batches[i].take()).collect());
                         let mut result = RangeReceipt::read(&mut cache.receipt, ledger, who, &range, sorted, lanes)?;
-                        if let Some(w) = &mut watch {
-                            let rows = Rc::make_mut(&mut w.rows);
-                            for (part, &i) in order.iter().enumerate() {
-                                rows[i].0 = part;
-                            }
-                        }
                         cache.start_earnings(watch, &mut result);
                         for (i, row) in order.into_iter().zip(result["rows"].as_array_mut().unwrap()) {
                             batches[i] = row.take();
@@ -7428,7 +7423,50 @@ struct EarningsWatch {
     slot: Option<u8>,
     token: String,
     // Original ticket order, with each ticket's tracked part and fixed cost.
-    rows: Rc<[(usize, i64)]>,
+    rows: WatchRows,
+}
+
+enum WatchRows {
+    Run { first: u8, step: u8, cost: i64, delta: i64 },
+    Exact(Rc<[u64]>),
+}
+
+impl WatchRows {
+    // Invert the validated ledger-to-ticket permutation before checking the
+    // whole sequence. A matching prefix alone cannot authorize a different cost.
+    fn new(batches: &[Value], order: &[usize]) -> Self {
+        let n = batches.len();
+        let mut parts = [0u8; 256];
+        for i in 0..n {
+            parts[order.get(i).copied().unwrap_or(i)] = i as u8;
+        }
+        let row = |i: usize| (usize::from(parts[i]), batches[i]["cost"].as_i64().unwrap());
+        let (first, cost) = row(0);
+        let (next, second) = row(1 % n);
+        let run = Self::Run { first: first as u8, step: ((next + n - first) % n) as u8, cost, delta: second - cost };
+        if (0..n).all(|i| run.at(i, n) == row(i)) {
+            return run;
+        }
+        // A validated nonnegative batch cost uses at most 45 bits. The low
+        // byte holds any part index, including index 255.
+        Self::Exact(
+            (0..n)
+                .map(|i| {
+                    let (part, cost) = row(i);
+                    ((cost as u64) << 8) | part as u64
+                })
+                .collect(),
+        )
+    }
+
+    fn at(&self, i: usize, n: usize) -> (usize, i64) {
+        match self {
+            Self::Run { first, step, cost, delta } => {
+                ((usize::from(*first) + i * usize::from(*step)) % n, cost + i as i64 * delta)
+            }
+            Self::Exact(rows) => ((rows[i] & 255) as usize, (rows[i] >> 8) as i64),
+        }
+    }
 }
 
 impl RouterCache {
@@ -7437,8 +7475,15 @@ impl RouterCache {
             result["watch"] = Value::String(w.token.clone());
             let watches = &mut self.receipt.as_mut().unwrap().watches;
             watches.retain(|old| old.slot != w.slot);
-            if let Some(shared) = watches.iter().find(|old| old.rows == w.rows) {
-                w.rows = shared.rows.clone();
+            if let WatchRows::Exact(rows) = &mut w.rows {
+                for old in watches.iter() {
+                    if let WatchRows::Exact(shared) = &old.rows
+                        && shared == rows
+                    {
+                        *rows = shared.clone();
+                        break;
+                    }
+                }
             }
             watches.push(w);
         }
@@ -10476,6 +10521,37 @@ fn earnings_alerts_keep_per_slot_costs_order_and_unread_rows() {
     assert_eq!(both["changes"][0][1][5], 7);
     assert_eq!(ask(2, "phase_alerts", alerts)["earnings"], json!({"pending":[1],"inactive":[]}));
     let watches = &cache.receipt.as_ref().unwrap().watches;
-    assert!(Rc::ptr_eq(&watches[1].rows, &watches[2].rows));
+    assert!(watches.iter().all(|w| matches!(w.rows, WatchRows::Run { .. })));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn earnings_watch_rows_preserve_full_costs_permutations_and_late_exceptions() {
+    let Cost(max) = BATCH_TOTAL else { unreachable!() };
+    assert!(max < 1 << 45);
+    for n in [1, 2, 3, 63, 64, 65, 127, 128, 129, 255, 256] {
+        let mut order: Vec<_> = (0..n).rev().collect();
+        order.rotate_left(n / 2);
+        let mut batches: Vec<_> = (0..n).map(|i| json!({"cost":max-i as u64})).collect();
+        let check = |order: &[usize], batches: &[Value], regular: bool| {
+            let rows = WatchRows::new(batches, order);
+            assert_eq!(matches!(rows, WatchRows::Run { .. }), regular);
+            for (part, &i) in order.iter().enumerate() {
+                assert_eq!(rows.at(i, n), (part, batches[i]["cost"].as_i64().unwrap()));
+            }
+        };
+        check(&order, &batches, true);
+        if n >= 2 {
+            batches[1]["cost"] = 0.into();
+            check(&order, &batches, n == 2);
+            batches[1]["cost"] = (max - 1).into();
+        }
+        if n >= 4 {
+            batches[n - 1]["cost"] = max.into();
+            check(&order, &batches, false);
+            batches[n - 1]["cost"] = (max + 1 - n as u64).into();
+            order.swap(n - 2, n - 1);
+            check(&order, &batches, false);
+        }
+    }
 }
