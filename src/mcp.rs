@@ -746,18 +746,27 @@ fn compact_ids(value: &Value) -> Option<(&str, &str)> {
 fn normalize_candidates(value: &mut Value, retain: bool) -> bool {
     // Reuse canonical lexical ordering for tickets even across digit boundaries.
     if value.get("first").is_some() {
-        let Some((prefix, width, numbers)) = job_range(value) else { return false };
+        let Some((_, width, numbers)) = job_range(value) else { return false };
         if numbers.len() > 1024 {
             return false;
         }
-        let mut suffixes = String::new();
+        let expected = numbers.len() * (width + 1) - 1;
+        let mut suffixes = String::with_capacity(expected);
         for n in numbers {
             if !suffixes.is_empty() {
                 suffixes.push(' ');
             }
             push_job_number(&mut suffixes, n, width);
         }
-        *value = json!({"prefix":prefix,"suffixes":suffixes});
+        // job_range already validated the prefix and strictly positive steps.
+        // Equal-width decimal numbers are also in lexical order.
+        let fixed = suffixes.len() == expected;
+        let fields = value.as_object_mut().unwrap();
+        fields.retain(|key, _| key == "prefix");
+        fields.insert("suffixes".into(), Value::String(suffixes));
+        if fixed {
+            return true;
+        }
     }
     if let Value::Object(fields) = value {
         let (Some(prefix), Some(text)) =
@@ -3229,9 +3238,13 @@ fn rank_arrivals<'a>(
             continue;
         }
         let Some(source) = sources.lookup(c.proof).cloned() else { continue };
-        best.push(Reverse((earned, c.amount, Reverse(id), source, !c.by.is_empty())));
-        if best.len() > limit {
-            best.pop();
+        let row = Reverse((earned, c.amount, Reverse(id), source, !c.by.is_empty()));
+        if best.len() == limit {
+            // The cutoff above already rejected worse rows and later ties.
+            // Replace the root without growing a full heap for one extra item.
+            *best.peek_mut().unwrap() = row;
+        } else {
+            best.push(row);
         }
     }
     let mut rows = best.into_vec();
@@ -7471,6 +7484,27 @@ fn job_numbers_preserve_padding_growth_and_utf8_prefixes() {
                 assert_eq!(id, format!("한-7-{n:0width$}"));
             }
         }
+    }
+}
+
+#[test]
+fn candidate_ranges_keep_lexical_ties_at_digit_boundaries() {
+    for (mut input, expected) in [
+        (json!({"prefix":"한-","first":"008","count":3,"step":2}), "008 010 012"),
+        (json!({"prefix":"한-","first":"8","count":4,"grow":true}), "10 11 8 9"),
+        (json!({"prefix":"한-","first":"09","gaps":"1 5"}), "09 10 15"),
+        (json!({"prefix":"한-","first":"99","gaps":"1 9"}), "100 109 99"),
+    ] {
+        assert!(normalize_candidates(&mut input, false));
+        assert_eq!(input, json!({"prefix":"한-","suffixes":expected}));
+    }
+    for mut invalid in [
+        json!({"prefix":"a","first":"999","count":2}),
+        json!({"prefix":"a","first":"0000","count":1025}),
+        json!({"prefix":"a","first":"1","gaps":"0"}),
+        json!({"prefix":"#","first":"1","count":1}),
+    ] {
+        assert!(!normalize_candidates(&mut invalid, false));
     }
 }
 
