@@ -1870,6 +1870,46 @@ fn selected_numbers<'a>(
     })
 }
 
+// A common allocation identifies one successful disjointness check. Only the
+// same ordered selections can reuse that check, never a mix of unrelated rows.
+#[derive(PartialEq)]
+struct RangeReview {
+    maker: Rc<str>,
+    position: usize,
+    facts: BatchTotals,
+    lowest: u64,
+}
+
+fn reviewed_ranges<'a>(
+    sessions: &'a [Session],
+    plans: &[Value],
+    who: &str,
+    revision: &str,
+) -> Option<Vec<&'a Prepared>> {
+    let mut origin = None;
+    let mut matches = Vec::with_capacity(plans.len());
+    for (position, plan) in plans.iter().enumerate() {
+        let limit = plan["limit"].as_u64().unwrap_or(10) as usize;
+        let unit = plan["unit_cost"].as_u64()?;
+        let (batch, maker) = sessions.iter().find_map(|session| {
+            let batch = session.pending.as_ref()?;
+            let range = batch.events.range.as_ref()?;
+            let checked = range.review.as_ref()?;
+            (checked.position == position
+                && checked.facts.count <= limit
+                && unit < checked.lowest
+                && batch.revision == revision
+                && checked.maker.as_ref() == who
+                && origin.is_none_or(|prior| Rc::ptr_eq(prior, &checked.maker))
+                && wtn::same_job_ids(&plan["candidates"], &range.ids))
+            .then_some((batch, &checked.maker))
+        })?;
+        origin = Some(maker);
+        matches.push(batch);
+    }
+    Some(matches)
+}
+
 // Candidate-only plans need neither a watch switch nor a separate file refresh.
 // Stage the tickets until the whole group can be reviewed and committed together.
 fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut Value) -> Result<Value, String> {
@@ -1894,8 +1934,10 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
     let mut bytes = 0;
     let mut jobs = 0;
     let mut ranking = Vec::new();
-    let active = sparse_group(ledger, who, &plans);
-    for mut item in plans {
+    let previous = range_ids.then(|| reviewed_ranges(sessions, &plans, who, &revision)).flatten();
+    let origin = (range_ids && previous.is_none()).then(|| Rc::<str>::from(who));
+    let active = if previous.is_none() { sparse_group(ledger, who, &plans) } else { None };
+    for (position, mut item) in plans.into_iter().enumerate() {
         let slot = item["slot"].as_u64().unwrap() as usize;
         let Some(session) = sessions.get(slot).filter(|s| s.ready) else {
             return Err(format!("slot {slot}: initialize first"));
@@ -1906,19 +1948,63 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
         if session.pending.as_ref().is_some_and(|p| !p.groupable) {
             return Err(format!("slot {slot}: private ticket pending"));
         }
-        let mut temp = Session { slot: session.slot, ..Session::default() };
-        let view = ExactView::Shared {
-            ledger,
-            revision: &revision,
-            compact,
-            range_ids,
-            ranking: &mut ranking,
-            jobs: &mut jobs,
-            active: active.as_deref(),
+        let (mut plan, batch) = if let Some(prior) = &previous {
+            let old = prior[position];
+            let range = old.events.range.as_ref().unwrap();
+            let facts = &range.review.as_ref().unwrap().facts;
+            let unit = item["unit_cost"].as_u64().unwrap();
+            let minimum = item["min_margin"].as_u64().unwrap();
+            let (mut plan, cost, _, eligible) = facts.render(compact, who, &revision, ledger.day, unit, minimum);
+            if !eligible {
+                return Err(format!("slot {slot}: no eligible batch"));
+            }
+            jobs += facts.count;
+            let ticket = exact_ticket(&revision, unit, minimum, &old.events.hash, session.slot, true);
+            if let Value::Array(fields) = &mut plan {
+                fields.extend([
+                    facts.scanned.into(),
+                    slot.into(),
+                    range.ids.clone(),
+                    range.source.clone().into(),
+                    Value::Null,
+                    ticket.clone().into(),
+                ]);
+            } else {
+                plan["ids"] = range.ids.clone();
+                plan["source"] = range.source.clone().into();
+                plan["ticket"] = ticket.clone().into();
+            }
+            (
+                plan,
+                Prepared {
+                    groupable: true,
+                    group: None,
+                    settlement: Settlement::review(ledger, who, facts),
+                    retained: None,
+                    cost: cost as i64,
+                    ticket,
+                    revision: revision.clone(),
+                    events: old.events.clone(),
+                    end: old.end,
+                    summary: None,
+                },
+            )
+        } else {
+            let mut temp = Session { slot: session.slot, ..Session::default() };
+            let view = ExactView::Shared {
+                ledger,
+                revision: &revision,
+                compact,
+                review: origin.as_ref().map(|o| (o, position)),
+                ranking: &mut ranking,
+                jobs: &mut jobs,
+                active: active.as_deref(),
+            };
+            let plan =
+                exact_plan(view, who, &mut item, &mut temp, (&[], &[])).map_err(|e| format!("slot {slot}: {e}"))?;
+            let batch = temp.pending.ok_or_else(|| format!("slot {slot}: no eligible batch"))?;
+            (plan, batch)
         };
-        let mut plan =
-            exact_plan(view, who, &mut item, &mut temp, (&[], &[])).map_err(|e| format!("slot {slot}: {e}"))?;
-        let batch = temp.pending.ok_or_else(|| format!("slot {slot}: no eligible batch"))?;
         bytes += batch.end;
         if bytes > LIMIT || jobs > 32768 {
             return Err("Group exceeds 32768 jobs or 1048576 event bytes".into());
@@ -1931,7 +2017,7 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
     }
     drop(ranking);
     drop(active);
-    if group_overlaps(staged.iter().map(|(_, batch)| batch.events.text.as_str()), jobs) {
+    if previous.is_none() && group_overlaps(staged.iter().map(|(_, batch)| batch.events.text.as_str()), jobs) {
         return Err("Overlapping jobs in group".into());
     }
     let mut reply = json!({"revision":revision});
@@ -5240,6 +5326,7 @@ struct Prepared {
 
 #[derive(PartialEq)]
 struct RangeEvents {
+    review: Option<RangeReview>,
     ids: Value,
     source: String,
 }
@@ -5440,6 +5527,7 @@ impl BatchEvents {
 
 // Keep only the numeric facts needed to quote the same orders again.
 // Render both cold and reused previews through the same path.
+#[derive(Clone, Copy, PartialEq)]
 struct BatchTotals {
     count: usize,
     scanned: usize,
@@ -5451,6 +5539,25 @@ struct BatchTotals {
 }
 
 impl BatchTotals {
+    fn render(
+        &self,
+        row: bool,
+        who: &str,
+        revision: &str,
+        day: u64,
+        unit: u64,
+        minimum: u64,
+    ) -> (Value, u64, u64, bool) {
+        if !row {
+            return self.preview(who, revision, day, unit, minimum);
+        }
+        let (cost, margin, eligible) = self.terms(unit, minimum);
+        let amounts = Earnings { gross: self.gross, earned: self.earned, free: self.gross - self.fee - self.earned };
+        let mut fields = Vec::with_capacity(Earnings::COLUMNS.len() + 7);
+        fields.extend(amounts.amounts(cost as i64));
+        (Value::Array(fields), cost, margin, eligible)
+    }
+
     fn terms(&self, unit: u64, minimum: u64) -> (u64, u64, bool) {
         let cost = unit * self.count as u64;
         let margin = self.earned - cost;
@@ -5861,7 +5968,7 @@ enum ExactView<'a> {
         ledger: &'a deals::Ledger,
         revision: &'a str,
         compact: bool,
-        range_ids: bool,
+        review: Option<(&'a Rc<str>, usize)>,
         ranking: &'a mut Vec<ArrivalRow<usize>>,
         jobs: &'a mut usize,
         active: Option<&'a [u32]>,
@@ -5878,7 +5985,11 @@ fn exact_plan(
     // Shared plans always prepare packed, delegated tickets. Keep these
     // internal flags out of the per-slot JSON objects.
     let grouped = matches!(view, ExactView::Shared { .. });
-    let group_ranges = matches!(view, ExactView::Shared { range_ids: true, .. });
+    let review = match &view {
+        ExactView::Shared { review, .. } => *review,
+        _ => None,
+    };
+    let group_ranges = review.is_some();
     let active = match &view {
         ExactView::Shared { active, .. } => *active,
         _ => None,
@@ -6337,23 +6448,23 @@ fn exact_plan(
     drop(arrivals);
     let facts =
         BatchTotals { count, scanned, gross, fee, earned, event_bytes: budget.map(|_| event_bytes), next_event_bytes };
-    let (mut result, cost, margin, eligible) = if row {
-        let (cost, margin, eligible) = facts.terms(unit, minimum);
-        let amounts = Earnings { gross, earned, free: gross - fee - earned };
-        // Reserve the last cell for the ticket created by the common preparation path.
-        let mut fields = Vec::with_capacity(Earnings::COLUMNS.len() + 7);
-        fields.extend(amounts.amounts(cost as i64));
-        (Value::Array(fields), cost, margin, eligible)
-    } else {
-        facts.preview(who, &revision, day, unit, minimum)
-    };
+    let (mut result, cost, margin, eligible) = facts.render(row, who, &revision, day, unit, minimum);
     let mut stored_range = None;
     let group_ids = group_ranges.then(|| {
         if let Some(ids) = ordered_range(published_ids(&events)) {
             if event_bytes >= 4096
                 && let Some(source) = &shared
             {
-                stored_range = Some(Box::new(RangeEvents { ids: ids.clone(), source: source.to_string() }));
+                stored_range = Some(Box::new(RangeEvents {
+                    review: review.filter(|_| count == scanned).map(|(maker, position)| RangeReview {
+                        maker: maker.clone(),
+                        position,
+                        facts,
+                        lowest: last_reward,
+                    }),
+                    ids: ids.clone(),
+                    source: source.to_string(),
+                }));
             }
             return ids;
         }
@@ -6462,6 +6573,7 @@ fn exact_plan(
             compress.then(|| {
                 events = String::new();
                 Box::new(RangeEvents {
+                    review: None,
                     ids: result["ids"].clone(),
                     source: result["source"].as_str().unwrap().to_owned(),
                 })
@@ -9318,6 +9430,52 @@ fn group_bounds_use_interior_extremes_and_resolve_interleaved_jobs() {
     assert!(group_overlaps([d, c, a].into_iter(), 10));
     assert!(group_overlaps([c, a, e].into_iter(), 10));
     assert!(group_overlaps([a, a].into_iter(), 8));
+}
+
+#[test]
+fn repriced_ranges_keep_one_disjoint_origin_and_recheck_terms() {
+    let dir = std::env::temp_dir().join(format!("wtn-reprice-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let h = format!("sha256-{}", deals::hash(b"x"));
+    let mut text = format!("deposit p 50000\noffer src p 10 {h}\nprove src m 78\n");
+    for i in 0..900 {
+        text += &format!("offer j{i:04} p 20 {h}\n");
+    }
+    std::fs::write(&path, &text).unwrap();
+    let mut m = Market::connect(dir.to_str().unwrap());
+    let mut sessions: [Session; 6] =
+        std::array::from_fn(|i| Session { ready: true, slot: Some(i as u8), ..Session::default() });
+    let plan = |slot, first, unit| json!({"slot":slot,"candidates":{"prefix":"j","first":first,"count":300},"unit_cost":unit,"min_margin":1,"limit":300});
+    let group = |a, b| json!({"plans":[a,b],"range_ids":true,"group_ticket":true});
+    let first = prepare_group(&mut m, "m", &mut sessions, &mut group(plan(0, "0000", 1), plan(1, "0300", 2))).unwrap();
+    let mut next = group(plan(2, "0000", 3), plan(3, "0300", 4));
+    let rev = first["revision"].as_str().unwrap();
+    let plans = next["plans"].as_array().unwrap();
+    assert!(reviewed_ranges(&sessions, plans, "m", rev).is_some());
+    assert!(reviewed_ranges(&sessions, plans, "other", rev).is_none());
+    assert!(reviewed_ranges(&sessions, plans, "m", "other").is_none());
+    for (field, bad) in [("limit", 299), ("unit_cost", 19)] {
+        let mut invalid = next.clone();
+        invalid["plans"][1][field] = bad.into();
+        assert!(reviewed_ranges(&sessions, invalid["plans"].as_array().unwrap(), "m", rev).is_none());
+    }
+    let mut rejected = next.clone();
+    rejected["plans"][1]["min_margin"] = 100000.into();
+    assert!(prepare_group(&mut m, "m", &mut sessions, &mut rejected).is_err());
+    assert!(sessions[2].pending.is_none());
+    let priced = prepare_group(&mut m, "m", &mut sessions, &mut next).unwrap();
+    assert_eq!(priced["results"][0]["margin"], 4800);
+    assert!(Rc::ptr_eq(&sessions[0].pending.as_ref().unwrap().events, &sessions[2].pending.as_ref().unwrap().events));
+    prepare_group(&mut m, "m", &mut sessions, &mut group(plan(4, "0600", 1), plan(5, "0000", 2))).unwrap();
+    let mut mixed = group(plan(2, "0000", 3), plan(3, "0000", 4));
+    assert!(prepare_group(&mut m, "m", &mut sessions, &mut mixed).unwrap_err().contains("Overlapping"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    let args = json!({"tickets":priced["group_ticket"]});
+    assert_eq!(commit_group(&mut m, "m", &mut sessions, &args).unwrap()["status"], "paid");
+    assert!(commit_group(&mut m, "m", &mut sessions, &json!({"tickets":first["group_ticket"]})).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap().matches("reuse ").count(), 600);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
