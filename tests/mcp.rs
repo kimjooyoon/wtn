@@ -6838,3 +6838,35 @@ fn receipts_match_paid_fields_and_preserve_every_position() {
         assert_eq!(error["error"]["code"], -32602);
     }
 }
+
+#[test]
+fn guarded_buy_rechecks_reserve_and_terms_at_commit() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-guard-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    fs::write(dir.0.join("market.needs"), "product p by bob gives x cost=5\nneed n by ann wants x\n").unwrap();
+    let ledger = dir.0.join("market.deals");
+    let initial = "deposit ann 100\ndeposit bob 100\n";
+    fs::write(&ledger, initial).unwrap();
+    let run = |calls| session(&dir.0, &["--as", "ann"], calls);
+    let quote = run(vec![("quote", json!({"need":"n"}))]);
+    let hash = &quote[0]["result"]["structuredContent"]["quote_id"];
+    let args = json!({"need":"n","quote_id":hash,"guard":{"cost":5,"stake":5,"reserve":90,"sellers":["bob"]}});
+    for (key, value) in [("cost", json!(4)), ("stake", json!(0)), ("sellers", json!(["eve"])), ("reserve", json!(91))] {
+        let mut bad = args.clone();
+        bad["guard"][key] = value;
+        assert_eq!(run(vec![("buy", bad)])[0]["result"]["isError"], true);
+    }
+    let mut missing = args.clone();
+    missing["guard"].as_object_mut().unwrap().remove("stake");
+    assert_eq!(run(vec![("buy", missing)])[0]["error"]["code"], -32602);
+    assert_eq!(fs::read_to_string(&ledger).unwrap(), initial);
+    let changed = format!("{initial}withdraw ann 1\n");
+    fs::write(&ledger, &changed).unwrap();
+    let result = run(vec![("quote", json!({"need":"n"})), ("buy", args.clone())]);
+    assert_eq!(result[0]["result"]["structuredContent"]["quote_id"], *hash);
+    assert_eq!(result[1]["result"]["isError"], true);
+    assert_eq!(fs::read_to_string(&ledger).unwrap(), changed);
+    let mut valid = args;
+    valid["guard"]["reserve"] = 89.into();
+    assert!(run(vec![("buy", valid)])[0]["result"]["structuredContent"]["receipt"].is_string());
+}

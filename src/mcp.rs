@@ -32,6 +32,7 @@ fn json_bytes(value: &impl serde::Serialize) -> usize {
 
 #[derive(Clone, Copy)]
 enum Kind {
+    BuyGuard,
     Name,
     Text,
     Amount,
@@ -703,7 +704,7 @@ const TOOLS: &[Tool] = &[
     Tool(
         "buy",
         "Spend only after reviewing the quote for this need. If refused, obtain a fresh quote.",
-        &[("need", Name), ("quote_id", Name)],
+        &[("need", Name), ("quote_id", Name), ("guard", BuyGuard)],
         true,
     ),
     Tool(
@@ -998,6 +999,9 @@ impl Tool {
         let mut props = json!({});
         for &(field, kind) in self.2 {
             props[field] = match kind {
+                BuyGuard => {
+                    json!({"type":"object","description":"Recheck exact point cost and stake, remaining balance after both, pinned sellers and warnings at ledger commit.","additionalProperties":false,"required":["cost","stake","reserve","sellers"],"properties":{"cost":{"type":"integer","minimum":1},"stake":{"type":"integer","minimum":0},"reserve":{"type":"integer","minimum":0},"sellers":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"string","minLength":1}}}})
+                }
                 OrderGroups => order_schema(),
                 Drafts => json!({"type":"array","minItems":1,"maxItems":MAX_PLANS,
                     "items":draft_item().schema(None)["inputSchema"]}),
@@ -1205,7 +1209,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         let mut schema = json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|Policy|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
+            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,BuyGuard|Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|Policy|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
         schema["inputSchema"]["properties"] = props;
         if self.0 == "receipts" {
             let input = &mut schema["inputSchema"];
@@ -1399,6 +1403,11 @@ impl Tool {
             && self.2.iter().all(|&(field, kind)| {
                 let v = &args[field];
                 match kind {
+                    BuyGuard => args.get(field).is_none_or(|value| {
+                        <market::BuyGuard as serde::Deserialize>::deserialize(value).is_ok_and(|g| {
+                            g.cost > 0 && (1..=256).contains(&g.sellers.len()) && g.sellers.iter().all(|s| name(s))
+                        })
+                    }),
                     OrderGroups if v.is_object() => valid_order_columns(v),
                     OrderGroups => v.as_array().is_some_and(|groups| {
                         let item = order_group();
@@ -2223,7 +2232,14 @@ impl Tool {
             "want_many" | "want_groups" => want_many(m, actor.ok_or("read-only session")?, args),
             "give_many" | "reuse_many" => give_many(m, actor.ok_or("read-only session")?, args),
             "next" => Ok(json!({"instructions":m.next(first,market::SHOWN)?.lines().collect::<Vec<_>>()})),
-            "buy" => m.buy(first, Some(arg("quote_id")), actor).map(|s| json!({"receipt":s})),
+            "buy" => {
+                let guard = args
+                    .get("guard")
+                    .map(<market::BuyGuard as serde::Deserialize>::deserialize)
+                    .transpose()
+                    .map_err(|e| e.to_string())?;
+                m.buy(first, Some(arg("quote_id")), actor, guard).map(|s| json!({"receipt":s}))
+            }
             "give" | "want" => {
                 let who = actor.ok_or("read-only session")?;
                 let call = if self.0 == "give" {

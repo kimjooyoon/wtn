@@ -131,7 +131,7 @@ impl Market {
             "buy" => {
                 let argument = one();
                 let (need, expected) = argument.split_once(" if=").map_or((argument, None), |(n, id)| (n, Some(id)));
-                self.buy(need, expected, None)
+                self.buy(need, expected, None, None)
             }
             "add" => self.add(argument),
             "want" => self.want(argument, None),
@@ -181,7 +181,13 @@ impl Market {
         }
     }
 
-    pub fn buy(&mut self, need: &str, expected: Option<&str>, actor: Option<&str>) -> Result<String, String> {
+    pub fn buy(
+        &mut self,
+        need: &str,
+        expected: Option<&str>,
+        actor: Option<&str>,
+        guard: Option<BuyGuard>,
+    ) -> Result<String, String> {
         let order = Order::plan(self.needs.read()?, self.deals.read()?, need)?;
         if actor.is_some_and(|who| who != order.payer) {
             return Err("the need belongs to a different payer".into());
@@ -191,6 +197,28 @@ impl Market {
             let purse = ledger.purse(&deals::Place::Person(order.payer.as_str().into()));
             if expected.is_some_and(|id| id != order.price.id(&statements, purse.free)) {
                 return Err(format!("offers changed, spending changed or invalid quote: ask `quote {need}` again"));
+            }
+            if let Some(guard) = &guard {
+                let price = &order.price;
+                if price.cost != guard.cost
+                    || price.stake != guard.stake
+                    || purse
+                        .sum()
+                        .checked_sub(price.cost)
+                        .and_then(|n| n.checked_sub(price.stake))
+                        .is_none_or(|left| left < guard.reserve)
+                {
+                    return Err("purchase violates cost, stake or reserve guard".into());
+                }
+                for offer in order.offers.iter().filter(|line| line.starts_with("offer ")) {
+                    let seller = offer.split(' ').nth(4).ok_or("missing seller")?;
+                    if seller == order.payer
+                        || !guard.sellers.iter().any(|s| s == seller)
+                        || !warnings(ledger, offer).is_empty()
+                    {
+                        return Err("seller not approved or newly flagged".into());
+                    }
+                }
             }
             order.price.refused(ledger, &order.offers, &order.payer, purse.sum()).map_or(Ok(()), Err)
         })?;
@@ -682,6 +710,15 @@ impl Price {
         }
         None
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BuyGuard {
+    pub cost: u64,
+    pub stake: u64,
+    pub reserve: u64,
+    pub sellers: Vec<String>,
 }
 
 struct Order {
