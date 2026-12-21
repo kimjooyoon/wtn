@@ -48,6 +48,7 @@ enum Kind {
     Limit(u64),
     MinEarned(u64),
     Tickets,
+    EarningsWatches,
     GroupPlans,
     Names(usize),
     Candidates,
@@ -399,6 +400,12 @@ const TOOLS: &[Tool] = &[
                 ),
             ),
         ],
+        false,
+    ),
+    Tool(
+        "earnings_group",
+        "Router only. Poll distinct slot watches at one revision. Returns slots in request order as [slot,nextWatch,positions]. Split nonempty positions on spaces. For shared rows[j], '-' skips, otherwise replace the indicated zero-based local row using columns, keeping its cost and recomputing margin=earned-cost. Save every nextWatch, day and revision together. On lost reply repeat full earnings.",
+        &[("watches", EarningsWatches)],
         false,
     ),
     Tool(
@@ -905,6 +912,9 @@ impl Tool {
                         json!("Rank only these IDs, up to 1024 per slot.");
                     json!({"type":"array","minItems":2,"maxItems":256,"items":item})
                 }
+                EarningsWatches => json!({"type":"array","minItems":1,"maxItems":256,"items":{
+                    "type":"object","additionalProperties":false,"required":["slot","watch"],
+                    "properties":{"slot":{"type":"integer","minimum":0,"maximum":255},"watch":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}}),
                 Tickets => {
                     json!({"oneOf":[{"type":"array","minItems":2,"maxItems":256,"uniqueItems":true,"items":{"type":"string","minLength":1}},
                        {"type":"string","pattern":"^[0-9a-f]{64}$","description":"One group_ticket from prepare_group. Publishes all reviewed tickets in results order."}]})
@@ -1219,6 +1229,20 @@ impl Tool {
                                     && name(id)
                             })
                     }),
+                    EarningsWatches => v.as_array().is_some_and(|items| {
+                        let mut seen = [false; 256];
+                        (1..=256).contains(&items.len())
+                            && items.iter().all(|item| {
+                                item.as_object().is_some_and(|o| o.len() == 2)
+                                    && item["slot"]
+                                        .as_u64()
+                                        .is_some_and(|i| i < 256 && !std::mem::replace(&mut seen[i as usize], true))
+                                    && item["watch"].as_str().is_some_and(|key| {
+                                        key.len() == 64
+                                            && key.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                                    })
+                            })
+                    }),
                     Tickets if v.is_string() => v.as_str().is_some_and(|key| {
                         key.len() == 64 && key.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
                     }),
@@ -1289,13 +1313,12 @@ impl Tool {
                 if watch.dirty != [0; 4] {
                     for i in 0..receipt.parts.len() {
                         let (part, cost) = watch.rows.at(i, receipt.parts.len());
-                        if watch.dirty[part / 64] & (1 << (part % 64)) != 0 {
+                        if watch.changed(part) {
                             changes.push(Value::Array(vec![i.into(), receipt.parts[part].row(cost)]));
                         }
                     }
-                    watch.dirty = [0; 4];
                 }
-                watch.token = deals::hash(format!("{}:{current}", watch.token).as_bytes());
+                watch.advance(&current);
                 let mut result = json!({"revision":current,"day":ledger.day,"watch":watch.token});
                 result["changes"] = Value::Array(changes);
                 Ok(result)
@@ -7426,6 +7449,88 @@ struct EarningsWatch {
     rows: WatchRows,
 }
 
+impl EarningsWatch {
+    fn changed(&self, part: usize) -> bool {
+        self.dirty[part / 64] & (1 << (part % 64)) != 0
+    }
+
+    fn advance(&mut self, revision: &str) {
+        self.dirty = [0; 4];
+        self.token = deals::hash(format!("{}:{revision}", self.token).as_bytes());
+    }
+}
+
+// Validate every slot and cursor before refreshing or consuming any watch.
+// Each part appears once, even if all 256 slots have different ticket costs.
+fn earnings_group(m: &mut Market, cache: &mut RouterCache, inputs: &[Value]) -> Result<Value, String> {
+    use std::fmt::Write;
+    let expired = "earnings_watch_expired: repeat earnings with the original IDs and costs";
+    let receipt = cache.receipt.as_mut().ok_or(expired)?;
+    let mut by_slot = [usize::MAX; 256];
+    for (i, w) in receipt.watches.iter().enumerate() {
+        if let Some(slot) = w.slot {
+            by_slot[usize::from(slot)] = i;
+        }
+    }
+    let mut selected = Vec::with_capacity(inputs.len());
+    for item in inputs {
+        let slot = item["slot"].as_u64().unwrap() as usize;
+        let index = std::mem::replace(&mut by_slot[slot], usize::MAX);
+        if !receipt.watches.get(index).is_some_and(|w| item["watch"] == w.token) {
+            return Err(format!("slot {slot}: {expired}"));
+        }
+        selected.push(index);
+    }
+    let (ledger, revision) = m.deals.read_versioned()?;
+    if receipt.refresh(ledger).is_none() {
+        cache.receipt = None;
+        return Err(expired.into());
+    }
+    let mut dirty = [0u64; 4];
+    for &i in &selected {
+        for (bits, more) in dirty.iter_mut().zip(receipt.watches[i].dirty) {
+            *bits |= more;
+        }
+    }
+    let parts: Vec<_> = (0..receipt.parts.len()).filter(|&i| dirty[i / 64] & (1 << (i % 64)) != 0).collect();
+    let rows = parts
+        .iter()
+        .map(|&i| {
+            let part = &receipt.parts[i];
+            let [gross, fee, net, free, earned, _, _] = part.amounts.amounts(0);
+            Value::Array(vec![gross, fee, net, free, earned, part.count.into(), part.counts.value()])
+        })
+        .collect();
+    let mut slots = Vec::with_capacity(selected.len());
+    for i in selected {
+        let watch = &mut receipt.watches[i];
+        let mut positions = String::with_capacity(4 * parts.len());
+        if !parts.is_empty() {
+            let mut inverse = [0u8; 256];
+            for row in 0..receipt.parts.len() {
+                inverse[watch.rows.at(row, receipt.parts.len()).0] = row as u8;
+            }
+            for &part in &parts {
+                if !positions.is_empty() {
+                    positions.push(' ');
+                }
+                if watch.changed(part) {
+                    write!(positions, "{}", inverse[part]).unwrap();
+                } else {
+                    positions.push('-');
+                }
+            }
+        }
+        watch.advance(&revision);
+        slots.push(Value::Array(vec![watch.slot.unwrap().into(), watch.token.clone().into(), positions.into()]));
+    }
+    let mut result =
+        json!({"revision":revision,"day":ledger.day,"columns":["gross","fee","net","free","earned","count","counts"]});
+    result["rows"] = Value::Array(rows);
+    result["slots"] = Value::Array(slots);
+    Ok(result)
+}
+
 enum WatchRows {
     Run { first: u8, step: u8, cost: i64, delta: i64 },
     Exact(Rc<[u64]>),
@@ -7689,7 +7794,7 @@ fn reply(
     const SLOTS: &str = "io.github.kimjooyoon/initializeSlots";
     const NAMES: &str = "io.github.kimjooyoon/toolNames";
     let tools = TOOLS.iter().filter(|t| match t.0 {
-        "phase_alerts" => multiplex,
+        "phase_alerts" | "earnings_group" => multiplex,
         "prepare_group" | "commit_group" => multiplex && actor.is_some() && !sponsor,
         "review_reward" | "reward_demand" => sponsor,
         _ => !t.3 || (actor.is_some() && !sponsor),
@@ -7766,6 +7871,8 @@ fn reply(
             }
             let response = if tool.0 == "phase_alerts" {
                 phase_alerts(m, sessions, args, cache)
+            } else if tool.0 == "earnings_group" {
+                earnings_group(m, cache, args["watches"].as_array().unwrap())
             } else if tool.0 == "prepare_group" {
                 prepare_group(m, actor.unwrap(), sessions, args)
             } else if tool.0 == "commit_group" {
@@ -8013,7 +8120,7 @@ fn discovery_uses_the_same_authority_and_limits_as_tool_calls() {
             ] {
                 assert_eq!(ask("tools/list", Some(bad))["error"]["code"], -32602);
             }
-            for name in ["prepare_group", "commit_exact", "review_reward", "phase_alerts"] {
+            for name in ["prepare_group", "commit_exact", "review_reward", "phase_alerts", "earnings_group"] {
                 let out = ask("tools/list", Some(json!(["work", name])));
                 if let Some(tool) = tools.iter().find(|t| t["name"] == name) {
                     assert_eq!(out["result"]["tools"][1], *tool);
@@ -10554,4 +10661,45 @@ fn earnings_watch_rows_preserve_full_costs_permutations_and_late_exceptions() {
             check(&order, &batches, false);
         }
     }
+}
+
+#[test]
+fn earnings_group_validates_every_cursor_before_draining_overlapping_changes() {
+    let dir = std::env::temp_dir().join(format!("wtn-earnings-group-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let text = "deposit p 200\n";
+    std::fs::write(&path, text).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions = [0, 1, 2].map(|slot| Session { slot: Some(slot), ready: true, ..Session::default() });
+    let mut cache = RouterCache::default();
+    let mut ask = |slot: usize, name: &str, args: Value| {
+        let req = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":name,"arguments":args,"_meta":{"io.github.kimjooyoon/session":slot}}});
+        reply(&mut market, None, false, &mut sessions, &mut cache, req).unwrap()
+    };
+    let mut args = json!({"who":"m","summary":true,"revision":"latest","watch":true,
+        "ids":{"ranges":[{"prefix":"j","first":"001","count":128,"step":2},{"prefix":"j","first":"000","count":128,"step":2}]},
+        "cost":[{"count":128,"cost":7},{"count":128,"cost":3}]});
+    let a = ask(0, "earnings", args.clone())["result"]["structuredContent"]["watch"].take();
+    args["ids"]["ranges"].as_array_mut().unwrap().reverse();
+    let b = ask(1, "earnings", args.clone())["result"]["structuredContent"]["watch"].take();
+    let c = ask(2, "earnings", args)["result"]["structuredContent"]["watch"].take();
+    std::fs::write(&path, format!("{text}offer j001 p 10\n")).unwrap();
+    let next = ask(1, "earnings_changes", json!({"watch":b}))["result"]["structuredContent"]["watch"].take();
+    std::fs::write(&path, format!("{text}offer j001 p 10\noffer j002 p 15\n")).unwrap();
+    let stale = json!({"watches":[{"slot":0,"watch":a},{"slot":1,"watch":b}]});
+    assert_eq!(ask(0, "earnings_group", stale)["result"]["isError"], true);
+    let duplicate = json!({"watches":[{"slot":0,"watch":a},{"slot":0,"watch":a}]});
+    assert_eq!(ask(0, "earnings_group", duplicate)["error"]["code"], -32602);
+    let group = json!({"watches":[{"slot":1,"watch":next},{"slot":0,"watch":a}]});
+    let response = ask(2, "earnings_group", group.clone())["result"]["structuredContent"].take();
+    assert_eq!(response["slots"][0][0], 1);
+    assert_eq!(response["slots"][0][2], "0 -");
+    assert_eq!(response["slots"][1][2], "1 0");
+    assert_eq!(response["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(response["rows"][1][6]["offered"], 1);
+    assert_eq!(ask(2, "earnings_group", group)["result"]["isError"], true);
+    let remaining = ask(2, "earnings_changes", json!({"watch":c}));
+    assert_eq!(remaining["result"]["structuredContent"]["changes"].as_array().unwrap().len(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
 }
