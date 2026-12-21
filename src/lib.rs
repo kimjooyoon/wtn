@@ -220,6 +220,84 @@ fn earnings_shared_target_keeps_slot_order_and_bounds() {
     assert!(earnings_shared_target(&[(0, 255)], &[1; 256]).is_ok());
 }
 
+/// Build earnings_fork targets on routers supporting slots and string patches.
+/// Each tuple is (slot, rotation, final local costs). Equal tables can be grouped
+/// across intervening slots, so match returned watches by slot, not position.
+pub fn earnings_fork_targets(source: &[u64], targets: &[(u8, u8, &[u64])]) -> Result<Vec<Value>, &'static str> {
+    if !(1..=255).contains(&targets.len()) || !(1..=256).contains(&source.len()) {
+        return Err("need 1..255 targets and 1..256 rows");
+    }
+    let mut seen = [false; 256];
+    let mut index = std::collections::BTreeMap::new();
+    let mut groups = Vec::new();
+    for &(slot, rotate, costs) in targets {
+        if costs.len() != source.len() || usize::from(rotate) >= source.len() {
+            return Err("need matching rows and a rotation below the row count");
+        }
+        if std::mem::replace(&mut seen[usize::from(slot)], true) {
+            return Err("need distinct slots");
+        }
+        let at = index.entry(costs).or_insert_with(|| {
+            groups.push((costs, Vec::new()));
+            groups.len() - 1
+        });
+        groups[*at].1.push((slot, rotate));
+    }
+
+    let mut out = Vec::with_capacity(groups.len());
+    for (costs, slots) in groups {
+        let start = out.len();
+        for &(slot, rotate) in &slots {
+            let item = earnings_target_packed(slot, rotate.into(), source, costs)?;
+            // One full table plus any other slot already costs more than
+            // the shared table, even if the other slot inherits every price.
+            let dense = item["costs"].is_string();
+            out.push(item);
+            if dense {
+                break;
+            }
+        }
+        if slots.len() > 1 {
+            let shared = earnings_shared_target(&slots, costs)?;
+            if out.last().unwrap()["costs"].is_string()
+                || shared.to_string().len() + 2 < serde_json::to_vec(&out[start..]).unwrap().len()
+            {
+                out.truncate(start);
+                out.push(shared);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn earnings_fork_targets_group_interleaved_tables_and_keep_shorter_overrides() {
+    let source = [7; 256];
+    let table: Vec<_> = (0..256).map(|i| (i * 89) % 71).collect();
+    let mut patch = source;
+    patch[12] = 9;
+    let inputs: &[(u8, u8, &[u64])] =
+        &[(3, 255, &table), (1, 0, &source), (2, 0, &table.clone()), (4, 2, &source), (5, 1, &patch), (6, 0, &patch)];
+    let items = earnings_fork_targets(&source, inputs).unwrap();
+    assert_eq!(items[0], earnings_shared_target(&[(3, 255), (2, 0)], &table).unwrap());
+    assert_eq!(items[1..3], [json!({"slot":1}), json!({"slot":4,"rotate":2})]);
+    assert_eq!(items[3]["costs"]["patch"], "12:9");
+    assert_eq!(items[4]["costs"]["patch"], "12:9");
+    let many: Vec<_> = (1..=255).map(|slot| (slot, slot, &table[..])).collect();
+    assert_eq!(earnings_fork_targets(&source, &many).unwrap().len(), 1);
+}
+
+#[test]
+fn earnings_fork_targets_check_every_slot_before_grouping() {
+    let all: Vec<_> = (0..=255).map(|i| (i, 0, &[1][..])).collect();
+    assert!(earnings_fork_targets(&[1], &all).is_err());
+    assert!(earnings_fork_targets(&[1], &[]).is_err());
+    assert!(earnings_fork_targets(&[MAX_BATCH_COST + 1], &[(1, 0, &[1])]).is_err());
+    for bad in [(1, 0, &[2][..]), (2, 1, &[1]), (2, 0, &[]), (2, 0, &[MAX_BATCH_COST + 1])] {
+        assert!(earnings_fork_targets(&[1], &[(1, 0, &[1]), bad]).is_err());
+    }
+}
+
 /// Build one MCP earnings_fork target. Supply the original saved costs and
 /// the desired costs in final target order. Slot readiness is checked by the router.
 pub fn earnings_target(slot: u8, rotate: usize, source: &[u64], target: &[u64]) -> Result<Value, &'static str> {
