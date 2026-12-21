@@ -576,7 +576,7 @@ const TOOLS: &[Tool] = &[
     Tool(
         "receipts",
         "Historical payouts for 1–32768 IDs in order. Each positions[i] is a zero-based index into rows for a paid claim, its phase string otherwise, or null if missing. Zip columns with rows[index] for claims.paid. Repeated IDs repeat positions. Use claims for identities and delivery.",
-        &[("ids", CompactIds(32768)), ("revision", Revision)],
+        &[("ids", CompactIds(32768)), ("revision", Revision), ("max_bytes", ItemBytes), ("cursor", Cursor)],
         false,
     ),
     Tool(
@@ -1148,6 +1148,15 @@ impl Tool {
         let mut schema = json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
             "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|Policy|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
         schema["inputSchema"]["properties"] = props;
+        if self.0 == "receipts" {
+            let input = &mut schema["inputSchema"];
+            input["properties"]["max_bytes"]["description"] = json!(
+                "Cap compact structuredContent bytes, excluding RPC envelope, links and text mirror. Defaults revision to snapshot. Repeat identical ids with returned revision and cursor=next_cursor until null. Row indices restart each page."
+            );
+            input["properties"]["cursor"]["pattern"] = json!("^[1-9][0-9]{0,4}$");
+            input["if"] = json!({"required":["cursor"]});
+            input["then"] = json!({"required":["revision","max_bytes"],"properties":{"revision":{"pattern":"^(snapshot-)?[0-9a-f]{64}$"}}});
+        }
         if self.0 == "phases" {
             let input = &mut schema["inputSchema"];
             input["properties"]["ids"]["oneOf"].as_array_mut().unwrap().push(json!({
@@ -1176,6 +1185,19 @@ impl Tool {
     }
 
     fn accepts(&self, args: &mut Value) -> bool {
+        if self.0 == "receipts"
+            && let Some(cursor) = args.get("cursor")
+        {
+            let Some(text) = cursor.as_str() else { return false };
+            if text.len() > 5
+                || text.starts_with('0')
+                || !text.bytes().all(|b| b.is_ascii_digit())
+                || args.get("max_bytes").is_none()
+                || args["revision"].as_str().is_none_or(|r| r.len() < 64)
+            {
+                return false;
+            }
+        }
         if self.0 == "phases" {
             if let Some(token) = args["ids"].get("poll") {
                 return args.as_object().is_some_and(|a| a.keys().all(|k| matches!(k.as_str(), "ids" | "delta")))
@@ -1687,8 +1709,13 @@ impl Tool {
                 Ok(page)
             }
             "receipts" => {
-                let ledger = snapshot(m, arg("revision"), &mut revision)?;
-                Ok(receipts(ledger, args["ids"].take()))
+                let budget = args["max_bytes"].as_u64();
+                let expected =
+                    if budget.is_some() && arg("revision").is_empty() { "snapshot" } else { arg("revision") };
+                let ledger = snapshot(m, expected, &mut revision)?;
+                let options =
+                    budget.map(|n| (n as usize, arg("cursor").parse().unwrap_or(0), revision.take().unwrap()));
+                receipts(ledger, args, options)
             }
             "phase_totals" => Ok(phase_totals(snapshot(m, arg("revision"), &mut revision)?)),
             "ledger_head" => {
@@ -2145,11 +2172,15 @@ impl Tool {
     }
 }
 
-fn receipts(ledger: &deals::Ledger, mut ids: Value) -> Value {
+fn receipts(
+    ledger: &deals::Ledger,
+    args: &mut Value,
+    options: Option<(usize, usize, String)>,
+) -> Result<Value, String> {
     let mut claim = ledger.claim_views();
     let mut indices = std::collections::HashMap::new();
     let mut rows = Vec::new();
-    let mut position = |id: &str| {
+    let mut position = |id: &str, rows: &mut Vec<Value>| {
         let Some(c) = claim(id) else { return Value::Null };
         let Some(net) = c.payout() else { return Value::from(c.phase_name()) };
         let index = indices.entry((c.amount, net.free, c.since)).or_insert_with(|| {
@@ -2158,24 +2189,75 @@ fn receipts(ledger: &deals::Ledger, mut ids: Value) -> Value {
         });
         Value::from(*index)
     };
-    if let Some(items) = ids.as_array_mut() {
-        for item in items {
-            *item = position(item.as_str().unwrap());
+    let mut page =
+        json!({"day":ledger.day,"columns":["gross","fee","net","free","earned","day"],"rows":[],"positions":[]});
+    if options.is_none() && args["ids"].is_array() {
+        let mut ids = args["ids"].take();
+        for item in ids.as_array_mut().unwrap() {
+            *item = position(item.as_str().unwrap(), &mut rows);
         }
+        page["positions"] = ids;
     } else {
-        let (prefix, mut jobs) = compact_jobs(&ids).unwrap();
+        let ids = &args["ids"];
+        let (prefix, mut jobs) = if let Some(items) = ids.as_array() {
+            ("", JobIds::Borrowed(Box::new(items.iter().map(|v| v.as_str().unwrap()))))
+        } else {
+            compact_jobs(ids).unwrap()
+        };
         let mut buffer = prefix.to_owned();
         let mut positions = Vec::new();
-        while let Some(id) = jobs.next() {
-            positions.push(position(lookup_id(&mut buffer, prefix, id)));
+        if let Some((limit, start, revision)) = options {
+            let total = if let Some(items) = ids.as_array() {
+                items.len()
+            } else if let Some((_, text)) = compact_ids(ids) {
+                text.split(' ').count()
+            } else {
+                job_range(ids).unwrap().2.len()
+            };
+            if start >= total {
+                return Err("cursor outside receipt IDs".into());
+            }
+            page["revision"] = revision.into();
+            page["next_cursor"] = Value::Null;
+            let mut bytes = json_bytes(&page) - 4;
+            if start > 0 {
+                match &mut jobs {
+                    JobIds::Sequence { numbers, .. } => {
+                        numbers.nth(start - 1);
+                    }
+                    JobIds::Borrowed(ids) => {
+                        ids.nth(start - 1);
+                    }
+                }
+            }
+            while let Some(id) = jobs.next() {
+                let old = rows.len();
+                let value = position(lookup_id(&mut buffer, prefix, id), &mut rows);
+                let next = start + positions.len() + 1;
+                bytes += json_bytes(&value) + usize::from(!positions.is_empty());
+                if old < rows.len() {
+                    bytes += json_bytes(&rows[old]) + usize::from(old > 0);
+                }
+                let needed = bytes + if next == total { 4 } else { 3 + next.ilog10() as usize };
+                if needed > limit {
+                    if positions.is_empty() {
+                        return Err(format!("First receipt needs {needed} bytes. Increase max_bytes."));
+                    }
+                    rows.truncate(old);
+                    page["next_cursor"] = (next - 1).to_string().into();
+                    break;
+                }
+                positions.push(value);
+            }
+        } else {
+            while let Some(id) = jobs.next() {
+                positions.push(position(lookup_id(&mut buffer, prefix, id), &mut rows));
+            }
         }
-        drop(jobs);
-        ids = Value::Array(positions);
+        page["positions"] = Value::Array(positions);
     }
-    let mut page = json!({"day":ledger.day,"columns":["gross","fee","net","free","earned","day"]});
-    page["positions"] = ids;
     page["rows"] = Value::Array(rows);
-    page
+    Ok(page)
 }
 
 fn activity_rows(day: u64, rows: impl IntoIterator<Item = deals::Activity>) -> Value {

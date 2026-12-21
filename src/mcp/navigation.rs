@@ -43,7 +43,9 @@ pub(super) fn entry(slot: Option<usize>, choices: Value, linked: bool) -> Value 
 
 pub(super) fn next(slot: Option<usize>, name: &str, args: &Value, page: &Value, structured: bool) -> Option<Value> {
     let cursor = page["next_cursor"].as_str().filter(|s| !s.is_empty())?;
-    if !matches!(name, "balance" | "offers" | "plan_work" | "reuse_plan" | "match_paid") {
+    if !(matches!(name, "balance" | "offers" | "plan_work" | "reuse_plan" | "match_paid")
+        || name == "receipts" && super::json_bytes(&args["ids"]) <= 1024)
+    {
         return None;
     }
     let mut args = args.clone();
@@ -270,6 +272,101 @@ mod tests {
             }
         }
         assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn receipt_links_bound_pages_and_preserve_pinned_positions() {
+        let dir = std::env::temp_dir().join(format!("wtn-receipt-links-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("market.deals");
+        let mut text = String::from("deposit p 100000\ndeposit m 100000\n");
+        for i in 0..60 {
+            text.push_str(&format!("offer j{i:02} p {} m\nclaim j{i:02} m\n", i % 15 + 2));
+        }
+        text.push_str(&"day\n".repeat(10));
+        text.push_str("offer j60 p 2\n");
+        std::fs::write(&path, &text).unwrap();
+        let mut market = Market::connect(dir.to_str().unwrap());
+        let mut slots = [Session::default(), Session::default()];
+        let mut cache = Default::default();
+        let mut follow = |link: &Value| {
+            let req = json!({"jsonrpc":"2.0","id":1,"method":link["method"],"params":link["params"]});
+            super::super::reply(&mut market, None, false, &mut slots, &mut cache, req).unwrap()
+        };
+        follow(&json!({"method":"initialize","params":{"_meta":{(SLOT):1}}}));
+        let call = |args| read_link(Some(1), "receipts", args, true);
+        let suffixes = (0..64).map(|i| format!("{i:02}")).collect::<Vec<_>>();
+        let names = suffixes.iter().map(|s| format!("j{s}")).collect::<Vec<_>>();
+        let expand = |page: &Value| {
+            page["positions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().map_or_else(|| v.clone(), |i| page["rows"][i as usize].clone()))
+                .collect::<Vec<_>>()
+        };
+        let source = follow(&call(json!({"ids":names,"revision":"snapshot"})));
+        let whole = &source["result"]["structuredContent"];
+        let expected = expand(whole);
+        let version = &whole["revision"];
+        let mut full = whole.clone();
+        full["next_cursor"] = Value::Null;
+        let exact = serde_json::to_vec(&full).unwrap().len();
+        for (limit, n) in [(exact, 64), (exact - 1, 63)] {
+            let reply = follow(&call(json!({"ids":names,"max_bytes":limit})));
+            let page = &reply["result"]["structuredContent"];
+            assert_eq!(expand(page), expected[..n]);
+            assert_eq!(page["next_cursor"].is_null(), n == 64);
+        }
+        std::fs::write(&path, format!("{text}day\n")).unwrap();
+        for ids in [
+            json!(names),
+            json!(names.join(" ")),
+            json!({"prefix":"j","suffixes":suffixes.join(" ")}),
+            json!({"prefix":"j","first":"00","count":64}),
+            json!({"prefix":"j","first":"00","gaps":vec!["1";63].join(" ")}),
+        ] {
+            let mut link = call(json!({"ids":ids,"max_bytes":300,"revision":version}));
+            let mut seen = Vec::new();
+            loop {
+                let result = follow(&link);
+                let page = &result["result"]["structuredContent"];
+                assert_eq!(page["revision"], *version, "{result}");
+                assert!(serde_json::to_vec(page).unwrap().len() <= 300);
+                assert!(!page["positions"].as_array().unwrap().is_empty());
+                let positions = page["positions"].as_array().unwrap();
+                for i in 0..page["rows"].as_array().unwrap().len() {
+                    assert!(positions.contains(&json!(i)));
+                }
+                seen.extend(expand(page));
+                let next = &result["result"]["_meta"][KEY]["_links"]["next"];
+                if page["next_cursor"].is_null() {
+                    assert!(next.is_null());
+                    break;
+                }
+                assert_eq!(page["next_cursor"], seen.len().to_string());
+                assert_eq!(next["params"]["_meta"][SLOT], 1);
+                assert_eq!(next["params"]["_meta"][STRUCTURED], true);
+                link = next.clone();
+            }
+            assert_eq!(seen, expected);
+        }
+        for args in [
+            json!({"ids":["j00"],"max_bytes":300,"cursor":"0","revision":version}),
+            json!({"ids":["j00"],"max_bytes":300,"cursor":"1","revision":"latest"}),
+            json!({"ids":["j00"],"cursor":"1","revision":version}),
+            json!({"ids":["j00"],"max_bytes":0}),
+        ] {
+            assert_eq!(follow(&call(args))["error"]["code"], -32602);
+        }
+        for args in [
+            json!({"ids":["j00"],"max_bytes":1}),
+            json!({"ids":["j00"],"max_bytes":300,"cursor":"1","revision":version}),
+        ] {
+            assert_eq!(follow(&call(args))["result"]["isError"], true);
+        }
+        assert!(next(None, "receipts", &json!({"ids":vec!["j00";300]}), &json!({"next_cursor":"5"}), true).is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
