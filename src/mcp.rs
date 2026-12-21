@@ -749,10 +749,7 @@ fn normalize_candidates(value: &mut Value, retain: bool) -> bool {
         }
         // Fixed-width progressions already follow the lexical tie order. Keep
         // the descriptor until ranking unless the session needs owned suffixes.
-        if !retain
-            && let JobNumbers::Range(seq) = &numbers
-            && seq.clone().next_back().unwrap() < 10u32.pow(width as u32)
-        {
+        if !retain && numbers.maximum() < 10u32.pow(width as u32) {
             return true;
         }
         let expected = numbers.len() * (width + 1) - 1;
@@ -1803,7 +1800,12 @@ fn sparse_group(ledger: &deals::Ledger, who: &str, plans: &[Value]) -> Option<Ve
         if ids["prefix"] != prefix || ids["first"].as_str()?.len() != width {
             return None;
         }
-        count += ids["count"].as_u64()? as usize;
+        count += if let Some(gaps) = ids["gaps"].as_str() {
+            // The first number and at least one validated gap.
+            2 + gaps.bytes().filter(|&b| b == b' ').count()
+        } else {
+            ids["count"].as_u64()? as usize
+        };
     }
     if count < 4096 {
         return None;
@@ -1822,13 +1824,36 @@ fn sparse_group(ledger: &deals::Ledger, who: &str, plans: &[Value]) -> Option<Ve
     Some(active)
 }
 
-fn in_range<'a>(active: &'a [u32], ids: &Value) -> impl Iterator<Item = u32> + use<'a> {
-    let first = ids["first"].as_str().unwrap().parse::<u32>().unwrap();
-    let step = ids["step"].as_u64().unwrap_or(1) as u32;
-    let last = first + step * (ids["count"].as_u64().unwrap() as u32 - 1);
-    let start = active.partition_point(|&n| n < first);
-    let end = active.partition_point(|&n| n <= last);
-    active[start..end].iter().copied().filter(move |n| (n - first).is_multiple_of(step))
+fn selected_numbers<'a>(
+    mut numbers: JobNumbers<'a>,
+    active: Option<&'a [u32]>,
+    ids: &Value,
+) -> impl Iterator<Item = u32> + use<'a> {
+    let mut subset = active.map(|ids_in_market| {
+        let first = ids["first"].as_str().unwrap().parse::<u32>().unwrap();
+        let last = numbers.maximum();
+        let step = ids["step"].as_u64().unwrap_or(1) as u32;
+        let start = ids_in_market.partition_point(|&n| n < first);
+        let end = ids_in_market.partition_point(|&n| n <= last);
+        (first, step, ids_in_market[start..end].iter().copied().peekable())
+    });
+    std::iter::from_fn(move || {
+        let Some((first, step, hits)) = &mut subset else { return numbers.next() };
+        if matches!(numbers, JobNumbers::Range(_)) {
+            return hits.find(|n| (n - *first).is_multiple_of(*step));
+        }
+        // Merge the two ascending streams. Never infer membership from endpoints.
+        loop {
+            hits.peek()?;
+            let n = numbers.next()?;
+            while *hits.peek()? < n {
+                hits.next();
+            }
+            if hits.peek() == Some(&n) {
+                return hits.next();
+            }
+        }
+    })
 }
 
 // Candidate-only plans need neither a watch switch nor a separate file refresh.
@@ -3420,7 +3445,17 @@ fn id_parts(ids: &Value) -> (&str, Vec<&str>) {
 // persistent watch collects the numbers, for indexed future updates.
 enum JobNumbers<'a> {
     Range(std::iter::StepBy<std::ops::Range<u32>>),
-    Gaps { value: u32, rest: std::str::Split<'a, char>, left: usize },
+    Gaps { value: u32, rest: std::str::Split<'a, char>, left: usize, last: u32 },
+}
+
+impl JobNumbers<'_> {
+    // Called only on complete, nonempty descriptors after validation.
+    fn maximum(&self) -> u32 {
+        match self {
+            Self::Range(seq) => seq.clone().next_back().unwrap(),
+            Self::Gaps { last, .. } => *last,
+        }
+    }
 }
 
 impl Iterator for JobNumbers<'_> {
@@ -3428,7 +3463,7 @@ impl Iterator for JobNumbers<'_> {
     fn next(&mut self) -> Option<u32> {
         match self {
             Self::Range(seq) => seq.next(),
-            Self::Gaps { value, rest, left } => {
+            Self::Gaps { value, rest, left, .. } => {
                 if *left == 0 {
                     return None;
                 }
@@ -3482,7 +3517,7 @@ fn job_range(value: &Value) -> Option<(&str, usize, JobNumbers<'_>)> {
             }
             left += 1;
         }
-        return Some((prefix, first.len(), JobNumbers::Gaps { value: start, rest, left }));
+        return Some((prefix, first.len(), JobNumbers::Gaps { value: start, rest, left, last }));
     }
     let count = fields.get("count")?.as_u64()?;
     if fields.len() != 3 + usize::from(fields.contains_key("step")) + usize::from(fields.contains_key("grow")) {
@@ -6196,12 +6231,7 @@ fn exact_plan(
     } else if let Some((prefix, width, numbers)) = candidates.as_ref().and_then(job_range) {
         let count = numbers.len();
         // Keep the logical scan count and run the normal eligibility and tie checks.
-        let mut matches = active.map(|ids| in_range(ids, candidates.as_ref().unwrap()));
-        let mut numbers = numbers;
-        let selected = std::iter::from_fn(move || match &mut matches {
-            Some(hits) => hits.next(),
-            None => numbers.next(),
-        });
+        let selected = selected_numbers(numbers, active, candidates.as_ref().unwrap());
         let indexed = selected.map(|n| (n as usize, (n, width)));
         let ranked = rank_arrivals(ranking, ledger, who, terms, (prefix, true), indexed, move |n| (n as u32, width));
         (count, Box::new(ranked.map(ExactOrder::candidate)))
@@ -7653,9 +7683,27 @@ fn sparse_group_keeps_exact_width_stride_and_visible_maker() {
     let mut plans = vec![json!({"candidates":{"prefix":"한","first":"0001","step":4,"count":1024}}); 4];
     let ids = sparse_group(&ledger, "m", &plans).unwrap();
     assert_eq!(ids, [0, 1, 3, 5, 9, 13]);
-    assert_eq!(in_range(&ids, &plans[0]["candidates"]).collect::<Vec<_>>(), [1, 5, 9, 13]);
+    let spec = &plans[0]["candidates"];
+    let selected = selected_numbers(job_range(spec).unwrap().2, Some(&ids), spec);
+    assert_eq!(selected.collect::<Vec<_>>(), [1, 5, 9, 13]);
     plans[0]["candidates"]["prefix"] = json!("다");
     assert!(sparse_group(&ledger, "m", &plans).is_none());
+}
+
+#[test]
+fn sparse_gap_intersection_matches_every_subset_and_preserves_padding() {
+    let mut spec = json!({"prefix":"한","first":"01","gaps":"2 1 4 2"});
+    let old = spec.clone();
+    assert!(normalize_candidates(&mut spec, false));
+    assert_eq!(spec, old);
+    for bits in 0..4096 {
+        let active = (0..12).filter(|n| bits & (1 << n) != 0).collect::<Vec<u32>>();
+        let selected = selected_numbers(job_range(&spec).unwrap().2, Some(&active), &spec);
+        assert!(selected.eq([1, 3, 4, 8, 10].into_iter().filter(|n| active.contains(n))));
+    }
+    spec["first"] = json!("97");
+    assert!(normalize_candidates(&mut spec, false));
+    assert_eq!(spec["suffixes"], "100 104 106 97 99");
 }
 
 #[test]
@@ -9387,7 +9435,14 @@ fn router_candidates_round_trip_exactly_or_keep_the_original_array() {
         assert_eq!(encode(&ids), json!(ids));
         ids.swap(1, 2);
         ids.remove(2);
-        assert_eq!(encode(&ids), json!(ids));
+        let gaps = encode(&ids);
+        assert!(gaps["gaps"].is_string());
+        assert!(json_bytes(&gaps) < json_bytes(&json!(&ids)));
+        let (_, mut decoded) = compact_jobs(&gaps).unwrap();
+        for id in &ids {
+            assert_eq!(decoded.next(), Some(id.as_str()));
+        }
+        assert!(decoded.next().is_none());
         ids[2] = ids[1].clone();
         assert_eq!(encode(&ids), json!(ids));
     }

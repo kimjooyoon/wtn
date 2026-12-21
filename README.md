@@ -177,7 +177,7 @@ To fit a batch in one preview, call `reuse_exact` with `{"prepare":true,"packed"
 
 For two calls on a trusted router, initialize each slot and send `prepare_group` with `{"plans":[{"slot":1,"candidates":["a"],"unit_cost":1,"min_margin":1},{"slot":0,"candidates":{"prefix":"job-","first":"0001","count":3},"unit_cost":2,"min_margin":1}]}`. Each plan requires its own slot, candidates (up to 1024, same forms as reuse_exact), unit_cost and min_margin. Optional limit defaults to 10 per plan. Pin the entire request with optional if_revision.
 
-Rust routers can pass `wtn::Candidates(&ids)` as the serializable candidates field of each plan. It automatically packs long ascending numeric runs of up to 1024 IDs, including constant steps and width growth. Other inputs keep their original array order. It never sorts, fills gaps or drops duplicates. Reconstruct each selected ID from the returned prefix and suffix before review.
+Rust routers can pass `wtn::Candidates(&ids)` as the serializable candidates field of each plan. It automatically packs long ascending numeric runs of up to 1024 IDs, using a constant step or a list of positive gaps when smaller. Digit widths can grow. Other inputs keep their original array order. It never sorts, fills gaps or drops duplicates. Reconstruct each selected ID from the returned prefix and suffix before review.
 
 Review each packed preview in results in input order. Every selected job must be distinct across the group. An ineligible plan, uninitialized slot, private pending ticket, or invalid group leaves all preparations unchanged. Success replaces the selected slots’ groupable tickets together and delegates them to this router. Submit only reviewed tickets to commit_group. Preparation does not pay or reserve jobs.
 

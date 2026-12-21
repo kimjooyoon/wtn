@@ -15,7 +15,12 @@ pub fn id_word(s: &str) -> bool {
 
 /// Encode a sufficiently long ascending arithmetic sequence of job IDs without
 /// changing order or padding. Returns None for irregular or oversized sequences.
-pub fn ordered_range<'a>(mut ids: impl Iterator<Item = &'a str>) -> Option<Value> {
+pub fn ordered_range<'a>(ids: impl Iterator<Item = &'a str>) -> Option<Value> {
+    numeric_ids(ids, false)
+}
+
+fn numeric_ids<'a>(mut ids: impl Iterator<Item = &'a str>, allow_gaps: bool) -> Option<Value> {
+    use std::fmt::Write;
     let head = ids.next()?;
     let width = head.bytes().rev().take(9).take_while(u8::is_ascii_digit).count();
     let (prefix, first) = head.split_at(head.len() - width);
@@ -26,6 +31,7 @@ pub fn ordered_range<'a>(mut ids: impl Iterator<Item = &'a str>) -> Option<Value
     let mut count = 1;
     let mut step = 0;
     let mut grow = false;
+    let mut gaps = String::new();
     for id in ids {
         if count == 32768 || id.len() > lines::events::LONG_NAME {
             return None;
@@ -42,8 +48,21 @@ pub fn ordered_range<'a>(mut ids: impl Iterator<Item = &'a str>) -> Option<Value
         }
         let n = digits.parse::<u32>().ok()?;
         let delta = n.checked_sub(previous)?;
-        if delta == 0 || (count > 1 && delta != step) {
+        if delta == 0 {
             return None;
+        }
+        if count > 1 && delta != step && gaps.is_empty() {
+            if !allow_gaps {
+                return None;
+            }
+            // Only allocate once a constant step no longer represents the list.
+            gaps = step.to_string();
+            for _ in 2..count {
+                write!(gaps, " {step}").unwrap();
+            }
+        }
+        if !gaps.is_empty() {
+            write!(gaps, " {delta}").unwrap();
         }
         step = delta;
         previous = n;
@@ -51,6 +70,14 @@ pub fn ordered_range<'a>(mut ids: impl Iterator<Item = &'a str>) -> Option<Value
     }
     if (count - 1) * (head.len() + 1) < 80 {
         return None;
+    }
+    if !gaps.is_empty() {
+        // The unchanged first ID is split between prefix and first. Bound
+        // the object overhead against the remaining array items.
+        if gaps.len() + 48 >= (count - 1) * (head.len() + 3) {
+            return None;
+        }
+        return Some(json!({"prefix":prefix,"first":first,"gaps":gaps}));
     }
     let mut range = json!({"prefix":prefix,"first":first,"count":count});
     if step != 1 {
@@ -62,7 +89,7 @@ pub fn ordered_range<'a>(mut ids: impl Iterator<Item = &'a str>) -> Option<Value
     Some(range)
 }
 
-/// Serialize MCP candidates as an exact numeric range when possible, otherwise
+/// Serialize MCP candidates as an exact numeric range or gap list when smaller, otherwise
 /// serialize the original strings in order. The server still validates the plan.
 pub struct Candidates<'a, T>(pub &'a [T]);
 
@@ -70,7 +97,7 @@ impl<T: AsRef<str>> Serialize for Candidates<'_, T> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let ids = self.0.iter().map(AsRef::as_ref);
         if self.0.len() <= 1024
-            && let Some(range) = ordered_range(ids.clone())
+            && let Some(range) = numeric_ids(ids.clone(), true)
         {
             return range.serialize(serializer);
         }
