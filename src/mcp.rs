@@ -1896,7 +1896,7 @@ impl Tool {
                     && let Some(set) = &mut session.retained
                     && set.revision == batch.revision
                 {
-                    set.paid += terms.count;
+                    set.paid += usize::from(terms.count);
                     set.revision = next;
                     if prepare_next && result.get("earnings_error").is_none() && result.get("reconcile_ids").is_none() {
                         let range = args["range_ids"] == true;
@@ -2469,7 +2469,7 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Valu
             && let Some(set) = &mut session.retained
             && set.revision == revision
         {
-            set.paid += terms.count;
+            set.paid += usize::from(terms.count);
             set.revision.clone_from(&next);
         }
         if !compact {
@@ -5488,11 +5488,11 @@ impl ExactOrder<'_> {
 }
 
 struct RetainedBatch {
-    count: usize,
+    count: u16,
     unit: u64,
     minimum: u64,
-    limit: usize,
-    budget: Option<usize>,
+    limit: std::num::NonZeroU16,
+    budget: Option<std::num::NonZeroU32>,
 }
 
 struct Settlement {
@@ -6869,7 +6869,27 @@ fn exact_plan(
             groupable,
             group: None,
             settlement,
-            retained: from_retained.then_some(RetainedBatch { count, unit, minimum, limit, budget }),
+            retained: if from_retained {
+                Some(RetainedBatch {
+                    count: count.try_into().map_err(|_| "Retained count out of range")?,
+                    unit,
+                    minimum,
+                    limit: u16::try_from(limit)
+                        .ok()
+                        .and_then(std::num::NonZeroU16::new)
+                        .ok_or("Invalid retained limit")?,
+                    budget: budget
+                        .map(|n| {
+                            u32::try_from(n)
+                                .ok()
+                                .and_then(std::num::NonZeroU32::new)
+                                .ok_or("Invalid retained event budget")
+                        })
+                        .transpose()?,
+                })
+            } else {
+                None
+            },
             ticket,
             revision,
             events,
@@ -8745,6 +8765,7 @@ fn oversized_group_returns_an_error_instead_of_partial_results() {
 #[test]
 fn initialize_slots_checks_every_slot_before_changing_any() {
     assert!(std::mem::size_of::<Session>() <= 128);
+    assert!(std::mem::size_of::<Option<RetainedBatch>>() <= 24);
     let mut market = Market::connect(".");
     let mut cache = RouterCache::default();
     for count in [1, 2, 3, 256] {
