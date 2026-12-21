@@ -1515,16 +1515,8 @@ impl Tool {
                 }
                 let batch = session.pending.take().unwrap();
                 let mut result = json!({"ticket":batch.ticket});
-                let Some(next) = publish_exact(
-                    m,
-                    &mut result,
-                    &batch.revision,
-                    who,
-                    &batch.events.text[..batch.end],
-                    batch.cost,
-                    args,
-                )?
-                else {
+                let events = batch.events.materialize(batch.end, who)?;
+                let Some(next) = publish_exact(m, &mut result, &batch.revision, who, &events, batch.cost, args)? else {
                     return Ok(result);
                 };
                 // Only this revision-checked payment advances the retained prefix.
@@ -1843,7 +1835,7 @@ enum Jobs<'a> {
 
 fn published_ids(events: &str) -> impl Iterator<Item = &str> {
     // These lines are our own accepted "reuse ID WHO SOURCE" events.
-    events.lines().map(|line| line.split(' ').nth(1).unwrap())
+    events.split_terminator('\n').map(|line| line["reuse ".len()..].split_once(' ').unwrap().0)
 }
 
 fn receipt_labels(result: &mut Value, summary: bool, labels: impl Iterator<Item = &'static str>) {
@@ -4526,8 +4518,15 @@ struct Prepared {
     summary: Option<Rc<BatchSummary>>,
 }
 
+#[derive(PartialEq)]
+struct RangeEvents {
+    ids: Value,
+    source: String,
+}
+
 struct BatchEvents {
     text: String,
+    range: Option<Box<RangeEvents>>,
     hash: String,
     prefixes: Option<Box<PrefixIndex>>,
 }
@@ -4581,6 +4580,22 @@ impl PrefixIndex {
 
 impl BatchEvents {
     const BLOCK: usize = 16384;
+
+    // Rebuild only the reviewed sequence, never rerank against the current ledger.
+    fn materialize(&self, end: usize, who: &str) -> Result<Cow<'_, str>, String> {
+        use std::fmt::Write;
+        let Some(range) = &self.range else { return Ok(Cow::Borrowed(&self.text[..end])) };
+        let mismatch = "preview_expired: stored range does not match the reviewed events";
+        let (prefix, width, numbers) = job_range(&range.ids).ok_or(mismatch)?;
+        let mut text = String::with_capacity(end);
+        for n in numbers {
+            writeln!(text, "reuse {prefix}{n:0width$} {who} {}", range.source).unwrap();
+        }
+        if text.len() != end || deals::hash(text.as_bytes()) != self.hash {
+            return Err(mismatch.into());
+        }
+        Ok(Cow::Owned(text))
+    }
 
     fn digest(&self, end: usize) -> Cow<'_, str> {
         use sha2::{Digest, Sha256};
@@ -4644,7 +4659,7 @@ impl BatchEvents {
             reserve_record(&mut text, width, i, total);
             writeln!(text, "reuse {id} {who} {source}").unwrap();
         }
-        Some(Self { hash: deals::hash(text.as_bytes()), text, prefixes: Some(Box::new(index)) })
+        Some(Self { hash: deals::hash(text.as_bytes()), text, range: None, prefixes: Some(Box::new(index)) })
     }
 
     fn prefix(
@@ -5114,7 +5129,6 @@ fn reuse_exact(
     session: &mut Session,
     peers: (&[Session], &[Session]),
 ) -> Result<Value, String> {
-    use std::fmt::Write;
     let saved = if let Some(token) = args["policy"].as_str() {
         Some(
             session
@@ -5149,16 +5163,18 @@ fn reuse_exact(
     let commit = args["commit_revision"].as_str();
     let prepare = args["prepare"] == true;
     let watch = args["watch"].as_str();
-    // Only whole-market summaries are pure for a fixed revision. Validate
-    // the local policy first, never replay cursor consumption or a save.
-    let reusable = prepare
-        && args["summary"] == true
+    // Only reuse whole-market selections. Never replay cursor consumption or a save.
+    let range = args["range_ids"] == true;
+    let whole = prepare
+        && (args["summary"] == true || range)
         && policies.is_none()
         && costs.is_none()
         && candidates.is_none()
         && watch.is_none()
         && args.get("since").is_none()
         && args.get("resume").is_none();
+    let reusable = whole && !range;
+    let reuse_range = whole && range && saved.is_none();
     let (previous, declined) =
         if prepare && watch.is_none() { (session.pending.take(), session.declined.take()) } else { (None, None) };
     let (ledger, revision) = session.watch_view(m)?;
@@ -5169,6 +5185,35 @@ fn reuse_exact(
     // At least one byte each for target and source. Include one overflow row.
     let rank_limit = budget.map_or(limit, |bytes| limit.min(bytes / ("reuse   \n".len() + who.len() + 2) + 1));
     let pending = || peers.0.iter().chain(peers.1).filter_map(|s| s.pending.as_ref());
+    if reuse_range {
+        for batch in previous.iter().chain(peers.0.iter().chain(peers.1).filter_map(|s| s.pending.as_ref())) {
+            let (Some(selection), Some(summary)) = (&batch.events.range, &batch.summary) else { continue };
+            if batch.revision != revision
+                || summary.limit != rank_limit
+                || summary.budget != budget
+                || summary.unit != unit
+            {
+                continue;
+            }
+            let (mut result, cost, _, eligible) = summary.totals.preview(who, &revision, ledger.day, unit, minimum);
+            result["ids"] = selection.ids.clone();
+            result["source"] = json!(selection.source);
+            if eligible {
+                let ticket = exact_ticket(&revision, unit, minimum, &batch.events.hash, session.slot);
+                result["ticket"] = json!(ticket);
+                session.pending = Some(Prepared {
+                    retained: None,
+                    ticket,
+                    revision,
+                    cost: cost as i64,
+                    end: batch.end,
+                    events: batch.events.clone(),
+                    summary: Some(summary.clone()),
+                });
+            }
+            return Ok(result);
+        }
+    }
     if reusable {
         let mut prepare_summary = |events: Rc<BatchEvents>, summary: Rc<BatchSummary>, end: usize, terms: Terms| {
             let (_, price, required) = terms;
@@ -5192,7 +5237,7 @@ fn reuse_exact(
         };
         let mut rising = 0usize;
         for batch in previous.iter().chain(peers.0.iter().chain(peers.1).filter_map(|s| s.pending.as_ref())) {
-            if batch.revision != revision {
+            if batch.revision != revision || batch.events.range.is_some() {
                 continue;
             }
             let Some(summary) = &batch.summary else { continue };
@@ -5325,7 +5370,6 @@ fn reuse_exact(
     } else {
         None
     };
-    let range = args["range_ids"] == true;
     let from_events = range && (prepare || commit.is_some());
     let packed = args["packed"] == true;
     // Only a literal candidate prefix is guaranteed to apply to every selected ID.
@@ -5482,7 +5526,13 @@ fn reuse_exact(
         }
         if commit.is_some() || prepare {
             reserve_record(&mut events, line_bytes, i, total);
-            writeln!(events, "reuse {id} {who} {source}").unwrap();
+            events.push_str("reuse ");
+            events.push_str(&id);
+            events.push(' ');
+            events.push_str(who);
+            events.push(' ');
+            events.push_str(&source);
+            events.push('\n');
         }
         if summary {
             continue;
@@ -5577,7 +5627,9 @@ fn reuse_exact(
         session.policy = Some(Rc::new(policy));
     }
     if prepare {
-        let summary = reusable.then(|| {
+        let compress =
+            range && eligible && event_bytes >= 4096 && result["ids"].is_object() && result["source"].is_string();
+        let summary = (reusable || (reuse_range && compress)).then(|| {
             Rc::new(BatchSummary {
                 limit: rank_limit,
                 budget,
@@ -5597,12 +5649,15 @@ fn reuse_exact(
         let hash = deals::hash(events.as_bytes());
         let ticket = exact_ticket(&revision, unit, minimum, &hash, session.slot);
         debug_assert_eq!(events.len(), event_bytes);
-        // Different scopes and economic terms may still produce identical
-        // event bytes. Compare bytes before sharing, keeping all terms local.
+        // Share only identical event representations, keeping economic terms local.
+        let range = compress.then(|| {
+            events = String::new();
+            Box::new(RangeEvents { ids: result["ids"].clone(), source: result["source"].as_str().unwrap().to_owned() })
+        });
         let events = pending()
-            .find(|b| b.events.hash == hash && b.events.text == events)
+            .find(|b| b.events.hash == hash && b.events.range == range && b.events.text == events)
             .map(|b| b.events.clone())
-            .unwrap_or_else(|| Rc::new(BatchEvents { text: events, hash, prefixes }));
+            .unwrap_or_else(|| Rc::new(BatchEvents { text: events, range, hash, prefixes }));
         result["ticket"] = json!(ticket);
         session.pending = Some(Prepared {
             retained: from_retained.then_some(RetainedBatch { count, unit, minimum, limit, budget }),
@@ -7557,6 +7612,51 @@ fn retained_rank_matches_full_sort_and_preserves_deep_pages() {
     assert_eq!(set.rank(&ledger, "c", "m").count(), expected.len() - 10);
     assert_eq!(set.ranked, expected);
     assert_eq!(set.paid, 10);
+}
+
+#[test]
+fn range_tickets_bind_reviewed_order_and_keep_repricing_local() {
+    let dir = std::env::temp_dir().join(format!("wtn-range-review-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let h = format!("sha256-{}", deals::hash(b"x"));
+    let mut text = format!("deposit p 50000\noffer src p 10 {h}\nprove src m 78\n");
+    let mut expected = String::new();
+    for i in 0..512 {
+        text.push_str(&format!("offer j{i:04} p 20 {h}\n"));
+        expected.push_str(&format!("reuse j{i:04} m src\n"));
+    }
+    std::fs::write(&path, &text).unwrap();
+    let mut m = Market::connect(dir.to_str().unwrap());
+    let mut sessions: [Session; 2] =
+        std::array::from_fn(|i| Session { ready: true, slot: Some(i as u8), ..Session::default() });
+    let mut ask = |sessions: &mut [Session], slot: usize, name: &str, args: Value| {
+        let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":name,"arguments":args,"_meta":{"io.github.kimjooyoon/session":slot}}});
+        reply(&mut m, Some("m"), false, sessions, &mut Quotes::default(), request).unwrap()["result"].take()
+    };
+    let mut args = json!({"prepare":true,"range_ids":true,"unit_cost":2,"min_margin":1,"limit":512});
+    let a = ask(&mut sessions, 0, "reuse_exact", args.clone());
+    let b = ask(&mut sessions, 1, "reuse_exact", args.clone());
+    assert_ne!(a["structuredContent"]["ticket"], b["structuredContent"]["ticket"]);
+    let batch = sessions[0].pending.as_ref().unwrap();
+    let peer = sessions[1].pending.as_ref().unwrap();
+    assert!(Rc::ptr_eq(&batch.events, &peer.events));
+    assert!(Rc::ptr_eq(batch.summary.as_ref().unwrap(), peer.summary.as_ref().unwrap()));
+    assert_eq!(batch.events.text.capacity(), 0);
+    assert_eq!(batch.events.materialize(batch.end, "m").unwrap(), expected);
+    assert!(batch.events.materialize(batch.end, "x").is_err());
+    assert!(batch.events.materialize(batch.end - 1, "m").is_err());
+    args["min_margin"] = json!(99999);
+    let declined = ask(&mut sessions, 1, "reuse_exact", args);
+    assert_eq!(declined["structuredContent"]["eligible"], false);
+    assert!(sessions[1].pending.is_none());
+    let batch = sessions[0].pending.as_mut().unwrap();
+    let events = Rc::get_mut(&mut batch.events).unwrap();
+    events.range.as_mut().unwrap().ids["first"] = json!("0001");
+    let err = ask(&mut sessions, 0, "commit_exact", json!({"ticket":a["structuredContent"]["ticket"]}));
+    assert_eq!(err["isError"], true);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
