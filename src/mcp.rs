@@ -576,7 +576,18 @@ const TOOLS: &[Tool] = &[
     Tool(
         "receipts",
         "Historical payouts for 1–32768 IDs in order. Each positions[i] is a zero-based index into rows for a paid claim, its phase string otherwise, or null if missing. Zip columns with rows[index] for claims.paid. Repeated IDs repeat positions. Use claims for identities and delivery.",
-        &[("ids", CompactIds(32768)), ("revision", Revision), ("max_bytes", ItemBytes), ("cursor", Cursor)],
+        &[
+            ("ids", CompactIds(32768)),
+            ("revision", Revision),
+            ("max_bytes", ItemBytes),
+            ("cursor", Cursor),
+            (
+                "retain",
+                Flag(
+                    "Keep one paged list per session until replaced or reset. Follow next or use ids={resume:page.resume} with returned revision, cursor and max_bytes.",
+                ),
+            ),
+        ],
         false,
     ),
     Tool(
@@ -1153,6 +1164,13 @@ impl Tool {
             input["properties"]["max_bytes"]["description"] = json!(
                 "Cap compact structuredContent bytes, excluding RPC envelope, links and text mirror. Defaults revision to snapshot. Repeat identical ids with returned revision and cursor=next_cursor until null. Row indices restart each page."
             );
+            input["properties"]["ids"]["oneOf"].as_array_mut().unwrap().push(json!({
+                "type":"object","required":["resume"],"properties":{"resume":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"additionalProperties":false
+            }));
+            input["allOf"] = json!([
+                {"if":{"required":["retain"],"properties":{"retain":{"const":true}}},"then":{"required":["max_bytes"]}},
+                {"if":{"properties":{"ids":{"type":"object","required":["resume"]}}},"then":{"required":["cursor"],"properties":{"retain":{"const":false}}}}
+            ]);
             input["properties"]["cursor"]["pattern"] = json!("^[1-9][0-9]{0,4}$");
             input["if"] = json!({"required":["cursor"]});
             input["then"] = json!({"required":["revision","max_bytes"],"properties":{"revision":{"pattern":"^(snapshot-)?[0-9a-f]{64}$"}}});
@@ -1185,6 +1203,9 @@ impl Tool {
     }
 
     fn accepts(&self, args: &mut Value) -> bool {
+        if self.0 == "receipts" && args["retain"] == true && args.get("max_bytes").is_none() {
+            return false;
+        }
         if self.0 == "receipts"
             && let Some(cursor) = args.get("cursor")
         {
@@ -1449,6 +1470,12 @@ impl Tool {
                     MinEarned(max) => args.get(field).is_none() || v.as_u64().is_some_and(|n| n <= max),
                     Limit(max) => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=max).contains(&n)),
                     Amount => valid_reward(v),
+                    CompactIds(_) if self.0 == "receipts" && v.get("resume").is_some() => {
+                        args.get("cursor").is_some()
+                            && args["retain"] != true
+                            && v.as_object().is_some_and(|o| o.len() == 1)
+                            && v["resume"].as_str().is_some_and(watch_token)
+                    }
                     CompactIds(_) if self.0 == "draft_plan" && v.get("proof").is_some() => {
                         v.as_object().is_some_and(|o| o.len() == 2)
                             && matches!(v["scope"].as_str(), Some("assigned" | "open" | "both"))
@@ -1715,7 +1742,33 @@ impl Tool {
                 let ledger = snapshot(m, expected, &mut revision)?;
                 let options =
                     budget.map(|n| (n as usize, arg("cursor").parse().unwrap_or(0), revision.take().unwrap()));
-                receipts(ledger, args, options)
+                let mut candidate = None;
+                let saved = if let Some(token) = args["ids"]["resume"].as_str() {
+                    Some(
+                        session
+                            .receipt_ids
+                            .as_deref()
+                            .filter(|s| s.token == token && s.revision == expected)
+                            .ok_or("receipt_ids_expired: restart with original ids")?,
+                    )
+                } else if args["retain"] == true {
+                    let revision = &options.as_ref().unwrap().2;
+                    let ids = ReceiptIds::new(session.slot, revision, args["ids"].take());
+                    let used: usize =
+                        peers.0.iter().chain(peers.1).filter_map(|s| s.receipt_ids.as_ref()).map(|s| s.bytes).sum();
+                    if used + ids.bytes > 8 * 1024 * 1024 {
+                        return Err("receipt table full: retry without retain".into());
+                    }
+                    candidate = Some(Box::new(ids));
+                    candidate.as_deref()
+                } else {
+                    None
+                };
+                let page = receipts(ledger, args, options, saved)?;
+                if candidate.is_some() {
+                    session.receipt_ids = candidate;
+                }
+                Ok(page)
             }
             "phase_totals" => Ok(phase_totals(snapshot(m, arg("revision"), &mut revision)?)),
             "ledger_head" => {
@@ -2172,10 +2225,41 @@ impl Tool {
     }
 }
 
+struct ReceiptIds {
+    token: String,
+    revision: String,
+    ids: Value,
+    offsets: Box<[u32]>,
+    bytes: usize,
+}
+
+impl ReceiptIds {
+    fn new(slot: Option<u8>, revision: &str, mut ids: Value) -> Self {
+        if let Some(names) = ids.as_array() {
+            let mut text = String::new();
+            for name in names {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(name.as_str().unwrap());
+            }
+            text.shrink_to_fit();
+            ids = Value::String(text);
+        }
+        let offsets = compact_ids(&ids).map_or_else(Box::<[u32]>::default, |(_, text)| {
+            std::iter::once(0).chain(text.match_indices(' ').map(|(i, _)| (i + 1) as u32)).collect()
+        });
+        let input = serde_json::to_vec(&("receipts", slot, revision, &ids)).unwrap();
+        let bytes = input.len() + std::mem::size_of_val(&*offsets);
+        Self { token: deals::hash(&input), revision: revision.to_owned(), ids, offsets, bytes }
+    }
+}
+
 fn receipts(
     ledger: &deals::Ledger,
     args: &mut Value,
     options: Option<(usize, usize, String)>,
+    saved: Option<&ReceiptIds>,
 ) -> Result<Value, String> {
     let mut claim = ledger.claim_views();
     let mut indices = std::collections::HashMap::new();
@@ -2198,7 +2282,7 @@ fn receipts(
         }
         page["positions"] = ids;
     } else {
-        let ids = &args["ids"];
+        let ids = saved.map_or(&args["ids"], |s| &s.ids);
         let (prefix, mut jobs) = if let Some(items) = ids.as_array() {
             ("", JobIds::Borrowed(Box::new(items.iter().map(|v| v.as_str().unwrap()))))
         } else {
@@ -2215,6 +2299,12 @@ fn receipts(
                     }
                     count
                 }
+                JobIds::Borrowed(words) if let Some(saved) = saved => {
+                    let offset = *saved.offsets.get(start).ok_or("cursor outside receipt IDs")?;
+                    let text = compact_ids(ids).unwrap().1;
+                    *words = Box::new(text[offset as usize..].split(' '));
+                    saved.offsets.len()
+                }
                 JobIds::Borrowed(words) => {
                     if start > 0 {
                         words.nth(start - 1);
@@ -2227,6 +2317,9 @@ fn receipts(
             }
             page["revision"] = revision.into();
             page["next_cursor"] = Value::Null;
+            if let Some(saved) = saved {
+                page["resume"] = saved.token.as_str().into();
+            }
             let mut bytes = json_bytes(&page) - 4;
             while let Some(id) = jobs.next() {
                 let old = rows.len();
@@ -9433,6 +9526,7 @@ struct Session {
     retained: Option<Box<Arrivals>>,
     policy: Option<Rc<SavedPolicy>>,
     window_poll: Option<Box<WindowPoll>>,
+    receipt_ids: Option<Box<ReceiptIds>>,
     demand: Option<Box<Demand>>,
     draft: DraftCache,
 }

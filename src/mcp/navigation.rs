@@ -43,6 +43,16 @@ pub(super) fn entry(slot: Option<usize>, choices: Value, linked: bool) -> Value 
 
 pub(super) fn next(slot: Option<usize>, name: &str, args: &Value, page: &Value, structured: bool) -> Option<Value> {
     let cursor = page["next_cursor"].as_str().filter(|s| !s.is_empty())?;
+    if name == "receipts"
+        && let Some(token) = page["resume"].as_str()
+    {
+        return Some(read_link(
+            slot,
+            name,
+            json!({"ids":{"resume":token},"max_bytes":args["max_bytes"],"revision":page["revision"],"cursor":cursor}),
+            structured,
+        ));
+    }
     if !(matches!(name, "balance" | "offers" | "plan_work" | "reuse_plan" | "match_paid")
         || name == "receipts" && super::json_bytes(&args["ids"]) <= 1024)
     {
@@ -367,6 +377,72 @@ mod tests {
             assert_eq!(follow(&call(args))["result"]["isError"], true);
         }
         assert!(next(None, "receipts", &json!({"ids":vec!["j00";300]}), &json!({"next_cursor":"5"}), true).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn receipt_resume_scopes_links_and_replaces_only_on_success() {
+        let dir = std::env::temp_dir().join(format!("wtn-resume-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("market.deals");
+        let text = "deposit p 10000\noffer j00 p 2\n";
+        std::fs::write(&path, text).unwrap();
+        let mut market = Market::connect(dir.to_str().unwrap());
+        let mut slots = [0, 1].map(|slot| Session { slot: Some(slot), ready: true, ..Default::default() });
+        let mut cache = Default::default();
+        let mut follow = |link: &Value| {
+            super::super::reply(
+                &mut market,
+                None,
+                false,
+                &mut slots,
+                &mut cache,
+                json!({"jsonrpc":"2.0","id":1,"method":link["method"],"params":link["params"]}),
+            )
+            .unwrap()
+        };
+        let call = |args| read_link(Some(1), "receipts", args, true);
+        let ids = ["j00", "한글", "j00", "x"].repeat(8192);
+        let initial = call(json!({"ids":ids,"max_bytes":512,"retain":true}));
+        let first = follow(&initial);
+        let page = &first["result"]["structuredContent"];
+        let link = &first["result"]["_meta"][KEY]["_links"]["next"];
+        assert_eq!(link["params"]["arguments"]["ids"], json!({"resume":page["resume"]}));
+        assert!(serde_json::to_vec(link).unwrap().len() < 512);
+        let mut other = link.clone();
+        other["params"]["_meta"][SLOT] = 0.into();
+        assert_eq!(follow(&other)["result"]["isError"], true);
+        let mut args = link["params"]["arguments"].clone();
+        args["revision"] = page["revision"].as_str().unwrap().trim_start_matches("snapshot-").into();
+        assert_eq!(follow(&call(args))["result"]["isError"], true);
+        for bad in [
+            json!({"ids":"j00","retain":true}),
+            json!({"ids":{"resume":page["resume"]},"max_bytes":512}),
+            json!({"ids":{"resume":page["resume"]},"max_bytes":512,"retain":true,"cursor":"1","revision":page["revision"]}),
+        ] {
+            assert_eq!(follow(&call(bad))["error"]["code"], -32602);
+        }
+        assert_eq!(follow(&call(json!({"ids":"x","max_bytes":1,"retain":true})))["result"]["isError"], true);
+        std::fs::write(&path, format!("{text}day\n")).unwrap();
+        let second = follow(link);
+        let next = &second["result"]["structuredContent"];
+        assert_eq!(next["revision"], page["revision"]);
+        assert_eq!(next["resume"], page["resume"]);
+        assert!(serde_json::to_vec(next).unwrap().len() <= 512);
+        let mut last = link.clone();
+        last["params"]["arguments"]["cursor"] = "32764".into();
+        let end = follow(&last);
+        let end = &end["result"]["structuredContent"];
+        assert_eq!(end["positions"].as_array().unwrap(), &page["positions"].as_array().unwrap()[..4]);
+        assert!(end["positions"][0].is_string() && end["positions"][1].is_null());
+        assert_eq!(end["next_cursor"], Value::Null);
+        follow(&call(json!({"ids":"x","max_bytes":512,"retain":true})));
+        assert_eq!(follow(link)["result"]["isError"], true);
+        let renewed = follow(&initial);
+        let fresh = &renewed["result"]["_meta"][KEY]["_links"]["next"];
+        assert!(follow(fresh)["result"]["structuredContent"].is_object());
+        follow(&json!({"method":"initialize","params":{"_meta":{(SLOT):1}}}));
+        assert_eq!(follow(fresh)["result"]["isError"], true);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
