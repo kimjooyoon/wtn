@@ -26,7 +26,7 @@ pub(super) fn entry(slot: Option<usize>, choices: Value, linked: bool) -> Value 
     all["fields"] = json!([{"path":"/params/_meta/io.github.kimjooyoon~1toolNames","type":"array","minItems":1,"uniqueItems":true,"items":choices}]);
     let mut links = json!({"start":catalog(slot,&["work","demand","quote","reuse_costs","ledger_head"]),"catalog":all});
     if linked {
-        for name in ["ledger_head", "audit", "offers", "phase_alerts"] {
+        for name in ["ledger_head", "phase_totals", "audit", "offers", "phase_alerts"] {
             if name == "phase_alerts" && slot.is_none() {
                 continue;
             }
@@ -245,11 +245,12 @@ mod tests {
             let start = follow(&init(true));
             let links = &start["capabilities"]["experimental"][KEY]["_links"];
             assert_eq!(links.get("phase_alerts").is_some(), count == 2);
+            assert_eq!(links["phase_totals"]["method"], "tools/call");
             for (name, link) in links.as_object().unwrap() {
                 if link["method"] != "tools/call" {
                     continue;
                 }
-                assert!(matches!(name.as_str(), "ledger_head" | "audit" | "offers" | "phase_alerts"));
+                assert!(matches!(name.as_str(), "ledger_head" | "phase_totals" | "audit" | "offers" | "phase_alerts"));
                 assert_eq!(link["params"]["_meta"][SLOT].as_u64(), (count == 2).then_some(1));
                 let result = follow(link);
                 assert!(result["structuredContent"].is_object(), "{result}");

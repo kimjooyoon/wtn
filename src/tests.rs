@@ -2622,3 +2622,24 @@ day"#,
         std::io::ErrorKind::WriteZero
     );
 }
+
+#[test]
+fn snapshot_totals_count_each_claim_once_and_reject_selectors() {
+    let folder = Folder::new("snapshot-totals");
+    let mut market=folder.market("", "deposit p 200\ndeposit m 200\noffer 갑 p 10 m\nclaim 갑 m\noffer b p 10\npay p m 5 gift\noffer c p 5 m\nclaim c m\naccept c p\nday");
+    let mut out = Vec::new();
+    crate::stream(
+        market.ledger(),
+        None,
+        "phase_totals extra\nphase_totals\r\nphase_counts c b gift 갑\nphase_totals".as_bytes(),
+        &mut out,
+    )
+    .unwrap();
+    let rows: Vec<lines::Value> =
+        std::str::from_utf8(&out).unwrap().lines().map(|line| line.parse().unwrap()).collect();
+    assert_eq!(rows.len(), 4);
+    assert!(rows[0]["error"].is_string());
+    assert_eq!(rows[1], lines::json!({"day":1,"counts":{"open":1,"offered":1,"paid":1,"given":1}}));
+    assert_eq!(rows[1], rows[2]);
+    assert_eq!(rows[1], rows[3]);
+}

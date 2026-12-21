@@ -590,6 +590,12 @@ const TOOLS: &[Tool] = &[
         false,
     ),
     Tool(
+        "phase_totals",
+        "Count every ledger claim once, including archived claims. Returns day and nonzero counts. Use phases for selected IDs.",
+        &[("revision", Revision)],
+        false,
+    ),
+    Tool(
         "ledger_head",
         "Get the current deals day and revision. Reuse a cached ledger query only for the same inputs and matching latest revision in this session. Refreshes the session snapshot.",
         &[],
@@ -1656,6 +1662,7 @@ impl Tool {
                 page["ids"] = Value::String(ids);
                 Ok(page)
             }
+            "phase_totals" => Ok(phase_totals(snapshot(m, arg("revision"), &mut revision)?)),
             "ledger_head" => {
                 let (ledger, current) = m.deals.read_versioned()?;
                 Ok(json!({"day":ledger.day,"revision":current}))
@@ -7523,6 +7530,10 @@ fn position_list(base: Vec<usize>, width: usize, copies: usize, ranges: bool) ->
         }
     }
     PositionList::Flat(Positions { base, width, copies })
+}
+
+pub(super) fn phase_totals(ledger: &deals::Ledger) -> Value {
+    json!({"day":ledger.day,"counts":ledger.phase_totals()})
 }
 
 pub(super) fn snapshot_phases(

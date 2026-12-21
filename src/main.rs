@@ -88,6 +88,12 @@ fn stream(
                 } else {
                     market::quote(document, ledger, name)
                 }
+            } else if name == "phase_totals" {
+                if argument.is_empty() {
+                    Ok(mcp::phase_totals(ledger))
+                } else {
+                    Err("phase_totals takes no IDs".to_string())
+                }
             } else if matches!(name, "phases" | "phase_counts") {
                 mcp::snapshot_phases(ledger.day, argument, name == "phase_counts", &mut phases)
             } else if name == "claim" && !argument.is_empty() {

@@ -42,9 +42,9 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 38,
-            Some(&"--sponsor") => 40,
-            _ => 48,
+            None => 39,
+            Some(&"--sponsor") => 41,
+            _ => 49,
         }
     );
     let replies = calls
@@ -6668,4 +6668,38 @@ fn phase_windows_share_one_revision_and_preserve_overlapping_rows() {
     for r in &replies[1..] {
         assert_eq!(r["error"]["code"], -32602, "{r}");
     }
+}
+
+#[test]
+fn phase_totals_observe_revisions_and_retained_ledgers() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-totals-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    fs::write(&path, "deposit p 100\noffer a p 10\n").unwrap();
+    let all = |args| ("phase_totals", args);
+    let first = session(&dir.0, &[], vec![all(json!({"revision":"latest"}))]);
+    let rev = &first[0]["result"]["structuredContent"]["revision"];
+    assert_eq!(rev.as_str().unwrap().len(), 64);
+    let replies = session_after(
+        &dir.0,
+        &[],
+        vec![
+            all(json!({"revision":"snapshot"})),
+            all(json!({"revision":format!("snapshot-{}",rev.as_str().unwrap())})),
+            all(json!({"revision":rev})),
+            all(json!({})),
+            all(json!({"ids":["a"]})),
+        ],
+        |i| {
+            if i == 0 {
+                writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "cancel a p").unwrap()
+            }
+        },
+    );
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["counts"], json!({"offered":1}));
+    assert_eq!(page(0), page(1));
+    assert!(replies[2]["result"]["content"][0]["text"].as_str().unwrap().starts_with("ledger_changed"));
+    assert_eq!(page(3), &json!({"day":0,"counts":{"cancelled":1}}));
+    assert_eq!(replies[4]["error"]["code"], -32602);
 }
