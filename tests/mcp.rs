@@ -2650,6 +2650,61 @@ fn reuse_curve_prices_every_prefix_without_replacing_a_ticket() {
 }
 
 #[test]
+fn reuse_cost_ceiling_meets_margin_and_preserves_ticket() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-ceiling-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    let data = format!(
+        "deposit p 5000\noffer src p 10 {proof}\nprove src m 78\noffer a p 20 {proof}\noffer b p 10 m {proof}\noffer private p 80 rival {proof}\ngrant q 100\noffer free q 60 {proof}\n"
+    );
+    fs::write(&path, &data).unwrap();
+    let quote =
+        |minimum, limit| ("reuse_costs", json!({"who":"m","costs":"ceiling","min_margin":minimum,"limit":limit}));
+    let cases = [
+        (0, 2, Some(18), 1, 19, 1),
+        (10, 2, Some(9), 1, 19, 10),
+        (11, 2, Some(8), 2, 28, 12),
+        (28, 2, Some(0), 2, 28, 28),
+        (29, 2, None, 0, 0, 0),
+        (11, 1, Some(8), 1, 19, 11),
+    ];
+    let mut calls = vec![("reuse_costs", json!({"who":"m","costs":[999]}))];
+    for (minimum, limit, unit, ..) in cases {
+        calls.push(quote(minimum, limit));
+        let price = unit.unwrap_or(0);
+        calls.push(("reuse_costs", json!({"who":"m","costs":[price,price+1],"min_margin":minimum,"limit":limit})));
+    }
+    let replies = session(&dir.0, &[], calls);
+    let get = |i: usize| &replies[i]["result"]["structuredContent"];
+    for (i, (_, _, unit, count, earned, margin)) in cases.into_iter().enumerate() {
+        let (out, prices) = (get(i * 2 + 1), get(i * 2 + 2));
+        assert_eq!(out.get("max_unit_cost"), Some(&json!(unit)));
+        assert_eq!(out["count"], count);
+        assert_eq!(out["earned"], earned);
+        assert_eq!(out["margin"], margin);
+        assert_eq!(out["revision"], prices["revision"]);
+        assert_eq!(prices["eligible"], json!([unit.is_some(), false]));
+        assert!(out.get("ticket").is_none() && out.get("ids").is_none());
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), data);
+    let actor = &["--as", "m"];
+    let preview =
+        ("reuse_exact", json!({"unit_cost":8,"min_margin":11,"prepare":true,"if_revision":get(1)["revision"]}));
+    let first = session(&dir.0, actor, vec![preview.clone()]);
+    let ticket = &first[0]["result"]["structuredContent"]["ticket"];
+    assert!(ticket.is_string());
+    let replies = session(
+        &dir.0,
+        actor,
+        vec![preview.clone(), quote(11, 2), ("commit_exact", json!({"ticket":ticket})), quote(11, 2), preview],
+    );
+    assert_eq!(replies[2]["result"]["structuredContent"]["status"], "paid");
+    assert_eq!(replies[3]["result"]["structuredContent"].get("max_unit_cost"), Some(&Value::Null));
+    assert_eq!(replies[4]["result"]["isError"], true);
+}
+
+#[test]
 fn reuse_costs_matches_previews_and_leaves_the_prepared_ticket_intact() {
     let dir = Sandbox(std::env::temp_dir().join(format!("wtn-compare-costs-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();

@@ -29,6 +29,55 @@ pub fn profitable_prefix(totals: &[u64], unit: u64) -> (usize, u64) {
     (low, sum(low))
 }
 
+/// Largest integer unit cost leaving a nonempty profitable prefix with
+/// at least `minimum` margin. Use the same cumulative curve as `profitable_prefix`.
+/// None means that even zero cost cannot meet the requirement.
+pub fn unit_cost_ceiling(totals: &[u64], minimum: u64) -> Option<u64> {
+    let target = minimum.max(1);
+    if *totals.last()? < target {
+        return None;
+    }
+    // At the nth payout, the first n orders leave S[n] - n * payout[n].
+    // This increases monotonically as payouts fall. Find the last prefix
+    // whose marginal order must still be profitable to reach the target.
+    let (mut low, mut high) = (0, totals.len());
+    while low < high {
+        let mid = (low + high) / 2;
+        let reward = totals[mid] - if mid == 0 { 0 } else { totals[mid - 1] };
+        if totals[mid] - (mid as u64 + 1) * reward < target {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    Some((totals[low - 1] - target) / low as u64)
+}
+
+#[test]
+fn ceiling_matches_every_integer_price_on_small_curves() {
+    for code in 0..6usize.pow(5) {
+        let mut rewards: Vec<_> = (0..5).map(|i| (code / 6usize.pow(i) % 6) as u64).filter(|n| *n > 0).collect();
+        rewards.sort_unstable_by(|a, b| b.cmp(a));
+        let mut sum = 0;
+        let totals: Vec<_> = rewards
+            .iter()
+            .map(|r| {
+                sum += r;
+                sum
+            })
+            .collect();
+        for minimum in 0..=sum + 1 {
+            let expected = (0..=5).rev().find(|&unit| {
+                let margin: u64 = rewards.iter().map(|v| v.saturating_sub(unit)).sum();
+                margin > 0 && margin >= minimum
+            });
+            assert_eq!(unit_cost_ceiling(&totals, minimum), expected, "{rewards:?} {minimum}");
+        }
+    }
+    assert_eq!(unit_cost_ceiling(&[u64::MAX], 0), Some(u64::MAX - 1));
+    assert_eq!(unit_cost_ceiling(&[u64::MAX - 1, u64::MAX], u64::MAX), Some(0));
+}
+
 /// Whether a string is one nonempty MCP identifier word, before length and ledger checks.
 pub fn id_word(s: &str) -> bool {
     if s.is_ascii() {

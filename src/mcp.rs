@@ -693,7 +693,7 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "reuse_costs",
-        "Compare exact reuse for one maker at one ledger revision. Parallel counts, earned, margins and eligible arrays follow costs in input order. Send costs=\"curve\" instead for cumulative earned totals to price any cost locally at this revision. Optional resume restricts to that maker's retained arrivals. No IDs, ticket, reservation or payment. Preview the chosen cost with reuse_exact before acting.",
+        "Compare exact reuse for one maker at one ledger revision. Parallel counts, earned, margins and eligible arrays follow costs in input order. Send costs=\"curve\" instead for cumulative earned totals to price any cost locally at this revision. Send costs=\"ceiling\" for the largest viable integer unit cost at min_margin or null. Optional resume restricts to that maker's retained arrivals. No IDs, ticket, reservation or payment. Preview the chosen cost with reuse_exact before acting.",
         &[
             ("who", Name),
             ("costs", Costs),
@@ -1024,7 +1024,8 @@ impl Tool {
         if self.0 == "reuse_costs" {
             let list = props["costs"].take();
             props["costs"] = json!({"oneOf":[list, {"const":"curve",
-                "description":"totals[i] sums the first i+1 positive earned rewards in descending order. Take rewards strictly above unit cost. Subtract count times cost and check a nonempty count and min_margin."}]});
+                "description":"totals[i] sums the first i+1 positive earned rewards in descending order. Take rewards strictly above unit cost. Subtract count times cost and check a nonempty count and min_margin."},
+                {"const":"ceiling","description":"max_unit_cost is null when no profitable prefix meets min_margin, otherwise the greatest integer cost meeting it. count, earned and margin describe that prefix."}]});
         }
         if self.0 == "offer_changes" {
             props["costs"]["description"] = json!(
@@ -1205,7 +1206,7 @@ impl Tool {
                     Name => v.as_str().is_some_and(name),
                     Cursor => args.get(field).is_none() || v.as_str().is_some_and(|s| !s.is_empty()),
                     Text => v.as_str().is_some_and(|s| !s.is_empty()),
-                    Costs if v == "curve" => true,
+                    Costs if v == "curve" || v == "ceiling" => true,
                     CompareCosts if args.get(field).is_none() => true,
                     Costs | CompareCosts => v.as_array().is_some_and(|a| {
                         (1..=256).contains(&a.len()) && a.iter().all(|x| x.as_u64().is_some_and(|n| n <= MAX_COST))
@@ -6228,6 +6229,13 @@ fn reuse_costs(
     let mut result = json!({"who":who,"revision":revision,"day":ledger.day,"limit":limit,"min_margin":minimum});
     if let Value::Array(costs) = costs {
         compare_costs(Some(&mut result), costs, totals, |_| minimum);
+    } else if costs == "ceiling" {
+        let ceiling = wtn::unit_cost_ceiling(totals, minimum);
+        let (count, earned) = ceiling.map(|unit| profitable_prefix(totals, unit)).unwrap_or_default();
+        result["max_unit_cost"] = json!(ceiling);
+        result["count"] = json!(count);
+        result["earned"] = json!(earned);
+        result["margin"] = json!(earned - ceiling.unwrap_or_default() * count as u64);
     } else {
         result["totals"] = json!(totals);
     }
@@ -9169,10 +9177,16 @@ fn router_shares_market_prices_but_retained_prices_follow_their_own_set() {
         assert_eq!(ask(i, "reuse_costs", costs.clone())["structuredContent"]["totals"], json!([28, 47]));
         assert_eq!(ask(i, "reuse_costs", retained[i].clone())["structuredContent"]["totals"], json!([expected]));
         assert_eq!(ask(i, "reuse_costs", retained[1 - i].clone())["isError"], true);
+        let mut ceiling = retained[i].clone();
+        ceiling["costs"] = json!("ceiling");
+        assert_eq!(ask(i, "reuse_costs", ceiling)["structuredContent"]["max_unit_cost"], expected - 1);
     }
     std::fs::write(&path, format!("{text}cancel b p\n")).unwrap();
     assert_eq!(ask(1, "reuse_costs", costs.clone())["structuredContent"]["totals"], json!([19]));
     assert_eq!(ask(1, "reuse_costs", retained[1].clone())["structuredContent"]["totals"], json!([]));
+    retained[1]["costs"] = json!("ceiling");
+    let empty = ask(1, "reuse_costs", retained[1].clone());
+    assert_eq!(empty["structuredContent"].get("max_unit_cost"), Some(&Value::Null));
     assert_eq!(ask(0, "reuse_costs", json!({"who":"rival","costs":"curve"}))["structuredContent"]["totals"], json!([]));
     assert_eq!(ask(0, "reuse_costs", costs)["structuredContent"]["totals"], json!([19]));
     std::fs::remove_dir_all(dir).unwrap();
