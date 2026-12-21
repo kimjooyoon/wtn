@@ -1791,6 +1791,46 @@ fn group_overlaps<'a>(events: impl ExactSizeIterator<Item = &'a str> + Clone, jo
     ids.windows(2).any(|w| w[0] == w[1])
 }
 
+// Use a single revision-local index only for a large group of validated
+// fixed-width ranges sharing the same namespace. All other plans scan normally.
+fn sparse_group(ledger: &deals::Ledger, who: &str, plans: &[Value]) -> Option<Vec<u32>> {
+    let sample = &plans.first()?["candidates"];
+    let prefix = sample["prefix"].as_str()?;
+    let width = sample["first"].as_str()?.len();
+    let mut count = 0;
+    for plan in plans {
+        let ids = &plan["candidates"];
+        if ids["prefix"] != prefix || ids["first"].as_str()?.len() != width {
+            return None;
+        }
+        count += ids["count"].as_u64()? as usize;
+    }
+    if count < 4096 {
+        return None;
+    }
+    let mut active = Vec::new();
+    for id in ledger.proof_ids_below(who, count / 32)? {
+        if let Some(suffix) = id.strip_prefix(prefix)
+            && suffix.len() == width
+            && suffix.as_bytes()[0].is_ascii_digit()
+            && let Ok(n) = suffix.parse::<u32>()
+        {
+            active.push(n);
+        }
+    }
+    active.sort_unstable();
+    Some(active)
+}
+
+fn in_range<'a>(active: &'a [u32], ids: &Value) -> impl Iterator<Item = u32> + use<'a> {
+    let first = ids["first"].as_str().unwrap().parse::<u32>().unwrap();
+    let step = ids["step"].as_u64().unwrap_or(1) as u32;
+    let last = first + step * (ids["count"].as_u64().unwrap() as u32 - 1);
+    let start = active.partition_point(|&n| n < first);
+    let end = active.partition_point(|&n| n <= last);
+    active[start..end].iter().copied().filter(move |n| (n - first).is_multiple_of(step))
+}
+
 // Candidate-only plans need neither a watch switch nor a separate file refresh.
 // Stage the tickets until the whole group can be reviewed and committed together.
 fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut Value) -> Result<Value, String> {
@@ -1809,6 +1849,7 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
     let mut bytes = 0;
     let mut jobs = 0;
     let mut ranking = Vec::new();
+    let active = sparse_group(ledger, who, &plans);
     for mut item in plans {
         let slot = item["slot"].as_u64().unwrap() as usize;
         let Some(session) = sessions.get(slot).filter(|s| s.ready) else {
@@ -1821,7 +1862,14 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
             return Err(format!("slot {slot}: private ticket pending"));
         }
         let mut temp = Session { slot: session.slot, ..Session::default() };
-        let view = ExactView::Shared { ledger, revision: &revision, compact, ranking: &mut ranking, jobs: &mut jobs };
+        let view = ExactView::Shared {
+            ledger,
+            revision: &revision,
+            compact,
+            ranking: &mut ranking,
+            jobs: &mut jobs,
+            active: active.as_deref(),
+        };
         let mut plan =
             exact_plan(view, who, &mut item, &mut temp, (&[], &[])).map_err(|e| format!("slot {slot}: {e}"))?;
         let batch = temp.pending.ok_or_else(|| format!("slot {slot}: no eligible batch"))?;
@@ -1836,6 +1884,7 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
         results.push(plan);
     }
     drop(ranking);
+    drop(active);
     if group_overlaps(staged.iter().map(|(_, batch)| batch.events.text.as_str()), jobs) {
         return Err("Overlapping jobs in group".into());
     }
@@ -5849,6 +5898,7 @@ enum ExactView<'a> {
         compact: bool,
         ranking: &'a mut Vec<ArrivalRow<usize>>,
         jobs: &'a mut usize,
+        active: Option<&'a [u32]>,
     },
 }
 
@@ -5862,6 +5912,10 @@ fn exact_plan(
     // Shared plans always prepare packed, delegated tickets. Keep these
     // internal flags out of the per-slot JSON objects.
     let grouped = matches!(view, ExactView::Shared { .. });
+    let active = match &view {
+        ExactView::Shared { active, .. } => *active,
+        _ => None,
+    };
     let row = matches!(view, ExactView::Shared { compact: true, .. });
     let prepare = grouped || args["prepare"] == true;
     let groupable = grouped || args["groupable"] == true;
@@ -6141,7 +6195,14 @@ fn exact_plan(
         (added.len(), Box::new(ranked.map(ExactOrder::candidate)))
     } else if let Some((prefix, width, numbers)) = candidates.as_ref().and_then(job_range) {
         let count = numbers.len();
-        let indexed = numbers.map(|n| (n as usize, (n, width)));
+        // Keep the logical scan count and run the normal eligibility and tie checks.
+        let mut matches = active.map(|ids| in_range(ids, candidates.as_ref().unwrap()));
+        let mut numbers = numbers;
+        let selected = std::iter::from_fn(move || match &mut matches {
+            Some(hits) => hits.next(),
+            None => numbers.next(),
+        });
+        let indexed = selected.map(|n| (n as usize, (n, width)));
         let ranked = rank_arrivals(ranking, ledger, who, terms, (prefix, true), indexed, move |n| (n as u32, width));
         (count, Box::new(ranked.map(ExactOrder::candidate)))
     } else if let Some(Value::Object(fields)) = &candidates {
@@ -7567,6 +7628,34 @@ fn job_numbers_preserve_padding_growth_and_utf8_prefixes() {
             }
         }
     }
+}
+
+#[test]
+fn sparse_group_keeps_exact_width_stride_and_visible_maker() {
+    let mut ledger = deals::Ledger::default();
+    ledger.add(0, "deposit p 10000").unwrap();
+    let proof = format!("sha256-{}", "a".repeat(64));
+    for (id, by) in [
+        ("한01", ""),
+        ("한0001", ""),
+        ("한0000", ""),
+        ("한0005", " m"),
+        ("한0011", " mm"),
+        ("한0003", ""),
+        ("한0009", ""),
+        ("한0013", ""),
+        ("한00001", ""),
+        ("다0001", ""),
+    ] {
+        ledger.add(0, &format!("offer {id} p 20{by} {proof}")).unwrap();
+    }
+    ledger.settle();
+    let mut plans = vec![json!({"candidates":{"prefix":"한","first":"0001","step":4,"count":1024}}); 4];
+    let ids = sparse_group(&ledger, "m", &plans).unwrap();
+    assert_eq!(ids, [0, 1, 3, 5, 9, 13]);
+    assert_eq!(in_range(&ids, &plans[0]["candidates"]).collect::<Vec<_>>(), [1, 5, 9, 13]);
+    plans[0]["candidates"]["prefix"] = json!("다");
+    assert!(sparse_group(&ledger, "m", &plans).is_none());
 }
 
 #[test]
