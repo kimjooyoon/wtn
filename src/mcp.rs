@@ -1,6 +1,9 @@
 mod catalog;
 mod delivery;
 mod navigation;
+mod rescan;
+mod simulate;
+mod subscribe;
 use crate::market::{self, Market};
 use catalog::{Catalog, Response};
 use lines::Document as _;
@@ -73,6 +76,7 @@ enum Kind {
     EarningsTargets,
     GroupPlans,
     Names(usize),
+    SomeNames(usize),
     Goods(usize),
     Candidates,
     CompactIds(usize),
@@ -172,6 +176,38 @@ const DRAFT_PLAN: Tool = Tool(
                 "In payer_comparison, counts, earned and assigned_without_largest follow caps 1 through limit in order. Without floors, max_per_payer selects IDs.",
             ),
         ),
+        ("revision", Revision),
+    ],
+    false,
+);
+
+const SUBSCRIBE: Tool = Tool(
+    "subscribe",
+    "Only the demand groups whose earned units minus cost reach min_margin (enter), fall below it (leave) or have no orders left (gone) since the last answer. unchanged:true otherwise. Own orders, other makers' orders and programs never count. Conditional rewards. Rules are untrusted.",
+    &[
+        ("who", Name),
+        ("cost", COST),
+        ("min_margin", MinEarned(MAX_COST)),
+        ("proofs", SomeNames(subscribe::TARGETS)),
+        ("since", DemandSince),
+        ("wait_ms", MinEarned(subscribe::LONGEST)),
+    ],
+    false,
+);
+
+const SIMULATE: Tool = Tool(
+    "simulate",
+    "Before making text: which orders paid sources already cover, which it adds (new), which stay unmet, and the margins in earned units if all pay, without the largest payer, and if every open order is lost. held work is not counted until paid. Writes nothing.",
+    &[
+        ("who", Name),
+        ("text", Text),
+        ("ids", Names(256)),
+        ("cost", COST),
+        ("sources", SomeNames(64)),
+        ("reuse_cost", MinEarned(MAX_COST)),
+        ("unit_cost", MinEarned(MAX_COST)),
+        ("past_cost", MinEarned(MAX_COST)),
+        ("win_percent", MinEarned(100)),
         ("revision", Revision),
     ],
     false,
@@ -401,6 +437,8 @@ const TOOLS: &[Tool] = &[
         ],
         false,
     ),
+    SUBSCRIBE,
+    SIMULATE,
     DRAFT_PLAN,
     Tool(
         "draft_plans",
@@ -1330,7 +1368,7 @@ impl Tool {
                 Goods(min) => json!({"type":"array","minItems":min,"maxItems":64,"uniqueItems":true,
                     "items":{"type":"string","pattern":"^[a-zA-Z0-9가-힣.-]+$","not":{"enum":RESERVED_GOODS}},
                     "description":"Public item IDs only. Never include credentials."}),
-                Names(max) | CompactIds(max) => {
+                Names(max) | SomeNames(max) | CompactIds(max) => {
                     let array =
                         json!({"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":max});
                     if matches!(kind, CompactIds(_)) {
@@ -1367,6 +1405,27 @@ impl Tool {
                 "At most this many selected jobs per paying account across all scopes. Eligible counts precede both limits. Accounts can share owners."
             );
             props["ids"]["oneOf"].as_array_mut().unwrap().push(proof_ids());
+        }
+        if self.0 == "subscribe" {
+            props["since"]["description"] =
+                json!("start (default), then the last poll. On subscription_expired start again.");
+            props["proofs"]["description"] = json!("Watch only these demand proof IDs. Omit for all groups.");
+            props["wait_ms"]["description"] = json!(
+                "Longest wait for news. The next request on this server ends it. The third identical request without news waits at least 1000."
+            );
+        }
+        if self.0 == "simulate" {
+            for (field, text) in [
+                ("cost", "New production, paid even if every order is lost."),
+                ("sources", "This maker's paid proof deliveries to reuse."),
+                ("reuse_cost", "Paid once if a source covers an order."),
+                ("unit_cost", "Per delivered order."),
+                ("past_cost", "Already spent on the sources. Returned, never subtracted."),
+                ("win_percent", "Assumed share of open orders won. Only then expected_margin is returned."),
+            ] {
+                props[field]["description"] = json!(text);
+            }
+            props["win_percent"].as_object_mut().unwrap().remove("default");
         }
         if self.0 == "demand" {
             let scalar = props["limit"].take();
@@ -1432,7 +1491,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         let mut schema = json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Goods(0)|Pick|BuyGuard|DeliveryReview|Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|HeadSince|NeedsRevision|DemandSince|GapLimit(_)|Policy|PolicySize|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
+            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Goods(0)|Pick|BuyGuard|DeliveryReview|Cursor|Candidates|OptionalName|SomeNames(_)|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|HeadSince|NeedsRevision|DemandSince|GapLimit(_)|Policy|PolicySize|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
         schema["inputSchema"]["properties"] = props;
         if self.0 == "publish_many" {
             let input = &mut schema["inputSchema"];
@@ -1763,6 +1822,12 @@ impl Tool {
                     }),
                     Candidates | GroupPlans => true,
                     OptionalName => args.get(field).is_none() || v.as_str().is_some_and(name),
+                    SomeNames(max) => {
+                        args.get(field).is_none()
+                            || v.as_array().is_some_and(|names| {
+                                (1..=max).contains(&names.len()) && names.iter().all(|n| n.as_str().is_some_and(name))
+                            })
+                    }
                     Name => v.as_str().is_some_and(name),
                     Cursor => args.get(field).is_none() || v.as_str().is_some_and(|s| !s.is_empty()),
                     WorkText if v.is_object() => {
@@ -2529,21 +2594,23 @@ impl Tool {
                 demand.keep = demand.keep.max(rows);
                 let track = delta && (!winner || items.is_some() || policy_size(args, policy.as_deref()).is_some());
                 let reuse = track
-                    && session.demand_poll.as_deref().is_some_and(|(version, day, marker)| {
-                        if *day != ledger.day || since.is_none_or(|s| s != token(version)) {
-                            return false;
-                        }
-                        match demand.marker.skipped_since(marker) {
-                            Some(skipped) => winner || skipped == 0,
-                            None => {
-                                winner
-                                    && assigned_only
-                                    && ledger
-                                        .demand_totals_since(marker, &demand.marker)
-                                        .is_some_and(|(_, mut changes)| changes.all(|(change, _)| !change.assigned))
+                    && session.subscription.as_deref().and_then(|s| s.demand.as_ref()).is_some_and(
+                        |(version, day, marker)| {
+                            if *day != ledger.day || since.is_none_or(|s| s != token(version)) {
+                                return false;
                             }
-                        }
-                    });
+                            match demand.marker.skipped_since(marker) {
+                                Some(skipped) => winner || skipped == 0,
+                                None => {
+                                    winner
+                                        && assigned_only
+                                        && ledger
+                                            .demand_totals_since(marker, &demand.marker)
+                                            .is_some_and(|(_, mut changes)| changes.all(|(change, _)| !change.assigned))
+                                }
+                            }
+                        },
+                    );
                 let mut page = if reuse {
                     json!({"unchanged":true})
                 } else if let Some(p) = &policy {
@@ -2560,11 +2627,7 @@ impl Tool {
                 }
                 if track && let Some(version) = &revision {
                     let poll = (version.clone(), ledger.day, demand.marker.clone());
-                    if let Some(prior) = session.demand_poll.as_deref_mut() {
-                        *prior = poll;
-                    } else {
-                        session.demand_poll = Some(Box::new(poll));
-                    }
+                    session.subscription.get_or_insert_default().demand = Some(poll);
                 }
                 if let Some(poll) = poll {
                     page["poll"] = poll.into();
@@ -2575,6 +2638,8 @@ impl Tool {
                 }
                 Ok(page)
             }
+            "subscribe" => subscribe::subscribe(m, args, session, cache.input_waiting),
+            "simulate" => simulate::simulate(snapshot(m, arg("revision"), &mut revision)?, args),
             "plan_work" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let range = (arg("cursor"), args["scan"].as_u64().unwrap_or(256) as usize);
@@ -4924,6 +4989,7 @@ struct Ranking {
     thresholds: Vec<i64>,
     incremental: bool,
     tail: Option<DemandTail>,
+    programs: std::collections::BTreeMap<lines::Name, usize>,
 }
 
 struct DemandTail {
@@ -4955,6 +5021,7 @@ fn plan_work(
         rank.skipped += other.skipped;
         rank.total += other.total;
         rank.rows.extend(other.rows);
+        rank.programs.extend(other.programs);
         rank.thresholds.extend(other.thresholds);
     }
     rank.sort_rows(true);
@@ -4990,6 +5057,7 @@ fn scan_work(
     let (mut scanned, mut skipped) = (0, 0);
     let mut bytes = 0;
     for (_, id, c) in jobs.by_ref().take(scan) {
+        rescan::visited();
         if only.is_some_and(|proof| c.proof != proof) {
             continue;
         }
@@ -5083,14 +5151,16 @@ fn scan_work(
     }
     let next = jobs.next().map(|(place, ..)| place);
     let mut incremental = summary && !streaming && (partition.is_some() || only.is_some() || scanned >= 256);
+    let mut programs = std::collections::BTreeMap::new();
     rows.retain(|(proof, g)| {
         if ledger.rules(proof).is_some() {
             return true;
         }
-        incremental = false;
         skipped += g.orders;
+        programs.insert(proof.clone(), g.orders);
         false
     });
+    incremental &= programs.len() <= MAX_PROGRAMS;
     let mut rank = Ranking {
         screened,
         assigned_only,
@@ -5102,6 +5172,7 @@ fn scan_work(
         thresholds: Vec::new(),
         incremental,
         tail: None,
+        programs,
     };
     let partial = summary
         && (partition.is_some()
@@ -5130,6 +5201,8 @@ fn scan_work(
     }
     Ok(Some((rank, bytes)))
 }
+
+const MAX_PROGRAMS: usize = 640;
 
 fn fits_demand_cache(groups: usize, pairs: usize, key_budget: usize) -> bool {
     groups <= 640 && pairs <= 2048 && key_budget <= 192 * 1024
@@ -5253,8 +5326,20 @@ impl Ranking {
             }
             let i = match self.rows.iter().position(|(proof, _)| proof == c.proof) {
                 Some(i) => i,
+                None if ledger.rules(&c.proof).is_none() => {
+                    let known = self.programs.entry(c.proof.clone()).or_default();
+                    *known = known.checked_add_signed(orders)?;
+                    if *known == 0 {
+                        self.programs.remove(&c.proof);
+                    }
+                    if self.programs.len() > MAX_PROGRAMS {
+                        return None;
+                    }
+                    self.scanned = self.scanned.checked_add_signed(orders)?;
+                    self.skipped = self.skipped.checked_add_signed(orders)?;
+                    continue;
+                }
                 None => {
-                    ledger.rules(&c.proof)?;
                     let mut g = Group::default();
                     if self.tail.is_some() {
                         if changed || changes.peek().is_some() || self.rows.len() >= 640 {
@@ -5522,6 +5607,10 @@ impl Ranking {
         page["items"] = Value::Array(items);
         if self.assigned_only {
             page["assigned_only"] = json!(true);
+        }
+        if !self.programs.is_empty() {
+            page["programs"] = json!({"groups":self.programs.len(),"orders":self.programs.values().sum::<usize>(),
+                "undeclared":["input","environment","verdict_version"]});
         }
         if top == 0 {
             page["next_cursor"] = json!(self.next);
@@ -6078,6 +6167,7 @@ impl DraftCache {
         }
         let Some(rows) = ledger.dense_offers(who, scope != "assigned", scope != "open", None) else { return false };
         for (id, c) in rows {
+            rescan::visited();
             if let Some(group) = sweep.0.get_mut(c.proof) {
                 DraftSweep::collect(group, id, &c);
             }
@@ -6176,7 +6266,7 @@ impl DraftGroup {
             return None;
         }
         let picks = pick_cap(&self.prefix, cap, 64);
-        (complete || picks.len() == 64).then_some(picks)
+        (complete || picks.len() == 64.min(cap.saturating_mul(self.payer_bound))).then_some(picks)
     }
 
     fn refill(&mut self, ledger: &deals::Ledger, who: &str, cap: usize, positive: usize) -> Option<Vec<DraftEntry>> {
@@ -6191,6 +6281,7 @@ impl DraftGroup {
                 continue;
             }
             for (id, c) in ledger.proof_offers(who, assigned, u64::MAX) {
+                rescan::visited();
                 if rank.past_cutoff(c.amount, &id) {
                     break;
                 }
@@ -6236,6 +6327,7 @@ impl DraftGroup {
             }
             let (fee, payout) = c.reward.split_fee();
             let earned = payout.earned;
+            let known = self.prefix.iter().any(|(_, payer, _)| *payer == c.payer);
             if earned > 0 && !self.prefix.is_empty() {
                 let order = Reverse((earned, Reverse(lines::Name::from(id)), fee.sum(), payout.free));
                 match self.prefix.binary_search_by(|(old, ..)| old.cmp(&order)) {
@@ -6253,7 +6345,9 @@ impl DraftGroup {
                 scanned += 1;
                 if earned != 0 {
                     positive += 1;
-                    self.payer_bound = self.payer_bound.saturating_add(1);
+                    if !known {
+                        self.payer_bound = self.payer_bound.saturating_add(1);
+                    }
                     if let Some(choices) = self.alternatives.get_mut() {
                         choices.add(id, fee.sum(), payout, &c.payer, c.assigned, 64);
                         extended = true;
@@ -6465,6 +6559,7 @@ impl DraftGroup {
             choices.0.extend(self.prefix.iter().filter(|(_, payer, _)| covered.contains_key(payer.as_str())).cloned());
         }
         let mut consider = |id: &str, c: deals::ClaimView<'_>| {
+            rescan::visited();
             if c.proof == self.proof && !covered.contains_key(c.payer) {
                 let (fee, payout) = c.reward.split_fee();
                 if payout.earned > 0 {
@@ -6937,7 +7032,7 @@ fn draft_above(
             let matches = counts.map(|n| (0..2).filter(|&i| sides[i]).map(|i| n[i]).sum());
             let mut payer_bound = usize::MAX;
             if let Some(rows) = ledger.dense_offers(who, public, assigned, matches) {
-                let track_payers = compare || !session.draft.recent.is_empty();
+                let track_payers = compare || max_per_payer < 64 || !session.draft.recent.is_empty();
                 let mut sweep = (max_per_payer == 64
                     && session.draft.recent.len() == 2
                     && session
@@ -6950,6 +7045,7 @@ fn draft_above(
                 let mut cutoff = None;
                 let mut matches = rows
                     .filter(|(id, c)| {
+                        rescan::visited();
                         if c.proof == proof {
                             return true;
                         }
@@ -7012,7 +7108,7 @@ fn draft_above(
                         continue;
                     }
                     let offers = ledger.proof_offers(who, i == 1, cached.map_or(u64::MAX, |g| g.most));
-                    for (id, c) in offers.filter(|(_, c)| c.proof == proof).take(count) {
+                    for (id, c) in offers.inspect(|_| rescan::visited()).filter(|(_, c)| c.proof == proof).take(count) {
                         let (fee, payout) = count_reward(c.reward);
                         if payout.earned > 0 {
                             prefix.add(&id, fee, payout, c.payer, !c.by.is_empty());
@@ -10549,6 +10645,7 @@ struct RouterCache {
     demand: [Option<Box<Demand>>; 2],
     recent_demand: std::collections::VecDeque<(usize, Box<Demand>)>,
     demand_admissions: u8,
+    input_waiting: bool,
     buyer_remaining: Option<u64>,
     ledger_limit: Option<u64>,
     baseline: Option<Box<PhaseBaseline>>,
@@ -11905,8 +12002,8 @@ struct Session {
     policy: Option<Rc<SavedPolicy>>,
     window_poll: Option<Box<WindowPoll>>,
     receipt_ids: Option<Box<ReceiptIds>>,
-    demand_poll: Option<Box<(String, u64, deals::DemandMarker)>>,
     demand_policy: Option<Rc<DemandPolicy>>,
+    subscription: Option<Box<subscribe::Subscription>>,
     draft: DraftCache,
 }
 
@@ -12387,6 +12484,15 @@ fn dispatch(
                                 structured_only,
                             );
                         }
+                        if tool.0 == "subscribe" {
+                            navigation::entered(
+                                route,
+                                args,
+                                fields,
+                                structured_only,
+                                &mut meta[navigation::KEY]["_links"],
+                            );
+                        }
                         if tool.0 == "demand" && fields["assigned_only"] == true {
                             navigation::draft_forms(
                                 route,
@@ -12522,7 +12628,7 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
     let mut m = if actor.is_some() { Market::open(folder)? } else { Market::connect(folder) };
     m.deals = m.deals.with_sync().with_batched_snapshots();
     m.needs = m.needs.with_sync();
-    let mut input = io::stdin().lock();
+    let mut input = io::BufReader::new(io::stdin().lock());
     let mut output = io::stdout().lock();
     let mut sessions: Vec<_> =
         (0..count).map(|i| Session { slot: (count > 1).then_some(i as u8), ..Session::default() }).collect();
@@ -12543,6 +12649,7 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
             previous_large = false;
             continue;
         }
+        cache.input_waiting = !input.buffer().is_empty();
         let request = serde_json::from_slice::<Value>(&line);
         recycle_input(&mut line, &mut previous_large);
         let response = match request {
@@ -13605,6 +13712,7 @@ fn partial_demand_matches_full_order_and_all_cost_thresholds() {
                 thresholds: Vec::new(),
                 incremental: false,
                 tail: None,
+                programs: Default::default(),
             };
             let mut expected: Vec<_> =
                 rank.rows.iter().map(|(p, g)| (std::cmp::Reverse(g.score(screened)), p.clone())).collect();
