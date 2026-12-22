@@ -1075,7 +1075,9 @@ impl Tool {
                 }
                 OrderGroups => order_schema(),
                 Listings => json!({"type":"array","minItems":1,"maxItems":MAX_LISTINGS,
-                    "items":{"oneOf":[PUBLISH_NEED.schema(None)["inputSchema"],PUBLISH_PRODUCT.schema(None)["inputSchema"]]}}),
+                    "items":{"oneOf":[PUBLISH_NEED.schema(None)["inputSchema"],PUBLISH_PRODUCT.schema(None)["inputSchema"],
+                    {"type":"string","description":"ID wants OUTPUT BUDGET [INPUT] or ID gives OUTPUT COST [INPUT]. Single spaces, public item IDs, integer points 0..1000000000.",
+                    "pattern":"^[a-zA-Z0-9가-힣.-]+ (wants|gives) [a-zA-Z0-9가-힣.-]+ (0|[1-9][0-9]{0,8}|1000000000)( [a-zA-Z0-9가-힣.-]+)?$"}]}}),
                 Drafts => json!({"type":"array","minItems":1,"maxItems":MAX_PLANS,
                     "items":draft_item().schema(None)["inputSchema"]}),
                 Name | OptionalName => {
@@ -1525,7 +1527,9 @@ impl Tool {
                     Listings => v.as_array().is_some_and(|items| {
                         (1..=MAX_LISTINGS).contains(&items.len())
                             && items.iter().all(|item| {
-                                if item.get("wants").is_some() {
+                                if let Some(row) = item.as_str() {
+                                    compact_listing(row).is_some()
+                                } else if item.get("wants").is_some() {
                                     PUBLISH_NEED.valid_fields(item)
                                 } else {
                                     PUBLISH_PRODUCT.valid_fields(item)
@@ -2445,7 +2449,41 @@ impl Tool {
     }
 }
 
-fn publish_listings(m: &mut Market, actor: Option<&str>, args: &Value) -> Result<Value, String> {
+struct CompactListing<'a> {
+    id: &'a str,
+    need: bool,
+    output: &'a str,
+    points: u64,
+    input: Option<&'a str>,
+}
+
+fn compact_listing(row: &str) -> Option<CompactListing<'_>> {
+    let mut fields = row.split(' ');
+    let id = fields.next()?;
+    let need = match fields.next()? {
+        "wants" => true,
+        "gives" => false,
+        _ => return None,
+    };
+    let output = fields.next()?;
+    let digits = fields.next()?;
+    let input = fields.next();
+    if fields.next().is_some()
+        || id.is_empty()
+        || lines::events::name(id, lines::events::NAME).is_err()
+        || !good(output)
+        || input.is_some_and(|s| !good(s))
+        || digits.len() > 10
+        || (digits.starts_with('0') && digits != "0")
+        || !digits.as_bytes().first()?.is_ascii_digit()
+    {
+        return None;
+    }
+    let points = digits.parse().ok().filter(|&n| n <= 1_000_000_000)?;
+    Some(CompactListing { id, need, output, points, input })
+}
+
+fn publish_listings(m: &mut Market, actor: Option<&str>, args: &mut Value) -> Result<Value, String> {
     use std::fmt::Write as _;
     let who = actor.filter(|s| good(s)).ok_or("invalid market actor")?;
     let batch = args.get("items").and_then(Value::as_array);
@@ -2453,9 +2491,10 @@ fn publish_listings(m: &mut Market, actor: Option<&str>, args: &Value) -> Result
     let mut lines = String::new();
     let preview =
         if batch.is_some() && args.get("commit_revision").is_none() { Some(m.needs.read_versioned()?) } else { None };
-    let mut ids = std::collections::HashSet::new();
+    let mut ids = std::collections::HashSet::with_capacity(if items.len() > 1 { items.len() } else { 0 });
     for (index, item) in items.iter().enumerate() {
-        let id = item["id"].as_str().ok_or("missing listing ID")?;
+        let row = item.as_str().and_then(compact_listing);
+        let id = row.as_ref().map(|r| r.id).or_else(|| item["id"].as_str()).ok_or("missing listing ID")?;
         lines::events::name(id, lines::events::NAME)?;
         if items.len() > 1 && !ids.insert(id) {
             return Err(format!("duplicate listing at items[{index}]"));
@@ -2466,12 +2505,20 @@ fn publish_listings(m: &mut Market, actor: Option<&str>, args: &Value) -> Result
             }
             continue;
         }
-        let (kind, inputs, outputs, price, op) = if item.get("wants").is_some() {
+        let need = row.as_ref().map_or_else(|| item.get("wants").is_some(), |r| r.need);
+        let (kind, inputs, outputs, price, op) = if need {
             ("need", "has", "wants", "budget", "cost<=")
         } else {
             ("product", "takes", "gives", "cost", "cost=")
         };
         write!(lines, "{kind} {id} by {who}").unwrap();
+        if let Some(row) = row {
+            if let Some(input) = row.input {
+                write!(lines, " {inputs} {input}").unwrap();
+            }
+            writeln!(lines, " {outputs} {} {op}{}", row.output, row.points).unwrap();
+            continue;
+        }
         for field in [inputs, outputs] {
             if let Some(goods) = item[field].as_array().filter(|xs| !xs.is_empty()) {
                 write!(lines, " {field}").unwrap();
@@ -2494,6 +2541,8 @@ fn publish_listings(m: &mut Market, actor: Option<&str>, args: &Value) -> Result
             if args.get("wants").is_some() { json!({"name":"quote","arguments":{"need":args["id"]}}) } else { gaps };
         return Ok(json!({"id":args["id"],"author":who,"status":"published","next":next}));
     }
+    drop(ids);
+    drop(args["items"].take());
     let revision = args["commit_revision"].as_str().ok_or("expected commit revision")?;
     let next = m.needs.add_at(&lines, revision)?;
     Ok(json!({"author":who,"count":count,"status":"published","commit_revision":next,"next":gaps}))

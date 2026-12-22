@@ -7334,3 +7334,46 @@ fn signed_listings_guard_the_whole_batch() {
     let gaps = session(&dir.0, &[], vec![("gaps", json!({"top":0}))]);
     assert_eq!(gaps[0]["result"]["structuredContent"]["too_dear_count"], 511);
 }
+
+#[test]
+fn compact_listings_are_exact_and_cannot_change_actor() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-compact-listings-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let actor = &["--as", "agent"][..];
+    let call = |args| session(&dir.0, actor, vec![("publish_many", args)]).remove(0);
+    let items = json!(["n wants 보고서 0 raw","p gives 보고서 1000000000 raw",{"id":"n2","wants":["vpn"],"budget":4},"v gives vpn 3"]);
+    let preview = call(json!({"items":items}));
+    let rev = &preview["result"]["structuredContent"]["commit_revision"];
+    assert!(rev.is_string(), "{preview}");
+    for row in [
+        "",
+        "x wants api 01",
+        "x wants api -1",
+        "x wants api +2",
+        "x wants api 1000000001",
+        "x gives by 3",
+        "x gives api 4 takes",
+        "x wants api 3 by mal",
+        "x gives api 5\nneed z",
+        "x wants  api 0",
+        "x wants api 4 ",
+        "x gives api 3 #",
+        "x gives api 3 a b",
+        "x sells api 4",
+        "x wants api 4.0",
+        " wants api 1",
+    ] {
+        let r = call(json!({"items":[items[0],row],"commit_revision":rev}));
+        assert_eq!(r["error"]["code"], -32602, "{row:?}");
+    }
+    let conflict = call(json!({"items":[items[2],"n2 gives other 1"],"commit_revision":rev}));
+    assert_eq!(conflict["result"]["isError"], true);
+    let path = dir.0.join("market.needs");
+    assert_eq!(fs::read(&path).unwrap(), b"");
+    let result = call(json!({"items":items,"commit_revision":rev}));
+    assert_eq!(result["result"]["structuredContent"]["count"], 4);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "need n by agent has raw wants 보고서 cost<=0\nproduct p by agent takes raw gives 보고서 cost=1000000000\nneed n2 by agent wants vpn cost<=4\nproduct v by agent gives vpn cost=3\n"
+    );
+}
