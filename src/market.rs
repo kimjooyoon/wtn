@@ -1207,13 +1207,10 @@ pub(crate) fn praise(document: &Document, deals: &Ledger, product: &Statement, e
 }
 
 fn has_failed(deals: &Ledger, product: &Statement, buyer: &str) -> Option<Phase> {
-    let is_it = |(id, claim): &(String, Claim)| {
-        claim.by == product.by
-            && parts(id).1 == product.name
-            && matches!(claim.phase, Phase::Paid | Phase::Refuted | Phase::Ignored)
-    };
-    let is_known = deals.failed(product.by, product.name) > 0;
-    let last = is_known.then(|| deals.bought(buyer).find(is_it)).flatten()?.1.phase;
+    if deals.failed(product.by, product.name) == 0 {
+        return None;
+    }
+    let last = deals.last_order(buyer, product.by, product.name)?;
     (last != Phase::Paid).then_some(last)
 }
 
@@ -1263,7 +1260,9 @@ fn open_offers_at(
                 }
                 return false;
             }
-            if gone.contains(product.name) || cancelled.contains(&(product.by.into(), product.name.into())) {
+            if gone.contains(product.name)
+                || (!cancelled.is_empty() && cancelled.contains(&(product.by.into(), product.name.into())))
+            {
                 return false;
             }
             let has_failed = has_failed(deals, product, &buyer);

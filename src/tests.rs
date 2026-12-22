@@ -1663,6 +1663,30 @@ fn who_lost_a_dispute_is_told_about() {
 }
 
 #[test]
+fn quotes_follow_the_latest_outcome_across_unrelated_purchases() {
+    let folder = Folder::new("order_history");
+    let needs = "product p by bob gives x cost=5\nproduct q by rex gives x cost=9\nneed n by ann wants x";
+    let mut log = String::from("deposit ann 1000\ndeposit bob 1000\ndeposit rex 1000\ndeposit eve 1000\n");
+    log.push_str("offer old.p ann 5 bob\nday\nday\ncancel old.p ann\n");
+    log.push_str("offer other.p eve 5 bob\nclaim other.p bob\n");
+    log.push_str(&"day\n".repeat(8));
+    for i in 0..64 {
+        log.push_str(&format!("offer u{i}.r ann 5 bob\ncancel u{i}.r ann\n"));
+    }
+    let mut market = folder.market(needs, &log);
+    let quote = |market: &mut Market| market.ask("quote", "n").unwrap().parse::<lines::Value>().unwrap();
+    let before = quote(&mut market);
+    assert_eq!(before["offers"][0], "offer n.q ann 9 rex");
+    market.ask("add", "offer retry.1.p ann 5 bob\nclaim retry.1.p bob").unwrap();
+    market.ask("add", &"day\n".repeat(8)).unwrap();
+    market.ask("add", "offer later.p ann 5 bob\ncancel later.p ann").unwrap();
+    let after = quote(&mut market);
+    assert_eq!(after["offers"][0], "offer n.p ann 5 bob");
+    assert_ne!(before["quote_id"], after["quote_id"]);
+    assert!(market.ask("batch", before["buy"].as_str().unwrap()).unwrap().starts_with("error: "));
+}
+
+#[test]
 fn who_was_ignored_goes_elsewhere_until_they_say_otherwise() {
     let folder = Folder::new("ignored");
     let needs = "product p by bob gives x cost=5\nproduct q by rex gives x cost=9\nneed n by ann wants x\nneed m by ann wants x\n";
