@@ -6218,17 +6218,42 @@ impl DraftChoices {
         let mut counts = vec![0usize; limit];
         let mut earned = vec![0u64; limit];
         let mut assigned = vec![0u64; limit];
-        let mut largest = vec![0u64; limit];
+        let mut largest = [0u64; 64];
         let mut payers = std::collections::HashMap::new();
-        for (Reverse((amount, ..)), payer, by_maker) in rows.iter() {
+        let (head, tail) = rows.split_at(rows.len().min(limit));
+        for (Reverse((amount, ..)), payer, by_maker) in head {
             let (prior, total) = payers.entry(payer).or_insert((0usize, 0u64));
+            counts[*prior] += 1;
+            earned[*prior] += amount;
+            if *by_maker {
+                *total += amount;
+                assigned[*prior] += amount;
+                largest[*prior] = largest[*prior].max(*total);
+            }
+            *prior += 1;
+        }
+        for i in 1..limit {
+            counts[i] += counts[i - 1];
+            earned[i] += earned[i - 1];
+            assigned[i] += assigned[i - 1];
+            largest[i] = largest[i].max(largest[i - 1]);
+        }
+        let mut open = limit;
+        for (Reverse((amount, ..)), payer, by_maker) in tail {
+            while open > 0 && counts[open - 1] == limit {
+                open -= 1;
+            }
+            if open == 0 {
+                break;
+            }
+            let (prior, total) = payers.entry(payer).or_insert((0usize, 0u64));
+            if *prior >= open {
+                continue;
+            }
             if *by_maker {
                 *total += amount;
             }
-            for i in *prior..limit {
-                if counts[i] == limit {
-                    break;
-                }
+            for i in *prior..open {
                 counts[i] += 1;
                 earned[i] += amount;
                 if *by_maker {
@@ -6237,9 +6262,6 @@ impl DraftChoices {
                 }
             }
             *prior += 1;
-            if counts[0] == limit {
-                break;
-            }
         }
         for (sum, top) in assigned.iter_mut().zip(largest) {
             *sum -= top;
@@ -13078,6 +13100,55 @@ fn full_sweep_covers_page_boundaries_and_respects_the_cache_budget() {
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn payer_curves_match_independent_caps_with_open_and_assigned_orders() {
+    use std::cmp::Reverse;
+    for width in [1usize, 2, 3, 7, 31, 64, 97] {
+        let rows: Vec<DraftEntry> = (0usize..257)
+            .map(|i| {
+                let payer = if i < 70 && width == 7 { 0 } else { (i * 31 + i / 3) % width };
+                (
+                    Reverse((1_000_000_000 - (i / 4) as u64, Reverse(format!("id{i:03}").into()), 0, 0)),
+                    format!("p{payer}").into(),
+                    i % 5 != 1,
+                )
+            })
+            .collect();
+        for limit in 1usize..=64 {
+            for len in [0, limit - 1, limit, limit + 1, rows.len()] {
+                let input = &rows[..len];
+                let curve = DraftChoices::compare(Cow::Borrowed(input), limit);
+                for cap in 1..=limit {
+                    let mut by_payer = std::collections::BTreeMap::new();
+                    let (mut count, mut earned) = (0usize, 0u64);
+                    for (Reverse((amount, ..)), payer, assigned) in input {
+                        let (used, total) = by_payer.entry(payer).or_insert((0usize, 0u64));
+                        if *used == cap {
+                            continue;
+                        }
+                        *used += 1;
+                        earned += amount;
+                        if *assigned {
+                            *total += amount;
+                        }
+                        count += 1;
+                        if count == limit {
+                            break;
+                        }
+                    }
+                    let sum = by_payer.values().map(|(_, n)| n).sum::<u64>();
+                    let largest = by_payer.values().map(|(_, n)| *n).max().unwrap_or(0);
+                    assert_eq!(
+                        (curve.counts[cap - 1], curve.earned[cap - 1], curve.assigned_without_largest[cap - 1]),
+                        (count, earned, sum - largest),
+                        "width={width} limit={limit} len={len} cap={cap}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
