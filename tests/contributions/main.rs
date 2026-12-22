@@ -2,6 +2,7 @@
 #[path = "../agent/mod.rs"]
 mod agent;
 mod bodies;
+mod floors;
 
 use agent::{Agent, Market};
 use serde_json::{Value, json};
