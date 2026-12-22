@@ -965,6 +965,12 @@ const TOOLS: &[Tool] = &[
                     "Save one eligible preview in this session for commit_exact. Replaces the previous preparation. Cannot combine with commit_revision.",
                 ),
             ),
+            (
+                "range_groups",
+                Flag(
+                    "With range_ids and prepare, allow ids.ranges in review order for up to 256 disjoint numeric ranges. Expand in order before pairing sources. Otherwise keep range_ids format.",
+                ),
+            ),
             RANGE_IDS,
             (
                 "compact",
@@ -1636,6 +1642,9 @@ impl Tool {
             }
             let formats =
                 ["compact", "packed", "range_ids", "summary"].iter().filter(|&&field| args[field] == true).count();
+            if args["range_groups"] == true && (args["prepare"] != true || args["range_ids"] != true) {
+                return false;
+            }
             if (args.get("max_event_bytes").is_some() && (args["prepare"] != true || (since && !retain)))
                 || ((args["with_earnings"] == true || args["observe_on_error"] == true)
                     && args.get("commit_revision").is_none())
@@ -3873,6 +3882,36 @@ fn uncertain_receipt(
         "retry":false,"error":error});
     result["verify_ids"] = ids();
     Ok(result)
+}
+
+fn ordered_groups(text: &str) -> Option<Value> {
+    if text.len() < 160 {
+        return None;
+    }
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    let mut offset = 0;
+    let mut previous = "";
+    for id in text.split(' ') {
+        if id <= previous {
+            if ranges.len() >= 255 || offset == 0 {
+                return None;
+            }
+            ranges.push(ordered_range(text[start..offset - 1].split(' '))?);
+            start = offset;
+        }
+        offset += id.len() + 1;
+        previous = id;
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+    ranges.push(ordered_range(text[start..].split(' '))?);
+    if !disjoint_ranges(ranges.iter()) {
+        return None;
+    }
+    let grouped = json!({"ranges":ranges});
+    (json_bytes(&grouped) < text.len()).then_some(grouped)
 }
 
 fn published_names(events: &str, range: bool) -> Value {
@@ -9012,6 +9051,11 @@ fn exact_plan(
             summary,
             cost: cost as i64,
         }));
+        if args["range_groups"] == true
+            && let Some(groups) = result["ids"].as_str().and_then(ordered_groups)
+        {
+            result["ids"] = groups;
+        }
         return Ok(result);
     }
     if commit.is_some() {
@@ -15130,6 +15174,18 @@ fn disjoint_candidates_require_a_common_prefix_and_nonintersecting_bounds() {
     assert!(!disjoint_candidates(&[plan("j", "9", 2), plan("j", "10", 1)]));
     assert!(!disjoint_candidates(&[plan("j", "1", 0)]));
     assert!(!disjoint_candidates(&[json!({"candidates":["j1"]})]));
+}
+
+#[test]
+fn ordered_groups_preserve_rank_and_reject_overlapping_or_irregular_runs() {
+    let run = |first: usize| (first..first + 96).step_by(3).map(|n| format!("한{n:03}")).collect::<Vec<_>>().join(" ");
+    let (a, b, c) = (run(2), run(1), run(0));
+    let grouped = ordered_groups(&format!("{a} {b} {c}")).unwrap();
+    let expected = [2, 1, 0].map(|i| json!({"prefix":"한","first":format!("{i:03}"),"count":32,"step":3}));
+    assert_eq!(grouped["ranges"], json!(expected));
+    for input in [format!("{a} {a}"), format!("{a} {b} x"), format!("{a}  {b}"), a] {
+        assert!(ordered_groups(&input).is_none());
+    }
 }
 
 #[test]

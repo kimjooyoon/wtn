@@ -337,16 +337,6 @@ pub(super) fn transitions(
                     json!({"id":value["id"],"reward":value["gross"],"review_id":value["review_id"]}),
                 );
             }
-            "reuse_exact"
-                if write
-                    && value["eligible"] == true
-                    && session
-                        .pending
-                        .as_ref()
-                        .is_some_and(|p| value["ticket"] == *p.ticket && value["revision"] == p.revision) =>
-            {
-                links["review"] = call(slot, "commit_exact", json!({"ticket":value["ticket"]}));
-            }
             "reuse_costs" if write => links["inspect"] = catalog(slot, &["reuse_exact"]),
             "work" => links["inspect"] = catalog(slot, &["preview", "draft_plan", "match_work"]),
             "demand" => links["inspect"] = catalog(slot, &["plan_work", "draft_plan", "draft_plans"]),
@@ -354,6 +344,44 @@ pub(super) fn transitions(
                 links["reconcile"] = catalog(slot, &["activity", "earnings", "phases", "receipts"])
             }
             _ => {}
+        }
+        if write && matches!(name, "reuse_exact" | "commit_exact") {
+            let preview = if name == "commit_exact" { &value["next"] } else { value };
+            if preview["eligible"] == true
+                && let Some(batch) = session.pending.as_ref()
+                && preview["ticket"] == *batch.ticket
+                && preview["revision"] == batch.revision
+            {
+                let ticket = &preview["ticket"];
+                links["review"] = call(slot, "commit_exact", json!({"ticket":ticket}));
+                if let (Some(terms), Some(set)) = (&batch.retained, &session.retained)
+                    && set.revision == batch.revision
+                    && !batch.groupable
+                {
+                    let remaining = if set.sequential.is_some() { set.ids.len() } else { set.ranked.len() }
+                        .saturating_sub(set.paid);
+                    if remaining > usize::from(batch.count) {
+                        let mut next =
+                            call(slot, "commit_exact", json!({"ticket":ticket,"prepare_next":true,"range_ids":true}));
+                        next["params"]["_meta"][STRUCTURED] = true.into();
+                        next["requires_review"] = true.into();
+                        links["review_and_prepare_next"] = next;
+                        if batch.count == terms.limit.get() && preview.get("policy_index").is_none() {
+                            let budget = terms.budget.map_or(super::LIMIT, |n| n.get() as usize);
+                            let mut plan = read_link(
+                                slot,
+                                "reuse_exact",
+                                json!({"resume":set.token,"if_revision":batch.revision,
+                                "unit_cost":terms.unit,"min_margin":terms.minimum,"limit":remaining.min(32768),
+                                "max_event_bytes":budget,"range_ids":true,"range_groups":true,"prepare":true}),
+                                true,
+                            );
+                            plan["replaces_ticket"] = true.into();
+                            links["preview_batch"] = plan;
+                        }
+                    }
+                }
+            }
         }
         if let Some(review) = links.get_mut("review") {
             review["requires_review"] = true.into();
@@ -366,6 +394,61 @@ pub(super) fn transitions(
 mod tests {
     use super::*;
     use crate::market::Market;
+    #[test]
+    fn retained_links_preview_a_larger_batch_and_review_each_ticket_once() {
+        let dir = std::env::temp_dir().join(format!("wtn-batch-links-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("market.deals");
+        let hash = format!("sha256-{}", deals::hash(b"x"));
+        let initial = format!(
+            "deposit p 1000\noffer src p 10 {hash}\nprove src m 78\noffer a p 80 {hash}\noffer b p 60 {hash}\noffer c p 20 {hash}\noffer outside p 200 {hash}\n"
+        );
+        std::fs::write(&path, &initial).unwrap();
+        let mut m = Market::connect(dir.to_str().unwrap());
+        let mut slots = [0, 1].map(|i| Session { slot: Some(i), ready: true, ..Session::default() });
+        let mut cache = Default::default();
+        let mut follow = |link: &Value| {
+            let req = json!({"jsonrpc":"2.0","id":1,"method":link["method"],"params":link["params"]});
+            let mut r = super::super::reply(&mut m, Some("m"), false, &mut slots, &mut cache, req).unwrap();
+            assert!(r["result"].is_object(), "{r}");
+            r["result"].take()
+        };
+        let links = |r: &Value| r["_meta"][KEY]["_links"].clone();
+        let first = follow(&call(
+            Some(1),
+            "reuse_exact",
+            json!({"prepare":true,"retain":true,"candidates":["c","a","b"],
+            "unit_cost":2,"min_margin":3,"limit":1,"max_event_bytes":28}),
+        ));
+        let batch = &links(&first)["preview_batch"];
+        assert_eq!(batch["params"]["_meta"][SLOT], 1);
+        assert_eq!(batch["replaces_ticket"], true);
+        let args = &batch["params"]["arguments"];
+        assert_eq!(args["limit"], 3);
+        assert_eq!(args["max_event_bytes"], 28);
+        assert_eq!(args["if_revision"], first["structuredContent"]["revision"]);
+        let larger = follow(batch);
+        assert_eq!(larger["structuredContent"]["ids"], "a b", "{larger}");
+        assert_eq!(follow(&links(&first)["review"])["isError"], true);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+        let pay = &links(&larger)["review_and_prepare_next"];
+        assert_eq!(pay["requires_review"], true);
+        let paid = follow(pay);
+        assert_eq!(paid["structuredContent"]["next"]["ids"], "c", "{paid}");
+        assert_eq!(links(&paid)["review"]["requires_review"], true);
+        assert!(links(&paid).get("preview_batch").is_none());
+        assert!(links(&paid).get("review_and_prepare_next").is_none());
+        assert_eq!(follow(pay)["isError"], true);
+        let last = follow(&links(&paid)["review"]);
+        assert_eq!(last["structuredContent"]["status"], "paid");
+        assert!(links(&last).get("review").is_none());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{initial}reuse a m src\nreuse b m src\nreuse c m src\n")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn navigation_follows_start_without_prior_tool_names() {
         let dir = std::env::temp_dir().join(format!("wtn-nav-{}", std::process::id()));
