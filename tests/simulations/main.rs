@@ -3,6 +3,7 @@
 mod competition;
 mod cost;
 mod history;
+mod menus;
 mod plans;
 mod reports;
 

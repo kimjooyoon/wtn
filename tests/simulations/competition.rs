@@ -108,7 +108,7 @@ struct Run {
 
 // `rule` None is what a supplier can ask today: `draft_plan` margin of reward and cost, nothing of rivals.
 fn run(name: &str, market: &Market, seed: u64, missed: Option<u64>) -> Run {
-    let dir = Dir::new(&format!("competition-{name}-{seed}-{}", missed.map_or(101, |m| m)));
+    let dir = Dir::new(&format!("competition-{name}-{seed}-{}", missed.unwrap_or(101)));
     let mut ledger = format!("deposit buyer {}\n", market.reward.iter().sum::<u64>());
     for i in 0..SUPPLIERS {
         ledger += &format!("deposit s{i} 1\n");
@@ -136,8 +136,8 @@ fn run(name: &str, market: &Market, seed: u64, missed: Option<u64>) -> Run {
     };
     let mut spent = [0; SUPPLIERS];
     let (mut duplicate_cost, mut undelivered, mut refused) = (0, 0, 0);
-    for k in 0..ORDERS {
-        let mut workers: Vec<usize> = (0..SUPPLIERS).filter(|i| choice[k] >> i & 1 == 1).collect();
+    for (k, chosen) in choice.iter().enumerate() {
+        let mut workers: Vec<usize> = (0..SUPPLIERS).filter(|i| chosen >> i & 1 == 1).collect();
         for &i in &workers {
             spent[i] += market.offers[i][k].cost;
         }
