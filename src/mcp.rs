@@ -7406,20 +7406,47 @@ impl RetainedIds {
         }
     }
 
+    fn decimal_key(n: u32, width: usize) -> (u32, usize) {
+        let len = width.max(n.max(1).ilog10() as usize + 1);
+        (n * 10u32.pow((9 - len) as u32), len)
+    }
+
+    fn position(&self, suffix: &str) -> Option<usize> {
+        let number = |width: usize| {
+            if !(width..=9).contains(&suffix.len())
+                || suffix.starts_with('+')
+                || (suffix.len() > width && suffix.starts_with('0'))
+            {
+                return None;
+            }
+            suffix.parse::<u32>().ok()
+        };
+        match self {
+            Self::Names(ids) => ids.binary_search_by(|id| id.as_str().cmp(suffix)).ok(),
+            Self::Range { first, step, count, width } => {
+                let offset = number(*width)?.checked_sub(*first)?;
+                if offset == 0 {
+                    return Some(0);
+                }
+                let i = offset.checked_div(*step)? as usize;
+                (i < *count && offset.is_multiple_of(*step)).then_some(i)
+            }
+            Self::Numbers { values, width } => {
+                let key = |&n: &u32| Self::decimal_key(n, *width);
+                values.binary_search_by_key(&key(&number(*width)?), key).ok()
+            }
+        }
+    }
+
     fn numbers(first: &str, step: i64, ranks: Vec<usize>) -> Self {
         let width = first.len();
         let start = first.parse::<i64>().unwrap();
         let number = |i: usize| u32::try_from(start + step * i as i64).unwrap();
         let low = number(ranks[0]);
         let high = number(*ranks.last().unwrap());
-        let digits = |v: u32| width.max(v.max(1).ilog10() as usize + 1);
-        let max_digits = digits(high);
-        if digits(low) != max_digits {
+        if Self::decimal_key(low, width).1 != Self::decimal_key(high, width).1 {
             let mut values: Box<[u32]> = ranks.into_iter().map(number).collect();
-            values.sort_unstable_by_key(|&n| {
-                let len = digits(n);
-                (n * 10u32.pow((max_digits - len) as u32), len)
-            });
+            values.sort_unstable_by_key(|&n| Self::decimal_key(n, width));
             return Self::Numbers { values, width };
         }
         let stride = ranks.get(1).map_or(0, |&i| number(i) - low);
@@ -7513,13 +7540,11 @@ impl Arrivals {
         if self.revision != revision && self.marker.as_ref() != Some(&marker) {
             let mut keys = Vec::new();
             let mut sources = ledger.paid_sources(who);
-            let mut buffer = lines::Name::default();
-            for i in 0..self.ids.len() {
-                let id = self.ids.get(&self.prefix, i).resolve(&mut buffer);
-                let Some(c) = available_offer(ledger, id, who) else { continue };
+            let mut consider = |i: usize, id: &str| {
+                let Some(c) = available_offer(ledger, id, who) else { return };
                 let earned = c.reward.split_fee().1.earned;
                 if earned == 0 || !c.proof.starts_with("sha256-") {
-                    continue;
+                    return;
                 }
                 let key = (
                     Reverse(u32::try_from(earned).unwrap()),
@@ -7527,9 +7552,24 @@ impl Arrivals {
                     u16::try_from(i).unwrap(),
                 );
                 if sources.lookup(c.proof).is_none() {
-                    continue;
+                    return;
                 }
                 keys.push(key);
+            };
+            let count = self.ids.len();
+            if count >= 4096
+                && let Some(active) = ledger.proof_ids_below(who, count / 8)
+            {
+                for id in active {
+                    if let Some(i) = id.strip_prefix(&self.prefix).and_then(|s| self.ids.position(s)) {
+                        consider(i, &id);
+                    }
+                }
+            } else {
+                let mut buffer = lines::Name::default();
+                for i in 0..count {
+                    consider(i, self.ids.get(&self.prefix, i).resolve(&mut buffer));
+                }
             }
             keys.sort_unstable();
             self.sequential = None;
@@ -14284,8 +14324,59 @@ fn retained_numeric_storage_preserves_padding_and_lexical_ties() {
         assert!(!matches!(ids, RetainedIds::Names(_)));
         let mut buffer = lines::Name::default();
         let actual = (0..ids.len()).map(|i| ids.get("고객-", i).resolve(&mut buffer).to_string()).collect::<Vec<_>>();
+        for (i, id) in expected.iter().enumerate() {
+            let suffix = id.strip_prefix("고객-").unwrap();
+            assert_eq!(ids.position(suffix), Some(i));
+            assert_eq!(ids.position(&format!("0{suffix}")), None);
+            assert_eq!(ids.position(&format!("+{suffix}")), None);
+        }
         assert_eq!(actual, expected);
     }
+}
+
+#[test]
+fn sparse_retained_positions_match_direct_scan_after_cancellation() {
+    let mut ledger = deals::Ledger::default();
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    for line in ["deposit p 10000", &format!("offer src p 10 {proof}"), "prove src m 78"] {
+        ledger.add(0, line).unwrap();
+    }
+    for (id, by) in [
+        ("한001", ""),
+        ("한003", " m"),
+        ("한005", " n"),
+        ("한007", ""),
+        ("한0001", ""),
+        ("한01", ""),
+        ("한002", ""),
+        ("다003", ""),
+        ("한8191", ""),
+    ] {
+        ledger.add(0, &format!("offer {id} p 30{by} {proof}")).unwrap();
+    }
+    ledger.add(0, "cancel 한001 p").unwrap();
+    let mut names: Vec<_> = (0..4096).map(|i| lines::name!("{:03}", 2 * i + 1)).collect();
+    names.sort_unstable();
+    let sets = [
+        RetainedIds::Names(names),
+        RetainedIds::numbers("001", 2, (0..4096).collect()),
+        RetainedIds::numbers("0001", 2, (0..4096).collect()),
+    ]
+    .map(Rc::new);
+    let read = |ledger: &deals::Ledger| {
+        sets.each_ref().map(|ids| {
+            let mut set = Arrivals { prefix: "한".into(), ids: ids.clone(), ..Default::default() };
+            set.rank(ledger, "v", "m").map(|id| id.resolve(&mut lines::Name::default()).to_string()).collect::<Vec<_>>()
+        })
+    };
+    assert!(ledger.proof_ids_below("m", 512).is_none());
+    let direct = read(&ledger);
+    assert_eq!(direct[0], ["한003", "한007", "한8191"]);
+    assert_eq!(direct[1], direct[0]);
+    assert_eq!(direct[2], ["한0001", "한8191"]);
+    ledger.settle();
+    assert!(ledger.proof_ids_below("m", 512).is_some());
+    assert_eq!(read(&ledger), direct);
 }
 
 #[test]
