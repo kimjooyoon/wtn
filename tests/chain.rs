@@ -160,6 +160,10 @@ fn fixed_allocation_pins_owners_and_rejects_reissuance_after_expiry() {
         heads[0].clone()
     };
     let head = finalize(first);
+    let page: lines::Value = chain(&["b", "supply-many", &head, "bob", "ann"], "").parse().unwrap();
+    assert_eq!(page["items"][0]["first_block_available"]["free"], 50);
+    assert_eq!(page["items"][1]["available"]["earned"], 100);
+    assert_eq!(page["items"][0]["available"], page["items"][0]["first_block_available"]);
     market(&["market", "add", "pay ann bob 10 transfer"]);
     market(&["market", "add", "season"]);
     market(&["market", "add", "withdraw ann 5"]);
@@ -169,6 +173,7 @@ fn fixed_allocation_pins_owners_and_rejects_reissuance_after_expiry() {
     assert!(reject(&["other", "init-fixed", "market", a, b, c], "").contains("only keys"));
     let latest = finalize(chain(&["a", "propose", "market"], ""));
     assert!(reject(&["b", "supply", "ann", &head], "").contains("checkpoint"));
+    assert!(reject(&["b", "supply-many", &head, "bob", "ann"], "").contains("checkpoint"));
     let summary: lines::Value = chain(&["c", "supply", "ann", &latest], "").parse().unwrap();
     assert_eq!(summary["fixed"], true);
     assert_eq!(summary["first_block_available"]["earned"], 100);
@@ -178,6 +183,10 @@ fn fixed_allocation_pins_owners_and_rejects_reissuance_after_expiry() {
     assert_eq!(summary["issued"], lines::json!({"free":50,"earned":100}));
     assert_eq!(summary["expired"]["free"], 50);
     assert_eq!(summary["withdrawn"]["earned"], 5);
+    let page: lines::Value = chain(&["b", "supply-many", &latest, "ann", "bob"], "").parse().unwrap();
+    assert_eq!(page["items"][0]["usage"], summary["usage"]);
+    assert_eq!(page["expired"], summary["expired"]);
+    assert_eq!(page["withdrawn"], summary["withdrawn"]);
     let file = dir.0.join("market/market.deals");
     let base = fs::read_to_string(&file).unwrap();
     for event in ["grant bob 50", "deposit ann 5"] {
@@ -237,4 +246,29 @@ fn agent_genesis_binds_equal_wallets_and_pays_for_verified_work() {
     assert_eq!(supply("rewards")["available"]["earned"], 90);
     assert_eq!(supply("agent")["reserve_rewards"][1], "rewards");
     assert!(supply("agent")["available"]["earned"].as_u64().unwrap() > 0);
+    let ids = ["rewards", "agent", "reserve", "신규"];
+    let mut args = vec!["c", "supply-many", head.as_str()];
+    args.extend(ids);
+    let mut page: lines::Value = chain(&args, "").parse().unwrap();
+    let rows = page.as_object_mut().unwrap().remove("items").unwrap();
+    for (i, who) in ids.iter().enumerate() {
+        let mut restored = page.clone();
+        restored.as_object_mut().unwrap().extend(rows[i].as_object().unwrap().clone());
+        assert_eq!(restored, supply(who));
+    }
+    for bad in [vec![], vec!["agent", "agent"], vec![""], vec!["bad name"]] {
+        let mut args = vec!["c", "supply-many", &head];
+        args.extend(bad);
+        run(&dir, CHAIN, &args, "", false);
+    }
+    let names: Vec<_> = (0..257).map(|i| format!("wallet{i}")).collect();
+    let mut args = vec!["c", "supply-many", &head];
+    args.extend(names.iter().map(String::as_str));
+    assert!(run(&dir, CHAIN, &args, "", false).contains("256"));
+    args.pop();
+    let all: lines::Value = chain(&args, "").parse().unwrap();
+    assert_eq!(all["items"].as_array().unwrap().len(), 256);
+    assert_eq!(all["items"][255]["who"], "wallet255");
+    fs::remove_file(dir.0.join("c/1.block")).unwrap();
+    run(&dir, CHAIN, &args, "", false);
 }

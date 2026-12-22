@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const FILES: [&str; 2] = ["market.needs", "market.deals"];
 const LIMIT: u64 = 4 * 1024 * 1024;
-const HELP: &str = "wtn-chain NODE key | init MARKET PUBLIC_KEY... | init-fixed MARKET PUBLIC_KEY... | init-agents MARKET RESERVE KEY REWARDS KEY VALIDATOR_KEYS... | supply WHO [EXPECTED_HEAD] | propose MARKET | vote | commit | status [EXPECTED_HEAD] | restore NEW_FOLDER [EXPECTED_HEAD] | export HEIGHT";
+const HELP: &str = "wtn-chain NODE key | init MARKET PUBLIC_KEY... | init-fixed MARKET PUBLIC_KEY... | init-agents MARKET RESERVE KEY REWARDS KEY VALIDATOR_KEYS... | supply WHO [EXPECTED_HEAD] | supply-many EXPECTED_HEAD WHO... | propose MARKET | vote | commit | status [EXPECTED_HEAD] | restore NEW_FOLDER [EXPECTED_HEAD] | export HEIGHT";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -227,6 +227,27 @@ fn agent_split(ledger: &deals::Ledger, events: &str, wallets: &[String]) -> Resu
     Ok([reserve.clone(), rewards.clone()])
 }
 
+#[derive(Serialize)]
+struct SupplyPage<I: Iterator + Clone>
+where
+    I::Item: Serialize,
+{
+    #[serde(flatten)]
+    summary: lines::Value,
+    #[serde(serialize_with = "serialize_rows")]
+    items: I,
+}
+
+fn serialize_rows<I: Iterator + Clone, S: serde::Serializer>(
+    rows: &I,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    I::Item: Serialize,
+{
+    serializer.collect_seq(rows.clone())
+}
+
 fn run(node: &Path, args: &[String]) -> Result<String> {
     let command = args.first().ok_or(HELP)?.as_str();
     if command == "key" && args.len() == 1 {
@@ -280,13 +301,29 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
         publish(node, "genesis", &serde_json::to_vec(&genesis)?)?;
         return digest(&genesis);
     }
+    let wallets = match (command, &args[1..]) {
+        ("supply", [who] | [who, _]) => std::slice::from_ref(who),
+        ("supply-many", [_, names @ ..]) if (1..=256).contains(&names.len()) => {
+            let mut seen = BTreeSet::new();
+            for name in names {
+                lines::events::name(name, lines::events::NAME)?;
+                if name.is_empty() || !seen.insert(name) {
+                    return Err("expected distinct nonempty wallets".into());
+                }
+            }
+            names
+        }
+        ("supply-many", _) => return Err("supply-many requires a checkpoint and 1..256 wallets".into()),
+        _ => &[][..],
+    };
+    let balance = |ledger: &deals::Ledger, who: &str| ledger.purse(&deals::Place::Person(who.into()));
     let input = matches!(command, "vote" | "commit").then(|| bounded(io::stdin().lock())).transpose()?;
     let lock = File::open(node.join("genesis"))?;
     lock.lock()?;
     let genesis: Genesis = serde_json::from_slice(&bounded(&lock)?)?;
     let mut parent = digest(&genesis)?;
     let scratch = Scratch::new(node)?;
-    let mut initial = None;
+    let mut initial = Vec::new();
     let mut height = 1;
     let mut exported = None;
     let count = fs::read_dir(node)?.try_fold(0u64, |n, file| -> io::Result<u64> {
@@ -296,11 +333,10 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
         let block: Block = serde_json::from_slice(&bounded(File::open(node.join(format!("{height}.block")))?)?)?;
         parent = block.check(&genesis, height, &parent, true)?;
         scratch.append(&block)?;
-        if height == 1
-            && command == "supply"
-            && let Some(who) = args.get(1)
-        {
-            initial = Some(scratch.validate(&genesis)?.read()?.purse(&deals::Place::Person(who.as_str().into())));
+        if height == 1 && count > 1 && !wallets.is_empty() {
+            let mut store = scratch.validate(&genesis)?;
+            let ledger = store.read()?;
+            initial = wallets.iter().map(|who| balance(ledger, who)).collect();
         }
         if command == "export" && args.get(1) == Some(&height.to_string()) {
             exported = Some(block.encode()?);
@@ -308,16 +344,31 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
         height += 1;
     }
     match (command, &args[1..]) {
-        ("supply", [who] | [who, _]) => {
-            if args.get(2).is_some_and(|id| id != &parent) {
+        ("supply" | "supply-many", _) if !wallets.is_empty() => {
+            let batch = command == "supply-many";
+            if args.get(if batch { 1 } else { 2 }).is_some_and(|id| id != &parent) {
                 return Err("head does not match the trusted checkpoint".into());
             }
-            let initial = initial.ok_or("nothing finalized")?;
+            if count == 0 {
+                return Err("nothing finalized".into());
+            }
             let mut store = scratch.validate(&genesis)?;
             let ledger = store.read()?;
-            let available = ledger.purse(&deals::Place::Person(who.as_str().into()));
-            Ok(lines::json!({"height":height-1,"head":parent,"fixed":genesis.fixed.is_some(),"who":who,"reserve_rewards":genesis.fixed.as_ref().and_then(|f| f.agents.as_ref()),"first_block_available":initial,"available":available,
-            "usage":wtn::usage(ledger,who),"issued":ledger.issued,"expired":ledger.expired,"withdrawn":ledger.withdrawn,"fees":ledger.fees}).to_string())
+            let mut summary = lines::json!({"height":count,"head":parent,"fixed":genesis.fixed.is_some(),
+                "reserve_rewards":genesis.fixed.as_ref().and_then(|f| f.agents.as_ref()),
+                "issued":ledger.issued,"expired":ledger.expired,"withdrawn":ledger.withdrawn,"fees":ledger.fees});
+            let row = |(i, who): (usize, &String)| {
+                let available = balance(ledger, who);
+                lines::json!({"who":who,"first_block_available":initial.get(i).copied().unwrap_or(available),
+                    "available":available,"usage":wtn::usage(ledger,who)})
+            };
+            if batch {
+                return Ok(serde_json::to_string(&SupplyPage { summary, items: wallets.iter().enumerate().map(row) })?);
+            }
+            if let lines::Value::Object(fields) = row((0, &wallets[0])) {
+                summary.as_object_mut().unwrap().extend(fields);
+            }
+            Ok(summary.to_string())
         }
         ("status", [] | [_]) | ("export", [_]) | ("restore", [_] | [_, _]) => {
             let expected = args.get(if command == "restore" { 2 } else { 1 });
