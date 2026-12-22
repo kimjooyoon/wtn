@@ -1,6 +1,7 @@
 // Many real `wtn` processes on one ledger, measured from outside.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+mod confirm;
 mod idle;
 mod watch;
 
