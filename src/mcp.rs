@@ -4196,7 +4196,7 @@ struct Group {
     orders: usize,
     most: u64,
     assigned_count: usize,
-    ids: OrderIds,
+    ids: Option<Box<OrderIds>>,
     payers: std::collections::BTreeMap<lines::Name, (i64, usize)>,
     accounts: usize,
     paying: usize,
@@ -4256,7 +4256,7 @@ fn plan_work(
         rank.rows.extend(other.rows);
         rank.thresholds.extend(other.thresholds);
     }
-    rank.sort_rows();
+    rank.sort_rows(true);
     rank.thresholds.sort_unstable_by(|a, b| b.cmp(a));
     rank.keep_top(largest, true);
     Ok(rank)
@@ -4330,7 +4330,7 @@ fn scan_work(
             if bytes > LIMIT {
                 return Err("Plan inputs too large. Reduce scan.".into());
             }
-            g.ids.push(&id, !c.by.is_empty());
+            g.ids.get_or_insert_default().push(&id, !c.by.is_empty());
         } else if g.orders == 0 {
             bytes += 256;
         }
@@ -4401,15 +4401,12 @@ fn scan_work(
         incremental,
         tail: None,
     };
-    rank.sort();
     let partial = summary
         && (partition.is_some()
             || !(incremental && fits_demand_cache(rank.total, rank.rows.iter().map(|(_, g)| g.accounts).sum(), bytes)));
-    if partial {
-        rank.rows.truncate(DEMAND_LIMIT + 1);
-        if partition.is_some() {
-            rank.rows.shrink_to_fit();
-        }
+    rank.sort(partial);
+    if partition.is_some() {
+        rank.rows.shrink_to_fit();
     }
     if !summary || rank.incremental {
         for (proof, group) in rank.rows.iter_mut().take(if partial { DEMAND_LIMIT } else { usize::MAX }) {
@@ -4497,18 +4494,28 @@ impl Ranking {
         }
     }
 
-    fn sort_rows(&mut self) {
+    fn sort_rows(&mut self, partial: bool) {
         let key = |g: &Group| std::cmp::Reverse(g.score(self.screened));
-        self.rows.sort_unstable_by(|(a, x), (b, y)| key(x).cmp(&key(y)).then_with(|| a.cmp(b)));
+        let compare =
+            |(a, x): &(lines::Name, Group), (b, y): &(lines::Name, Group)| key(x).cmp(&key(y)).then_with(|| a.cmp(b));
+        if partial && self.rows.len() > DEMAND_LIMIT + 1 {
+            let (top, _, _) = self.rows.select_nth_unstable_by(DEMAND_LIMIT, compare);
+            top.sort_unstable_by(compare);
+            self.rows.truncate(DEMAND_LIMIT + 1);
+        } else {
+            self.rows.sort_unstable_by(compare);
+        }
     }
 
-    fn sort(&mut self) {
-        self.sort_rows();
-        if self.screened {
-            self.thresholds.resize(self.total, 0);
-            for (value, (_, g)) in self.thresholds.iter_mut().zip(&self.rows) {
-                *value = g.primary(true);
-            }
+    fn sort(&mut self, partial: bool) {
+        if self.screened && partial {
+            self.thresholds = self.rows.iter().map(|(_, g)| g.primary(true)).collect();
+            self.thresholds.sort_unstable_by(|a, b| b.cmp(a));
+        }
+        self.sort_rows(partial);
+        if self.screened && !partial {
+            self.thresholds.clear();
+            self.thresholds.extend(self.rows.iter().map(|(_, g)| g.primary(true)));
         }
     }
 
@@ -4563,7 +4570,7 @@ impl Ranking {
             };
             self.scanned = self.scanned.checked_add_signed(orders)?;
             let g = &mut self.rows[i].1;
-            g.ids = OrderIds::default();
+            g.ids = None;
             let old = (g.orders > 0).then(|| g.primary(self.screened));
             g.update(c, orders)?;
             let new = (g.orders > 0).then(|| g.primary(self.screened));
@@ -4598,9 +4605,9 @@ impl Ranking {
             }
             if self.tail.is_none() {
                 self.total = self.rows.len();
-                self.sort();
+                self.sort(false);
             } else {
-                self.sort_rows();
+                self.sort_rows(false);
                 let tail = self.tail.as_ref()?;
                 let (proof, last) = self.rows.get(DEMAND_LIMIT - 1)?;
                 let score = last.score(self.screened);
@@ -4609,7 +4616,7 @@ impl Ranking {
                 }
             }
             for (_, g) in self.rows.iter_mut().skip(DEMAND_LIMIT) {
-                g.ids = OrderIds::default();
+                g.ids = None;
             }
         }
         Some(())
@@ -4630,18 +4637,21 @@ impl Ranking {
             let mut remaining = [0, 0];
             let mut most = 0;
             for (i, (proof, g)) in self.rows.iter().take(DEMAND_LIMIT).enumerate() {
-                room -= g.ids.capacity();
-                if i < n && g.ids.capacity() == 0 {
+                if let Some(ids) = &g.ids {
+                    room -= ids.capacity();
+                    if i >= n {
+                        continue;
+                    }
+                    bytes += OrderIds::bytes(&ids.assigned, g.assigned_count)
+                        + OrderIds::bytes(&ids.open, g.orders - g.assigned_count);
+                    if bytes > max_bytes {
+                        return Err("Demand IDs too large. Reduce limit or page with plan_work.".into());
+                    }
+                } else if i < n {
                     missing.insert(proof.clone(), OrderIds::default());
                     remaining[0] += g.orders - g.assigned_count;
                     remaining[1] += g.assigned_count;
                     most = most.max(g.most);
-                } else if i < n {
-                    bytes += OrderIds::bytes(&g.ids.assigned, g.assigned_count)
-                        + OrderIds::bytes(&g.ids.open, g.orders - g.assigned_count);
-                    if bytes > max_bytes {
-                        return Err("Demand IDs too large. Reduce limit or page with plan_work.".into());
-                    }
                 }
             }
             for (assigned, mut remaining) in [false, true].into_iter().zip(remaining) {
@@ -4683,14 +4693,14 @@ impl Ranking {
                     OrderIds::compact(&mut ids.assigned);
                     OrderIds::compact(&mut ids.open);
                 }
-                let ids = fresh.as_ref().unwrap_or(&g.ids);
+                let ids = fresh.as_ref().or(g.ids.as_deref()).ok_or("Missing demand IDs")?;
                 item["assigned_ids"] = OrderIds::render(&ids.assigned, g.assigned_count, packed)?;
                 item["open_ids"] = OrderIds::render(&ids.open, g.orders - g.assigned_count, packed)?;
                 if let Some(ids) = fresh
                     && ids.capacity() <= room
                 {
                     room -= ids.capacity();
-                    g.ids = ids;
+                    g.ids = Some(Box::new(ids));
                 }
             }
             items.push(item);
@@ -11784,15 +11794,15 @@ fn demand_retains_only_complete_bounded_ids_and_drops_equal_value_replacements()
     let first = rank.page(ledger, "m", &args, 3).unwrap();
     assert_eq!(first["items"][0]["assigned_ids"], json!(["old"]));
     assert_eq!(first["items"][1]["open_ids"].as_array().unwrap().len(), 300);
-    assert!(rank.rows.iter().map(|(_, g)| g.ids.capacity()).sum::<usize>() <= 32768);
-    assert_eq!(rank.rows[1].1.ids.capacity(), 0);
+    assert!(rank.rows.iter().filter_map(|(_, g)| g.ids.as_deref()).map(OrderIds::capacity).sum::<usize>() <= 32768);
+    assert!(rank.rows[1].1.ids.is_none());
     assert_eq!(rank.page(ledger, "m", &args, 3).unwrap(), first);
     writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "cancel old p\noffer new p 20 m {x}")
         .unwrap();
     let ledger = m.deals.read().unwrap();
     rank.refresh(ledger, "m", &before, &ledger.demand_marker("m")).unwrap();
-    assert_eq!(rank.rows[0].1.ids.capacity(), 0);
-    assert_eq!(rank.rows[2].1.ids.open, "steady ");
+    assert!(rank.rows[0].1.ids.is_none());
+    assert_eq!(rank.rows[2].1.ids.as_ref().unwrap().open, "steady ");
     let next = rank.page(ledger, "m", &args, 3).unwrap();
     assert_eq!(next["items"][0]["assigned_ids"], json!(["new"]));
     assert_eq!(next, plan_work(ledger, "m", None, false, false).unwrap().page(ledger, "m", &args, 3).unwrap());
@@ -11813,6 +11823,49 @@ fn packed_demand_keeps_nonempty_suffixes_at_unicode_boundaries() {
         assert_eq!(OrderIds::bytes(&list, names.len()), bytes);
         assert_eq!(OrderIds::render(&list, names.len(), false).unwrap(), json!(names));
         assert!(OrderIds::render(&list, 2, true).is_err());
+    }
+}
+
+#[test]
+fn partial_demand_matches_full_order_and_all_cost_thresholds() {
+    for total in [0, 49, 50, 51, 52, 256, 641, 3200] {
+        for screened in [false, true] {
+            let mut rank = Ranking {
+                screened,
+                assigned_only: false,
+                scanned: total,
+                skipped: 0,
+                total,
+                next: None,
+                rows: (0..total)
+                    .rev()
+                    .map(|i| {
+                        let earned = (i % 17) as i64;
+                        let group = Group {
+                            earned,
+                            assigned_earned: earned.min((i % 7) as i64),
+                            largest: (earned + 1) / 2,
+                            paying: i % 3,
+                            ..Group::default()
+                        };
+                        (format!("check-{i}").into(), group)
+                    })
+                    .collect(),
+                thresholds: Vec::new(),
+                incremental: false,
+                tail: None,
+            };
+            let mut expected: Vec<_> =
+                rank.rows.iter().map(|(p, g)| (std::cmp::Reverse(g.score(screened)), p.clone())).collect();
+            expected.sort_unstable();
+            rank.sort(true);
+            assert!(rank.rows.iter().map(|(p, _)| p).eq(expected.iter().take(DEMAND_LIMIT + 1).map(|(_, p)| p)));
+            if screened {
+                assert!(rank.thresholds.iter().copied().eq(expected.iter().map(|(std::cmp::Reverse((v, _)), _)| *v)));
+            } else {
+                assert!(rank.thresholds.is_empty());
+            }
+        }
     }
 }
 
