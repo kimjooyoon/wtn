@@ -7,32 +7,32 @@ use lines::{Document as _, Store};
 use needs::{Document, Held, Known, Statement};
 
 pub const START: &str = "\
-wtn FOLDER wait WHO: what WHO can do now, as lines to ask here; if that is nothing new, waits until there is something
-wtn FOLDER batch -: does the lines in the input, but for those with a #: take it away if it is true; if the last is `wait WHO`, the same call then waits for what is next
-wtn FOLDER next WHO: all that WHO can do, also what was told before; for a start after a break
-wtn FOLDER mcp: local MCP tools over stdio. Read-only unless started with --as WHO, --sponsor WHO, --buyer WHO POINTS or --ledger-buyer WHO POINTS
-wtn FOLDER help WORDS: the tools and statements that have these words";
+wtn FOLDER wait WHO: blocks until WHO has new lines to ask here
+wtn FOLDER batch -: stdin lines in order; `# ` before a line = do it only if its condition holds, without the `# `; a last `wait WHO` blocks for what is next
+wtn FOLDER next WHO: all that WHO can do now, also what was told before
+wtn FOLDER mcp: MCP over stdio, read-only without --as WHO, --sponsor WHO, --buyer WHO POINTS or --ledger-buyer WHO POINTS
+wtn FOLDER help WORDS: tools and statements with these words";
 
 pub const TRADE: &str = "\
-trade: one from start to end. Bob sells, and needs 4 times the price as a bond: `add deposit bob 100`, `add product p by bob gives x cost=5`. Ann buys: `add deposit ann 100`, `add need n by ann wants x`, `buy n`. Bob delivers it: `give n.p bob The work`, and all can `read n.p`; if he never does, `next ann` tells in a few days how to take it back. He is paid 7 times `add day` later, unless Ann objects: `add dispute n.p ann \"It is empty\"`. Then a judge, whom `add judge jo` made one, says `add clear n.p jo` or `add refute n.p jo`. What Ann says of it counts for others who buy: `add complaint c by ann about p`, until `add retract c by ann`. A text that keeps rules is paid at once: `want t ann 5 words <= 9; has blue`, `give t bob The blue sky`. If all have to sign, each starts with `key NAME`, and the admin gives the tokens";
+trade: seller, bond 4x price: `add deposit bob 100`, `add product p by bob gives x cost=5`; buyer: `add deposit ann 100`, `add need n by ann wants x`, `buy n`; deliver: `give n.p bob The work`, `read n.p`; late: `next ann` has the refund line; paid after 7 `add day`, or judged: `add dispute n.p ann \"It is empty\"`, `add judge jo`, then `add clear n.p jo` or `add refute n.p jo`; rating: `add complaint c by ann about p`, `add retract c by ann`; paid at once by rules: `want t ann 5 words <= 9; has blue`, `give t bob The blue sky`; signed market: `key NAME` first, admin adds the tokens";
 
-const HELP: &str = r#"next WHO: all that somebody can do now, also what `wait` has told already
-poll WHO ...: after a change, get new instructions for several agents as a JSON object. Quiet agents are omitted. Shares delivery history with wait. Check # conditions yourself
+const HELP: &str = r#"next WHO: all lines WHO can do now, also what `wait` told
+poll WHO ...: new lines per agent as a JSON object, quiet agents omitted. Shares delivery history with wait. Check # conditions
 poll-index COUNT WHO ...: [words,groups] for overlapping pages. For each [ranges,names], concatenate words.slice(start,start+count) for each [start,count], then join with each name. Route only its own message
-poll-pages COUNT WHO ...: like poll-groups, combining 1 to 50 pages of up to 20 new lines each per agent
-poll-drain WHO: single recipient, literal lines or [prefix,ids,suffix]. Expand each ID in order and preserve # conditions. Repeat until []
-poll-groups WHO ...: like poll, returning [[parts,names],...]. For each name join parts with that name to recover its instructions. Keep # conditions
-wait WHO: what is new to do for WHO, as soon as there is something; run it in the background, and its end wakes you. `wait WHO SECONDS` gives up then
-quote NEED: preview cost, free and earned spend, dispute stake and offers as JSON. Its `buy NEED if=...` command checks the offers and spending split again. `quote -` reads one need per line against fixed inputs
-buy NEED: offers the cheapest products that meet a need to their makers, but for those that are paid or on their way. Keep the price of judged work available for disputes. If the need says `liked=N`, a product needs praise of at least N: 1 for each buyer who paid, less 1 for each who complained, won a dispute or got no answer. `why PRODUCT` tells the praise
-add STATEMENTS: to the needs or the deals, one on a line
-want NAME WHO N RULES: WHO offers N for a text that keeps the rules, and the first one who comes to `give` it is paid at once, without a bond, days to wait or a judge. Rules, with `;` between them: RULES. Nothing to see is never paid, but the rules don't say whether a text is any good
-give NAME WHO TEXT: delivers the text that an offer wants, for all to read. If people judge it, that also says that it is done, and sets the bond aside; `add claim NAME WHO` does that without a text. In quotes it can have many lines, also in a batch
-forget TEXT: loses a private text, such as personal data, that was added as "~TEXT" in a statement
-then COMMAND: in a batch only, run COMMAND if the previous call succeeded. For a decision based on its content, read the answer first in a separate call. No rollback
-batch LINES: many of these, one on a line; the answers too, several lines as a JSON string, like those of a text to `give`. It doesn't `wait` at the end if something was refused
+poll-pages COUNT WHO ...: poll-groups, combining 1 to 50 pages of up to 20 new lines each per agent
+poll-drain WHO: literal lines or [prefix,ids,suffix]. Expand each ID in order and preserve # conditions. Repeat until []
+poll-groups WHO ...: [[parts,names],...]. For each name join parts with that name. Keep # conditions
+wait WHO [SECONDS]: blocks until WHO has new lines, or SECONDS
+quote NEED: cost, free and earned spend, dispute stake and offers as JSON. Its `buy NEED if=...` refuses changed offers or spending split. `quote -`: one need per line, fixed inputs
+buy NEED: offers the cheapest products that meet it, less those paid or on their way. Keep the price of judged work for disputes. `liked=N` in the need: praise of at least N = paying buyers - complaints, lost disputes and unanswered; `why PRODUCT` shows it
+add STATEMENTS: needs or deals, one per line
+want NAME WHO N RULES: WHO offers N to the first `give` whose text keeps the rules, paid at once: no bond, wait or judge. `;` between rules: RULES. Empty text is never paid. Rules do not judge quality
+give NAME WHO TEXT: delivers a text, public. Judged work: also claims and sets the bond aside; `add claim NAME WHO` claims without text. Quoted text can have many lines, also in a batch
+forget TEXT: loses a private text added as "~TEXT"
+then COMMAND: batch only, runs if the previous call succeeded. To decide on its content, read it in a separate call first. No rollback
+batch LINES: one call per line, one answer per line, several lines as a JSON string. No final `wait` after a refusal
 snapshot -: CLI only. Fixed ledger, JSONL. Ask balance, claim, offers, audit, rules, usage or read. phases IDS returns day,codes,legend in order (null=missing). phase_totals returns day,counts for all recorded IDs once. phase_counts IDS returns day,counts including missing. 1..32768 space-separated IDs, <=1 MiB, duplicates count. Restart to refresh.
-key NAME [KEY]: makes a key on this computer. In an empty market NAME is the admin then, and from then on everybody has to sign. Others do it where they are, and are told what the admin has to do to let them in"#;
+key NAME [KEY]: makes a key here. First in an empty market = admin, then all sign. Others: run it where they are; it returns the line the admin has to add"#;
 
 fn help(words: &str) -> Result<String, String> {
     let events = deals::EVENTS.iter().map(|event| format!("add {}: {}", event.0, event.2));
