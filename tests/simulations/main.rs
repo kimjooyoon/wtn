@@ -1,6 +1,7 @@
 // Offline comparisons on seeded synthetic markets. Payments, refusals and audits are those of real `wtn`
 // processes; people, failures and prices are models. Test points only: no cash.
 mod cost;
+mod reports;
 
 use lines::dice::Dice;
 use serde_json::{Value, json};
@@ -32,14 +33,25 @@ impl Dir {
         let done = self.wtn().args(["add", statements]).output().unwrap();
         assert!(done.status.success(), "{statements}: {}", String::from_utf8_lossy(&done.stderr));
     }
-    pub fn audit(&self) -> Value {
+    // One ledger question through the real CLI.
+    pub fn ask(&self, question: &str) -> Value {
         let mut command = self.wtn();
         command.args(["snapshot", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = command.spawn().unwrap();
-        child.stdin.take().unwrap().write_all(b"audit\n").unwrap();
-        let audit: Value = serde_json::from_slice(&child.wait_with_output().unwrap().stdout).unwrap();
+        writeln!(child.stdin.take().unwrap(), "{question}").unwrap();
+        serde_json::from_slice(&child.wait_with_output().unwrap().stdout).unwrap()
+    }
+    // Where all points are; fails unless they add up.
+    pub fn audit(&self) -> Value {
+        let audit = self.ask("audit");
         assert_eq!(audit["adds_up"], true, "{audit}");
         audit
+    }
+    pub fn holds(&self, who: &str) -> u64 {
+        self.ask(&format!("balance {who}"))["has"].as_u64().unwrap()
+    }
+    pub fn read(&self) -> String {
+        fs::read_to_string(self.0.join("market.deals")).unwrap()
     }
 }
 impl Drop for Dir {
