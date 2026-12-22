@@ -6,6 +6,7 @@ mod idle;
 mod load;
 mod orders;
 mod watch;
+mod watch_drift;
 mod watch_format;
 mod watch_scope;
 
