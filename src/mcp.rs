@@ -2305,7 +2305,7 @@ impl Tool {
                 let since = args["since"].as_str();
                 let save = args["save_policy"] == true;
                 let policy = if save {
-                    Some(Rc::new(DemandPolicy::compile(session.slot, args)))
+                    Some(Rc::new(DemandPolicy::compile(session.slot, args, peers)))
                 } else if let Some(id) = args["policy"].as_str() {
                     Some(
                         session
@@ -2373,7 +2373,7 @@ impl Tool {
                 );
                 let rows = if ids.is_some() {
                     if let Some(p) = &policy {
-                        p.choices.iter().map(|c| c.2).max().unwrap_or(limit)
+                        p.choices.iter().map(|c| c.terms().2).max().unwrap_or(limit)
                     } else {
                         args["limit"]
                             .as_array()
@@ -4445,6 +4445,20 @@ fn policy_size(args: &Value, policy: Option<&DemandPolicy>) -> Option<usize> {
     policy.map_or_else(|| args["policy_size"].as_u64().map(|n| n as usize), |p| p.size)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct DemandChoice(u64);
+
+impl DemandChoice {
+    fn new((index, cost, limit): (usize, i64, usize)) -> Self {
+        const { assert!(MAX_COST <= u64::MAX >> 16 && DEMAND_LIMIT <= u8::MAX as usize) };
+        Self((cost as u64) << 16 | (limit as u64) << 8 | u64::from(u8::try_from(index).unwrap()))
+    }
+
+    fn terms(self) -> (usize, i64, usize) {
+        ((self.0 & 255) as usize, (self.0 >> 16) as i64, ((self.0 >> 8) & 255) as usize)
+    }
+}
+
 struct DemandPolicy {
     size: Option<usize>,
     delta: bool,
@@ -4453,14 +4467,15 @@ struct DemandPolicy {
     who: String,
     cost: u64,
     assigned: bool,
-    choices: Box<[(usize, i64, usize)]>,
+    choice_sum: u64,
+    choices: Rc<[DemandChoice]>,
 }
 
 impl DemandPolicy {
-    fn compile(slot: Option<u8>, args: &Value) -> Self {
+    fn compile(slot: Option<u8>, args: &Value, peers: (&[Session], &[Session])) -> Self {
         let size = policy_size(args, None);
-        let choices = if size.is_some() {
-            demand_choices(args).collect()
+        let choices: Rc<[DemandChoice]> = if size.is_some() {
+            demand_choices(args).map(DemandChoice::new).collect()
         } else {
             let mut cheapest = [None; DEMAND_LIMIT];
             for (i, price, limit) in demand_choices(args) {
@@ -4469,14 +4484,25 @@ impl DemandPolicy {
                     *current = Some((i, price, limit));
                 }
             }
-            let mut choices: Box<[_]> = cheapest.into_iter().flatten().collect();
-            choices.sort_unstable_by_key(|c| c.0);
+            let mut choices: Rc<[_]> = cheapest.into_iter().flatten().map(DemandChoice::new).collect();
+            Rc::get_mut(&mut choices).unwrap().sort_unstable_by_key(|c| c.terms().0);
             choices
         };
+        let choice_sum = choices.iter().fold(0u64, |sum, c| sum.wrapping_add(c.0));
+        let choices = peers
+            .0
+            .iter()
+            .chain(peers.1)
+            .filter_map(|s| s.demand_policy.as_ref())
+            .filter(|p| p.choice_sum == choice_sum)
+            .take(4)
+            .find(|p| p.choices == choices)
+            .map_or(choices, |p| p.choices.clone());
         let token = deals::hash(&serde_json::to_vec(&("demand-policy-v1", slot, args)).unwrap());
         Self {
             token,
             size,
+            choice_sum,
             delta: args["delta"] == true,
             packed_ids: (args["include_ids"] == true).then(|| args["packed"] == true),
             who: args["who"].as_str().unwrap().to_owned(),
@@ -5096,7 +5122,7 @@ impl Ranking {
         let mut winner = None;
         let width = policy_size(args, policy);
         let mut winners = Vec::new();
-        let saved = policy.into_iter().flat_map(|p| p.choices.iter().copied());
+        let saved = policy.into_iter().flat_map(|p| p.choices.iter().map(|c| c.terms()));
         let supplied = policy.is_none().then(|| demand_choices(args)).into_iter().flatten();
         for (i, price, limit) in saved.chain(supplied) {
             let hits = if only {
@@ -16751,4 +16777,51 @@ fn recent_demand_bounds_history_and_matches_fresh_pages_across_actor_changes() {
     run(&mut cache, 1, "n", true, false, true);
     run(&mut cache, 0, "m", true, false, true);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shared_policy_choices_preserve_limits_and_isolate_slot_resets() {
+    let mut slots: [Session; 3] =
+        std::array::from_fn(|i| Session { slot: Some(i as u8), ready: true, ..Session::default() });
+    let mut args = json!({"who":"m","cost":0,"costs":vec![MAX_COST;256],"limit":vec![50;256],"policy_size":16,
+        "winner_only":true,"curve_only":true,"screened":true,"save_policy":true,"since":"start"});
+    args["costs"][0] = 0.into();
+    args["limit"][0] = 1.into();
+    let save = |slots: &mut [Session], slot: usize, args: &Value| {
+        let (left, rest) = slots.split_at_mut(slot);
+        let (current, right) = rest.split_first_mut().unwrap();
+        current.demand_policy = Some(Rc::new(DemandPolicy::compile(current.slot, args, (left, right))));
+    };
+    save(&mut slots, 0, &args);
+    args["policy_size"] = 8.into();
+    args["who"] = "another".into();
+    save(&mut slots, 1, &args);
+    args["costs"][0] = 1.into();
+    args["costs"][255] = (MAX_COST - 1).into();
+    save(&mut slots, 2, &args);
+    let a = slots[0].demand_policy.as_ref().unwrap();
+    let b = slots[1].demand_policy.as_ref().unwrap();
+    assert_eq!(size_of::<DemandChoice>(), 8);
+    assert_eq!(a.choices[0].terms(), (0, 0, 1));
+    assert_eq!(a.choices[255].terms(), (255, MAX_COST as i64, 50));
+    assert!(Rc::ptr_eq(&a.choices, &b.choices));
+    assert_ne!(a.token, b.token);
+    assert_ne!(a.size, b.size);
+    assert_eq!(a.choice_sum, slots[2].demand_policy.as_ref().unwrap().choice_sum);
+    assert!(!Rc::ptr_eq(&a.choices, &slots[2].demand_policy.as_ref().unwrap().choices));
+    let mut market = Market::connect(".");
+    let mut cache = RouterCache::default();
+    let init =
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"_meta":{"io.github.kimjooyoon/session":0}}});
+    let result = reply(&mut market, None, false, &mut slots, &mut cache, init).unwrap();
+    assert!(result["result"]["protocolVersion"].is_string());
+    assert!(slots[0].demand_policy.is_none());
+    let b = slots[1].demand_policy.as_ref().unwrap();
+    assert_eq!(Rc::strong_count(&b.choices), 1);
+    assert_eq!(b.choices[255].terms(), (255, MAX_COST as i64, 50));
+    save(&mut slots, 0, &args);
+    assert!(Rc::ptr_eq(
+        &slots[0].demand_policy.as_ref().unwrap().choices,
+        &slots[2].demand_policy.as_ref().unwrap().choices
+    ));
 }
