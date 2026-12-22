@@ -6548,26 +6548,20 @@ fn shared_drafts(
     let texts = plans["texts"].as_array().unwrap();
     let cost = plans["cost"].as_u64().unwrap();
     let proofs = plans["proofs"].as_array().unwrap();
-    let mut indices = vec![None; proofs.len()];
-    for (i, text) in texts.iter().enumerate() {
-        let mut accepts = ledger.draft(text.as_str().unwrap()).map_err(|e| format!("plans.texts[{i}]: {e}"))?;
-        for (proof, index) in proofs.iter().zip(&mut indices) {
-            if index.is_none() && accepts(proof.as_str().unwrap()) == Some(true) {
-                *index = Some(i);
-            }
-        }
-    }
+    let drafts: Vec<_> = texts.iter().map(|text| text.as_str().unwrap()).collect();
+    let first_match = ledger.draft_texts(&drafts).map_err(|(i, e)| format!("plans.texts[{i}]: {e}"))?;
     const { assert!(DEMAND_LIMIT <= u8::MAX as usize) }
     let first = usize::from(session.draft.preferred);
-    let matches = std::iter::once(first)
+    let matches: Vec<_> = std::iter::once(first)
         .chain((0..proofs.len()).filter(|&j| j != first))
-        .filter_map(|j| indices.get(j).copied().flatten().map(|i| (j, i)));
-    let rows: Vec<_> = matches.clone().map(|(j, _)| assigned_draft(&proofs[j], cost)).collect();
+        .filter_map(|j| first_match(proofs.get(j)?.as_str()?).map(|i| (j, i)))
+        .collect();
+    let rows: Vec<_> = matches.iter().map(|&(j, _)| assigned_draft(&proofs[j], cost)).collect();
     let mut batch = Some(rows.as_slice());
     let mut result = json!({"index":null,"proof_index":null,"item":null});
     let mut margin = 0;
-    for ((j, i), policy) in matches.zip(&rows) {
-        let draft = Draft { policy, text: texts[i].as_str().unwrap(), cost: cost as i64 };
+    for ((j, i), policy) in matches.into_iter().zip(&rows) {
+        let draft = Draft { policy, text: drafts[i], cost: cost as i64 };
         let threshold = if margin > 0 && j < usize::from(session.draft.preferred) { margin - 1 } else { margin };
         if let Some(item) = draft_above(ledger, who, draft, (session, cache), threshold, &mut batch, None)? {
             session.draft.preferred = j as u8;
@@ -6591,15 +6585,16 @@ fn draft_columns(
     let costs = plans["costs"].as_array().unwrap();
     let policy = &plans["policy"];
     let proof = policy["ids"]["proof"].as_str().unwrap();
-    for (_, i) in draft_order(ledger, 0..texts.len(), |i| (&texts[i], &costs[i]))? {
-        if ledger.draft(texts[i].as_str().unwrap())?(proof) == Some(true) {
-            let draft = Draft { policy, text: texts[i].as_str().unwrap(), cost: costs[i].as_i64().unwrap() };
-            if let Some(item) = draft_above(ledger, who, draft, (session, cache), 0, &mut None, None)? {
-                let mut result = json!({"index":i});
-                result["item"] = item;
-                return Ok(result);
-            }
-            break;
+    let ranked = draft_order(ledger, 0..texts.len(), |i| (&texts[i], &costs[i]))?;
+    let drafts: Vec<_> = ranked.iter().map(|&(_, i)| texts[i].as_str().unwrap()).collect();
+    let first_match = ledger.draft_texts(&drafts).map_err(|(k, e)| format!("plans[{}]: {e}", ranked[k].1))?;
+    if let Some(k) = first_match(proof) {
+        let (cost, i) = ranked[k];
+        let draft = Draft { policy, text: drafts[k], cost: cost as i64 };
+        if let Some(item) = draft_above(ledger, who, draft, (session, cache), 0, &mut None, None)? {
+            let mut result = json!({"index":i});
+            result["item"] = item;
+            return Ok(result);
         }
     }
     Ok(json!({"index":null,"item":null}))
