@@ -281,7 +281,7 @@ const TOOLS: &[Tool] = &[
             (
                 "delta",
                 Flag(
-                    "Requires since. Reuse unchanged demand across unrelated ledger edits. On unchanged:true keep the page and apply any returned revision and poll together.",
+                    "Requires since. Reuse unchanged demand across unrelated ledger edits. For winner_only this requires include_ids and persists in saved policies. On unchanged:true keep the page and apply any returned revision and poll together.",
                 ),
             ),
             (
@@ -2314,7 +2314,7 @@ impl Tool {
                 let screened = policy.is_some() || args["screened"] == true;
                 let assigned_only = policy.as_ref().map_or(args["assigned_only"] == true, |p| p.assigned);
                 let limit = args["limit"].as_u64().unwrap_or(10) as usize;
-                let delta = args["delta"] == true;
+                let delta = policy.as_ref().map_or(args["delta"] == true, |p| p.delta);
                 let token = |version: &str| {
                     if let Some(p) = &policy {
                         return deals::hash(format!("demand-poll-v1:{}:{version}", p.token).as_bytes());
@@ -2366,12 +2366,22 @@ impl Tool {
                 };
                 let demand = cache.demand_rank(ledger, first, screened, assigned_only, version, rows)?;
                 demand.keep = demand.keep.max(rows);
-                let reuse = delta
-                    && !winner
+                let track = delta && (!winner || ids.is_some());
+                let reuse = track
                     && session.demand_poll.as_deref().is_some_and(|(version, day, marker)| {
-                        *day == ledger.day
-                            && demand.marker.skipped_since(marker) == Some(0)
-                            && since.is_some_and(|s| s == token(version))
+                        if *day != ledger.day || since.is_none_or(|s| s != token(version)) {
+                            return false;
+                        }
+                        match demand.marker.skipped_since(marker) {
+                            Some(skipped) => winner || skipped == 0,
+                            None => {
+                                winner
+                                    && assigned_only
+                                    && ledger
+                                        .demand_totals_since(marker, &demand.marker)
+                                        .is_some_and(|(_, mut changes)| changes.all(|(change, _)| !change.assigned))
+                            }
+                        }
                     });
                 let mut page = if reuse {
                     json!({"unchanged":true})
@@ -2387,10 +2397,7 @@ impl Tool {
                     let mut selected = demand.page(ledger, first, &selection, count as usize)?;
                     page["winner"]["items"] = selected["items"].take();
                 }
-                if delta
-                    && !winner
-                    && let Some(version) = &revision
-                {
+                if track && let Some(version) = &revision {
                     let poll = (version.clone(), ledger.day, demand.marker.clone());
                     if let Some(prior) = session.demand_poll.as_deref_mut() {
                         *prior = poll;
@@ -4414,6 +4421,7 @@ struct Group {
 }
 
 struct DemandPolicy {
+    delta: bool,
     packed_ids: Option<bool>,
     token: String,
     who: String,
@@ -4436,6 +4444,7 @@ impl DemandPolicy {
         let token = deals::hash(&serde_json::to_vec(&("demand-policy-v1", slot, args)).unwrap());
         Self {
             token,
+            delta: args["delta"] == true,
             packed_ids: (args["include_ids"] == true).then(|| args["packed"] == true),
             who: args["who"].as_str().unwrap().to_owned(),
             cost: args["cost"].as_u64().unwrap(),
@@ -16412,7 +16421,15 @@ fn demand_winner_binds_capacity_and_links_only_profitable_revisions() {
     );
     next["params"]["arguments"]["include_ids"] = true.into();
     next["params"]["arguments"]["since"] = fresh["structuredContent"]["poll"].clone();
-    assert_eq!(run(&next)["structuredContent"]["winner"]["items"].as_array().unwrap().len(), 3);
+    let embedded = run(&next);
+    assert_eq!(embedded["structuredContent"]["winner"]["items"].as_array().unwrap().len(), 3);
+    next = embedded["_meta"][navigation::KEY]["_links"]["poll"].clone();
+    writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "deposit other 1").unwrap();
+    let advanced = run(&next);
+    assert_eq!(advanced["structuredContent"]["unchanged"], true);
+    assert_ne!(advanced["structuredContent"]["revision"], embedded["structuredContent"]["revision"]);
+    assert!(advanced["structuredContent"].get("winner").is_none());
+    next = advanced["_meta"][navigation::KEY]["_links"]["poll"].clone();
     next["params"]["arguments"]["costs"] = json!([19, 20, 21]);
     let none = run(&next);
     assert_eq!(none["structuredContent"].get("winner"), Some(&Value::Null));
@@ -16456,6 +16473,28 @@ fn saved_demand_polls_are_bounded_isolated_and_replaced_only_on_success() {
     assert_eq!(run(0, poll.clone())["result"]["structuredContent"]["unchanged"], true);
     writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "deposit other 1").unwrap();
     assert_eq!(run(0, poll.clone())["result"]["structuredContent"]["winner"], page["winner"]);
+    let mut tracked = args.clone();
+    tracked["delta"] = true.into();
+    let saved = run(1, tracked);
+    let mut latest = saved["result"]["_meta"][navigation::KEY]["_links"]["poll"]["params"]["arguments"].clone();
+    let append =
+        |line: &str| writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "{line}").unwrap();
+    for change in ["deposit other 1".to_string(), format!("offer public a 20 check-{proof}")] {
+        append(&change);
+        let advanced = run(1, latest.clone());
+        let body = &advanced["result"]["structuredContent"];
+        assert_eq!(body["unchanged"], true, "{advanced}");
+        assert!(body["revision"].is_string() && body.get("winner").is_none());
+        assert_ne!(body["poll"], latest["since"]);
+        latest = advanced["result"]["_meta"][navigation::KEY]["_links"]["poll"]["params"]["arguments"].clone();
+        assert_eq!(latest["since"], body["poll"]);
+        assert_eq!(latest.as_object().unwrap().len(), 4);
+    }
+    append(&format!("cancel a1 a\noffer replacement a 20 m check-{proof}"));
+    let changed = run(1, latest);
+    let replacement = &changed["result"]["structuredContent"]["winner"];
+    assert_eq!(replacement["margin"], page["winner"]["margin"]);
+    assert!(replacement["items"][0]["assigned_ids"].to_string().contains("replacement"));
     let other = run(1, args.clone());
     assert_ne!(other["result"]["structuredContent"]["policy"], page["policy"]);
     assert_eq!(run(1, poll.clone())["result"]["isError"], true);
