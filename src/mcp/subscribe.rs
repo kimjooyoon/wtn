@@ -10,19 +10,21 @@ const PAUSE: Duration = Duration::from_millis(1000);
 
 type Totals = BTreeMap<lines::Name, (usize, i64)>;
 
+#[derive(Default)]
 pub(super) struct Subscription {
+    pub(super) demand: Option<(String, u64, deals::DemandMarker)>,
+    kept: Option<Kept>,
+    request: String,
+    repeats: u8,
+}
+
+struct Kept {
     token: String,
     terms: String,
     revision: String,
     marker: deals::DemandMarker,
     totals: Totals,
     met: BTreeSet<lines::Name>,
-}
-
-#[derive(Default)]
-pub(super) struct Repeats {
-    key: String,
-    count: u8,
 }
 
 struct Terms<'a> {
@@ -60,7 +62,7 @@ impl Terms<'_> {
         Ok(totals)
     }
 
-    fn update(&self, ledger: &deals::Ledger, old: &Subscription, marker: &deals::DemandMarker) -> Option<Totals> {
+    fn update(&self, ledger: &deals::Ledger, old: &Kept, marker: &deals::DemandMarker) -> Option<Totals> {
         let (_, changes) = ledger.demand_totals_since(&old.marker, marker)?;
         let mut totals = old.totals.clone();
         for (c, n) in changes.filter(|(c, _)| self.wants(&c.proof) && ledger.has_text_rules(&c.proof)) {
@@ -81,13 +83,13 @@ fn news(
     key: &str,
     since: Option<&str>,
     slot: Option<u8>,
-    kept: &mut Option<Box<Subscription>>,
+    kept: &mut Option<Kept>,
 ) -> Result<Option<Value>, String> {
     let (ledger, revision) = m.deals.read_versioned()?;
     let old = match since {
         None => None,
         Some(token) => Some(
-            kept.as_deref_mut()
+            kept.as_mut()
                 .filter(|s| s.token == token && s.terms == key)
                 .ok_or("subscription_expired: repeat with since=start")?,
         ),
@@ -125,7 +127,7 @@ fn news(
     if json_bytes(&page) > LIMIT / 2 {
         return Err("Too many changes. Pass proofs or raise min_margin.".into());
     }
-    *kept = Some(Box::new(Subscription { token, terms: key.to_owned(), revision, marker, totals, met }));
+    *kept = Some(Kept { token, terms: key.to_owned(), revision, marker, totals, met });
     Ok(Some(page))
 }
 
@@ -136,18 +138,18 @@ pub(super) fn subscribe(m: &mut Market, args: &Value, session: &mut Session, typ
     let key = json!([terms.who, terms.cost, least, terms.proofs]).to_string();
     let since = args["since"].as_str().filter(|s| *s != "start");
     let request = format!("{key} {since:?} {}", m.deals.read_versioned()?.1);
-    let repeats = &mut session.repeats;
-    if repeats.key != request {
-        *repeats = Repeats { key: request, count: 0 };
+    let state = session.subscription.get_or_insert_default();
+    if state.request != request {
+        (state.request, state.repeats) = (request, 0);
     }
-    repeats.count = repeats.count.saturating_add(1);
-    let mut stuck = repeats.count >= REPEATS;
+    state.repeats = state.repeats.saturating_add(1);
+    let mut stuck = state.repeats >= REPEATS;
     let start = Instant::now();
     let asked = Duration::from_millis(args["wait_ms"].as_u64().unwrap_or(0));
     let rest = if stuck { asked.max(PAUSE) } else { asked };
     loop {
         let stamp = m.deals.stamp()?;
-        let answer = news(m, &terms, &key, since, session.slot, &mut session.subscription);
+        let answer = news(m, &terms, &key, since, session.slot, &mut state.kept);
         if !std::mem::take(&mut stuck) && !matches!(answer, Ok(None)) {
             return answer.map(Option::unwrap);
         }

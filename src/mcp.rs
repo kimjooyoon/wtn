@@ -2587,21 +2587,23 @@ impl Tool {
                 demand.keep = demand.keep.max(rows);
                 let track = delta && (!winner || items.is_some() || policy_size(args, policy.as_deref()).is_some());
                 let reuse = track
-                    && session.demand_poll.as_deref().is_some_and(|(version, day, marker)| {
-                        if *day != ledger.day || since.is_none_or(|s| s != token(version)) {
-                            return false;
-                        }
-                        match demand.marker.skipped_since(marker) {
-                            Some(skipped) => winner || skipped == 0,
-                            None => {
-                                winner
-                                    && assigned_only
-                                    && ledger
-                                        .demand_totals_since(marker, &demand.marker)
-                                        .is_some_and(|(_, mut changes)| changes.all(|(change, _)| !change.assigned))
+                    && session.subscription.as_deref().and_then(|s| s.demand.as_ref()).is_some_and(
+                        |(version, day, marker)| {
+                            if *day != ledger.day || since.is_none_or(|s| s != token(version)) {
+                                return false;
                             }
-                        }
-                    });
+                            match demand.marker.skipped_since(marker) {
+                                Some(skipped) => winner || skipped == 0,
+                                None => {
+                                    winner
+                                        && assigned_only
+                                        && ledger
+                                            .demand_totals_since(marker, &demand.marker)
+                                            .is_some_and(|(_, mut changes)| changes.all(|(change, _)| !change.assigned))
+                                }
+                            }
+                        },
+                    );
                 let mut page = if reuse {
                     json!({"unchanged":true})
                 } else if let Some(p) = &policy {
@@ -2618,11 +2620,7 @@ impl Tool {
                 }
                 if track && let Some(version) = &revision {
                     let poll = (version.clone(), ledger.day, demand.marker.clone());
-                    if let Some(prior) = session.demand_poll.as_deref_mut() {
-                        *prior = poll;
-                    } else {
-                        session.demand_poll = Some(Box::new(poll));
-                    }
+                    session.subscription.get_or_insert_default().demand = Some(poll);
                 }
                 if let Some(poll) = poll {
                     page["poll"] = poll.into();
@@ -11957,10 +11955,8 @@ struct Session {
     policy: Option<Rc<SavedPolicy>>,
     window_poll: Option<Box<WindowPoll>>,
     receipt_ids: Option<Box<ReceiptIds>>,
-    demand_poll: Option<Box<(String, u64, deals::DemandMarker)>>,
     demand_policy: Option<Rc<DemandPolicy>>,
     subscription: Option<Box<subscribe::Subscription>>,
-    repeats: subscribe::Repeats,
     draft: DraftCache,
 }
 
