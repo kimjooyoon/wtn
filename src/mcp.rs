@@ -263,6 +263,12 @@ const TOOLS: &[Tool] = &[
             ("who", Name),
             ("cost", COST),
             ("costs", CompareCosts),
+            (
+                "curve_only",
+                Flag(
+                    "Requires screened and costs. Omit items and IDs. For each cost, matched_by_cost counts all matches and margin_by_cost sums the lower of the two screened margins per group up to limit. Conditional points only.",
+                ),
+            ),
             ("revision", Revision),
             ("since", DemandSince),
             (
@@ -1431,6 +1437,7 @@ impl Tool {
         }
         if self.0 == "demand"
             && ((args["packed"] == true && args["include_ids"] != true)
+                || (args["curve_only"] == true && (args.get("costs").is_none() || args["include_ids"] == true))
                 || (args["delta"] == true && args.get("since").is_none())
                 || (args.get("since").is_some() && args.get("revision").is_some() && args["revision"] != "latest")
                 || (args.get("costs").is_some() && args["screened"] != true))
@@ -2243,7 +2250,12 @@ impl Tool {
                 let delta = args["delta"] == true;
                 let token = |version: &str| {
                     let key = (
-                        if delta { "demand-delta-v1" } else { "demand-v1" },
+                        match (args["curve_only"] == true, delta) {
+                            (true, true) => "demand-curve-delta-v1",
+                            (true, false) => "demand-curve-v1",
+                            (false, true) => "demand-delta-v1",
+                            (false, false) => "demand-v1",
+                        },
                         version,
                         first,
                         &args["cost"],
@@ -4751,6 +4763,28 @@ impl Ranking {
         let packed = args["packed"] == true;
         let count = |price: i64| self.thresholds.partition_point(|&v| v > price);
         let matched = if self.screened { count(cost) } else { self.total };
+        if args["curve_only"] == true {
+            let costs = args["costs"].as_array().ok_or("Missing costs")?;
+            let mut sums = [0i128; DEMAND_LIMIT + 1];
+            for (i, &threshold) in self.thresholds.iter().take(top).enumerate() {
+                sums[i + 1] = sums[i] + i128::from(threshold);
+            }
+            let mut counts = Vec::with_capacity(costs.len());
+            let mut margins = Vec::with_capacity(costs.len());
+            for price in costs {
+                let price = price.as_i64().unwrap();
+                let hits = count(price);
+                let n = hits.min(top);
+                counts.push(hits);
+                margins.push(u64::try_from(sums[n] - n as i128 * i128::from(price)).map_err(|_| "Margin overflow")?);
+            }
+            let page = json!({"day":ledger.day,"who":who,"cost":cost,"matched":matched,"groups":self.total,
+                "assigned_only":self.assigned_only,"limit":top,"matched_by_cost":counts,"margin_by_cost":margins});
+            if json_bytes(&page) > LIMIT / 2 {
+                return Err("Demand curve too large.".into());
+            }
+            return Ok(page);
+        }
         let n = if top == 0 { matched } else { matched.min(top) };
         let mut missing = std::collections::BTreeMap::new();
         let mut room = DEMAND_ID_BYTES;
@@ -15612,6 +15646,21 @@ fn demand_delta_advances_live_links_only_for_unchanged_rows() {
     legacy["delta"] = false.into();
     assert!(run(&legacy).0["items"].is_array());
     assert_eq!(run(&later).0["unchanged"], true);
+    append(&format!("deposit b 500\noffer second b 20 m check-{proof}"));
+    let mut prices = json!({"who":"m","cost":0,"costs":[0,19,18],"screened":true,"since":"start","delta":true});
+    let (_, mut options, _) = run(&prices);
+    options["curve_only"] = true.into();
+    let (curve, link, _) = run(&options);
+    assert_eq!(curve["margin_by_cost"], json!([19, 0, 1]));
+    assert_eq!(link["curve_only"], true);
+    assert_eq!(run(&link).0, json!({"unchanged":true}));
+    prices["since"] = link["since"].clone();
+    assert!(run(&prices).0["items"].is_array());
+    append("deposit unrelated 1");
+    let (idle, next, _) = run(&link);
+    assert_eq!(idle["unchanged"], true);
+    append("cancel second b");
+    assert_eq!(run(&next).0["margin_by_cost"], json!([0, 0, 0]));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

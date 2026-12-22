@@ -3924,6 +3924,7 @@ fn wide_demand_merges_ties_counts_and_order_ids_across_partitions() {
             ("demand", args),
             ("demand", json!({"who":"maker","cost":100,"screened":true})),
             ("demand", json!({"who":"maker","cost":100,"limit":1})),
+            ("demand", json!({"who":"maker","cost":0,"screened":true,"limit":50,"curve_only":true,"costs":[0,100,0]})),
         ],
     );
     let page = |i: usize| &replies[i]["result"]["structuredContent"];
@@ -3932,6 +3933,8 @@ fn wide_demand_merges_ties_counts_and_order_ids_across_partitions() {
     assert_eq!(page(0)["skipped"], 1);
     assert_eq!(page(0)["groups"], 4096);
     assert_eq!(page(0)["matched_by_cost"], json!([4096, 0, 4096]));
+    assert_eq!(page(3)["matched_by_cost"], page(0)["matched_by_cost"]);
+    assert_eq!(page(3)["margin_by_cost"], json!([950, 0, 950]));
     let items = page(0)["items"].as_array().unwrap();
     assert_eq!(items.len(), 50);
     for (item, (proof, i)) in items.iter().zip(&proofs) {
@@ -7376,4 +7379,73 @@ fn compact_listings_are_exact_and_cannot_change_actor() {
         fs::read_to_string(path).unwrap(),
         "need n by agent has raw wants 보고서 cost<=0\nproduct p by agent takes raw gives 보고서 cost=1000000000\nneed n2 by agent wants vpn cost<=4\nproduct v by agent gives vpn cost=3\n"
     );
+}
+
+#[test]
+fn demand_curve_matches_limited_screened_pages_at_every_price() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-curve-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let mut data = String::from("deposit a 1000000\ndeposit b 1000000\n");
+    for i in 0..650 {
+        let rule = format!("has item{i}");
+        let hex = rule.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+        let proof = format!("check-{}", deals::hash(rule.as_bytes()));
+        let maker = if i % 3 == 0 { "" } else { " m" };
+        data += &format!(
+            "check {hex}\noffer a{i} a {} m {proof}\noffer b{i} b {}{maker} {proof}\n",
+            20 + i % 17,
+            10 + i % 29
+        );
+    }
+    fs::write(dir.0.join("market.deals"), data).unwrap();
+    let costs = [12u64, 0, 35, 12, 256000000000, 9, 20];
+    for (assigned, limit) in [(true, 1), (false, 50), (true, 17)] {
+        let base = json!({"who":"m","cost":35,"screened":true,"assigned_only":assigned,"limit":limit});
+        let mut curve = base.clone();
+        curve["curve_only"] = true.into();
+        curve["costs"] = json!(costs);
+        let mut calls = vec![("demand", curve.clone())];
+        for price in costs {
+            let mut page = base.clone();
+            page["cost"] = price.into();
+            calls.push(("demand", page));
+        }
+        curve["costs"] = json!(vec![0; 256]);
+        calls.push(("demand", curve.clone()));
+        for (k, v) in [
+            ("screened", json!(false)),
+            ("include_ids", json!(true)),
+            ("curve_only", json!(1)),
+            ("costs", json!(vec![0; 257])),
+        ] {
+            let mut bad = curve.clone();
+            bad[k] = v;
+            calls.push(("demand", bad));
+        }
+        curve.as_object_mut().unwrap().remove("costs");
+        calls.push(("demand", curve));
+        let replies = session(&dir.0, &[], calls);
+        let page = |i: usize| &replies[i]["result"]["structuredContent"];
+        let result = page(0);
+        assert!(result.get("items").is_none());
+        assert_eq!(result["limit"], limit);
+        assert_eq!(result["matched"], page(3)["matched"]);
+        for i in 0..costs.len() {
+            let rows = page(i + 1);
+            let sum: i64 = rows["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    r["assigned_margin"].as_i64().unwrap().min(r["margin_without_largest_payer"].as_i64().unwrap())
+                })
+                .sum();
+            assert_eq!(result["matched_by_cost"][i], rows["matched"]);
+            assert_eq!(result["margin_by_cost"][i], sum);
+        }
+        assert_eq!(page(8)["margin_by_cost"], json!(vec![result["margin_by_cost"][1].clone(); 256]));
+        for r in &replies[9..] {
+            assert_eq!(r["error"]["code"], -32602);
+        }
+    }
 }
