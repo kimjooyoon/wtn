@@ -2,6 +2,7 @@ mod catalog;
 mod delivery;
 mod navigation;
 mod rescan;
+mod shared;
 mod simulate;
 mod subscribe;
 use crate::market::{self, Market};
@@ -4893,6 +4894,7 @@ impl RouterCache {
         let marker = ledger.demand_marker(who);
         let key = || version.map(|v| (who.to_owned(), v.to_owned()));
         let mut alternate = None;
+        let mut kept = std::collections::BTreeMap::new();
         if let Some(mut d) = slot.take() {
             if exact(&d) {
                 d.marker = marker.clone();
@@ -4907,6 +4909,10 @@ impl RouterCache {
                 if unchanged || d.rank.refresh(ledger, who, &d.marker, &marker).is_some() {
                     d.marker = marker;
                     return Ok(slot.insert(d));
+                }
+                if let Some((_, changes)) = ledger.demand_totals_since(&d.marker, &marker) {
+                    kept.extend(d.rank.rows.into_iter().filter_map(|(proof, g)| Some((proof, g.ids?))));
+                    changes.for_each(|(c, _)| drop(kept.remove(&c.proof)));
                 }
             } else if unchanged {
                 if d.rank.assigned_only == assigned_only && d.rank.tail.is_none() && d.rank.rows.len() == d.rank.total {
@@ -4926,7 +4932,10 @@ impl RouterCache {
                 }
             }
         }
-        let rank = plan_work(ledger, who, None, screened, assigned_only)?;
+        let mut rank = shared::shared_work(ledger, who, screened, assigned_only)?;
+        for (proof, g) in rank.rows.iter_mut().take(DEMAND_LIMIT) {
+            g.ids = kept.remove(proof);
+        }
         Ok(slot.insert(Box::new(Demand { keep: 0, id_limit: DEMAND_ID_BYTES, key: key(), marker, rank, alternate })))
     }
 }
@@ -4951,6 +4960,17 @@ struct DemandTail {
     bytes: usize,
 }
 
+const TOO_MANY_KEYS: &str = "Too many distinct demand keys. Page with plan_work.";
+
+fn proof_part(proof: &str) -> u8 {
+    match proof.as_bytes().get(6) {
+        Some(b'0'..=b'3') => 0,
+        Some(b'4'..=b'7') => 1,
+        Some(b'8'..=b'b') => 2,
+        _ => 3,
+    }
+}
+
 fn plan_work(
     ledger: &deals::Ledger,
     who: &str,
@@ -4962,8 +4982,7 @@ fn plan_work(
         return Ok(rank);
     }
     let part = |i| {
-        scan_work(ledger, who, range, screened, assigned_only, Some(i), None)?
-            .ok_or_else(|| "Too many distinct demand keys. Page with plan_work.".to_string())
+        scan_work(ledger, who, range, screened, assigned_only, Some(i), None)?.ok_or_else(|| TOO_MANY_KEYS.to_string())
     };
     let (mut rank, mut largest) = part(0)?;
     for i in 1..4 {
@@ -5014,16 +5033,8 @@ fn scan_work(
         if only.is_some_and(|proof| c.proof != proof) {
             continue;
         }
-        if let Some(part) = partition {
-            let bucket = match c.proof.as_bytes().get(6) {
-                Some(b'0'..=b'3') => 0,
-                Some(b'4'..=b'7') => 1,
-                Some(b'8'..=b'b') => 2,
-                _ => 3,
-            };
-            if bucket != part {
-                continue;
-            }
+        if partition.is_some_and(|part| proof_part(c.proof) != part) {
+            continue;
         }
         scanned += 1;
         if (assigned_only && c.by.is_empty()) || c.payer == who || !c.proof.starts_with("check-") {

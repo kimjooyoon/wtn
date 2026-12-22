@@ -8,9 +8,16 @@ pub(super) fn visited() {
 }
 
 #[cfg(test)]
+pub(super) fn counted<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    VISITED.set(0);
+    let result = work();
+    (result, VISITED.get())
+}
+
+#[cfg(test)]
 mod tests {
     use super::super::*;
-    use super::VISITED;
+    use super::counted;
     use std::cmp::Reverse;
     use std::collections::{BTreeMap, HashMap};
     use std::io::Write as _;
@@ -41,12 +48,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
-    }
-
-    fn counted<T>(work: impl FnOnce() -> T) -> (T, usize) {
-        VISITED.set(0);
-        let result = work();
-        (result, VISITED.get())
     }
 
     fn proof(rule: &str) -> String {
