@@ -2782,12 +2782,17 @@ impl Tool {
                 if prepare_next && batch.retained.is_none() {
                     return Err("prepare_next requires a retained preview. Ticket unchanged.".into());
                 }
-                let batch = session.pending.take().unwrap();
                 let mut result = json!({"ticket":batch.ticket});
                 let events = batch.events.materialize(batch.end, who)?;
-                let Some(next) =
-                    publish_exact(m, &mut result, &batch.revision, who, &events, (batch.cost, batch.settlement), args)?
-                else {
+                let terms = (batch.cost, batch.settlement.as_deref());
+                let written = publish_exact(m, &mut result, &batch.revision, who, &events, terms, args);
+                drop(events);
+                // A ticket that was not used stays, unless its revision is gone.
+                if written.as_ref().is_err_and(|e| !e.starts_with("ledger_changed")) {
+                    return written.map(|_| result);
+                }
+                let batch = session.pending.take().unwrap();
+                let Some(next) = written? else {
                     return Ok(result);
                 };
                 if let Some(terms) = batch.retained
@@ -2862,6 +2867,8 @@ impl Tool {
             "want" => {
                 let who = actor.ok_or("read-only session")?;
                 let call = format!("{first} {who} {} {}", args["reward"], arg("rules"));
+                let offer = format!("\noffer {first} {who} {} {}", args["reward"], arg("maker"));
+                rest_holds(m.deals.read()?, &offer, false)?;
                 m.want(&call, args["maker"].as_str()).map(|s| json!({"receipt":s}))
             }
             "gaps" if !first.is_empty() || args.get("top").is_some() || args.get("samples").is_some() => {
@@ -2980,7 +2987,11 @@ fn publish_listings(
             .listings
             .take_if(|s| s.ticket == ticket && s.author == who && args["commit_revision"] == s.revision)
             .ok_or("missing or mismatched listing ticket; reconcile and preview again")?;
-        return commit_listings(m, who, &saved.lines, saved.count, &saved.revision);
+        let written = commit_listings(m, who, &saved.lines, saved.count, &saved.revision);
+        if written.as_ref().is_err_and(|e| !e.starts_with("ledger_changed")) {
+            session.listings = Some(saved);
+        }
+        return written;
     }
     let retain = args["retain"] == true;
     let check_size = |len: usize| {
@@ -3910,7 +3921,7 @@ fn publish_exact(
     revision: &str,
     who: &str,
     events: &str,
-    (cost, settlement): (i64, Option<Box<Settlement>>),
+    (cost, settlement): (i64, Option<&Settlement>),
     args: &Value,
 ) -> Result<Option<String>, String> {
     let summary = args["summary"] == true;
@@ -8727,16 +8738,20 @@ fn exact_plan(
         && args.get("resume").is_none();
     let reusable = whole && !range;
     let reuse_range = whole && range && saved.is_none();
-    let (previous, declined) =
-        if prepare && watch.is_none() { (session.pending.take(), session.declined.take()) } else { (None, None) };
     let mut single = Vec::new();
     let ((ledger, revision), ranking) = match &mut view {
         ExactView::Single(m) => (session.watch_view(m)?, &mut single),
         ExactView::Shared { ledger, revision, ranking, .. } => ((*ledger, (*revision).to_owned()), &mut **ranking),
     };
+    let replaces = prepare && watch.is_none();
+    if replaces {
+        // Only a ticket of this revision can still pay.
+        session.pending = session.pending.take().filter(|p| p.revision == revision);
+    }
     if commit.or_else(|| args["if_revision"].as_str()).is_some_and(|r| r != revision) {
         return Err("ledger_changed: reconcile before submitting another batch".into());
     }
+    let (previous, declined) = if replaces { (session.pending.take(), session.declined.take()) } else { (None, None) };
     let budget = args["max_event_bytes"].as_u64().map(|v| v as usize);
     let rank_limit = budget.map_or(limit, |bytes| limit.min(bytes / ("reuse   \n".len() + who.len() + 2) + 1));
     let pending = || peers.0.iter().chain(peers.1).filter_map(|s| s.pending.as_ref());
@@ -8854,8 +8869,10 @@ fn exact_plan(
             return Ok(prepare_summary(Rc::new(events), summary, end, (0, unit, minimum)));
         }
     }
-    drop(declined);
-    drop(previous);
+    // Until the new preview stands, a refusal leaves the old one.
+    if replaces {
+        (session.pending, session.declined) = (previous, declined);
+    }
     let day = ledger.day;
     let mut resume = None;
     let mut local = None;
@@ -9233,6 +9250,7 @@ fn exact_plan(
         None
     };
     if prepare {
+        (session.pending, session.declined) = (None, None);
         let compress =
             range && eligible && event_bytes >= 4096 && result["ids"].is_object() && result["source"].is_string();
         let summary = (reusable || (reuse_range && compress)).then(|| {
@@ -9320,7 +9338,7 @@ fn exact_plan(
         }
         debug_assert_eq!(events.len(), event_bytes);
         let ExactView::Single(m) = view else { return Err("Shared previews cannot publish".into()) };
-        publish_exact(m, &mut result, &revision, who, &events, (cost as i64, settlement), args)?;
+        publish_exact(m, &mut result, &revision, who, &events, (cost as i64, settlement.as_deref()), args)?;
     }
     Ok(result)
 }
@@ -9450,6 +9468,16 @@ fn delivery_review(revision: &str, who: &str, args: &Value, text: &Value) -> Str
     )
 }
 
+// A write refused after its first statement costs every slot its watches, so the others are tried before.
+// With `own`, a reuse builds on a prove before it that has the same text and proof.
+fn rest_holds(ledger: &deals::Ledger, statements: &str, own: bool) -> Result<(), String> {
+    let tried = statements.lines().enumerate().skip(1).filter(|(_, line)| !own || !line.starts_with("reuse "));
+    for (index, line) in tried {
+        ledger.check(line).map_err(|e| format!("statement {}: {e}; nothing was added", index + 1))?;
+    }
+    Ok(())
+}
+
 fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
     use std::fmt::Write;
     let ids = &args["ids"];
@@ -9508,7 +9536,7 @@ fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
         {
             return Err(format!("Batch earns {earned} after fees, below min_total_earned {floor}. Nothing published."));
         }
-        Ok(())
+        rest_holds(ledger, &events, reuse)
     };
     if let Some(review) = args["review_id"].as_str() {
         let (ledger, revision) = m.deals.read_versioned()?;
