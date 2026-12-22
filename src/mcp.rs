@@ -742,7 +742,16 @@ const TOOLS: &[Tool] = &[
     Tool(
         "publish_many",
         "Preview public needs and products together. Repeat items with commit_revision from this preview or the previous publish_many result. Stale writes fail. No payments. Use gaps after commit.",
-        &[("items", Listings), ("commit_revision", CommitRevision)],
+        &[
+            ("items", Listings),
+            ("commit_revision", CommitRevision),
+            (
+                "retain",
+                Flag(
+                    "Preview only. Save one batch up to 131072 ledger bytes in this session, replacing the last saved batch. Use next.arguments once to commit without resending rows.",
+                ),
+            ),
+        ],
         true,
     ),
     Tool(
@@ -1296,6 +1305,14 @@ impl Tool {
         let mut schema = json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
             "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Goods(0)|BuyGuard|Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|NeedsRevision|GapLimit(_)|Policy|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
         schema["inputSchema"]["properties"] = props;
+        if self.0 == "publish_many" {
+            let input = &mut schema["inputSchema"];
+            let rows = input["properties"]["items"].take();
+            input["properties"]["items"] = json!({"oneOf":[rows,{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Single-use ticket from next.arguments.items. Send its matching commit_revision."}]});
+            input["if"] = json!({"required":["commit_revision"]});
+            input["then"] = json!({"not":{"required":["retain"]}});
+            input["else"] = json!({"properties":{"items":{"type":"array"}}});
+        }
         if self.0 == "quotes" {
             let input = &mut schema["inputSchema"];
             let ids = input["properties"]["needs"].take();
@@ -1524,6 +1541,10 @@ impl Tool {
                                 count <= MAX_ORDERS
                             })
                     }),
+                    Listings if args.get("commit_revision").is_some() && args.get("retain").is_some() => false,
+                    Listings if v.is_string() => {
+                        args.get("commit_revision").is_some() && v.as_str().is_some_and(watch_token)
+                    }
                     Listings => v.as_array().is_some_and(|items| {
                         (1..=MAX_LISTINGS).contains(&items.len())
                             && items.iter().all(|item| {
@@ -1744,7 +1765,7 @@ impl Tool {
         let first = self.2.first().map_or("", |p| arg(p.0));
         let mut revision = None;
         let mut answer = match self.0 {
-            "publish_many" | "publish_need" | "publish_product" => publish_listings(m, actor, args),
+            "publish_many" | "publish_need" | "publish_product" => publish_listings(m, actor, args, session),
             "complain" => {
                 let who = actor.ok_or("read-only session")?;
                 let text = arg("text").trim();
@@ -2483,9 +2504,58 @@ fn compact_listing(row: &str) -> Option<CompactListing<'_>> {
     Some(CompactListing { id, need, output, points, input })
 }
 
-fn publish_listings(m: &mut Market, actor: Option<&str>, args: &mut Value) -> Result<Value, String> {
+fn ticket_hash(domain: &[u8]) -> sha2::Sha256 {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    hash.update(std::process::id().to_le_bytes());
+    hash.update(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos().to_le_bytes(),
+    );
+    hash.update(SERIAL.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    hash
+}
+
+struct SavedListings {
+    ticket: String,
+    revision: String,
+    author: String,
+    lines: Box<str>,
+    count: usize,
+}
+
+fn commit_listings(m: &mut Market, who: &str, lines: &str, count: usize, revision: &str) -> Result<Value, String> {
+    let next = m.needs.add_at(lines, revision)?;
+    Ok(
+        json!({"author":who,"count":count,"status":"published","commit_revision":next,"next":{"name":"gaps","arguments":{"top":10}}}),
+    )
+}
+
+fn publish_listings(
+    m: &mut Market,
+    actor: Option<&str>,
+    args: &mut Value,
+    session: &mut Session,
+) -> Result<Value, String> {
     use std::fmt::Write as _;
     let who = actor.filter(|s| good(s)).ok_or("invalid market actor")?;
+    if let Some(ticket) = args["items"].as_str() {
+        let saved = session
+            .listings
+            .take_if(|s| s.ticket == ticket && s.author == who && args["commit_revision"] == s.revision)
+            .ok_or("missing or mismatched listing ticket; reconcile and preview again")?;
+        return commit_listings(m, who, &saved.lines, saved.count, &saved.revision);
+    }
+    let retain = args["retain"] == true;
+    let check_size = |len: usize| {
+        if retain && len > 128 * 1024 {
+            Err("listing storage limit; preview without retain or split the batch")
+        } else {
+            Ok(())
+        }
+    };
     let batch = args.get("items").and_then(Value::as_array);
     let items = batch.map_or(std::slice::from_ref(args), Vec::as_slice);
     let mut lines = String::new();
@@ -2493,6 +2563,7 @@ fn publish_listings(m: &mut Market, actor: Option<&str>, args: &mut Value) -> Re
         if batch.is_some() && args.get("commit_revision").is_none() { Some(m.needs.read_versioned()?) } else { None };
     let mut ids = std::collections::HashSet::with_capacity(if items.len() > 1 { items.len() } else { 0 });
     for (index, item) in items.iter().enumerate() {
+        check_size(lines.len())?;
         let row = item.as_str().and_then(compact_listing);
         let id = row.as_ref().map(|r| r.id).or_else(|| item["id"].as_str()).ok_or("missing listing ID")?;
         lines::events::name(id, lines::events::NAME)?;
@@ -2503,7 +2574,9 @@ fn publish_listings(m: &mut Market, actor: Option<&str>, args: &mut Value) -> Re
             if doc.get(id, |_, _| ()).is_some() {
                 return Err(format!("existing listing at items[{index}]"));
             }
-            continue;
+            if !retain {
+                continue;
+            }
         }
         let need = row.as_ref().map_or_else(|| item.get("wants").is_some(), |r| r.need);
         let (kind, inputs, outputs, price, op) = if need {
@@ -2532,10 +2605,27 @@ fn publish_listings(m: &mut Market, actor: Option<&str>, args: &mut Value) -> Re
     }
     let count = items.len();
     if let Some((_, revision)) = preview {
-        return Ok(json!({"author":who,"count":count,"status":"preview","commit_revision":revision}));
+        let mut result = json!({"author":who,"count":count,"status":"preview","commit_revision":revision});
+        if retain {
+            use sha2::Digest;
+            check_size(lines.len())?;
+            let mut hash = ticket_hash(b"wtn listings v1");
+            hash.update(revision.as_bytes());
+            hash.update(lines.as_bytes());
+            let ticket = lines::to_hex(&hash.finalize());
+            result["next"] = json!({"name":"publish_many","arguments":{"items":ticket,"commit_revision":revision}});
+            session.listings = Some(Box::new(SavedListings {
+                ticket,
+                author: who.to_owned(),
+                revision,
+                lines: lines.into_boxed_str(),
+                count,
+            }));
+        }
+        return Ok(result);
     }
-    let gaps = json!({"name":"gaps","arguments":{"top":10}});
     if batch.is_none() {
+        let gaps = json!({"name":"gaps","arguments":{"top":10}});
         m.needs.add(&lines)?;
         let next =
             if args.get("wants").is_some() { json!({"name":"quote","arguments":{"need":args["id"]}}) } else { gaps };
@@ -2544,8 +2634,7 @@ fn publish_listings(m: &mut Market, actor: Option<&str>, args: &mut Value) -> Re
     drop(ids);
     drop(args["items"].take());
     let revision = args["commit_revision"].as_str().ok_or("expected commit revision")?;
-    let next = m.needs.add_at(&lines, revision)?;
-    Ok(json!({"author":who,"count":count,"status":"published","commit_revision":next,"next":gaps}))
+    commit_listings(m, who, &lines, count, revision)
 }
 
 fn demand_gaps(m: &mut Market, since: &str, args: &Value) -> Result<Value, String> {
@@ -3213,20 +3302,8 @@ struct GroupTicket {
 
 impl GroupTicket {
     fn issue(staged: &[(usize, Box<Prepared>)]) -> Rc<Self> {
-        use sha2::{Digest, Sha256};
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let mut hash = Sha256::new();
-        hash.update(b"wtn group v1");
-        hash.update(std::process::id().to_le_bytes());
-        hash.update(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-                .to_le_bytes(),
-        );
-        hash.update(SERIAL.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        use sha2::Digest;
+        let mut hash = ticket_hash(b"wtn group v1");
         let slots = staged
             .iter()
             .map(|(slot, batch)| {
@@ -10367,6 +10444,7 @@ struct Session {
     slot: Option<u8>,
     reset_watches: bool,
     pending: Option<Box<Prepared>>,
+    listings: Option<Box<SavedListings>>,
     declined: Option<Rc<BatchSummary>>,
     retained: Option<Box<Arrivals>>,
     policy: Option<Rc<SavedPolicy>>,
@@ -15422,5 +15500,55 @@ fn factored_quotes_expand_to_original_pages_and_bind_revision() {
         page["items"][i]["offers"] = offers.into();
     }
     assert_eq!(page["items"], full["items"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn listing_tickets_are_isolated_bounded_and_single_use() {
+    let dir = std::env::temp_dir().join(format!("wtn-listing-ticket-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut m = Market::open(dir.to_str().unwrap()).unwrap();
+    let mut sessions = [0, 1].map(|slot| Session { slot: Some(slot), ready: true, ..Session::default() });
+    let mut cache = RouterCache::default();
+    let mut call = |slot: usize, actor: &str, args: Value| {
+        reply(&mut m,Some(actor),false,&mut sessions,&mut cache,json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"publish_many","arguments":args,"_meta":{"io.github.kimjooyoon/session":slot}}})).unwrap()
+    };
+    let save = |id: &str| json!({"items":[format!("{id} wants api 5"),{"id":format!("{id}p"),"gives":["api"],"cost":6}],"retain":true});
+    let ticket = |r: Value| {
+        let next = &r["result"]["structuredContent"]["next"];
+        assert_eq!(next["name"], "publish_many", "{r}");
+        next["arguments"].clone()
+    };
+    let old = ticket(call(0, "a", save("n")));
+    let current = ticket(call(0, "a", save("n")));
+    assert_ne!(old, current);
+    let peer = ticket(call(1, "a", save("m")));
+    for (slot, actor, args) in [
+        (0, "a", old),
+        (1, "a", current.clone()),
+        (0, "b", current.clone()),
+        (0, "a", json!({"items":current["items"],"commit_revision":"0".repeat(64)})),
+    ] {
+        assert_eq!(call(slot, actor, args)["result"]["isError"], true);
+    }
+    for args in [
+        json!({"items":current["items"]}),
+        json!({"items":current["items"],"commit_revision":current["commit_revision"],"retain":true}),
+    ] {
+        assert_eq!(call(0, "a", args)["error"]["code"], -32602);
+    }
+    let goods: Vec<_> = (0..64).map(|i| format!("{}-{i}", "x".repeat(90))).collect();
+    let large: Vec<_> = (0..24).map(|i| json!({"id":format!("z{i}"),"wants":goods,"budget":5})).collect();
+    assert_eq!(call(0, "a", json!({"items":large,"retain":true}))["result"]["isError"], true);
+    let path = dir.join("market.needs");
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+    assert_eq!(call(0, "a", current.clone())["result"]["structuredContent"]["count"], 2);
+    assert_eq!(call(0, "a", current)["result"]["isError"], true);
+    assert_eq!(call(1, "a", peer)["result"]["isError"], true);
+    assert!(sessions.iter().all(|s| s.listings.is_none()));
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "need n by a wants api cost<=5\nproduct np by a gives api cost=6\n"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
