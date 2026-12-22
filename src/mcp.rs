@@ -8227,13 +8227,20 @@ fn reserve_record(text: &mut String, bytes: usize, index: usize, total: usize) {
     }
 }
 
+struct PolicyPrefix {
+    ranked: Vec<ExactRow>,
+    totals: Vec<u64>,
+    winner: Option<Terms>,
+}
+
 fn policy_orders<'a>(
     orders: impl Iterator<Item = ExactOrder<'a>>,
     ledger: &deals::Ledger,
     who: &str,
     floor: u64,
     budget: Option<usize>,
-) -> Result<(Vec<ExactRow>, Vec<u64>), String> {
+    target: Option<Terms>,
+) -> Result<PolicyPrefix, String> {
     let mut sources = ledger.paid_sources(who);
     let mut ranked = Vec::new();
     let mut totals = Vec::new();
@@ -8260,9 +8267,14 @@ fn policy_orders<'a>(
         if budget.is_some_and(|max| bytes > max) {
             break;
         }
+        if let Some((_, _, minimum)) = target
+            && earned - ranked.len() as u64 * floor >= minimum
+        {
+            return Ok(PolicyPrefix { ranked, totals, winner: target });
+        }
         totals.push(earned);
     }
-    Ok((ranked, totals))
+    Ok(PolicyPrefix { ranked, totals, winner: None })
 }
 
 type Terms = (usize, u64, u64);
@@ -8384,9 +8396,9 @@ fn exact_plan(
     } else {
         None
     };
-    let mut unit = policies.as_ref().map_or_else(
-        || saved.as_ref().map_or_else(|| args["unit_cost"].as_u64().unwrap(), |p| p.choices[0].1),
-        |xs| xs.iter().map(|v| v.as_u64().unwrap()).min().unwrap(),
+    let (cheapest, mut unit) = policies.as_ref().map_or_else(
+        || (0, saved.as_ref().map_or_else(|| args["unit_cost"].as_u64().unwrap(), |p| p.choices[0].1)),
+        |xs| xs.iter().map(|v| v.as_u64().unwrap()).enumerate().min_by_key(|&(_, u)| u).unwrap(),
     );
     let mut minimum = args["min_margin"].as_u64().unwrap_or_default();
     let limit = args["limit"].as_u64().unwrap_or(10) as usize;
@@ -8670,16 +8682,31 @@ fn exact_plan(
             minimum = saved.as_ref().map_or(0, |p| p.first.2);
             orders
         } else {
-            let (ranked, totals) = policy_orders(orders, ledger, who, floor, budget)?;
-            comparison = (!only).then(|| json!({"limit":limit}));
-            let index;
-            (index, unit, minimum) = if let Some(p) = saved {
-                p.select(&totals)
+            let target = only.then(|| {
+                if let Some(p) = &saved {
+                    return p.choices[0];
+                }
+                (cheapest, floor, minima[cheapest].as_u64().unwrap())
+            });
+            let mut orders = orders;
+            let PolicyPrefix { ranked, totals, winner } =
+                policy_orders(&mut orders, ledger, who, floor, budget, target)?;
+            let ranked = ranked.into_iter();
+            if let Some((index, _, required)) = winner {
+                selection = Some(index);
+                minimum = required;
+                Box::new(ranked.map(ExactOrder::Ranked).chain(orders))
             } else {
-                compare_costs(comparison.as_mut(), policies.unwrap(), &totals, |i| minima[i].as_u64().unwrap())
-            };
-            selection = Some(index);
-            Box::new(ranked.into_iter().take_while(|row| row.2 > unit).map(ExactOrder::Ranked))
+                comparison = (!only).then(|| json!({"limit":limit}));
+                let index;
+                (index, unit, minimum) = if let Some(p) = saved {
+                    p.select(&totals)
+                } else {
+                    compare_costs(comparison.as_mut(), policies.unwrap(), &totals, |i| minima[i].as_u64().unwrap())
+                };
+                selection = Some(index);
+                Box::new(ranked.take_while(|row| row.2 > unit).map(ExactOrder::Ranked))
+            }
         }
     } else {
         orders
@@ -12684,6 +12711,37 @@ fn router_shares_market_prices_but_retained_prices_follow_their_own_set() {
     assert_eq!(ask(0, "reuse_costs", json!({"who":"rival","costs":"curve"}))["structuredContent"]["totals"], json!([]));
     assert_eq!(ask(0, "reuse_costs", costs)["structuredContent"]["totals"], json!([19]));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn policy_prefix_stops_only_after_the_cheapest_terms_fit() {
+    let ledger = deals::Ledger::default();
+    let rows = || (0..512).map(|i| ExactOrder::Ranked(("s".into(), "j".into(), 10, 11, i)));
+    let bytes = "reuse j m s\n".len();
+    for (minimum, budget, expected) in [
+        (0, 0, None),
+        (1, 1, Some(1)),
+        (14, 1, None),
+        (14, 2, Some(2)),
+        (15, 512, Some(3)),
+        (3584, 512, Some(512)),
+        (3585, 512, None),
+    ] {
+        let mut orders = rows();
+        let target = (2, 3, minimum);
+        let prefix = policy_orders(&mut orders, &ledger, "m", 3, Some(bytes * budget), Some(target)).unwrap();
+        let read = expected.unwrap_or((budget + 1).min(512));
+        assert_eq!(prefix.winner, expected.map(|_| target));
+        assert_eq!(prefix.ranked.len(), read);
+        assert_eq!(orders.len(), 512 - read);
+        if expected.is_none() {
+            assert_eq!(prefix.totals.len(), budget);
+        }
+    }
+    let full = policy_orders(rows(), &ledger, "m", 3, None, None).unwrap();
+    assert_eq!(full.ranked.len(), 512);
+    assert_eq!(full.totals.last(), Some(&5120));
+    assert!(full.winner.is_none());
 }
 
 #[test]
