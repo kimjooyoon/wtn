@@ -616,9 +616,10 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "quotes",
-        "Compare up to 64 independent quotes. Items follow input order and may contain an error. No funds reserved.",
+        "Compare up to 64 independent quotes. Items follow input order and may contain an error. No funds reserved. Set since=start then echo revision in since. Keep previous items only on unchanged:true.",
         &[
             ("needs", Names(64)),
+            ("since", OptionalName),
             (
                 "compact",
                 Flag(
@@ -6654,8 +6655,17 @@ enum Payload {
     Columns(Box<Ceilings>),
     Repeated(RepeatedPhases),
     Positions(Box<PositionPage>),
-    Quotes { items: OrderedQuotes },
-    CompactQuotes { items: Vec<QuoteRow>, positions: Vec<u8> },
+    Quotes {
+        items: OrderedQuotes,
+        #[serde(flatten)]
+        fields: Value,
+    },
+    CompactQuotes {
+        items: Vec<QuoteRow>,
+        positions: Vec<u8>,
+        #[serde(flatten)]
+        fields: Value,
+    },
 }
 
 struct RepeatedPhases(Value, usize);
@@ -9764,6 +9774,7 @@ impl serde::Serialize for OrderedQuotes {
 fn quote_rows<T: Into<QuoteRow>>(
     ids: &[Value],
     compact: bool,
+    fields: Value,
     mut query: impl FnMut(&str) -> Result<T, String>,
 ) -> Result<Payload, String> {
     let mut distinct = std::collections::HashMap::with_capacity(ids.len());
@@ -9789,9 +9800,9 @@ fn quote_rows<T: Into<QuoteRow>>(
         positions.push(index);
     }
     Ok(if compact {
-        Payload::CompactQuotes { items, positions }
+        Payload::CompactQuotes { items, positions, fields }
     } else {
-        Payload::Quotes { items: OrderedQuotes(items, positions) }
+        Payload::Quotes { items: OrderedQuotes(items, positions), fields }
     })
 }
 
@@ -9836,13 +9847,29 @@ impl Quotes {
         m: &mut Market,
         args: &Value,
         slots: usize,
-        buyer: Option<(&str, u64)>,
+        buyer: Option<(&str, &mut u64, Option<u64>)>,
     ) -> Result<Payload, String> {
         let (doc, needs) = m.needs.read_versioned()?;
         let (ledger, deals) = m.deals.read_versioned()?;
+        let buyer = buyer.map(|(who, remaining, limit)| {
+            if let Some(cap) = limit {
+                *remaining = cap.saturating_sub(ledger.committed(who));
+            }
+            (who, *remaining)
+        });
         if self.needs != needs || self.deals != deals {
             *self = Self { needs, deals, ..Self::default() };
         }
+        let fields = if let Some(since) = args["since"].as_str() {
+            let key = ("quotes-v1", &self.needs, &self.deals, buyer, &args["needs"], args["compact"] == true);
+            let revision = deals::hash(&serde_json::to_vec(&key).unwrap());
+            if since == revision {
+                return Ok(Payload::Plain(json!({"revision":revision,"unchanged":true})));
+            }
+            json!({"revision":revision})
+        } else {
+            Value::Null
+        };
         let batch = args["needs"].as_array().is_some_and(|ids| {
             let mut seen = std::collections::HashSet::with_capacity(ids.len());
             args["compact"] == true || ids.iter().all(|id| seen.insert(id.as_str()))
@@ -9941,7 +9968,7 @@ impl Quotes {
         if let Some(id) = args["need"].as_str() {
             quote(id).map(|row| Payload::Plain(row.0))
         } else {
-            quote_rows(args["needs"].as_array().unwrap(), args["compact"] == true, quote)
+            quote_rows(args["needs"].as_array().unwrap(), args["compact"] == true, fields, quote)
         }
     }
 }
@@ -10178,7 +10205,9 @@ fn dispatch(
     };
     const SLOTS: &str = "io.github.kimjooyoon/initializeSlots";
     const NAMES: &str = "io.github.kimjooyoon/toolNames";
-    if let Some(limit) = cache.ledger_limit {
+    if let Some(limit) = cache.ledger_limit
+        && !(method == Some("tools/call") && matches!(params["name"].as_str(), Some("quote" | "quotes")))
+    {
         let ledger = match m.deals.read() {
             Ok(ledger) => ledger,
             Err(reason) => return Some(error(id, -32603, &reason)),
@@ -10288,7 +10317,12 @@ fn dispatch(
                 ));
             }
             let response = if matches!(tool.0, "quote" | "quotes") {
-                cache.quotes.payload(m, args, sessions.len(), actor.zip(cache.buyer_remaining))
+                cache.quotes.payload(
+                    m,
+                    args,
+                    sessions.len(),
+                    actor.zip(cache.buyer_remaining.as_mut()).map(|(who, left)| (who, left, cache.ledger_limit)),
+                )
             } else if tool.0 == "phase_changes" {
                 phase_changes(m, args, &mut sessions[slot])
             } else if tool.0 == "reuse_costs" {
@@ -10349,7 +10383,8 @@ fn dispatch(
                 Ok(value) => {
                     let fields = match &value {
                         Payload::Plain(v) | Payload::Repeated(RepeatedPhases(v, _)) => v,
-                        Payload::Columns(_) | Payload::Quotes { .. } | Payload::CompactQuotes { .. } => &Value::Null,
+                        Payload::Quotes { fields, .. } | Payload::CompactQuotes { fields, .. } => fields,
+                        Payload::Columns(_) => &Value::Null,
                         Payload::Positions(page) => &page.fields,
                     };
                     if multiplex && tool.0 == "reuse_exact" && args["save_policy"] == true {
@@ -14636,7 +14671,7 @@ fn quote_rows_count_wire_bytes_and_evaluate_each_id_once() {
     let ids = vec![json!("a"); 64];
     for compact in [false, true] {
         let mut count = 0;
-        let payload = quote_rows(&ids, compact, |_| {
+        let payload = quote_rows(&ids, compact, Value::Null, |_| {
             count += 1;
             Ok(json!("x".repeat(16381)))
         })
@@ -14646,8 +14681,8 @@ fn quote_rows_count_wire_bytes_and_evaluate_each_id_once() {
         assert_eq!(body["items"].as_array().unwrap().len(), if compact { 1 } else { 64 });
         assert_eq!(body.get("positions").is_some(), compact);
     }
-    assert!(quote_rows(&ids, false, |_| Ok(json!("x".repeat(16382)))).is_err());
-    assert!(quote_rows(&ids, true, |_| Ok(json!("x".repeat(LIMIT)))).is_err());
+    assert!(quote_rows(&ids, false, Value::Null, |_| Ok(json!("x".repeat(16382)))).is_err());
+    assert!(quote_rows(&ids, true, Value::Null, |_| Ok(json!("x".repeat(LIMIT)))).is_err());
 }
 
 #[test]
@@ -14762,5 +14797,54 @@ fn warm_alias_templates_follow_each_source_and_recompute_quote_ids() {
         assert_eq!(cold["items"][i], planned);
         assert_eq!(compact["items"][compact["positions"][j].as_u64().unwrap() as usize], planned);
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn quote_polls_bind_inputs_and_budget_and_preserve_links() {
+    let dir = std::env::temp_dir().join(format!("wtn-quote-poll-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let catalog = dir.join("market.needs");
+    let ledger = dir.join("market.deals");
+    let products = "product p by bob gives x cost=3\nneed n by ann wants x\n";
+    let money = "deposit bob 200\ndeposit ann 100\n";
+    std::fs::write(&catalog, products).unwrap();
+    std::fs::write(&ledger, money).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions: [Session; 2] =
+        std::array::from_fn(|i| Session { ready: true, slot: Some(i as u8), ..Session::default() });
+    let mut cache = RouterCache::default();
+    let mut run = |who: &str, left: u64, params: &Value| {
+        cache.buyer_remaining = Some(left);
+        let request = json!({"jsonrpc":"2.0","method":"tools/call","id":2,"params":params});
+        let mut response = reply(&mut market, Some(who), false, &mut sessions, &mut cache, request).unwrap();
+        let result = &mut response["result"];
+        let poll = result["_meta"][navigation::KEY]["_links"]["poll"]["params"].take();
+        let page = result["structuredContent"].take();
+        assert_eq!(poll["_meta"]["io.github.kimjooyoon/session"], 1, "{response}");
+        assert_eq!(poll["_meta"][navigation::STRUCTURED], true);
+        assert!(page["revision"].is_string());
+        assert_eq!(poll["arguments"]["since"], page["revision"]);
+        (page, poll)
+    };
+    let params = json!({"name":"quotes","arguments":{"needs":["n","missing","n"],"compact":true,"since":"start"},"_meta":{"io.github.kimjooyoon/session":1,(navigation::KEY):true,(navigation::STRUCTURED):true}});
+    let (first, poll) = run("ann", 6, &params);
+    assert_eq!(first["positions"], json!([0, 1, 0]));
+    assert!(first["items"][0]["quote_id"].is_string());
+    assert!(first["items"][1]["error"].is_string());
+    assert_eq!(run("ann", 6, &poll), (json!({"unchanged":true,"revision":first["revision"]}), poll.clone()));
+    assert_eq!(run("ann", 5, &poll).0["items"][0]["refused"], "buyer budget exceeded");
+    assert_eq!(run("bob", 6, &poll).0["items"][0]["error"], "different buyer");
+    let mut other = poll.clone();
+    other["arguments"]["compact"] = false.into();
+    assert_eq!(run("ann", 6, &other).0["items"].as_array().unwrap().len(), 3);
+    other = poll.clone();
+    other["arguments"]["needs"] = json!(["missing", "n", "n"]);
+    assert_eq!(run("ann", 6, &other).0["positions"], json!([0, 1, 1]));
+    std::fs::write(&ledger, format!("{money}deposit ann 1\n")).unwrap();
+    let (updated, next) = run("ann", 6, &poll);
+    assert_eq!(updated["items"][0]["balance"], 101);
+    std::fs::write(&catalog, format!("{products}product q by bob gives x cost=2\n")).unwrap();
+    assert_eq!(run("ann", 6, &next).0["items"][0]["cost"], 2);
     std::fs::remove_dir_all(dir).unwrap();
 }
