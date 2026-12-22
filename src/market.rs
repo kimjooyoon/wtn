@@ -697,7 +697,14 @@ struct Price {
 
 impl Price {
     fn id(&self, offers: &str, free: u64) -> String {
-        deals::hash(format!("wtn quote v2\n{}\n{offers}", free.min(self.cost)).as_bytes())
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::new()
+            .chain_update(b"wtn quote v2\n")
+            .chain_update(itoa::Buffer::new().format(free.min(self.cost)))
+            .chain_update(b"\n")
+            .chain_update(offers)
+            .finalize();
+        lines::to_hex(&digest)
     }
 
     fn of(offers: &[String]) -> Self {
@@ -1318,5 +1325,20 @@ impl Market {
 
     pub fn document(&mut self) -> &Document {
         self.needs.read().unwrap()
+    }
+}
+
+#[test]
+fn streamed_quote_ids_match_the_original_encoding() {
+    for cost in [0, 1, 10, u64::MAX] {
+        let price = Price { cost, stake: 0 };
+        for free in [0, 1, 9, 100, u64::MAX] {
+            for text in ["", "offer a.b ann 2 bob", "offer 가.x a 2 b\noffer 가.y a 3 c"] {
+                assert_eq!(
+                    price.id(text, free),
+                    deals::hash(format!("wtn quote v2\n{}\n{text}", free.min(cost)).as_bytes())
+                );
+            }
+        }
     }
 }

@@ -9733,6 +9733,29 @@ impl RouterCache {
 }
 
 struct QuoteRow(Value, Option<Rc<Vec<String>>>);
+
+#[derive(Default)]
+struct QuoteSize {
+    shared: Option<(Rc<Vec<String>>, usize)>,
+}
+
+impl QuoteSize {
+    fn bytes(&mut self, row: &QuoteRow) -> usize {
+        let Some(offers) = &row.1 else { return json_bytes(row) };
+        let Some(need) = row.0["need"].as_str() else { return json_bytes(row) };
+        let extra = match &self.shared {
+            Some((last, n)) if Rc::ptr_eq(last, offers) => *n,
+            _ => {
+                let n = json_bytes(offers.as_ref()) - 2;
+                self.shared = Some((offers.clone(), n));
+                n
+            }
+        };
+        debug_assert!(row.0["offers"].as_array().is_some_and(Vec::is_empty));
+        json_bytes(&row.0) + extra + (json_bytes(&need) - 2) * offers.len()
+    }
+}
+
 impl From<Value> for QuoteRow {
     fn from(value: Value) -> Self {
         Self(value, None)
@@ -9800,6 +9823,7 @@ fn quote_rows<T: Into<QuoteRow>>(
     let mut distinct = std::collections::HashMap::with_capacity(ids.len());
     let mut items = Vec::new();
     let mut positions = Vec::with_capacity(ids.len());
+    let mut sizes = QuoteSize::default();
     let mut bytes = 1;
     for key in ids {
         let id = key.as_str().ok_or("expected a need ID")?;
@@ -9807,7 +9831,7 @@ fn quote_rows<T: Into<QuoteRow>>(
             Some((index, size)) => (index, if compact { 0 } else { size }),
             None => {
                 let row = query(id).map(Into::into).unwrap_or_else(|error| json!({"id":id,"error":error}).into());
-                let entry = (u8::try_from(items.len()).map_err(|_| "too many quotes")?, json_bytes(&row) + 1);
+                let entry = (u8::try_from(items.len()).map_err(|_| "too many quotes")?, sizes.bytes(&row) + 1);
                 distinct.insert(id, entry);
                 items.push(row);
                 entry
@@ -14997,4 +15021,24 @@ fn cold_quote_templates_share_only_fresh_compatible_offers() {
         assert_eq!(page["items"][i], expected, "{id}");
     }
     std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn shared_quote_bytes_match_json_escapes_duplicates_and_limit() {
+    let mut sizes = QuoteSize::default();
+    let a = Rc::new(vec!["offer .x ann 7 bob".to_string(), "offer .한글 ann 3 jay".to_string()]);
+    let b = Rc::new(vec!["offer .y a 7 b\\\"\t".to_string()]);
+    for offers in [&a, &b, &a] {
+        for id in ["n", "한글", "odd\"name", "a\\b", "a\nb", "\u{0000}"] {
+            let row = QuoteRow(json!({"need":id,"offers":[],"warnings":["escaped\t"]}), Some(offers.clone()));
+            assert_eq!(sizes.bytes(&row), serde_json::to_vec(&row).unwrap().len());
+        }
+    }
+    let ids = vec![json!("n"); 64];
+    let row = |pad: usize| QuoteRow(json!({"need":"n","offers":[],"data":"x".repeat(pad)}), Some(a.clone()));
+    let exact = LIMIT / 64 - 1 - json_bytes(&row(0));
+    let page = quote_rows(&ids, false, Value::Null, |_| Ok(row(exact))).unwrap();
+    assert_eq!(json_bytes(&serde_json::to_value(page).unwrap()["items"]), LIMIT + 1);
+    assert!(quote_rows(&ids, false, Value::Null, |_| Ok(row(exact + 1))).is_err());
+    assert!(quote_rows(&ids, true, Value::Null, |_| Ok(row(exact + 1))).is_ok());
 }
