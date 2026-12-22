@@ -992,12 +992,6 @@ fn owned(things: &[&str]) -> Vec<String> {
     things.iter().map(|thing| thing.to_string()).collect()
 }
 
-fn free_name(deals: &Ledger, need: &str, product: &str) -> String {
-    let again = (1..).map(|round| format!("{need}.{round}.{product}"));
-    let mut names = std::iter::once(format!("{need}.{product}")).chain(again);
-    names.find(|name| !deals.has(name)).unwrap_or_default()
-}
-
 struct Source {
     by: lines::Name,
     phase: Phase,
@@ -1190,9 +1184,9 @@ fn held(document: &Document, deals: &Ledger, need: &str) -> (Held, HashSet<Strin
     (held, last.into_keys().collect())
 }
 
-fn proof(deals: &Ledger, product: &Statement) -> Option<String> {
+fn proof<'a>(deals: &Ledger, product: &Statement<'a>) -> Option<&'a str> {
     match product.gives[..] {
-        [thing] if deals.proof(thing).is_ok() => Some(thing.to_string()),
+        [thing] if deals::is_proof(thing) => deals.proof(thing).ok(),
         _ => None,
     }
 }
@@ -1287,8 +1281,32 @@ fn open_offers_at(
     let (buyer, budget) = document.get(need, |need, _| (need.by.to_string(), need.budget)).unwrap_or_default();
     let offer = |product: &Statement| {
         let cost = product.cost.unwrap_or(0).max(deals::least());
-        let proof = proof(deals, product).map(|proof| format!(" {proof}")).unwrap_or_default();
-        format!("offer {} {buyer} {cost} {}{proof}", free_name(deals, need, product.name), product.by)
+        let proof = proof(deals, product).unwrap_or_default();
+        let mut digits = itoa::Buffer::new();
+        let cost = digits.format(cost);
+        let mut line = String::with_capacity(
+            11 + need.len() + product.name.len() + buyer.len() + cost.len() + product.by.len() + proof.len(),
+        );
+        line.push_str("offer ");
+        line.push_str(need);
+        line.push('.');
+        let prefix = line.len();
+        line.push_str(product.name);
+        let mut round = 0usize;
+        while deals.has(&line["offer ".len()..]) {
+            line.truncate(prefix);
+            round += 1;
+            line.push_str(itoa::Buffer::new().format(round));
+            line.push('.');
+            line.push_str(product.name);
+        }
+        for word in [buyer.as_str(), cost, product.by, proof] {
+            if !word.is_empty() {
+                line.push(' ');
+                line.push_str(word);
+            }
+        }
+        line
     };
     let praise = |product: &Statement, enough| praise(document, deals, product, enough).map(|(score, _)| score);
     let plan = |held: &Held, gone: &HashSet<String>| {
@@ -1322,20 +1340,24 @@ fn open_offers_at(
             has_failed.is_none()
         };
         let own = Known::default();
-        let order = needs::priced_offers(
+        let mut raw_cost = 0u64;
+        let order = needs::priced_offers_with(
             document,
             need,
-            held,
-            if gone.is_empty() { known } else { &own },
+            (held, if gone.is_empty() { known } else { &own }),
             can_take,
             praise,
             minimum,
+            |product, _, cost| {
+                raw_cost += cost;
+                offer(product)
+            },
         );
         let failed = failed.into_inner();
         let poor = poor.into_inner();
         let order = order
             .map_err(|error| [error].into_iter().chain(failed.clone()).chain(poor).collect::<Vec<_>>().join(" "))?;
-        Ok::<_, String>((order.lines, failed, order.stable_from))
+        Ok::<_, String>((order.lines, failed, order.stable_from, raw_cost))
     };
     let (held, gone) = held(document, deals, need);
     let plan = |held: &Held| {
@@ -1344,17 +1366,14 @@ fn open_offers_at(
     let mut best = plan(&held);
     if !held.takes.is_empty()
         && let Ok(anew) = plan(&Held { cost: held.cost, ..Held::default() })
-        && best.as_ref().map_or(true, |best| Price::of(&anew.0).cost < Price::of(&best.0).cost)
+        && best.as_ref().map_or(true, |best| anew.3 < best.3)
     {
         best = Ok(anew);
     }
-    let (order, failed, stable_from) = best?;
+    let (mut open, failed, stable_from, _) = best?;
     let comes_back = document.get(need, |need, _| need.every.is_some()) == Some(true);
-    let open = order.into_iter().filter_map(|line| match line.strip_prefix("offer ") {
-        Some(rest) => document.get(parts(rest.split(' ').next()?).1, |product, _| offer(product)),
-        None => Some(line).filter(|line| line.starts_with("# add ")),
-    });
-    let open: Vec<String> = open.chain(failed.into_iter().filter(|why| why.contains(": add "))).collect();
+    open.retain(|line| line.starts_with("offer ") || line.starts_with("# add "));
+    open.extend(failed.into_iter().filter(|why| why.contains(": add ")));
     if let Some(limit) = budget {
         let total = u128::from(held.cost) + u128::from(Price::of(&open).cost);
         if total > u128::from(limit) {

@@ -2786,3 +2786,20 @@ fn snapshot_phase_runs_bound_size_and_recover_without_losing_positions() {
     assert_eq!(rows[2], rows[3]);
     assert_eq!(rows[5], lines::json!({"day":0,"codes":"AB","ends":[100,128],"legend":{"A":null,"B":"offered"}}));
 }
+
+#[test]
+fn rendered_orders_skip_taken_ids_and_keep_proofs_and_price_floor() {
+    let folder = Folder::new("render-occupied");
+    let proof = format!("sha256-{}", deals::hash(b"abc"));
+    let needs = format!("product p by bob gives {proof} cost=1\nneed n by ann wants {proof}");
+    let mut market = folder.market(
+        &needs,
+        "deposit ann 100\ndeposit eve 100\ndeposit bob 100\noffer n.p eve 3 bob\noffer n.1.p eve 3 bob",
+    );
+    let quote: lines::Value = market.ask("quote", "n").unwrap().parse().unwrap();
+    let cost = deals::least();
+    assert_eq!(quote["offers"][0], format!("offer n.2.p ann {cost} bob {proof}"));
+    assert_eq!(quote["stake"], 0);
+    assert_eq!(quote["cost"], cost);
+    assert!(quote["quote_id"].is_string());
+}
