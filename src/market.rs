@@ -793,7 +793,7 @@ pub(crate) struct Quote {
 pub(crate) struct QuoteTemplate {
     quote: Quote,
     offers: std::rc::Rc<Vec<String>>,
-    bytes: usize,
+    joined: String,
     suffix: usize,
 }
 
@@ -804,8 +804,12 @@ impl QuoteTemplate {
             && self.quote.matches(doc, ledger, old, next)
     }
 
-    pub(crate) fn render(&self, need: &str) -> (lines::Value, std::rc::Rc<Vec<String>>) {
-        let mut joined = String::with_capacity(self.bytes + need.len() * self.offers.len());
+    pub(crate) fn render(&mut self, need: &str, cached: Option<&str>) -> (lines::Value, std::rc::Rc<Vec<String>>) {
+        if let Some(id) = cached {
+            return (self.quote.clone().render_lines(need, None, Some(id.to_owned())), self.offers.clone());
+        }
+        let joined = &mut self.joined;
+        joined.clear();
         for line in self.offers.iter() {
             if !joined.is_empty() {
                 joined.push('\n');
@@ -814,7 +818,7 @@ impl QuoteTemplate {
             joined.push_str(need);
             joined.push_str(&line["offer ".len()..]);
         }
-        (self.quote.clone().render_lines(need, false, joined), self.offers.clone())
+        (self.quote.clone().render_lines(need, None, self.quote.quote_id(joined)), self.offers.clone())
     }
 }
 
@@ -898,24 +902,37 @@ impl Quote {
     pub(crate) fn render(self, need: &str, batch: bool) -> lines::Value {
         let packed = batch && self.offers.len() > 1 && self.offers.iter().all(|s| !s.contains('\n'));
         let joined = if packed || self.refused.is_none() { self.offers.join("\n") } else { String::new() };
-        self.render_lines(need, packed, joined)
+        let id = self.quote_id(&joined);
+        self.render_lines(need, packed.then_some(joined), id)
     }
 
-    pub(crate) fn template(old: &str, packed: &str) -> Option<QuoteTemplate> {
-        let mut quote = Self::renamed(old, "", packed)?;
-        let offers = std::rc::Rc::new(std::mem::take(&mut quote.offers));
-        if offers.iter().any(|s| s.contains('\n')) {
-            return None;
+    pub(crate) fn template(mut self, old: &str) -> Result<QuoteTemplate, Box<Self>> {
+        let prefix = format!("offer {old}.");
+        let suffix = self.offers.iter().try_fold(0, |max, line| {
+            let (product, _) = line.strip_prefix(&prefix)?.split_once(' ')?;
+            (!product.contains('.') && !line.contains('\n')).then(|| max.max(product.len() + 1))
+        });
+        let Some(suffix) = suffix.filter(|&n| n > 0) else { return Err(Box::new(self)) };
+        let mut offers = std::mem::take(&mut self.offers);
+        let mut bytes = 0;
+        for line in &mut offers {
+            line.replace_range("offer ".len().."offer ".len() + old.len(), "");
+            bytes += line.len() + old.len() + 1;
         }
-        let bytes = offers.iter().map(|s| s.len() + 1).sum();
-        let suffix = offers.iter().map(|s| s["offer ".len()..].split(' ').next().unwrap().len()).max()?;
-        Some(QuoteTemplate { quote, offers, bytes, suffix })
+        Ok(QuoteTemplate {
+            quote: self,
+            offers: std::rc::Rc::new(offers),
+            joined: String::with_capacity(bytes),
+            suffix,
+        })
     }
 
-    fn render_lines(self, need: &str, packed: bool, joined: String) -> lines::Value {
+    fn quote_id(&self, lines: &str) -> Option<String> {
+        self.refused.is_none().then(|| Price { cost: self.cost, stake: self.stake }.id(lines, self.free))
+    }
+
+    fn render_lines(self, need: &str, packed: Option<String>, quote_id: Option<String>) -> lines::Value {
         let Self { payer, offers, cost, stake, balance, free, warnings, refused, .. } = self;
-        let price = Price { cost, stake };
-        let quote_id = refused.is_none().then(|| price.id(&joined, free));
         let spend = (cost <= balance).then(|| {
             let free = free.min(cost);
             lines::json!({"free":free,"earned":cost-free})
@@ -924,7 +941,7 @@ impl Quote {
             "shortfall":(cost+stake).saturating_sub(balance)});
         result["payer"] = payer.into();
         result["spend"] = spend.into();
-        result["offers"] = if packed { joined.into() } else { offers.into() };
+        result["offers"] = if let Some(lines) = packed { lines.into() } else { offers.into() };
         result["warnings"] = warnings.into();
         result["quote_id"] = quote_id.into();
         result["refused"] = refused.into();

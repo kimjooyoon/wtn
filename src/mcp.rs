@@ -9918,12 +9918,18 @@ impl Quotes {
         }
     }
 
-    fn alias(&self, id: &str) -> Option<usize> {
+    fn alias(&self, id: &str) -> Option<(usize, Option<&str>)> {
         let mut rows = self.aliases.as_slice();
         while let [index, len, rest @ ..] = rows {
-            let (name, tail) = rest.split_at(*len as usize);
+            let (digest, len, rest) = if *len == 0 {
+                let (digest, tail) = rest.split_at(64);
+                (Some(std::str::from_utf8(digest).ok()?), tail[0], &tail[1..])
+            } else {
+                (None, *len, rest)
+            };
+            let (name, tail) = rest.split_at(len as usize);
             if name == id.as_bytes() {
-                return Some(*index as usize);
+                return Some((*index as usize, digest));
             }
             rows = tail;
         }
@@ -9981,35 +9987,60 @@ impl Quotes {
         let batch = args["needs"].as_array().is_some_and(|ids| {
             args["compact"] == true || ids.len() == 1 || ids.windows(2).any(|pair| pair[0] != pair[1])
         });
-        let mut template = None;
+        let share = batch && args["needs"].as_array().is_some_and(|ids| ids.len() > 1);
+        let mut template: Option<(usize, market::QuoteTemplate)> = None;
+        let source =
+            |id: &str, index: usize, q: market::Quote, template: &mut Option<(usize, market::QuoteTemplate)>| {
+                if !share {
+                    return QuoteRow::from(q.render(id, batch));
+                }
+                match q.template(id) {
+                    Ok(mut plan) => {
+                        let (value, offers) = plan.render(id, None);
+                        *template = Some((index, plan));
+                        QuoteRow(value, Some(offers))
+                    }
+                    Err(q) => QuoteRow::from(q.render(id, batch)),
+                }
+            };
         let mut quote = |id: &str| {
-            if let Some((_, reply, _)) = self.entries.iter().rev().find(|(key, _, _)| key.as_ref() == id) {
+            if let Some((index, (_, reply, _))) =
+                self.entries.iter().enumerate().rev().find(|(_, (key, _, _))| key.as_ref() == id)
+            {
+                if let Some((i, plan)) = &mut template
+                    && *i == index
+                {
+                    let (value, offers) = plan.render(id, None);
+                    return Ok(QuoteRow(value, Some(offers)));
+                }
                 let text = Self::unpack(reply)?;
                 let saved: market::Quote = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-                return Ok(QuoteRow::from(saved.render(id, batch)));
+                return Ok(source(id, index, saved, &mut template));
             }
-            let mut render = |index: usize, next: Option<&needs::Statement>| -> Option<QuoteRow> {
-                let (old, packed, _) = &self.entries[index];
-                if batch {
-                    if !matches!(template, Some((i, _)) if i == index) {
-                        template = market::Quote::template(old, &Self::unpack(packed).ok()?).map(|f| (index, f));
+            let mut render =
+                |index: usize, next: Option<&needs::Statement>, cached: Option<&str>| -> Option<QuoteRow> {
+                    let (old, packed, _) = &self.entries[index];
+                    if batch {
+                        if !matches!(template, Some((i, _)) if i == index) {
+                            let q: market::Quote = serde_json::from_str(&Self::unpack(packed).ok()?).ok()?;
+                            template = q.template(old).ok().map(|f| (index, f));
+                        }
+                        if let Some((_, plan)) = &mut template
+                            && next.is_none_or(|n| plan.accepts(doc, ledger, old, n))
+                        {
+                            let (value, offers) = plan.render(id, cached);
+                            return Some(QuoteRow(value, Some(offers)));
+                        }
                     }
-                    if let Some((_, plan)) = &template
-                        && next.is_none_or(|n| plan.accepts(doc, ledger, old, n))
-                    {
-                        let (value, offers) = plan.render(id);
-                        return Some(QuoteRow(value, Some(offers)));
-                    }
-                }
-                let text = Self::unpack(packed).ok()?;
-                let q = match next {
-                    Some(n) => market::Quote::rebind(doc, ledger, old, n, &text)?,
-                    None => market::Quote::renamed(old, id, &text)?,
+                    let text = Self::unpack(packed).ok()?;
+                    let q = match next {
+                        Some(n) => market::Quote::rebind(doc, ledger, old, n, &text)?,
+                        None => market::Quote::renamed(old, id, &text)?,
+                    };
+                    Some(q.render(id, batch).into())
                 };
-                Some(q.render(id, batch).into())
-            };
-            if let Some(index) = self.alias(id)
-                && let Some(row) = render(index, None)
+            if let Some((index, cached)) = self.alias(id)
+                && let Some(row) = render(index, None, cached)
             {
                 return Ok(row);
             }
@@ -10021,14 +10052,23 @@ impl Quotes {
                 tag = hash.finish();
                 let (index, _) =
                     self.entries.iter().enumerate().rev().find(|(_, (_, value, key))| *key == tag && value.is_ok())?;
-                Some((index, render(index, Some(n))?))
+                Some((index, render(index, Some(n), None)?))
             });
             if let Some(Some((index, q))) = shared {
-                if let Ok(len) = u8::try_from(id.len())
-                    && self.aliases.len() + id.len() + 2 <= 2048
-                    && self.bytes + self.aliases.len() + id.len() + 2 <= 8192 * slots.min(16)
+                let used = self.aliases.len() + id.len() + 2;
+                let capacity = (8192 * slots.min(16)).saturating_sub(self.bytes).min(6144);
+                if let Ok(len @ 1..) = u8::try_from(id.len())
+                    && used <= capacity
                 {
-                    self.aliases.extend([index as u8, len]);
+                    self.aliases.push(index as u8);
+                    if used + 65 <= capacity
+                        && q.1.as_ref().is_some_and(|offers| offers.len() >= 64)
+                        && let Some(digest) = q.0["quote_id"].as_str().filter(|s| s.len() == 64)
+                    {
+                        self.aliases.push(0);
+                        self.aliases.extend_from_slice(digest.as_bytes());
+                    }
+                    self.aliases.push(len);
                     self.aliases.extend_from_slice(id.as_bytes());
                 }
                 return Ok(q);
@@ -10060,6 +10100,7 @@ impl Quotes {
                 }
                 self.bytes += size;
                 self.entries.push_back((id.into(), packed, tag));
+                return reply.map(|q| source(id, self.entries.len() - 1, q, &mut template));
             }
             reply.map(|q| q.render(id, batch).into())
         };
@@ -14839,7 +14880,29 @@ fn oversized_quotes_share_bounded_storage_until_either_input_changes() {
     let mut market = Market::connect(dir.to_str().unwrap());
     let mut cache = Quotes::default();
     let args = json!({"needs":["job","next","job"],"compact":true});
-    let first = cache.answer(&mut market, &args, 1).unwrap();
+    let shared = |page: Payload| {
+        let Payload::CompactQuotes { items, .. } = &page else { panic!() };
+        assert!(Rc::ptr_eq(items[0].1.as_ref().unwrap(), items[1].1.as_ref().unwrap()));
+        assert_ne!(items[0].0["quote_id"], items[1].0["quote_id"]);
+        serde_json::to_value(page).unwrap()
+    };
+    let first = shared(cache.payload(&mut market, &args, 1, None).unwrap());
+    assert_eq!(cache.alias("next").unwrap().1, first["items"][1]["quote_id"].as_str());
+    let reverse = shared(cache.payload(&mut market, &json!({"needs":["next","job"],"compact":true}), 1, None).unwrap());
+    assert_eq!(reverse["items"][0], first["items"][1]);
+    assert_eq!(reverse["items"][1], first["items"][0]);
+    let mut left = 0;
+    let denied = cache.payload(&mut market, &args, 1, Some(("pool", &mut left, None))).unwrap();
+    let denied = serde_json::to_value(denied).unwrap();
+    assert_eq!(denied["items"][1]["refused"], "buyer budget exceeded");
+    assert!(denied["items"][1]["quote_id"].is_null());
+    assert!(
+        cache.payload(&mut market, &args, 1, Some(("other", &mut left, None))).is_ok_and(|page| serde_json::to_value(
+            page
+        )
+        .unwrap()["items"][1]["error"]
+            == "different buyer")
+    );
     assert_eq!(cache.entries.len(), 1);
     assert!(Quotes::unpack(&cache.entries[0].1).unwrap().len() > 8192);
     assert!(cache.bytes + cache.aliases.len() <= 8192);
@@ -14918,8 +14981,8 @@ fn warm_alias_templates_follow_each_source_and_recompute_quote_ids() {
     let args = json!({"needs":names});
     let cold = cache.answer(&mut m, &args, 1).unwrap();
     assert_eq!(cache.entries.len(), 2);
-    assert_eq!(cache.alias("n"), Some(0));
-    assert_eq!(cache.alias("nn"), Some(1));
+    assert_eq!(cache.alias("n"), Some((0, None)));
+    assert_eq!(cache.alias("nn"), Some((1, None)));
     assert_eq!(cache.answer(&mut m, &args, 1).unwrap(), cold);
     let order = [1, 2, 4, 5, 6, 1, 4];
     let compact = cache.answer(&mut m, &json!({"needs":order.map(|i| names[i]),"compact":true}), 1).unwrap();
