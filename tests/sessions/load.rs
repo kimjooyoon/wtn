@@ -158,24 +158,35 @@ fn coordinate(dir: &Dir, jobs: &[(usize, String)], at_once: usize, all: usize, e
                 }
             });
         }
-        // Every job arrives now. What the queue refuses stays with its maker, who tries again.
+        // Every job arrives now. What the queue refuses stays with its maker, who tries again in turn.
         let mut kept: BTreeMap<usize, VecDeque<(&str, Instant)>> = BTreeMap::new();
         for (maker, id) in jobs {
             kept.entry(*maker).or_default().push_back((id, Instant::now()));
         }
+        let mut ring: VecDeque<_> = kept.into_iter().collect();
         let mut s = state.lock().unwrap();
-        while !kept.is_empty() {
+        while !ring.is_empty() {
             let mut took = false;
-            kept.retain(|&maker, own| {
+            for _ in 0..ring.len() {
+                let (maker, mut own) = ring.pop_front().unwrap();
                 match s.queue.offer(maker, *own.front().unwrap()) {
                     Ok(()) => {
                         own.pop_front();
                         took = true;
                     }
-                    Err(Saturated) => saturated += 1,
+                    Err(Saturated) => {
+                        saturated += 1;
+                        // No place for anyone: this one keeps its turn.
+                        if s.queue.queued == s.queue.all {
+                            ring.push_front((maker, own));
+                            break;
+                        }
+                    }
                 }
-                !own.is_empty()
-            });
+                if !own.is_empty() {
+                    ring.push_back((maker, own));
+                }
+            }
             ready.notify_all();
             if !took {
                 s = space.wait(s).unwrap();
@@ -457,11 +468,11 @@ fn crowd_load_kinds() {
     let mut subscriber = Mcp::open(&dir.0, &[]);
     let mut watch = subscriber.call(None, "watch_phases", json!({"ids":ids}))["watch"].take();
     let mut took = Vec::new();
-    for j in 0..64 {
+    for (j, id) in ids.iter().enumerate() {
         let start = Instant::now();
-        deliver(&dir.0, j % 8, &ids[j]);
+        deliver(&dir.0, j % 8, id);
         let mut changes = subscriber.call(None, "phase_changes", json!({"watch":watch,"by_id":true}));
-        assert_eq!(changes["changed_ids"]["paid"], json!([ids[j]]), "{changes}");
+        assert_eq!(changes["changed_ids"]["paid"], json!([id]), "{changes}");
         watch = changes["watch"].take();
         took.push(micros(start));
     }

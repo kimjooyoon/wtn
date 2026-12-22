@@ -69,9 +69,11 @@ fn orders(count: usize, workers: usize) -> Vec<Order> {
     (0..count)
         .map(|j| {
             let id = format!("o{j}");
-            let only =
-                (chance(&format!("private {j}")) % 10 == 0).then(|| chance(&format!("to {j}")) as usize % workers);
-            let cancel_at = (chance(&format!("cancel {j}")) % 20 == 0).then(|| chance(&format!("when {j}")) % 3000);
+            let only = chance(&format!("private {j}"))
+                .is_multiple_of(10)
+                .then(|| chance(&format!("to {j}")) as usize % workers);
+            let cancel_at =
+                chance(&format!("cancel {j}")).is_multiple_of(20).then(|| chance(&format!("when {j}")) % 3000);
             Order { id, only, cancel_at, state: State::Open, owner: None }
         })
         .collect()
@@ -114,10 +116,10 @@ fn simulate(name: &str, count: usize, workers: usize, policy: Policy) -> Seen {
             }
             tried.iter_mut().for_each(HashSet::clear);
         }
-        for j in low..count {
-            if orders[j].state == State::Open && orders[j].cancel_at == Some(now) {
-                dir.append(&format!("cancel {} p\n", orders[j].id));
-                orders[j].state = State::Cancelled;
+        for (j, order) in orders.iter_mut().enumerate().skip(low) {
+            if order.state == State::Open && order.cancel_at == Some(now) {
+                dir.append(&format!("cancel {} p\n", order.id));
+                order.state = State::Cancelled;
                 seen.cancelled += 1;
                 open -= 1;
                 stop(&mut work, j, now + NOTICE);
