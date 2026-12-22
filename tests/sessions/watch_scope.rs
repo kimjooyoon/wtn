@@ -188,10 +188,10 @@ fn crowd_scope() {
         measured("scope.calls", seen.calls[mode] as f64 / seen.slots as f64, "calls/session");
         measured("scope.bytes", seen.bytes[mode] / seen.slots, "bytes/session");
         measured("scope.peak", seen.peak[mode], "KiB/group");
+        println!("answered scope.slots = {}", seen.slots);
+        println!("answered scope.ranked_orders = {}", seen.ranked);
+        println!("answered scope.outside_ids = {}", seen.outside);
+        println!("answered scope.different_answers = {}", seen.different);
+        println!("answered scope.ids_after_reset = {}", seen.leaked);
     }
-    println!("answered scope.slots = {}", seen.slots);
-    println!("answered scope.ranked_orders = {}", seen.ranked);
-    println!("answered scope.outside_ids = {}", seen.outside);
-    println!("answered scope.different_answers = {}", seen.different);
-    println!("answered scope.ids_after_reset = {}", seen.leaked);
 }

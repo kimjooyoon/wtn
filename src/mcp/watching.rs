@@ -45,7 +45,10 @@ mod tests {
             let dir = root.join(format!("{name}-{}", std::process::id()));
             std::fs::create_dir(&dir).unwrap();
             std::fs::write(dir.join("market.deals"), ledger).unwrap();
-            let market = Market::connect(dir.to_str().unwrap());
+            let mut market = Market::connect(dir.to_str().unwrap());
+            // Saving a snapshot tidies its cache folder, drafts of other tests included.
+            market.deals = market.deals.with_cache(dir.join("cache"));
+            market.needs = market.needs.with_cache(dir.join("cache"));
             let sessions = (0..slots)
                 .map(|i| Session { ready: true, slot: (slots > 1).then_some(i as u8), ..Session::default() })
                 .collect();
