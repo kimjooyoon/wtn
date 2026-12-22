@@ -181,6 +181,10 @@ const GROUP_PLAN: Tool = Tool(
 
 const MAX_PLANS: usize = 128;
 
+fn valid_proof(value: &Value) -> bool {
+    value.as_str().and_then(|p| p.strip_prefix("check-")).is_some_and(watch_token)
+}
+
 fn proof_ids() -> Value {
     json!({
         "type":"object","required":["proof","scope"],"additionalProperties":false,
@@ -311,7 +315,7 @@ const TOOLS: &[Tool] = &[
             (
                 "include_groups",
                 Flag(
-                    "Winner only. Return proof groups without order IDs for draft_plan. Excludes include_ids, packed and policy_size. Linked assigned winners accept params._meta.io.github.kimjooyoon/compareDrafts=true for one draft_plans form.",
+                    "Winner only. Return proof groups without order IDs for draft_plan. Excludes include_ids, packed and policy_size. Linked assigned winners accept params._meta.io.github.kimjooyoon/compareDrafts=true for one text per proof or compareDrafts=shared to match texts across proofs.",
                 ),
             ),
             (
@@ -1149,7 +1153,12 @@ impl Tool {
                     {"type":"object","description":"best_only=true. One proof policy, equal length texts and costs in input order.",
                     "additionalProperties":false,"required":["policy","texts","costs"],"properties":{"policy":policy,
                     "texts":{"type":"array","minItems":1,"maxItems":MAX_PLANS,"items":{"type":"string","minLength":1}},
-                    "costs":{"type":"array","minItems":1,"maxItems":MAX_PLANS,"items":{"type":"integer","minimum":0,"maximum":MAX_COST}}}}]})
+                    "costs":{"type":"array","minItems":1,"maxItems":MAX_PLANS,"items":{"type":"integer","minimum":0,"maximum":MAX_COST}}}},
+                    {"type":"object","description":"best_only=true. At most 128 proof/text pairs. Assigned jobs only, limit 64, margin excluding largest payer must be positive. First proof_index then text index on ties.",
+                    "additionalProperties":false,"required":["proofs","texts","cost"],"properties":{
+                    "proofs":{"type":"array","uniqueItems":true,"minItems":1,"maxItems":DEMAND_LIMIT,"items":proof_ids()["properties"]["proof"]},
+                    "texts":{"type":"array","minItems":1,"maxItems":MAX_PLANS,"items":{"type":"string","minLength":1}},
+                    "cost":{"type":"integer","minimum":0,"maximum":63_999_999_999u64}}}]})
                 }
                 Name | OptionalName => {
                     json!({"type":"string","minLength":1,"description":"ID without whitespace, quotes or #"})
@@ -1663,13 +1672,25 @@ impl Tool {
                     Drafts if v.is_object() => {
                         args["best_only"] == true
                             && v.as_object().unwrap().len() == 3
-                            && v["policy"]["ids"].get("proof").is_some()
-                            && draft_policy().valid_fields(&v["policy"])
-                            && v["texts"].as_array().zip(v["costs"].as_array()).is_some_and(|(texts, costs)| {
+                            && v["texts"].as_array().is_some_and(|texts| {
                                 (1..=MAX_PLANS).contains(&texts.len())
-                                    && texts.len() == costs.len()
                                     && texts.iter().all(|t| t.as_str().is_some_and(|s| !s.is_empty()))
-                                    && costs.iter().all(|c| c.as_u64().is_some_and(|n| n <= MAX_COST))
+                                    && if let Some(proofs) = v["proofs"].as_array() {
+                                        v["cost"].as_u64().is_some_and(|c| c < 64_000_000_000)
+                                            && (1..=DEMAND_LIMIT).contains(&proofs.len())
+                                            && proofs.len() * texts.len() <= MAX_PLANS
+                                            && proofs
+                                                .iter()
+                                                .enumerate()
+                                                .all(|(i, p)| valid_proof(p) && !proofs[..i].contains(p))
+                                    } else {
+                                        v["policy"]["ids"].get("proof").is_some()
+                                            && draft_policy().valid_fields(&v["policy"])
+                                            && v["costs"].as_array().is_some_and(|costs| {
+                                                texts.len() == costs.len()
+                                                    && costs.iter().all(|c| c.as_u64().is_some_and(|n| n <= MAX_COST))
+                                            })
+                                    }
                             })
                     }
                     Drafts => v.as_array().is_some_and(|plans| {
@@ -1801,9 +1822,7 @@ impl Tool {
                     CompactIds(_) if self.0 == "draft_plan" && v.get("proof").is_some() => {
                         v.as_object().is_some_and(|o| o.len() == 2)
                             && matches!(v["scope"].as_str(), Some("assigned" | "open" | "both"))
-                            && v["proof"].as_str().and_then(|p| p.strip_prefix("check-")).is_some_and(|p| {
-                                p.len() == 64 && p.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-                            })
+                            && valid_proof(&v["proof"])
                     }
                     CompactIds(_) if self.0 == "earnings" && v.get("ranges").is_some() => {
                         v.as_object().is_some_and(|o| o.len() == 1) && v["ranges"].is_array() && args["cost"].is_array()
@@ -2500,6 +2519,10 @@ impl Tool {
                 args["min_earned"].as_u64().unwrap_or(0),
             ),
             "draft_plan" => draft_plan(snapshot(m, arg("revision"), &mut revision)?, first, args, session, cache),
+            "draft_plans" if args["plans"].get("proofs").is_some() => {
+                let ledger = snapshot(m, arg("revision"), &mut revision)?;
+                shared_drafts(ledger, first, &args["plans"], session, cache)
+            }
             "draft_plans" if args["plans"].is_object() => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 draft_columns(ledger, first, &args["plans"], session, cache)
@@ -6470,6 +6493,46 @@ fn draft_order<'a>(
     }
     ranked.sort_unstable();
     Ok(ranked)
+}
+
+fn assigned_draft(proof: &Value, cost: u64) -> Value {
+    json!({"ids":{"proof":proof,"scope":"assigned"},"limit":64,"cost":cost,"min_assigned_without_largest":cost+1})
+}
+
+fn shared_drafts(
+    ledger: &deals::Ledger,
+    who: &str,
+    plans: &Value,
+    session: &mut Session,
+    cache: &RouterCache,
+) -> Result<Value, String> {
+    let texts = plans["texts"].as_array().unwrap();
+    let cost = plans["cost"].as_u64().unwrap();
+    let mut rows: Vec<_> = plans["proofs"].as_array().unwrap().iter().map(|p| assigned_draft(p, cost)).collect();
+    let mut indices = vec![None; rows.len()];
+    for (i, text) in texts.iter().enumerate() {
+        let mut accepts = ledger.draft(text.as_str().unwrap()).map_err(|e| format!("plans.texts[{i}]: {e}"))?;
+        for (row, index) in rows.iter_mut().zip(&mut indices) {
+            if index.is_none() && accepts(row["ids"]["proof"].as_str().unwrap()) == Some(true) {
+                *index = Some(i);
+                row["text"] = text.clone();
+            }
+        }
+    }
+    let mut batch = Some(rows.as_slice());
+    let mut result = json!({"index":null,"proof_index":null,"item":null});
+    let mut margin = 0;
+    for (j, index) in indices.into_iter().enumerate() {
+        if let Some(i) = index
+            && let Some(item) = draft_above(ledger, who, &rows[j], (session, cache), margin, &mut batch, None)?
+        {
+            margin = item["margin"].as_i64().unwrap();
+            result["index"] = i.into();
+            result["proof_index"] = j.into();
+            result["item"] = item;
+        }
+    }
+    Ok(result)
 }
 
 fn draft_columns(
@@ -11542,7 +11605,10 @@ fn dispatch(
                 return Some(error(id, -32602, "Tool unavailable in this session. Use tools/list"));
             };
             let structured_only = params["_meta"][navigation::STRUCTURED] == true;
-            let compare_drafts = tool.0 == "demand" && params["_meta"][navigation::COMPARE] == true;
+            let compare_drafts = match &params["_meta"][navigation::COMPARE] {
+                value if tool.0 == "demand" && (value == true || value == "shared") => value.clone(),
+                _ => Value::Null,
+            };
             let mut empty = json!({});
             let args = params.get_mut("arguments").unwrap_or(&mut empty);
             if !tool.accepts(args) {
@@ -11665,7 +11731,7 @@ fn dispatch(
                                 route,
                                 fields,
                                 structured_only,
-                                compare_drafts,
+                                &compare_drafts,
                                 &mut meta[navigation::KEY]["_links"],
                             );
                         }
@@ -11690,8 +11756,8 @@ fn dispatch(
                         if let Some(next) = navigation::next(route, tool.0, args, fields, structured_only) {
                             meta[navigation::KEY]["_links"]["next"] = next;
                         } else if let Some(mut poll) = navigation::poll(route, tool.0, args, fields, structured_only) {
-                            if compare_drafts {
-                                poll["params"]["_meta"][navigation::COMPARE] = true.into();
+                            if !compare_drafts.is_null() {
+                                poll["params"]["_meta"][navigation::COMPARE] = compare_drafts;
                             }
                             meta[navigation::KEY]["_links"]["poll"] = poll;
                         }
@@ -17142,6 +17208,28 @@ fn assigned_demand_reviews_bind_publication_and_revision() {
 }
 
 #[test]
+fn shared_texts_bound_work_and_reject_ambiguous_proofs() {
+    let tool = TOOLS.iter().find(|t| t.0 == "draft_plans").unwrap();
+    let request = |n: usize, m: usize| json!({"who":"m","best_only":true,"plans":{"proofs":(0..n).map(|i|format!("check-{i:064x}")).collect::<Vec<_>>(),"cost":0,"texts":vec!["x";m]}});
+    for (n, m, ok) in
+        [(1, 128, true), (2, 64, true), (2, 65, false), (50, 2, true), (51, 1, false), (1, 0, false), (0, 1, false)]
+    {
+        assert_eq!(tool.accepts(&mut request(n, m)), ok);
+    }
+    for (path, bad) in [
+        ("/plans/proofs/0", json!("check-xyz")),
+        ("/plans/proofs/1", json!(format!("check-{:064x}", 0))),
+        ("/plans/cost", json!(64_000_000_000u64)),
+        ("/best_only", json!(false)),
+        ("/plans/texts/0", json!("")),
+    ] {
+        let mut args = request(2, 2);
+        *args.pointer_mut(path).unwrap() = bad;
+        assert!(!tool.accepts(&mut args));
+    }
+}
+
+#[test]
 fn shared_proof_columns_enforce_shape_and_budget() {
     let tool = TOOLS.iter().find(|t| t.0 == "draft_plans").unwrap();
     let policy = json!({"ids":{"scope":"assigned","proof":format!("check-{}", "0".repeat(64))}});
@@ -17214,6 +17302,40 @@ fn linked_draft_comparison_binds_only_the_winning_text() {
     let compact = links(run(&demand, maker, false));
     assert!(compact.get("draft").is_none());
     assert_eq!(compact["poll"]["params"]["_meta"][navigation::COMPARE], true);
+    demand["params"]["_meta"][navigation::COMPARE] = "shared".into();
+    let shared = links(run(&demand, maker, false));
+    assert_eq!(shared["poll"]["params"]["_meta"][navigation::COMPARE], "shared");
+    let mut shared_form = shared["compare"].clone();
+    assert_eq!(shared_form["fields"][0]["maxItems"], 64);
+    assert_eq!(shared_form["fields"][0]["path"], "/params/arguments/plans/texts");
+    assert_eq!(shared_form["params"]["arguments"]["plans"]["cost"], 10);
+    assert_eq!(shared_form["params"]["arguments"]["plans"]["proofs"].as_array().unwrap().len(), 2);
+    shared_form["params"]["arguments"]["plans"]["texts"] = json!(["only y", "private xy draft", "more x"]);
+    let chosen = run(&shared_form, maker, false);
+    assert_eq!(chosen["structuredContent"]["proof_index"], 0, "{chosen}");
+    assert_eq!(chosen["structuredContent"]["index"], 1);
+    assert!(!chosen.to_string().contains("private xy draft"));
+    let shared_review = links(chosen)["review"].clone();
+    assert_eq!(shared_review["fields"][0]["from_request"], "/params/arguments/plans/texts/1");
+    let mut first = forms["draft"][0].clone();
+    first["params"]["arguments"]["text"] = "private xy draft".into();
+    assert_eq!(shared_review["params"], links(run(&first, maker, false))["review"]["params"]);
+    for (actor, sponsor) in [(None, false), (Some("other"), false), (maker, true)] {
+        assert!(links(run(&shared_form, actor, sponsor))["review"].is_null());
+    }
+    shared_form["params"]["arguments"]["plans"]["texts"] = json!(["invalid", "only y"]);
+    let second = run(&shared_form, maker, false);
+    assert_eq!(second["structuredContent"]["proof_index"], 1);
+    assert_eq!(second["structuredContent"]["index"], 1);
+    shared_form["params"]["arguments"]["plans"]["texts"] = json!(["invalid"]);
+    let none = run(&shared_form, maker, false);
+    assert!(none["structuredContent"]["proof_index"].is_null());
+    assert!(links(none)["review"].is_null());
+    shared_form["params"]["arguments"]["plans"]["texts"] = json!(["xy", "z".repeat(4097)]);
+    let bad = run(&shared_form, maker, false);
+    assert_eq!(bad["isError"], true);
+    assert!(bad["content"][0]["text"].as_str().unwrap().contains("plans.texts[1]"));
+    shared_form["params"]["arguments"]["plans"]["texts"] = json!(["xy"]);
     let mut batch = compact["compare"].clone();
     assert_eq!(batch["fields"].as_array().unwrap().len(), 2);
     assert_eq!(batch["params"]["arguments"]["revision"], forms["draft"][1]["params"]["arguments"]["revision"]);
@@ -17272,6 +17394,7 @@ fn linked_draft_comparison_binds_only_the_winning_text() {
     assert_eq!(paid["structuredContent"]["ids"], json!(["ay", "by"]), "{paid}");
     assert_eq!(paid["structuredContent"]["earned"], 38);
     assert_eq!(run(&review, maker, false)["isError"], true);
+    assert_eq!(run(&shared_form, maker, false)["isError"], true);
     assert_eq!(run(&batch, maker, false)["isError"], true);
     std::fs::remove_dir_all(dir).unwrap();
 }

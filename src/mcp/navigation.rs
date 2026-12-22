@@ -140,7 +140,7 @@ fn text_form(slot: Option<usize>, name: &str, args: Value, structured: bool) -> 
     form
 }
 
-pub(super) fn draft_forms(slot: Option<usize>, page: &Value, structured: bool, compare: bool, links: &mut Value) {
+pub(super) fn draft_forms(slot: Option<usize>, page: &Value, structured: bool, compare: &Value, links: &mut Value) {
     let winner = &page["winner"];
     let (Some(cost), Some(revision), Some(items), Some(who)) = (
         winner["cost"].as_u64(),
@@ -153,14 +153,22 @@ pub(super) fn draft_forms(slot: Option<usize>, page: &Value, structured: bool, c
     if cost >= 64_000_000_000 || items.is_empty() || who.len() > lines::events::LONG_NAME {
         return;
     }
-    let plans: Vec<_> = items
-        .iter()
-        .map(|item| {
-            json!({"ids":{"proof":item["proof"],"scope":"assigned"},
-        "limit":64,"cost":cost,"min_assigned_without_largest":cost+1})
-        })
-        .collect();
-    if compare {
+    if compare == "shared" {
+        let proofs: Vec<_> = items.iter().map(|item| &item["proof"]).collect();
+        let mut form = read_link(
+            slot,
+            "draft_plans",
+            json!({"who":who,"revision":revision,"best_only":true,
+            "plans":{"proofs":proofs,"cost":cost}}),
+            structured,
+        );
+        form["fields"] = json!([{"path":"/params/arguments/plans/texts","type":"array","minItems":1,
+            "maxItems":super::MAX_PLANS/items.len(),"items":{"type":"string","minLength":1}}]);
+        links["compare"] = form;
+        return;
+    }
+    let plans: Vec<_> = items.iter().map(|item| super::assigned_draft(&item["proof"], cost)).collect();
+    if compare == true {
         let mut form =
             read_link(slot, "draft_plans", json!({"who":who,"revision":revision,"best_only":true}), structured);
         form["fields"] = (0..plans.len())
@@ -184,11 +192,17 @@ pub(super) fn delivery(slot: Option<usize>, page: &Value, args: &Value, structur
     let revision = page["revision"].as_str().filter(|r| super::watch_token(r))?;
     let index = page["index"].as_u64();
     let columns = args["plans"].is_object();
+    let assigned = if let Some(j) = page["proof_index"].as_u64() {
+        let plans = &args["plans"];
+        Some(super::assigned_draft(plans["proofs"].get(usize::try_from(j).ok()?)?, plans["cost"].as_u64()?))
+    } else {
+        None
+    };
     let (page, args, text) = if let Some(i) = index {
         let i = usize::try_from(i).ok()?;
         let plans = &args["plans"];
         if columns {
-            (&page["item"], &plans["policy"], plans["texts"].get(i)?)
+            (&page["item"], assigned.as_ref().unwrap_or(&plans["policy"]), plans["texts"].get(i)?)
         } else {
             let plan = plans.get(i)?;
             (&page["item"], plan, &plan["text"])
