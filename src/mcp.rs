@@ -58,6 +58,7 @@ enum Kind {
     EarningsTargets,
     GroupPlans,
     Names(usize),
+    Goods(usize),
     Candidates,
     CompactIds(usize),
     Repeat,
@@ -72,6 +73,10 @@ enum Kind {
 struct Tool(&'static str, &'static str, &'static [(&'static str, Kind)], bool);
 use Kind::*;
 
+const RESERVED_GOODS: [&str; 7] = ["by", "from", "about", "has", "wants", "takes", "gives"];
+fn good(word: &str) -> bool {
+    !word.is_empty() && !RESERVED_GOODS.contains(&word) && lines::events::name(word, lines::events::NAME).is_ok()
+}
 const MAX_COST: u64 = 256_000_000_000;
 const COST: Kind = Cost(MAX_COST);
 const BATCH_TOTAL: Kind = Cost(MAX_BATCH_COST);
@@ -718,6 +723,18 @@ const TOOLS: &[Tool] = &[
         false,
     ),
     Tool(
+        "publish_need",
+        "Publish an agent need with a point ceiling. No payment or reservation. Follow with gaps or quote.",
+        &[("id", Name), ("wants", Goods(1)), ("budget", Cost(1_000_000_000)), ("has", Goods(0))],
+        true,
+    ),
+    Tool(
+        "publish_product",
+        "List agent outputs and optional required inputs for points. No payment or delivery guarantee. Follow with gaps.",
+        &[("id", Name), ("gives", Goods(1)), ("cost", Cost(1_000_000_000)), ("takes", Goods(0))],
+        true,
+    ),
+    Tool(
         "complain",
         "Publish one public line describing a need. No secrets, quotes or leading tilde. No automatic payout.",
         &[("id", Name), ("text", Text)],
@@ -1157,6 +1174,9 @@ impl Tool {
                     json!({"oneOf":[{"type":"array","minItems":2,"maxItems":256,"uniqueItems":true,"items":{"type":"string","minLength":1}},
                        {"type":"string","pattern":"^[0-9a-f]{64}$","description":"One group_ticket from prepare_group. Publishes all reviewed tickets in results order."}]})
                 }
+                Goods(min) => json!({"type":"array","minItems":min,"maxItems":64,"uniqueItems":true,
+                    "items":{"type":"string","pattern":"^[a-zA-Z0-9가-힣.-]+$","not":{"enum":RESERVED_GOODS}},
+                    "description":"Public item IDs only. Never include credentials."}),
                 Names(max) | CompactIds(max) => {
                     let array =
                         json!({"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":max});
@@ -1259,7 +1279,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         let mut schema = json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,BuyGuard|Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|NeedsRevision|GapLimit(_)|Policy|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
+            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Goods(0)|BuyGuard|Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|NeedsRevision|GapLimit(_)|Policy|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
         schema["inputSchema"]["properties"] = props;
         if self.0 == "quotes" {
             let input = &mut schema["inputSchema"];
@@ -1667,6 +1687,16 @@ impl Tool {
                         (2..=256).contains(&list.len())
                             && list.iter().all(|t| t.as_str().is_some_and(|key| name(key) && seen.insert(key)))
                     }),
+                    Goods(min) => {
+                        (min == 0 && args.get(field).is_none())
+                            || v.as_array().is_some_and(|xs| {
+                                (min..=64).contains(&xs.len())
+                                    && xs
+                                        .iter()
+                                        .enumerate()
+                                        .all(|(i, x)| x.as_str().is_some_and(good) && !xs[..i].contains(x))
+                            })
+                    }
                     Names(max) | CompactIds(max) => v.as_array().is_some_and(|names| {
                         (1..=max).contains(&names.len()) && names.iter().all(|n| n.as_str().is_some_and(name))
                     }),
@@ -1687,6 +1717,30 @@ impl Tool {
         let first = self.2.first().map_or("", |p| arg(p.0));
         let mut revision = None;
         let mut answer = match self.0 {
+            "publish_need" | "publish_product" => {
+                let who = actor.filter(|s| good(s)).ok_or("invalid market actor")?;
+                let (kind, inputs, outputs, price, op) = if self.0 == "publish_need" {
+                    ("need", "has", "wants", "budget", "cost<=")
+                } else {
+                    ("product", "takes", "gives", "cost", "cost=")
+                };
+                let mut line = format!("{kind} {first} by {who}");
+                for field in [inputs, outputs] {
+                    if let Some(items) = args[field].as_array().filter(|xs| !xs.is_empty()) {
+                        line.push(' ');
+                        line.push_str(field);
+                        for item in items {
+                            line.push(' ');
+                            line.push_str(item.as_str().ok_or("expected item")?);
+                        }
+                    }
+                }
+                line.push_str(&format!(" {op}{}", args[price]));
+                m.needs.add(&line)?;
+                Ok(
+                    json!({"id":first,"author":who,"status":"published","next":if kind=="need" {json!({"name":"quote","arguments":{"need":first}})} else {json!({"name":"gaps","arguments":{"top":10}})}}),
+                )
+            }
             "complain" => {
                 let who = actor.ok_or("read-only session")?;
                 let text = arg("text").trim();

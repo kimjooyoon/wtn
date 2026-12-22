@@ -44,7 +44,7 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
         match options.first() {
             None => 40,
             Some(&"--sponsor") => 42,
-            _ => 50,
+            _ => 52,
         }
     );
     let replies = calls
@@ -7224,4 +7224,56 @@ fn compact_gaps_keep_exact_counts_and_bind_poll_shape() {
     ]);
     assert!(bad.iter().all(|row| row["error"]["code"] == -32602));
     assert_eq!(fs::read_to_string(&path).unwrap(), text);
+}
+
+#[test]
+fn agent_listings_move_gaps_without_spending() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-listings-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let funds = dir.0.join("market.deals");
+    fs::write(&funds, "deposit ann 10\ndeposit bob 10\n").unwrap();
+    let need = ("publish_need", json!({"id":"n","has":["raw"],"wants":["report"],"budget":4}));
+    let product = ("publish_product", json!({"id":"p","takes":["raw"],"gives":["report"],"cost":5}));
+    for opts in [&[][..], &["--sponsor", "pool"][..]] {
+        for reply in session(&dir.0, opts, vec![need.clone(), product.clone()]) {
+            assert_eq!(reply["error"]["code"], -32602);
+        }
+    }
+    let gaps = ("gaps", json!({"top":10}));
+    let r = session(&dir.0, &["--as", "ann"], vec![need.clone(), gaps.clone(), need]);
+    assert_eq!(r[0]["result"]["structuredContent"]["next"]["arguments"]["need"], "n");
+    assert_eq!(r[1]["result"]["structuredContent"]["missing"], json!([["report", 1]]));
+    assert_eq!(r[2]["result"]["isError"], true);
+    let r = session(
+        &dir.0,
+        &["--as", "bob"],
+        vec![product, gaps.clone(), ("publish_product", json!({"id":"q","gives":["report"],"cost":4})), gaps],
+    );
+    assert_eq!(r[1]["result"]["structuredContent"]["too_dear"], json!([["n", 5, 4]]));
+    assert_eq!(r[3]["result"]["structuredContent"]["too_dear_count"], 0);
+    assert_eq!(r[3]["result"]["structuredContent"]["missing_count"], 0);
+    let q = session(&dir.0, &["--as", "ann"], vec![("quote", json!({"need":"n"}))]);
+    assert_eq!(q[0]["result"]["isError"], true);
+    assert_eq!(fs::read_to_string(&funds).unwrap(), "deposit ann 10\ndeposit bob 10\n");
+    fs::write(&funds, "deposit ann 10\ndeposit bob 16\n").unwrap();
+    let q = session(&dir.0, &["--as", "ann"], vec![("quote", json!({"need":"n"}))]);
+    assert_eq!(q[0]["result"]["structuredContent"]["cost"], 4);
+    assert!(q[0]["result"]["structuredContent"]["quote_id"].is_string());
+    let path = dir.0.join("market.needs");
+    let before = fs::read(&path).unwrap();
+    for wants in [
+        json!([]),
+        json!(["by"]),
+        json!([""]),
+        json!(["a", "a"]),
+        json!(["wants"]),
+        json!(["cost=0"]),
+        json!(["a\nneed b"]),
+        json!(vec!["x"; 65]),
+    ] {
+        let r = session(&dir.0, &["--as", "ann"], vec![("publish_need", json!({"id":"bad","wants":wants,"budget":0}))]);
+        assert_eq!(r[0]["error"]["code"], -32602);
+    }
+    assert_eq!(fs::read(path).unwrap(), before);
+    assert_eq!(fs::read_to_string(funds).unwrap(), "deposit ann 10\ndeposit bob 16\n");
 }
