@@ -25,9 +25,10 @@ libc = "0.2"
 
 [profile.dev]
 opt-level = 1
+lto = "off"
 
 [profile.release]
-lto = "fat"
+incremental = true
 strip = "symbols"
 overflow-checks = true
 
@@ -37,4 +38,3 @@ test = true
 
 [profile.agent]
 inherits = "release"
-lto = false

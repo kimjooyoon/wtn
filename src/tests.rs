@@ -824,6 +824,28 @@ fn measured(name: &str, value: f64, unit: &str) {
 }
 
 #[test]
+#[ignore = "a measurement"]
+fn the_price_of_refused_sellers() {
+    for (name, poor) in [("quote.first.us", 0), ("quote.third.us", 2)] {
+        let folder = Folder::new(name);
+        let products = (0..3).map(|i| format!("product x{i} by s{i} gives x cost={}\n", 2 + i)).collect::<String>();
+        let deals = (poor..3).map(|i| format!("deposit s{i} 100\n")).collect::<String>();
+        let mut market =
+            folder.market(&format!("{products}need n by ann wants x\n"), &format!("deposit ann 100\n{deals}"));
+        assert!(market.ask("quote", "n").unwrap().contains(&format!("offer n.x{poor} ann {} s{poor}", 2 + poor)));
+        let mut times: Vec<f64> = (0..2001)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                market.ask("quote", "n").unwrap();
+                start.elapsed().as_secs_f64() * 1e6
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        measured(name, times[1000], "us");
+    }
+}
+
+#[test]
 fn who_calls_a_thing_by_another_name_is_told() {
     let folder = Folder::new("misnamed");
     let mut market = folder.market("need n by ann wants german\n", "");
@@ -1228,10 +1250,10 @@ fn woken(path: &str, line: &str, keep_open: bool) -> f64 {
         }
     };
     for _ in 0..8 {
-        std::thread::sleep(std::time::Duration::from_millis(137));
+        std::thread::sleep(std::time::Duration::from_millis(23));
         add("pay u5 u6 100");
     }
-    std::thread::sleep(std::time::Duration::from_millis(137));
+    std::thread::sleep(std::time::Duration::from_millis(23));
     add(line);
     let written = std::time::Instant::now();
     let (at, answer) = woken.join().unwrap();

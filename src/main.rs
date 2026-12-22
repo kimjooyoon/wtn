@@ -1,9 +1,8 @@
 mod market;
 mod mcp;
 #[cfg(target_os = "macos")]
-mod pages;
-#[cfg(target_os = "macos")]
-const MAPPED_ALLOCATION: usize = 512 << 10;
+#[global_allocator]
+static MEMORY: wtn::pages::Pages<{ 512 << 10 }> = wtn::pages::Pages;
 #[cfg(test)]
 mod tests;
 mod wait;

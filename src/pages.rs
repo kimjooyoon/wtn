@@ -1,20 +1,17 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ptr;
 
-#[global_allocator]
-static MEMORY: Pages = Pages;
+pub struct Pages<const LARGE: usize>;
 
-struct Pages;
-
-const LARGE: usize = super::MAPPED_ALLOCATION;
-
-fn mapped(layout: Layout) -> bool {
-    layout.size() >= LARGE && layout.align() <= 4096
+impl<const LARGE: usize> Pages<LARGE> {
+    fn mapped(layout: Layout) -> bool {
+        layout.size() >= LARGE && layout.align() <= 4096
+    }
 }
 
-unsafe impl GlobalAlloc for Pages {
+unsafe impl<const LARGE: usize> GlobalAlloc for Pages<LARGE> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if !mapped(layout) {
+        if !Self::mapped(layout) {
             return unsafe { System.alloc(layout) };
         }
         let access = libc::PROT_READ | libc::PROT_WRITE;
@@ -24,11 +21,11 @@ unsafe impl GlobalAlloc for Pages {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if mapped(layout) { unsafe { self.alloc(layout) } } else { unsafe { System.alloc_zeroed(layout) } }
+        if Self::mapped(layout) { unsafe { self.alloc(layout) } } else { unsafe { System.alloc_zeroed(layout) } }
     }
 
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
-        if mapped(layout) {
+        if Self::mapped(layout) {
             unsafe { libc::munmap(p.cast(), layout.size()) };
         } else {
             unsafe { System.dealloc(p, layout) };
@@ -37,7 +34,7 @@ unsafe impl GlobalAlloc for Pages {
 
     unsafe fn realloc(&self, p: *mut u8, old: Layout, size: usize) -> *mut u8 {
         let new = unsafe { Layout::from_size_align_unchecked(size, old.align()) };
-        if !mapped(old) && !mapped(new) {
+        if !Self::mapped(old) && !Self::mapped(new) {
             return unsafe { System.realloc(p, old, size) };
         }
         let next = unsafe { self.alloc(new) };
@@ -50,6 +47,12 @@ unsafe impl GlobalAlloc for Pages {
         next
     }
 }
+
+#[cfg(test)]
+const LARGE: usize = 32 << 10;
+#[cfg(test)]
+#[global_allocator]
+static MEMORY: Pages<LARGE> = Pages;
 
 #[test]
 fn resizing_across_the_mapping_boundary_preserves_the_prefix() {
@@ -71,7 +74,7 @@ fn zeroed_and_overaligned_allocations_keep_their_layout() {
     let bytes = vec![0u8; LARGE + 1];
     assert!(bytes.iter().all(|&b| b == 0));
     let blocks = Vec::from_iter((0..65).map(|_| Aligned([7; 8192])));
-    assert!(!mapped(Layout::array::<Aligned>(blocks.len()).unwrap()));
+    assert!(!Pages::<LARGE>::mapped(Layout::array::<Aligned>(blocks.len()).unwrap()));
     assert!(blocks.as_ptr().is_aligned());
     assert_eq!(blocks.last().unwrap().0[8191], 7);
 }

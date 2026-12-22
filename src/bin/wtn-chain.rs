@@ -1,8 +1,6 @@
 #[cfg(target_os = "macos")]
-#[path = "../pages.rs"]
-mod pages;
-#[cfg(target_os = "macos")]
-const MAPPED_ALLOCATION: usize = 32 << 10;
+#[global_allocator]
+static MEMORY: wtn::pages::Pages<{ 32 << 10 }> = wtn::pages::Pages;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
