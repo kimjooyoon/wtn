@@ -4,6 +4,7 @@
 mod confirm;
 mod idle;
 mod load;
+mod orders;
 mod watch;
 
 use serde_json::{Value, json};
