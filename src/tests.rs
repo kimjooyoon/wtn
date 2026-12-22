@@ -5,6 +5,8 @@ use lines::dice::{Dice, rounds};
 
 use crate::market::Market;
 
+mod market_core;
+
 #[test]
 fn every_finding_has_a_recommendation() {
     let found = needs::TOOL.ask(&mut lines::Store::new("plan.needs"), "find", "problem").unwrap();

@@ -458,6 +458,31 @@ impl Market {
         Ok(answer)
     }
 
+    pub fn recover(&mut self, names: &str) -> Result<String, String> {
+        let names: BTreeSet<_> = names.split_whitespace().collect();
+        if names.is_empty() {
+            return Err("recover needs at least one name".into());
+        }
+        let mut actions = Actions::new(self.deals.read()?, self.needs.ready(["gaps"])?);
+        let mut ready = BTreeMap::new();
+        for who in names {
+            if !wtn::id_word(who) {
+                ready.insert(who, "error: not a name".to_string());
+                continue;
+            }
+            let mut lines = Vec::new();
+            _ = actions.for_agent(who, SHOWN, None, |line| {
+                lines.push(line);
+                ControlFlow::Continue(())
+            });
+            let text = lines.join("\n");
+            if text.lines().any(|line| deed(line).is_some()) {
+                ready.insert(who, text);
+            }
+        }
+        serde_json::to_string(&ready).map_err(|e| e.to_string())
+    }
+
     pub fn tell<'a>(&mut self, who: &str, told: impl Iterator<Item = &'a str>) {
         self.deals.remember(who, &told.filter_map(deed).collect::<Vec<_>>().join("\n"));
     }

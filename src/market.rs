@@ -18,6 +18,7 @@ trade: seller, bond 4x price: `add deposit bob 100`, `add product p by bob gives
 
 const HELP: &str = r#"next WHO: all lines WHO can do now, also what `wait` told
 poll WHO ...: new lines per agent as a JSON object, quiet agents omitted. Shares delivery history with wait. Check # conditions
+recover WHO ...: after a lost poll reply, all each can do now, as poll. Delivery history stays as it was
 poll-index COUNT WHO ...: [words,groups] for overlapping pages. For each [ranges,names], concatenate words.slice(start,start+count) for each [start,count], then join with each name. Route only its own message
 poll-pages COUNT WHO ...: poll-groups, combining 1 to 50 pages of up to 20 new lines each per agent
 poll-drain WHO: literal lines or [prefix,ids,suffix]. Expand each ID in order and preserve # conditions. Repeat until []
@@ -135,6 +136,7 @@ impl Market {
                 Ok(answer)
             }
             "wait" => self.wait(one()),
+            "recover" => self.recover(one()),
             "poll-drain" => self.drain(one()),
             "poll" | "poll-groups" | "poll-pages" | "poll-index" => self.poll(tool, one()),
             "help" => help(one()),
@@ -915,6 +917,7 @@ impl Quote {
             .filter(|s| s.starts_with("offer "))
             .map(|s| sellers.for_offer(s))
             .filter(|s| !s.is_empty())
+            .chain(short_bonds(&offers, deals))
             .collect();
         Ok(Self {
             stable_from,
@@ -1246,6 +1249,33 @@ fn has_failed(deals: &Ledger, product: &Statement, buyer: &str) -> Option<Phase>
     }
     let last = deals.last_order(buyer, product.by, product.name)?;
     (last != Phase::Paid).then_some(last)
+}
+
+const SHORT: &str = "short bonds: ";
+
+pub(crate) fn flags_seller(warning: &lines::Value) -> bool {
+    warning.as_str().is_none_or(|text| !text.starts_with(SHORT))
+}
+
+fn short_bonds(offers: &[String], deals: &Ledger) -> Vec<String> {
+    if offers.len() < 2 {
+        return Vec::new();
+    }
+    let judged = |line| {
+        let mut words = str::strip_prefix(line, "offer ")?.split(' ').skip(2);
+        let (amount, seller) = (words.next()?.parse().ok()?, words.next()?);
+        words.next().is_none().then_some((seller, u128::from(deals::bond(amount))))
+    };
+    let mut bonds: Vec<(&str, u128)> = offers.iter().map(String::as_str).filter_map(judged).collect();
+    bonds.sort_unstable();
+    let sellers = bonds.chunk_by(|a, b| a.0 == b.0).filter(|bonds| bonds.len() > 1);
+    let short = sellers.filter_map(|bonds| {
+        let (who, need) = (bonds[0].0, bonds.iter().map(|bond| bond.1).sum::<u128>());
+        let has = has(deals, who);
+        let gap = need.checked_sub(has.into()).filter(|gap| *gap > 0)?;
+        Some(format!("{SHORT}{who} takes {} at once, needs {need}, has {has}, lacks {gap}", bonds.len()))
+    });
+    short.collect()
 }
 
 pub(crate) struct SellerChecks<'a> {

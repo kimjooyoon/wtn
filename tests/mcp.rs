@@ -7710,7 +7710,7 @@ fn demand_curve_matches_limited_screened_pages_at_every_price() {
 
 #[test]
 fn demand_limits_reject_unpaired_and_out_of_range_options() {
-    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-limit-{}", std::process::id())));
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-limits-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
     fs::write(dir.0.join("market.deals"), "").unwrap();
     let mut args =
