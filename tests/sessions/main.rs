@@ -6,6 +6,8 @@ mod idle;
 mod load;
 mod orders;
 mod watch;
+mod watch_format;
+mod watch_scope;
 
 use serde_json::{Value, json};
 use std::{
