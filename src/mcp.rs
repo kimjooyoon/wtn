@@ -2540,8 +2540,16 @@ impl Tool {
                             shared = DraftSet::collect(ledger, first, &plans[i..]);
                         }
                     }
-                    draft_above(ledger, first, &plans[i], (session, cache), above, &mut batch, shared.as_ref())
-                        .map_err(|e| format!("plans[{i}]: {e}"))
+                    draft_above(
+                        ledger,
+                        first,
+                        Draft::read(&plans[i]),
+                        (session, cache),
+                        above,
+                        &mut batch,
+                        shared.as_ref(),
+                    )
+                    .map_err(|e| format!("plans[{i}]: {e}"))
                 };
                 if args["best_only"] == true {
                     let mut best = Value::Null;
@@ -6260,7 +6268,13 @@ impl DraftGroup {
     ) -> PayerComparison<'_> {
         if self.alternatives.get().is_none() {
             let result = DraftChoices::compare(Cow::Borrowed(&self.prefix), limit);
-            if self.prefix.len() == self.positive || result.counts[0] == limit {
+            if self.prefix.len() == self.positive
+                || result
+                    .counts
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &count)| count == limit.min(self.payer_bound.saturating_mul(i + 1)))
+            {
                 return result;
             }
         }
@@ -6280,9 +6294,6 @@ impl DraftGroup {
                 *covered.entry(payer.as_str()).or_insert(0usize) += 1;
             }
             covered.retain(|_, n| *n >= needed);
-            if covered.len() == self.payer_bound {
-                return DraftChoices(self.prefix.clone());
-            }
             choices.0.extend(self.prefix.iter().filter(|(_, payer, _)| covered.contains_key(payer.as_str())).cloned());
         }
         let mut consider = |id: &str, c: deals::ClaimView<'_>| {
@@ -6508,24 +6519,24 @@ fn shared_drafts(
 ) -> Result<Value, String> {
     let texts = plans["texts"].as_array().unwrap();
     let cost = plans["cost"].as_u64().unwrap();
-    let mut rows: Vec<_> = plans["proofs"].as_array().unwrap().iter().map(|p| assigned_draft(p, cost)).collect();
-    let mut indices = vec![None; rows.len()];
+    let proofs = plans["proofs"].as_array().unwrap();
+    let mut indices = vec![None; proofs.len()];
     for (i, text) in texts.iter().enumerate() {
         let mut accepts = ledger.draft(text.as_str().unwrap()).map_err(|e| format!("plans.texts[{i}]: {e}"))?;
-        for (row, index) in rows.iter_mut().zip(&mut indices) {
-            if index.is_none() && accepts(row["ids"]["proof"].as_str().unwrap()) == Some(true) {
+        for (proof, index) in proofs.iter().zip(&mut indices) {
+            if index.is_none() && accepts(proof.as_str().unwrap()) == Some(true) {
                 *index = Some(i);
-                row["text"] = text.clone();
             }
         }
     }
+    let matches = indices.iter().enumerate().filter_map(|(j, index)| index.map(|i| (j, i)));
+    let rows: Vec<_> = matches.clone().map(|(j, _)| assigned_draft(&proofs[j], cost)).collect();
     let mut batch = Some(rows.as_slice());
     let mut result = json!({"index":null,"proof_index":null,"item":null});
     let mut margin = 0;
-    for (j, index) in indices.into_iter().enumerate() {
-        if let Some(i) = index
-            && let Some(item) = draft_above(ledger, who, &rows[j], (session, cache), margin, &mut batch, None)?
-        {
+    for ((j, i), policy) in matches.zip(&rows) {
+        let draft = Draft { policy, text: texts[i].as_str().unwrap(), cost: cost as i64 };
+        if let Some(item) = draft_above(ledger, who, draft, (session, cache), margin, &mut batch, None)? {
             margin = item["margin"].as_i64().unwrap();
             result["index"] = i.into();
             result["proof_index"] = j.into();
@@ -6548,10 +6559,8 @@ fn draft_columns(
     let proof = policy["ids"]["proof"].as_str().unwrap();
     for (_, i) in draft_order(ledger, 0..texts.len(), |i| (&texts[i], &costs[i]))? {
         if ledger.draft(texts[i].as_str().unwrap())?(proof) == Some(true) {
-            let mut plan = policy.clone();
-            plan["text"] = texts[i].clone();
-            plan["cost"] = costs[i].clone();
-            if let Some(item) = draft_above(ledger, who, &plan, (session, cache), 0, &mut None, None)? {
+            let draft = Draft { policy, text: texts[i].as_str().unwrap(), cost: costs[i].as_i64().unwrap() };
+            if let Some(item) = draft_above(ledger, who, draft, (session, cache), 0, &mut None, None)? {
                 let mut result = json!({"index":i});
                 result["item"] = item;
                 return Ok(result);
@@ -6605,21 +6614,32 @@ fn draft_plan(
     session: &mut Session,
     cache: &RouterCache,
 ) -> Result<Value, String> {
-    Ok(draft_above(ledger, who, args, (session, cache), i64::MIN, &mut None, None)?.unwrap())
+    Ok(draft_above(ledger, who, Draft::read(args), (session, cache), i64::MIN, &mut None, None)?.unwrap())
+}
+
+struct Draft<'a> {
+    policy: &'a Value,
+    text: &'a str,
+    cost: i64,
+}
+
+impl<'a> Draft<'a> {
+    fn read(policy: &'a Value) -> Self {
+        Self { policy, text: policy["text"].as_str().unwrap(), cost: policy["cost"].as_i64().unwrap() }
+    }
 }
 
 fn draft_above(
     ledger: &deals::Ledger,
     who: &str,
-    args: &Value,
+    Draft { policy: args, text, cost }: Draft<'_>,
     (session, cache): (&mut Session, &RouterCache),
     above: i64,
     batch: &mut Option<&[Value]>,
     shared: Option<&DraftSet>,
 ) -> Result<Option<Value>, String> {
     use std::cmp::Reverse;
-    let mut accepts = ledger.draft(args["text"].as_str().unwrap())?;
-    let cost = args["cost"].as_i64().unwrap();
+    let mut accepts = ledger.draft(text)?;
     let limit = args["limit"].as_u64().unwrap_or(10) as usize;
     let input = &args["ids"];
     let capacity = if input.get("proof").is_some() { 64 } else { limit };
@@ -6917,6 +6937,9 @@ fn draft_above(
     let orders = if choose {
         let values = comparison.as_ref().unwrap();
         selected = values.choose(max_per_payer, minimum.unwrap_or(0), remaining.unwrap_or(0));
+        if selected.map_or(0, |cap| values.earned[cap - 1] as i64) - cost <= above {
+            return Ok(None);
+        }
         match selected {
             None => &[][..],
             Some(_) if !ordinals.is_empty() => orders,
@@ -13053,6 +13076,50 @@ fn full_sweep_covers_page_boundaries_and_respects_the_cache_budget() {
                 assert!(cached.iter().map(|x| x.0).sum::<usize>() <= LIMIT);
             }
         }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shared_drafts_keep_only_matches_and_expand_for_unseen_payers() {
+    let dir = std::env::temp_dir().join(format!("wtn-shared-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut data = String::from("deposit a 1000000\ndeposit b 1000000\ndeposit c 1000000\n");
+    let mut proofs = Vec::new();
+    for i in 0..8 {
+        let rule = format!("has z{i}");
+        let proof = format!("check-{}", deals::hash(rule.as_bytes()));
+        data += &format!("check {}\n", lines::to_hex(rule.as_bytes()));
+        for j in 0..256 {
+            let payer = if j % 2 == 0 { "a" } else { "b" };
+            data += &format!("offer j{i}-{j:03} {payer} 20 m {proof}\n");
+        }
+        if i == 5 {
+            data += &format!("offer last c 10 m {proof}\n");
+        }
+        proofs.push(proof);
+    }
+    std::fs::write(dir.join("market.deals"), data).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let ledger = market.deals.read().unwrap();
+    let mut s = Session::default();
+    let cache = RouterCache::default();
+    let plans = json!({"proofs":proofs,"texts":["z3 z5","z1"],"cost":2});
+    let result = shared_drafts(ledger, "m", &plans, &mut s, &cache).unwrap();
+    assert_eq!(result["proof_index"], 1);
+    assert_eq!(result["index"], 1);
+    assert_eq!(result["item"]["earned"], 1216);
+    assert_eq!(s.draft.recent.len(), 2);
+    for group in s.draft.recent.iter().map(|(_, g)| g).chain(s.draft.active.iter()) {
+        assert!([1, 3, 5].iter().any(|&i| proofs[i] == group.proof));
+        assert_eq!(group.alternatives.get().is_some(), group.proof == proofs[5]);
+    }
+    for (i, count) in [(1, 2), (3, 2), (5, 3)] {
+        let plan = json!({"ids":{"proof":proofs[i],"scope":"assigned"},"text":format!("z{i}"),"cost":2,"limit":64,"compare_payers":true,"max_per_payer":1});
+        let got = draft_plan(ledger, "m", &plan, &mut s, &cache).unwrap();
+        assert_eq!(got["ids"].as_array().unwrap().len(), count);
+        assert_eq!(got["payer_comparison"]["counts"][0], count);
+        assert_eq!(got, draft_plan(ledger, "m", &plan, &mut Session::default(), &cache).unwrap());
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
