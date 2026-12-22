@@ -1,5 +1,7 @@
 mod catalog;
 mod delivery;
+#[cfg(test)]
+mod draft_sharing;
 mod navigation;
 mod rescan;
 mod shared;
@@ -6631,6 +6633,8 @@ enum DraftPool<'a> {
     Varying(DraftChoices, DraftCutoff),
 }
 
+const SHARED_RULES: usize = 64;
+
 struct DraftSet<'a> {
     ordinals: Vec<u8>,
     complete: bool,
@@ -6640,6 +6644,10 @@ struct DraftSet<'a> {
 
 impl<'a> DraftSet<'a> {
     fn collect(ledger: &'a deals::Ledger, who: &str, plans: &[Value]) -> Option<Self> {
+        Self::collect_up_to(ledger, who, plans, SHARED_RULES)
+    }
+
+    fn collect_up_to(ledger: &'a deals::Ledger, who: &str, plans: &[Value], most: usize) -> Option<Self> {
         let input = &plans[0]["ids"];
         let cap = |plan: &Value| plan["max_per_payer"].as_u64().unwrap_or(64) as usize;
         let first = cap(&plans[0]);
@@ -6660,6 +6668,7 @@ impl<'a> DraftSet<'a> {
         while let Some(suffix) = ids.next() {
             scanned += 1;
             let id = lookup_id(&mut buffer, prefix, suffix);
+            rescan::visited();
             let Some(c) = available_offer(ledger, id, who) else { continue };
             let (fee, payout) = c.reward.split_fee();
             if payout.earned == 0 || c.proof.is_empty() {
@@ -6667,7 +6676,7 @@ impl<'a> DraftSet<'a> {
             }
             let i = groups.iter().position(|(proof, _, _)| *proof == c.proof).unwrap_or(groups.len());
             if i == groups.len() {
-                if i == 8 {
+                if i == most {
                     scanned -= 1;
                     complete = false;
                     break;
@@ -7196,6 +7205,7 @@ fn draft_above(
             while let Some(suffix) = ids.next() {
                 scanned += 1;
                 let id = lookup_id(&mut buffer, prefix, suffix);
+                rescan::visited();
                 let Some(c) = available_offer(ledger, id, who) else { continue };
                 let (fee, payout) = c.reward.split_fee();
                 if payout.earned == 0 || c.proof.is_empty() {
