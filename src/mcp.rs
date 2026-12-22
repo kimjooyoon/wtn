@@ -7535,10 +7535,11 @@ impl Arrivals {
     }
 
     fn rank(&mut self, ledger: &deals::Ledger, revision: &str, who: &str) -> impl Iterator<Item = RetainedId<'_>> {
-        use std::cmp::Reverse;
+        let full_key = |net: u32, gross: u32, i: u16| ((!net).to_be_bytes(), (!gross).to_be_bytes(), i);
         let marker = ledger.exact_marker(who);
         if self.revision != revision && self.marker.as_ref() != Some(&marker) {
-            let mut keys = Vec::new();
+            let mut small = Vec::<u32>::new();
+            let mut wide = Vec::new();
             let mut sources = ledger.paid_sources(who);
             let mut consider = |i: usize, id: &str| {
                 let Some(c) = available_offer(ledger, id, who) else { return };
@@ -7546,15 +7547,16 @@ impl Arrivals {
                 if earned == 0 || !c.proof.starts_with("sha256-") {
                     return;
                 }
-                let key = (
-                    Reverse(u32::try_from(earned).unwrap()),
-                    Reverse(u32::try_from(c.amount).unwrap()),
-                    u16::try_from(i).unwrap(),
-                );
                 if sources.lookup(c.proof).is_none() {
                     return;
                 }
-                keys.push(key);
+                let i = u16::try_from(i).unwrap();
+                if let (Ok(net), Ok(gross)) = (u8::try_from(earned), u8::try_from(c.amount)) {
+                    let [hi, lo] = i.to_be_bytes();
+                    small.push(u32::from_be_bytes([!net, !gross, hi, lo]));
+                } else {
+                    wide.push(full_key(u32::try_from(earned).unwrap(), u32::try_from(c.amount).unwrap(), i));
+                }
             };
             let count = self.ids.len();
             if count < 4096
@@ -7571,22 +7573,44 @@ impl Arrivals {
                     consider(i, self.ids.get(&self.prefix, i).resolve(&mut buffer));
                 }
             }
-            keys.sort_unstable();
-            self.sequential = None;
-            if keys.len() == self.ids.len() {
-                let reverse = keys.first().is_some_and(|k| k.2 != 0);
-                if keys
-                    .iter()
-                    .enumerate()
-                    .all(|(i, k)| usize::from(k.2) == if reverse { keys.len() - 1 - i } else { i })
-                {
-                    self.sequential = Some(reverse);
+            fn store(set: &mut Arrivals, positions: impl ExactSizeIterator<Item = u16> + Clone) {
+                set.sequential = None;
+                if positions.len() == set.ids.len() {
+                    let reverse = positions.clone().next().is_some_and(|i| i != 0);
+                    if positions
+                        .clone()
+                        .enumerate()
+                        .all(|(i, k)| usize::from(k) == if reverse { positions.len() - 1 - i } else { i })
+                    {
+                        set.sequential = Some(reverse);
+                    }
                 }
+                set.ranked = if set.sequential.is_some() { Rc::default() } else { positions.collect() };
             }
-            if self.sequential.is_some() {
-                self.ranked = Rc::default();
+            small.sort_unstable();
+            wide.sort_unstable();
+            if wide.is_empty() {
+                store(self, small.iter().map(|&k| k as u16));
+            } else if small.is_empty() {
+                store(self, wide.iter().map(|k| k.2));
             } else {
-                self.ranked = keys.into_iter().map(|(_, _, i)| i).collect();
+                let len = small.len() + wide.len();
+                let mut compact = small
+                    .iter()
+                    .map(|key| {
+                        let [e, a, hi, lo] = key.to_be_bytes();
+                        full_key(u32::from(!e), u32::from(!a), u16::from_be_bytes([hi, lo]))
+                    })
+                    .peekable();
+                let mut full = wide.iter().copied().peekable();
+                store(
+                    self,
+                    (0..len).map(move |_| match (compact.peek(), full.peek()) {
+                        (Some(x), Some(y)) if x < y => compact.next().unwrap().2,
+                        (_, Some(_)) => full.next().unwrap().2,
+                        _ => compact.next().unwrap().2,
+                    }),
+                );
             }
             self.paid = 0;
         }
@@ -14392,7 +14416,16 @@ fn retained_rank_matches_full_sort_and_preserves_deep_pages() {
     );
     let mut expected = Vec::new();
     for i in 0..4097usize {
-        let value = if i == 4096 { 800000000 } else { 10 + (i * 7919) % 97 };
+        let value = match i {
+            4096 => 800000000,
+            511 | 512 => 255,
+            513 => 254,
+            514 => 256,
+            _ => 10 + (i * 7919) % 97,
+        };
+        if i == 514 {
+            ledger.add(0, "grant p 250").unwrap();
+        }
         ledger.add(0, &format!("offer j{i:04} p {value} {proof}")).unwrap();
         let c = ledger.active_claim(&format!("j{i:04}")).unwrap();
         expected.push((std::cmp::Reverse(c.reward.split_fee().1.earned), std::cmp::Reverse(c.amount), i as u16));
