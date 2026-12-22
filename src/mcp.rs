@@ -4,6 +4,7 @@ mod navigation;
 mod rescan;
 mod simulate;
 mod subscribe;
+mod watching;
 use crate::market::{self, Market};
 use catalog::{Catalog, Response};
 use lines::Document as _;
@@ -7643,10 +7644,12 @@ impl Arrivals {
         let full_key = |net: u32, gross: u32, i: u16| ((!net).to_be_bytes(), (!gross).to_be_bytes(), i);
         let marker = ledger.exact_marker(who);
         if self.revision != revision && self.marker.as_ref() != Some(&marker) && !self.outside_only(ledger) {
+            watching::searched(watching::Search::Watched);
             let mut small = Vec::<u32>::new();
             let mut wide = Vec::new();
             let mut sources = ledger.paid_sources(who);
             let mut consider = |i: usize, id: &str| {
+                watching::searched(watching::Search::Job);
                 let Some(c) = available_offer(ledger, id, who) else { return };
                 let earned = c.reward.split_fee().1.earned;
                 if earned == 0 || !c.proof.starts_with("sha256-") {
@@ -7942,6 +7945,7 @@ impl BatchEvents {
     ) -> Option<Self> {
         use std::fmt::Write;
         let cap = (limit + limit.min(256)).min(32768);
+        watching::searched(watching::Search::Market);
         let (scanned, orders) = ledger.exact_matches(who, unit, cap);
         if orders.len() <= limit || scanned > orders.len() * 4 {
             return None;
@@ -8945,6 +8949,7 @@ fn exact_plan(
             rank_arrivals(ranking, ledger, who, terms, ("", true), indexed, move |at| ids[at].as_str().unwrap());
         (ids.len(), Box::new(ranked.map(ExactOrder::candidate)))
     } else {
+        watching::searched(watching::Search::Market);
         let (scanned, orders) = ledger.exact_matches(who, floor, rank_limit);
         if compare {
             market_prefix = Some(PolicyPrefix::market(&orders, who, budget, target));
