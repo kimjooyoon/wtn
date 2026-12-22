@@ -2261,7 +2261,12 @@ impl Tool {
                     .map(<market::BuyGuard as serde::Deserialize>::deserialize)
                     .transpose()
                     .map_err(|e| e.to_string())?;
-                m.buy(first, Some(arg("quote_id")), actor, guard).map(|s| json!({"receipt":s}))
+                let receipt = m.buy(first, Some(arg("quote_id")), actor, guard, cache.buyer_remaining.as_mut())?;
+                let mut result = json!({"receipt":receipt});
+                if let Some(left) = cache.buyer_remaining {
+                    result["buyer_remaining"] = left.into();
+                }
+                Ok(result)
             }
             "give" => {
                 let who = actor.ok_or("read-only session")?;
@@ -8864,6 +8869,7 @@ struct PhaseBaseline {
 
 #[derive(Default)]
 struct RouterCache {
+    buyer_remaining: Option<u64>,
     baseline: Option<Box<PhaseBaseline>>,
     phases: Option<Box<PhasePage>>,
     quotes: Quotes,
@@ -9815,10 +9821,16 @@ impl Quotes {
 
     #[cfg(test)]
     fn answer(&mut self, m: &mut Market, args: &Value, slots: usize) -> Result<Value, String> {
-        self.payload(m, args, slots).map(|v| serde_json::to_value(v).unwrap())
+        self.payload(m, args, slots, None).map(|v| serde_json::to_value(v).unwrap())
     }
 
-    fn payload(&mut self, m: &mut Market, args: &Value, slots: usize) -> Result<Payload, String> {
+    fn payload(
+        &mut self,
+        m: &mut Market,
+        args: &Value,
+        slots: usize,
+        buyer: Option<(&str, u64)>,
+    ) -> Result<Payload, String> {
         let (doc, needs) = m.needs.read_versioned()?;
         let (ledger, deals) = m.deals.read_versioned()?;
         if self.needs != needs || self.deals != deals {
@@ -9899,6 +9911,25 @@ impl Quotes {
                 self.entries.push_back((id.into(), packed, tag));
             }
             reply.map(|q| q.render(id, batch).into())
+        };
+        let mut quote = |id: &str| {
+            let mut row = quote(id)?;
+            if let Some((who, left)) = buyer {
+                let q = &mut row.0;
+                if q["payer"] != who {
+                    return Err("different buyer".into());
+                }
+                if q["cost"]
+                    .as_u64()
+                    .and_then(|cost| left.checked_sub(cost))
+                    .and_then(|n| n.checked_sub(q["stake"].as_u64()?))
+                    .is_none()
+                {
+                    q["quote_id"] = Value::Null;
+                    q["refused"] = "buyer budget exceeded".into();
+                }
+            }
+            Ok(row)
         };
         if let Some(id) = args["need"].as_str() {
             quote(id).map(|row| Payload::Plain(row.0))
@@ -10140,7 +10171,22 @@ fn dispatch(
     };
     const SLOTS: &str = "io.github.kimjooyoon/initializeSlots";
     const NAMES: &str = "io.github.kimjooyoon/toolNames";
+    let buyer = cache.buyer_remaining;
     let tools = TOOLS.iter().filter(|t| match t.0 {
+        name if buyer.is_some() => matches!(
+            name,
+            "quote"
+                | "quotes"
+                | "buy"
+                | "read"
+                | "balance"
+                | "ledger_head"
+                | "activity"
+                | "earnings"
+                | "earnings_changes"
+                | "phases"
+                | "receipts"
+        ),
         "phase_alerts" | "window_group" | "earnings_group" | "earnings_fork" => multiplex,
         "prepare_group" | "commit_group" => multiplex && actor.is_some() && !sponsor,
         "review_reward" | "reward_demand" => sponsor,
@@ -10182,7 +10228,7 @@ fn dispatch(
                 json!({"enum":names})
             };
             result["capabilities"]["experimental"][navigation::KEY] =
-                navigation::entry(multiplex.then_some(slot), choices, linked);
+                navigation::entry(multiplex.then_some(slot), choices, linked, buyer);
             result
         }
         "ping" => json!({}),
@@ -10224,7 +10270,7 @@ fn dispatch(
                 ));
             }
             let response = if matches!(tool.0, "quote" | "quotes") {
-                cache.quotes.payload(m, args, sessions.len())
+                cache.quotes.payload(m, args, sessions.len(), actor.zip(cache.buyer_remaining))
             } else if tool.0 == "phase_changes" {
                 phase_changes(m, args, &mut sessions[slot])
             } else if tool.0 == "reuse_costs" {
@@ -10336,6 +10382,9 @@ fn dispatch(
             sponsor,
         );
     }
+    if let Some(remaining) = cache.buyer_remaining {
+        result["_meta"]["io.github.kimjooyoon/buyerRemaining"] = remaining.into();
+    }
     let mut response = json!({"jsonrpc":"2.0","id":id});
     response["result"] = result;
     Some(Response::Json(response))
@@ -10379,7 +10428,7 @@ pub(super) fn recycle_input(line: &mut Vec<u8>, previous_large: &mut bool) {
 }
 
 pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
-    const USAGE: &str = "wtn FOLDER mcp [--sessions 2..256] [--as WHO | --sponsor WHO]";
+    const USAGE: &str = "wtn FOLDER mcp [--sessions 2..256] [--as WHO | --sponsor WHO | --buyer WHO POINTS]";
     let (count, options) = match options {
         [flag, n, rest @ ..] if flag == "--sessions" => {
             let count = n.parse::<usize>().ok().filter(|v| (2..=256).contains(v)).ok_or(USAGE)?;
@@ -10387,9 +10436,14 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
         }
         _ => (1, options),
     };
+    let mut buyer_remaining = None;
     let sponsor = options.first().is_some_and(|s| s == "--sponsor");
     let actor = match options {
         [] => None,
+        [flag, who, limit] if flag == "--buyer" && name(who) => {
+            buyer_remaining = Some(limit.parse::<u64>().map_err(|_| USAGE)?);
+            Some(who.as_str())
+        }
         [flag, who] if (flag == "--as" || sponsor) && name(who) => Some(who.as_str()),
         _ => return Err(USAGE.into()),
     };
@@ -10401,7 +10455,7 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
     let mut sessions: Vec<_> =
         (0..count).map(|i| Session { slot: (count > 1).then_some(i as u8), ..Session::default() }).collect();
     let mut line = Vec::new();
-    let mut cache = RouterCache::default();
+    let mut cache = RouterCache { buyer_remaining, ..RouterCache::default() };
     let mut catalog = Catalog::new(actor);
     let mut previous_large = false;
     loop {

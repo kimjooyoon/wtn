@@ -6972,3 +6972,73 @@ fn compact_quotes_preserve_order_errors_refusals_and_revisions() {
         assert_eq!(reply["result"]["structuredContent"]["items"][1]["balance"], 100 + i);
     }
 }
+
+#[test]
+fn buyer_limit_is_shared_across_slots_and_checked_again_on_append() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-limit-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let mut doc = String::from("product p by bob gives x cost=5\nproduct q by bob gives y cost=2\n");
+    doc += "need n by ann wants x\nneed m by ann wants x\nneed k by ann wants y\nneed other by eve wants y\n";
+    fs::write(dir.0.join("market.needs"), doc).unwrap();
+    let ledger = dir.0.join("market.deals");
+    fs::write(&ledger, "deposit ann 100\ndeposit bob 100\ndeposit eve 100\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wtn"))
+        .arg(&dir.0)
+        .args(["mcp", "--sessions", "2", "--buyer", "ann", "14"])
+        .env("LINES_CACHE", dir.0.join("cache"))
+        .env("LINES_KEYS", dir.0.join("keys"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut send = |slot: u8, op: &str, args: Value| {
+        let (method, mut params) = match op {
+            "initialize" | "tools/list" | "ping" => (op, json!({})),
+            _ => ("tools/call", json!({"name":op,"arguments":args})),
+        };
+        params["_meta"] = json!({"io.github.kimjooyoon/session":slot,"io.github.kimjooyoon/links":true,"io.github.kimjooyoon/structuredOnly":true});
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})).unwrap();
+        serde_json::from_str::<Value>(&output.next().unwrap().unwrap()).unwrap()
+    };
+    let remaining =
+        |response: Value| response["result"]["_meta"]["io.github.kimjooyoon/buyerRemaining"].as_u64().unwrap();
+    for slot in [0, 1] {
+        assert_eq!(remaining(send(slot, "initialize", json!({}))), 14);
+    }
+    let list = send(0, "tools/list", json!({}));
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 11);
+    assert!(tools.iter().any(|t| t["name"] == "buy"));
+    for op in ["want_many", "publish", "reward_demand", "give", "prepare_group", "commit_group", "reuse_exact"] {
+        assert_eq!(send(0, op, json!({}))["error"]["message"], "Tool unavailable in this session. Use tools/list");
+    }
+    let query = json!({"needs":["n","m","k","other","m"],"compact":true});
+    let quotes = send(1, "quotes", query.clone());
+    let page = &quotes["result"]["structuredContent"];
+    assert_eq!(page["positions"], json!([0, 1, 2, 3, 1]));
+    assert_eq!(page["items"][3]["error"], "different buyer");
+    let buy = |i: usize| json!({"need":page["items"][i]["need"],"quote_id":page["items"][i]["quote_id"]});
+    let mut invalid = buy(0);
+    invalid["guard"] = json!({"cost":5,"stake":5,"reserve":91,"sellers":["bob"]});
+    assert!(send(1, "buy", invalid)["result"]["isError"] == true);
+    assert_eq!(remaining(send(0, "ping", json!({}))), 14);
+    let bought = send(0, "buy", buy(0));
+    assert_eq!(bought["result"]["structuredContent"]["buyer_remaining"], 4, "{bought}");
+    assert_eq!(remaining(send(1, "initialize", json!({}))), 4);
+    let before = fs::read(&ledger).unwrap();
+    let rejected = send(1, "buy", buy(1));
+    assert_eq!(rejected["result"]["isError"], true);
+    assert_eq!(remaining(rejected), 4);
+    assert_eq!(fs::read(&ledger).unwrap(), before);
+    let now = send(0, "quote", json!({"need":"m"}));
+    assert_eq!(now["result"]["structuredContent"]["refused"], "buyer budget exceeded");
+    assert!(now["result"]["structuredContent"]["quote_id"].is_null());
+    assert!(now["result"]["_meta"]["io.github.kimjooyoon/links"]["_links"].get("review").is_none());
+    let last = send(1, "buy", buy(2));
+    assert_eq!(last["result"]["structuredContent"]["buyer_remaining"], 0, "{last}");
+    assert_eq!(remaining(send(0, "initialize", json!({}))), 0);
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}

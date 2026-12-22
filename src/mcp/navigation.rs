@@ -21,9 +21,12 @@ fn catalog(slot: Option<usize>, names: &[&str]) -> Value {
     json!({"href":"wtn:tools","method":"tools/list","params":{"_meta":meta}})
 }
 
-pub(super) fn entry(slot: Option<usize>, choices: Value, linked: bool) -> Value {
+pub(super) fn entry(slot: Option<usize>, choices: Value, linked: bool, buyer: Option<u64>) -> Value {
     let mut all = catalog(slot, &[]);
     all["fields"] = json!([{"path":"/params/_meta/io.github.kimjooyoon~1toolNames","type":"array","minItems":1,"uniqueItems":true,"items":choices}]);
+    if let Some(remaining) = buyer {
+        return json!({"buyer":{"remaining":remaining,"scope":"process","charge":["cost","stake"],"refill":false},"_links":{"start":catalog(slot,&["balance","quotes","buy","receipts"]),"catalog":all}});
+    }
     let mut links = json!({"start":catalog(slot,&["work","demand","quote","reuse_costs","ledger_head"]),"catalog":all});
     if linked {
         for name in ["ledger_head", "phase_totals", "audit", "offers", "phase_alerts"] {
@@ -717,7 +720,7 @@ mod tests {
         assert!(std::rc::Rc::ptr_eq(plan(0), plan(1)));
         assert!(!std::rc::Rc::ptr_eq(plan(0), plan(3)));
         let links = &a["result"]["_meta"][KEY]["_links"];
-        let init = entry(Some(0), json!({}), true);
+        let init = entry(Some(0), json!({}), true, None);
         let alerts = &init["_links"]["phase_alerts"];
         assert!(links.get("alerts").is_none());
         assert_eq!(

@@ -10,7 +10,7 @@ pub const START: &str = "\
 wtn FOLDER wait WHO: what WHO can do now, as lines to ask here; if that is nothing new, waits until there is something
 wtn FOLDER batch -: does the lines in the input, but for those with a #: take it away if it is true; if the last is `wait WHO`, the same call then waits for what is next
 wtn FOLDER next WHO: all that WHO can do, also what was told before; for a start after a break
-wtn FOLDER mcp: local MCP tools over stdio. Read-only unless started with --as WHO or --sponsor WHO
+wtn FOLDER mcp: local MCP tools over stdio. Read-only unless started with --as WHO, --sponsor WHO or --buyer WHO POINTS
 wtn FOLDER help WORDS: the tools and statements that have these words";
 
 pub const TRADE: &str = "\
@@ -143,7 +143,7 @@ impl Market {
             "buy" => {
                 let argument = one();
                 let (need, expected) = argument.split_once(" if=").map_or((argument, None), |(n, id)| (n, Some(id)));
-                self.buy(need, expected, None, None)
+                self.buy(need, expected, None, None, None)
             }
             "add" => self.add(argument),
             "want" => self.want(argument, None),
@@ -194,6 +194,7 @@ impl Market {
         expected: Option<&str>,
         actor: Option<&str>,
         guard: Option<BuyGuard>,
+        remaining: Option<&mut u64>,
     ) -> Result<String, String> {
         let order = Order::plan(self.needs.read()?, self.deals.read()?, need)?;
         if actor.is_some_and(|who| who != order.payer) {
@@ -227,7 +228,16 @@ impl Market {
                     }
                 }
             }
-            order.price.refused(ledger, &order.offers, &order.payer, purse.sum()).map_or(Ok(()), Err)
+            if let Some(reason) = order.price.refused(ledger, &order.offers, &order.payer, purse.sum()) {
+                return Err(reason);
+            }
+            if let Some(left) = remaining {
+                *left = left
+                    .checked_sub(order.price.cost)
+                    .and_then(|n| n.checked_sub(order.price.stake))
+                    .ok_or("buyer budget exceeded")?;
+            }
+            Ok(())
         })?;
         let deals = self.deals.read()?;
         let said = |line: &String| match line.starts_with("offer ") {
