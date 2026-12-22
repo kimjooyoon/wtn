@@ -45,6 +45,7 @@ enum Kind {
     OrderGroups,
     IfRevision,
     NeedsRevision,
+    DemandSince,
     GapLimit(u64),
     Policy,
     Scan,
@@ -263,6 +264,7 @@ const TOOLS: &[Tool] = &[
             ("cost", COST),
             ("costs", CompareCosts),
             ("revision", Revision),
+            ("since", DemandSince),
             ("limit", Limit(DEMAND_LIMIT as u64)),
             (
                 "include_ids",
@@ -1120,6 +1122,8 @@ impl Tool {
                 } else {
                     "Example requests per missing item (default 0 in compact mode). Positive adds a zero-based index into samples as the third missing column."
                 }}),
+                DemandSince => json!({"type":"string","pattern":"^(start|[0-9a-f]{64})$",
+                    "description":"Live demand only. Omit revision or use latest. Send start, then echo poll in since. On unchanged:true keep the prior page, poll and revision. Otherwise replace all three."}),
                 NeedsRevision => json!({"type":"string","pattern":"^(latest|[0-9a-f]{64})$",
                     "description":"Use latest or the last gaps needs_revision for this market. On unchanged=true keep your result. Otherwise replace it and its revision."}),
                 IfRevision => {
@@ -1303,7 +1307,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         let mut schema = json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Goods(0)|BuyGuard|Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|NeedsRevision|GapLimit(_)|Policy|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
+            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Goods(0)|BuyGuard|Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|NeedsRevision|DemandSince|GapLimit(_)|Policy|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
         schema["inputSchema"]["properties"] = props;
         if self.0 == "publish_many" {
             let input = &mut schema["inputSchema"];
@@ -1421,6 +1425,7 @@ impl Tool {
         }
         if self.0 == "demand"
             && ((args["packed"] == true && args["include_ids"] != true)
+                || (args.get("since").is_some() && args.get("revision").is_some() && args["revision"] != "latest")
                 || (args.get("costs").is_some() && args["screened"] != true))
         {
             return false;
@@ -1587,7 +1592,8 @@ impl Tool {
                     WindowDelta => args.get(field).is_none() || v.is_boolean() || v == "runs",
                     Flag(_) => args.get(field).is_none() || v.is_boolean(),
                     NeedsRevision if v == "latest" => true,
-                    Policy | IfRevision | CommitRevision | NeedsRevision => {
+                    DemandSince if v == "start" => true,
+                    Policy | IfRevision | CommitRevision | NeedsRevision | DemandSince => {
                         args.get(field).is_none()
                             || v.as_str().is_some_and(|r| {
                                 r.len() == 64 && r.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
@@ -2222,11 +2228,35 @@ impl Tool {
                 Ok(result)
             }
             "demand" => {
-                let ledger = snapshot(m, arg("revision"), &mut revision)?;
+                let since = args["since"].as_str();
+                let ledger = snapshot(m, if since.is_some() { "latest" } else { arg("revision") }, &mut revision)?;
                 let screened = args["screened"] == true;
                 let assigned_only = args["assigned_only"] == true;
+                let limit = args["limit"].as_u64().unwrap_or(10) as usize;
+                let poll = since.map(|_| {
+                    let key = (
+                        "demand-v1",
+                        &revision,
+                        first,
+                        &args["cost"],
+                        &args["costs"],
+                        limit,
+                        screened,
+                        assigned_only,
+                        args["include_ids"] == true,
+                        args["packed"] == true,
+                    );
+                    deals::hash(&serde_json::to_vec(&key).unwrap())
+                });
+                if since.is_some() && since == poll.as_deref() {
+                    return Ok(json!({"unchanged":true}));
+                }
                 let demand = session.demand_rank(ledger, first, screened, assigned_only)?;
-                demand.page(ledger, first, args, args["limit"].as_u64().unwrap_or(10) as usize)
+                let mut page = demand.page(ledger, first, args, limit)?;
+                if let Some(poll) = poll {
+                    page["poll"] = poll.into();
+                }
+                Ok(page)
             }
             "plan_work" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
@@ -15507,6 +15537,79 @@ fn warm_alias_templates_follow_each_source_and_recompute_quote_ids() {
         assert_eq!(cold["items"][i], planned);
         assert_eq!(compact["items"][compact["positions"][j].as_u64().unwrap() as usize], planned);
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn demand_poll_links_bind_live_options_and_refresh_replaced_orders() {
+    let dir = std::env::temp_dir().join(format!("wtn-demand-poll-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let proof = deals::hash(b"has x");
+    let data = format!(
+        "check 6861732078\ndeposit a 200\ndeposit b 200\noffer old a 40 m check-{proof}\noffer public b 30 check-{proof}\n"
+    );
+    std::fs::write(&path, &data).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions: [Session; 2] =
+        std::array::from_fn(|i| Session { ready: true, slot: Some(i as u8), ..Session::default() });
+    let mut cache = RouterCache::default();
+    let mut run = |params: &Value| {
+        let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":params});
+        let mut response = reply(&mut market, None, false, &mut sessions, &mut cache, request).unwrap();
+        response.get_mut("result").map(Value::take).unwrap_or(response)
+    };
+    let args = json!({"who":"m","cost":1,"screened":true,"costs":[1,40],"include_ids":true,"since":"start"});
+    let params = navigation::read_link(Some(1), "demand", args, true)["params"].take();
+    let first = run(&params);
+    let page = &first["structuredContent"];
+    assert_eq!(page["items"][0]["assigned_ids"], json!(["old"]));
+    assert_ne!(page["poll"], page["revision"]);
+    let poll = &first["_meta"][navigation::KEY]["_links"]["poll"]["params"];
+    assert_eq!(poll["arguments"]["since"], page["poll"]);
+    assert_eq!(poll["_meta"], params["_meta"]);
+    let idle = run(poll);
+    assert_eq!(idle["structuredContent"], json!({"unchanged":true}));
+    assert_eq!(idle["_meta"][navigation::KEY]["_links"]["poll"]["params"], *poll);
+    for change in [
+        json!({"who":"other"}),
+        json!({"cost":2}),
+        json!({"costs":[40,1]}),
+        json!({"assigned_only":true}),
+        json!({"limit":1}),
+        json!({"packed":true}),
+        json!({"include_ids":false}),
+    ] {
+        let mut other = poll.clone();
+        other["arguments"].as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        let result = run(&other);
+        let fresh = &result["structuredContent"];
+        assert!(fresh["items"].is_array());
+        assert_ne!(fresh["poll"], page["poll"]);
+        assert_eq!(fresh["revision"], page["revision"]);
+    }
+    let mut unscreened = poll.clone();
+    unscreened["arguments"].as_object_mut().unwrap().remove("costs");
+    let token = run(&unscreened)["structuredContent"]["poll"].take();
+    unscreened["arguments"]["since"] = token;
+    unscreened["arguments"]["screened"] = false.into();
+    assert!(run(&unscreened)["structuredContent"]["items"].is_array());
+    for pin in [json!("snapshot"), page["revision"].clone()] {
+        let mut fixed = poll.clone();
+        fixed["arguments"]["revision"] = pin;
+        assert_eq!(run(&fixed)["error"]["code"], -32602);
+    }
+    let mut invalid = poll.clone();
+    invalid["arguments"]["since"] = "bad".into();
+    assert_eq!(run(&invalid)["error"]["code"], -32602);
+    std::fs::write(&path, format!("{data}cancel old a\noffer new a 40 m check-{proof}\n")).unwrap();
+    let changed = run(poll);
+    let update = &changed["structuredContent"];
+    assert_eq!(update["items"][0]["assigned_ids"], json!(["new"]));
+    assert_ne!(update["revision"], page["revision"]);
+    assert_ne!(update["poll"], page["poll"]);
+    let next = &changed["_meta"][navigation::KEY]["_links"]["poll"]["params"];
+    assert_eq!(run(next)["structuredContent"], json!({"unchanged":true}));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
