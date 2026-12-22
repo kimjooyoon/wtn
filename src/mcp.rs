@@ -40,6 +40,7 @@ enum Kind {
     Cost(u64),
     Costs,
     CompareCosts,
+    PolicySize,
     Drafts,
     Listings,
     OrderGroups,
@@ -281,7 +282,7 @@ const TOOLS: &[Tool] = &[
             (
                 "delta",
                 Flag(
-                    "Requires since. Reuse unchanged demand across unrelated ledger edits. For winner_only this requires include_ids and persists in saved policies. On unchanged:true keep the page and apply any returned revision and poll together.",
+                    "Requires since. Reuse unchanged demand across unrelated ledger edits. For winner_only this requires include_ids or policy_size and persists in saved policies. On unchanged:true keep the page and apply any returned revision and poll together.",
                 ),
             ),
             (
@@ -290,6 +291,7 @@ const TOOLS: &[Tool] = &[
                     "Requires curve_only. Return winner with the highest positive screened margin, first index on ties, or null. Set include_ids to embed winner.items at the winning cost, or follow details at this revision. Refresh winner on every revision change.",
                 ),
             ),
+            ("policy_size", PolicySize),
             ("limit", Limit(DEMAND_LIMIT as u64)),
             (
                 "include_ids",
@@ -1175,6 +1177,9 @@ impl Tool {
                 }
                 Repeat => json!({"type":"integer","minimum":1,"maximum":32768,"default":1,
                     "description":"Repeat this block in order. Max 32768 positions total, 500 bytes per ID if repeated."}),
+                PolicySize => {
+                    json!({"type":"integer","minimum":1,"maximum":256,"description":"With winner_only, split costs into equal consecutive policies of this size. Return winners in policy order, null or [zero-based index in costs, count, margin]. First positive maximum wins. Alternatives may share orders. Do not sum. Excludes include_ids."})
+                }
                 Scan => json!({"type":"integer","minimum":1,"maximum":256,"default":256}),
                 MinEarned(max) => json!({"type":"integer","minimum":0,"maximum":max,"default":0}),
                 Limit(max) => json!({"type":"integer","minimum":1,"maximum":max,"default":10}),
@@ -1340,7 +1345,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         let mut schema = json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Goods(0)|BuyGuard|Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|NeedsRevision|DemandSince|GapLimit(_)|Policy|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
+            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Goods(0)|BuyGuard|Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|NeedsRevision|DemandSince|GapLimit(_)|Policy|PolicySize|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
         schema["inputSchema"]["properties"] = props;
         if self.0 == "publish_many" {
             let input = &mut schema["inputSchema"];
@@ -1390,6 +1395,7 @@ impl Tool {
         if self.0 == "demand" {
             let input = &mut schema["inputSchema"];
             input["allOf"] = json!([
+                {"if":{"required":["policy_size"]},"then":{"required":["winner_only"],"properties":{"winner_only":{"const":true},"include_ids":{"const":false}}}},
                 {"if":{"required":["save_policy"],"properties":{"save_policy":{"const":true}}},"then":{"required":["winner_only","since"],"properties":{"winner_only":{"const":true},"since":{"const":"start"}}}},
                 {"if":{"required":["policy"]},"then":{"required":["since"],"maxProperties":4}}
             ]);
@@ -1713,6 +1719,17 @@ impl Tool {
                                     })
                                 }
                             })
+                    }
+                    PolicySize => {
+                        args.get(field).is_none()
+                            || (args["winner_only"] == true
+                                && args["include_ids"] != true
+                                && v.as_u64().is_some_and(|n| {
+                                    (1..=256).contains(&n)
+                                        && args["costs"]
+                                            .as_array()
+                                            .is_some_and(|costs| costs.len().is_multiple_of(n as usize))
+                                }))
                     }
                     Scan => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=256).contains(&n)),
                     MinEarned(max) | Limit(max)
@@ -2339,7 +2356,11 @@ impl Tool {
                         args["include_ids"] == true,
                         args["packed"] == true,
                     );
-                    deals::hash(&serde_json::to_vec(&key).unwrap())
+                    if let Some(size) = args.get("policy_size") {
+                        deals::hash(&serde_json::to_vec(&(key, size)).unwrap())
+                    } else {
+                        deals::hash(&serde_json::to_vec(&key).unwrap())
+                    }
                 };
                 let poll = since.and(revision.as_deref()).map(token);
                 if since.is_some() && since == poll.as_deref() {
@@ -2366,7 +2387,7 @@ impl Tool {
                 };
                 let demand = cache.demand_rank(ledger, first, screened, assigned_only, version, rows)?;
                 demand.keep = demand.keep.max(rows);
-                let track = delta && (!winner || ids.is_some());
+                let track = delta && (!winner || ids.is_some() || policy_size(args, policy.as_deref()).is_some());
                 let reuse = track
                     && session.demand_poll.as_deref().is_some_and(|(version, day, marker)| {
                         if *day != ledger.day || since.is_none_or(|s| s != token(version)) {
@@ -4420,7 +4441,12 @@ struct Group {
     assigned_earned: i64,
 }
 
+fn policy_size(args: &Value, policy: Option<&DemandPolicy>) -> Option<usize> {
+    policy.map_or_else(|| args["policy_size"].as_u64().map(|n| n as usize), |p| p.size)
+}
+
 struct DemandPolicy {
+    size: Option<usize>,
     delta: bool,
     packed_ids: Option<bool>,
     token: String,
@@ -4432,18 +4458,25 @@ struct DemandPolicy {
 
 impl DemandPolicy {
     fn compile(slot: Option<u8>, args: &Value) -> Self {
-        let mut cheapest = [None; DEMAND_LIMIT];
-        for (i, price, limit) in demand_choices(args) {
-            let current = &mut cheapest[limit - 1];
-            if current.is_none_or(|(_, old, _)| price < old) {
-                *current = Some((i, price, limit));
+        let size = policy_size(args, None);
+        let choices = if size.is_some() {
+            demand_choices(args).collect()
+        } else {
+            let mut cheapest = [None; DEMAND_LIMIT];
+            for (i, price, limit) in demand_choices(args) {
+                let current = &mut cheapest[limit - 1];
+                if current.is_none_or(|(_, old, _)| price < old) {
+                    *current = Some((i, price, limit));
+                }
             }
-        }
-        let mut choices: Box<[_]> = cheapest.into_iter().flatten().collect();
-        choices.sort_unstable_by_key(|c| c.0);
+            let mut choices: Box<[_]> = cheapest.into_iter().flatten().collect();
+            choices.sort_unstable_by_key(|c| c.0);
+            choices
+        };
         let token = deals::hash(&serde_json::to_vec(&("demand-policy-v1", slot, args)).unwrap());
         Self {
             token,
+            size,
             delta: args["delta"] == true,
             packed_ids: (args["include_ids"] == true).then(|| args["packed"] == true),
             who: args["who"].as_str().unwrap().to_owned(),
@@ -5061,6 +5094,8 @@ impl Ranking {
         let mut margins = Vec::with_capacity(size);
         let mut best = 0;
         let mut winner = None;
+        let width = policy_size(args, policy);
+        let mut winners = Vec::new();
         let saved = policy.into_iter().flat_map(|p| p.choices.iter().copied());
         let supplied = policy.is_none().then(|| demand_choices(args)).into_iter().flatten();
         for (i, price, limit) in saved.chain(supplied) {
@@ -5083,10 +5118,16 @@ impl Ranking {
                 best = margin;
                 winner = Some((i, price, limit, n));
             }
+            if width.is_some_and(|w| (i + 1).is_multiple_of(w)) {
+                winners.push(winner.take().map_or(Value::Null, |(index, _, _, count)| json!([index, count, best])));
+                best = 0;
+            }
         }
         let mut page = json!({"day":ledger.day,"who":who,"cost":cost,"matched":matched,"groups":self.total,
                 "assigned_only":self.assigned_only});
-        if only {
+        if width.is_some() {
+            page["winners"] = winners.into();
+        } else if only {
             page["winner"] = winner.map_or(
                 Value::Null,
                 |(i, price, limit, n)| json!({"index":i,"cost":price,"limit":limit,"count":n,"margin":best}),
@@ -16395,6 +16436,27 @@ fn demand_winner_binds_capacity_and_links_only_profitable_revisions() {
         assert_eq!(result["structuredContent"]["revision"], page["revision"]);
         assert!(result["_meta"][navigation::KEY]["_links"].get("details").is_none());
     }
+    let mut batch = args.clone();
+    batch["costs"] = json!([0, 5, 19, 20, 5, 5]);
+    batch["limit"] = json!([1, 2, 2, 3, 2, 2]);
+    batch["policy_size"] = 2.into();
+    batch["since"] = "start".into();
+    batch["delta"] = true.into();
+    let result = run(&link(batch.clone()));
+    let expected = json!([[1, 2, 28], null, [4, 2, 28]]);
+    assert_eq!(result["structuredContent"]["winners"], expected);
+    assert!(result["structuredContent"].get("winner").is_none());
+    let mut changed = result["_meta"][navigation::KEY]["_links"]["poll"].clone();
+    changed["params"]["arguments"]["policy_size"] = 3.into();
+    assert_eq!(run(&changed)["structuredContent"]["winners"], json!([[1, 2, 28], [4, 2, 28]]));
+    batch["save_policy"] = true.into();
+    let saved = run(&link(batch));
+    assert_eq!(saved["structuredContent"]["winners"], expected);
+    let poll = &saved["_meta"][navigation::KEY]["_links"]["poll"];
+    writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "deposit extra 1").unwrap();
+    let advanced = run(poll);
+    assert_eq!(advanced["structuredContent"]["unchanged"], true);
+    assert!(advanced["structuredContent"]["revision"].is_string());
     let mut live = args;
     live["since"] = "start".into();
     live["delta"] = true.into();

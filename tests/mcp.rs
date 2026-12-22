@@ -7465,6 +7465,18 @@ fn demand_limits_reject_unpaired_and_out_of_range_options() {
         invalid["limit"] = bad;
         calls.push(("demand", invalid));
     }
+    for size in [json!(0), json!(3), json!(257), json!(true), json!([2])] {
+        let mut invalid = args.clone();
+        invalid["winner_only"] = true.into();
+        invalid["policy_size"] = size;
+        calls.push(("demand", invalid));
+    }
+    let mut invalid = args.clone();
+    invalid["policy_size"] = 2.into();
+    calls.push(("demand", invalid.clone()));
+    invalid["winner_only"] = true.into();
+    invalid["include_ids"] = true.into();
+    calls.push(("demand", invalid));
     args["curve_only"] = false.into();
     calls.push(("demand", args.clone()));
     args["limit"] = 1.into();
