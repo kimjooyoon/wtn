@@ -151,6 +151,32 @@ fn text_form(slot: Option<usize>, name: &str, args: Value, structured: bool) -> 
     form
 }
 
+pub(super) fn order_links(slot: Option<usize>, args: &Value, page: &Value, structured: bool, links: &mut Value) {
+    let preview = page["status"] == "preview";
+    if !preview && page.get("receipt").is_none() {
+        links["reconcile"] = catalog(slot, &["phases"]);
+        return;
+    }
+    let mut terms = json!({"reward":args["reward"]});
+    if let Some(maker) = args.get("maker") {
+        terms["maker"] = maker.clone();
+    }
+    let mut link = read_link(slot, "want_many", terms, structured);
+    let ids = "/params/arguments/ids";
+    link["fields"] = json!([
+        {"path":ids,"type":"array","items":{"type":"string"},"uniqueItems":true,"minItems":1,"maxItems":super::MAX_ORDERS},
+        {"path":"/params/arguments/rules","from_request":"/params/arguments/rules","type":"string"}
+    ]);
+    if preview {
+        link["fields"][0]["from_request"] = ids.into();
+        link["params"]["arguments"]["commit_revision"] = page["revision"].clone();
+        link["requires_review"] = true.into();
+        links["review"] = link;
+    } else {
+        links["preview_batch"] = link;
+    }
+}
+
 pub(super) fn draft_forms(slot: Option<usize>, page: &Value, structured: bool, compare: &Value, links: &mut Value) {
     let winner = &page["winner"];
     let (Some(cost), Some(revision), Some(items), Some(who)) = (
@@ -394,6 +420,61 @@ pub(super) fn transitions(
 mod tests {
     use super::*;
     use crate::market::Market;
+    #[test]
+    fn order_links_preserve_slot_terms_and_require_fresh_review() {
+        let dir = std::env::temp_dir().join(format!("wtn-order-links-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("market.deals");
+        std::fs::write(&path, "deposit p 1000\n").unwrap();
+        let mut m = Market::connect(dir.to_str().unwrap());
+        let mut slots = [0, 1].map(|i| Session { slot: Some(i), ready: true, ..Session::default() });
+        let mut cache = Default::default();
+        let mut follow = |link: &Value| {
+            let req = json!({"jsonrpc":"2.0","id":1,"method":link["method"],"params":link["params"]});
+            let mut r = super::super::reply(&mut m, Some("p"), false, &mut slots, &mut cache, req).unwrap();
+            assert!(r["result"].is_object(), "{r}");
+            r["result"].take()
+        };
+        let links = |r: &Value| r["_meta"][KEY]["_links"].clone();
+        let single =
+            read_link(Some(1), "want", json!({"id":"one","maker":"m","reward":20,"rules":"has private-term"}), true);
+        let mut batch = links(&follow(&single))["preview_batch"].take();
+        assert_eq!(batch["params"]["_meta"][SLOT], 1);
+        assert_eq!(batch["params"]["_meta"][STRUCTURED], true);
+        assert_eq!(batch["params"]["arguments"], json!({"maker":"m","reward":20}));
+        assert!(!batch.to_string().contains("private-term"));
+        batch["params"]["arguments"]["ids"] = json!(["two", "three"]);
+        batch["params"]["arguments"]["rules"] =
+            single.pointer(batch["fields"][1]["from_request"].as_str().unwrap()).unwrap().clone();
+        let before = std::fs::read(&path).unwrap();
+        let review = |result: Value| {
+            assert_eq!(result["structuredContent"]["total"], 40);
+            let mut link = links(&result)["review"].take();
+            assert_eq!(link["requires_review"], true);
+            assert_eq!(link["params"]["arguments"]["commit_revision"], result["structuredContent"]["revision"]);
+            for field in link["fields"].as_array().unwrap().clone() {
+                let path = field["path"].as_str().unwrap();
+                assert_eq!(field["from_request"], path);
+                link["params"]["arguments"][path.rsplit('/').next().unwrap()] = batch.pointer(path).unwrap().clone();
+            }
+            link
+        };
+        let old = review(follow(&batch));
+        assert_eq!(before, std::fs::read(&path).unwrap());
+        follow(&read_link(Some(0), "want", json!({"id":"other","reward":10,"rules":"has ok"}), true));
+        assert_eq!(follow(&old)["isError"], true);
+        let fresh = review(follow(&batch));
+        let paid = follow(&fresh);
+        assert_eq!(paid["structuredContent"]["status"], "offered");
+        assert!(links(&paid).get("review").is_none());
+        assert_eq!(follow(&fresh)["isError"], true);
+        let text = std::fs::read_to_string(&path).unwrap();
+        for id in ["two", "three"] {
+            assert_eq!(text.matches(&format!("offer {id} p 20 m ")).count(), 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn retained_links_preview_a_larger_batch_and_review_each_ticket_once() {
         let dir = std::env::temp_dir().join(format!("wtn-batch-links-{}", std::process::id()));

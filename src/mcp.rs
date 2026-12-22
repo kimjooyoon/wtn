@@ -12311,6 +12311,15 @@ fn dispatch(
                             sponsor,
                         );
                         let route = multiplex.then_some(slot);
+                        if matches!(tool.0, "want" | "want_many") && actor.is_some() && !sponsor {
+                            navigation::order_links(
+                                route,
+                                args,
+                                fields,
+                                structured_only,
+                                &mut meta[navigation::KEY]["_links"],
+                            );
+                        }
                         if tool.0 == "demand" && fields["winner"].is_object() && fields["winner"].get("items").is_none()
                         {
                             let winner = &fields["winner"];
