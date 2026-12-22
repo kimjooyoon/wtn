@@ -4334,13 +4334,51 @@ impl OrderIds {
     }
 }
 
+type PayerTotals = std::collections::BTreeMap<lines::Name, (i64, usize)>;
+
+enum Payers {
+    Small(Box<[(lines::Name, (i64, usize)); 2]>),
+    Map(PayerTotals),
+}
+
+impl Default for Payers {
+    fn default() -> Self {
+        Self::Map(PayerTotals::new())
+    }
+}
+
+impl Payers {
+    fn map(&mut self) -> &mut PayerTotals {
+        if let Self::Small(pairs) = self {
+            let mut map = PayerTotals::new();
+            for (name, pair) in pairs.iter_mut() {
+                if pair.1 != 0 {
+                    map.insert(std::mem::take(name), *pair);
+                }
+            }
+            *self = Self::Map(map);
+        }
+        match self {
+            Self::Map(map) => map,
+            Self::Small(_) => unreachable!(),
+        }
+    }
+
+    fn name_bytes(&self) -> usize {
+        match self {
+            Self::Small(pairs) => pairs.iter().map(|(name, _)| name.len()).sum(),
+            Self::Map(map) => map.keys().map(|name| name.len()).sum(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Group {
     orders: usize,
     most: u64,
     assigned_count: usize,
     ids: Option<Box<OrderIds>>,
-    payers: std::collections::BTreeMap<lines::Name, (i64, usize)>,
+    payers: Payers,
     accounts: usize,
     paying: usize,
     largest: i64,
@@ -4411,7 +4449,7 @@ impl Demand {
         self.rank.rows.shrink_to_fit();
         self.rank.thresholds.shrink_to_fit();
         for (_, g) in &mut self.rank.rows {
-            g.payers.clear();
+            g.payers = Payers::default();
         }
         self.rank.incremental = false;
         self.rank.tail = None;
@@ -4670,9 +4708,10 @@ fn scan_work(
             b.0 = c.payer;
             &mut b.1
         } else {
-            match g.payers.get_mut(c.payer) {
+            let payers = g.payers.map();
+            match payers.get_mut(c.payer) {
                 Some(pair) => pair,
-                None => g.payers.entry(c.payer.into()).or_default(),
+                None => payers.entry(c.payer.into()).or_default(),
             }
         };
         let first = *count == 0;
@@ -4732,9 +4771,15 @@ fn scan_work(
     }
     if !summary || rank.incremental {
         for (proof, group) in rank.rows.iter_mut().take(if partial { DEMAND_LIMIT } else { usize::MAX }) {
-            for (payer, pair) in local[index[proof.as_str()]] {
-                if pair.1 != 0 {
-                    group.payers.insert(payer.into(), pair);
+            let pairs = local[index[proof.as_str()]];
+            if summary && group.accounts <= 2 {
+                group.payers = Payers::Small(Box::new(pairs.map(|(name, pair)| (name.into(), pair))));
+            } else {
+                let payers = group.payers.map();
+                for (payer, pair) in pairs {
+                    if pair.1 != 0 {
+                        payers.insert(payer.into(), pair);
+                    }
                 }
             }
         }
@@ -4769,11 +4814,12 @@ impl Group {
         let (fee, payout) = c.reward.split_fee();
         let sign = orders as i64;
         let earned = sign.checked_mul(payout.earned as i64)?;
-        let (value, count) = self.payers.entry(c.payer.clone()).or_default();
+        let payers = self.payers.map();
+        let (value, count) = payers.entry(c.payer.clone()).or_default();
         *count = count.checked_add_signed(orders)?;
         *value += earned;
         if *count == 0 {
-            self.payers.remove(&c.payer);
+            payers.remove(&c.payer);
         }
         self.orders = self.orders.checked_add_signed(orders)?;
         self.gross = self.gross.checked_add_signed(sign.checked_mul(c.reward.sum() as i64)?)?;
@@ -4783,9 +4829,9 @@ impl Group {
             self.assigned_count = self.assigned_count.checked_add_signed(orders)?;
             self.assigned_earned += earned;
         }
-        self.accounts = self.payers.len();
-        self.paying = self.payers.values().filter(|(v, _)| *v > 0).count();
-        self.largest = self.payers.values().map(|(v, _)| *v).max().unwrap_or(0);
+        self.accounts = payers.len();
+        self.paying = payers.values().filter(|(v, _)| *v > 0).count();
+        self.largest = payers.values().map(|(v, _)| *v).max().unwrap_or(0);
         Some(())
     }
 }
@@ -4793,7 +4839,7 @@ impl Group {
 impl Ranking {
     fn budget(&self) -> (usize, usize) {
         let pairs = self.rows.iter().map(|(_, g)| g.accounts).sum::<usize>();
-        let names = self.rows.iter().flat_map(|(_, g)| g.payers.keys()).map(|p| p.len()).sum::<usize>();
+        let names = self.rows.iter().map(|(_, g)| g.payers.name_bytes()).sum::<usize>();
         (pairs, self.rows.len() * 256 + pairs * 16 + names)
     }
 
@@ -4811,7 +4857,7 @@ impl Ranking {
         } else {
             self.incremental = false;
             for (_, g) in &mut self.rows {
-                g.payers.clear();
+                g.payers = Payers::default();
             }
         }
     }
@@ -5091,8 +5137,9 @@ impl Ranking {
             "margin":g.earned-cost,"assigned_margin":g.assigned_earned-cost,
             "margin_without_largest_payer":g.earned-g.largest-cost});
             if top == 0 {
-                item["earned_by_payer"] =
-                    Value::Object(g.payers.iter().map(|(name, (value, _))| (name.to_string(), json!(value))).collect());
+                item["earned_by_payer"] = Value::Object(
+                    g.payers.map().iter().map(|(name, (value, _))| (name.to_string(), json!(value))).collect(),
+                );
             } else {
                 item["assigned"] = json!(g.assigned_count);
                 item["open"] = json!(g.orders - g.assigned_count);
@@ -16515,10 +16562,12 @@ fn recent_demand_bounds_history_and_matches_fresh_pages_across_actor_changes() {
     let m = run(&mut cache, 0, "m", true, false, false);
     assert_eq!(m["matched_by_cost"][0], 160);
     run(&mut cache, 1, "n", true, false, true);
+    let active = &cache.demand[0].as_ref().unwrap().rank;
+    assert!(active.rows.iter().all(|(_, g)| matches!(g.payers, Payers::Small(_)) && g.payers.name_bytes() == 2));
     let compact = &cache.recent_demand.front().unwrap().1;
     assert_eq!(compact.rank.rows.len(), DEMAND_LIMIT);
     assert_eq!(compact.rank.thresholds.len(), 160);
-    assert!(compact.rank.rows.iter().all(|(_, g)| g.payers.is_empty()));
+    assert!(compact.rank.rows.iter().all(|(_, g)| matches!(&g.payers, Payers::Map(map) if map.is_empty())));
     let ptr = compact.rank.rows.as_ptr();
     assert_eq!(m, run(&mut cache, 0, "m", true, false, false));
     assert_eq!(ptr, cache.recent_demand.front().unwrap().1.rank.rows.as_ptr());
