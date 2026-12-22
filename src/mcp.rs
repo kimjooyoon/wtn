@@ -1149,12 +1149,14 @@ impl Tool {
                     let mut policy = draft_policy().schema(None)["inputSchema"].take();
                     policy["properties"]["ids"] = proof_ids();
                     let wrap = draft_wrap_schema();
+                    let cost = json!({"type":"integer","minimum":0,"maximum":MAX_COST});
                     json!({"oneOf":[{"type":"array","minItems":1,"maxItems":MAX_PLANS,
                     "items":draft_item().schema(None)["inputSchema"]},
-                    {"type":"object","description":"best_only=true. One proof policy, equal length texts and costs in input order.",
+                    {"type":"object","description":"best_only=true. One proof policy. costs is a shared integer, one integer per text, or first+i*step from i=0. All costs must fit the same bounds.",
                     "additionalProperties":false,"required":["policy","texts","costs"],"properties":{"policy":policy,
                     "wrap":wrap,"texts":{"type":"array","minItems":1,"maxItems":MAX_PLANS,"items":{"type":"string","minLength":1}},
-                    "costs":{"type":"array","minItems":1,"maxItems":MAX_PLANS,"items":{"type":"integer","minimum":0,"maximum":MAX_COST}}}},
+                    "costs":{"oneOf":[cost,{"type":"array","minItems":1,"maxItems":MAX_PLANS,"items":cost},
+                    {"type":"object","required":["first","step"],"additionalProperties":false,"properties":{"first":cost,"step":cost}}]}}},
                     {"type":"object","description":"best_only=true. At most 128 proof/text pairs. Assigned jobs only, limit 64, margin excluding largest payer must be positive. First proof_index then text index on ties.",
                     "additionalProperties":false,"required":["proofs","texts","cost"],"properties":{
                     "proofs":{"type":"array","uniqueItems":true,"minItems":1,"maxItems":DEMAND_LIMIT,"items":proof_ids()["properties"]["proof"]},
@@ -1690,10 +1692,13 @@ impl Tool {
                                     } else {
                                         v["policy"]["ids"].get("proof").is_some()
                                             && draft_policy().valid_fields(&v["policy"])
-                                            && v["costs"].as_array().is_some_and(|costs| {
-                                                texts.len() == costs.len()
-                                                    && costs.iter().all(|c| c.as_u64().is_some_and(|n| n <= MAX_COST))
-                                            })
+                                            && (draft_rate(&v["costs"], texts.len()).is_some()
+                                                || v["costs"].as_array().is_some_and(|costs| {
+                                                    texts.len() == costs.len()
+                                                        && costs
+                                                            .iter()
+                                                            .all(|c| c.as_u64().is_some_and(|n| n <= MAX_COST))
+                                                }))
                                     }
                             })
                     }
@@ -6600,6 +6605,15 @@ fn shared_drafts(
     Ok(result)
 }
 
+fn draft_rate(value: &Value, count: usize) -> Option<(u64, u64)> {
+    let (first, step) = match value {
+        Value::Object(fields) if fields.len() == 2 => (fields.get("first")?.as_u64()?, fields.get("step")?.as_u64()?),
+        _ => (value.as_u64()?, 0),
+    };
+    let last = first.checked_add(step.checked_mul(count.checked_sub(1)? as u64)?)?;
+    (step <= MAX_COST && last <= MAX_COST).then_some((first, step))
+}
+
 fn draft_columns(
     ledger: &deals::Ledger,
     who: &str,
@@ -6608,21 +6622,28 @@ fn draft_columns(
     cache: &RouterCache,
 ) -> Result<Value, String> {
     let texts = plans["texts"].as_array().unwrap();
-    let costs = plans["costs"].as_array().unwrap();
+    let costs = &plans["costs"];
     let policy = &plans["policy"];
     let proof = policy["ids"]["proof"].as_str().unwrap();
     let (prefix, suffix) = draft_wrap(plans);
     let mut drafts: Vec<_> = texts.iter().map(|t| t.as_str().unwrap()).collect();
-    let _ = ledger.draft_parts(prefix, &drafts, suffix).map_err(|(i, e)| format!("plans[{i}]: {e}"))?;
-    let mut ranked: Vec<_> = costs.iter().enumerate().map(|(i, c)| (c.as_u64().unwrap(), i)).collect();
-    ranked.sort_unstable();
-    for (part, &(_, i)) in drafts.iter_mut().zip(&ranked) {
-        *part = texts[i].as_str().unwrap();
+    let rate = draft_rate(costs, texts.len());
+    let cost_at = |i: usize| rate.map_or_else(|| costs[i].as_u64().unwrap(), |(first, step)| first + step * i as u64);
+    let mut order = Vec::new();
+    if rate.is_none() && !(0..texts.len()).is_sorted_by_key(cost_at) {
+        let _ = ledger.draft_parts(prefix, &drafts, suffix).map_err(|(i, e)| format!("plans[{i}]: {e}"))?;
+        order = (0..texts.len()).map(|i| (cost_at(i), i)).collect();
+        order.sort_unstable();
+        for (part, &(_, i)) in drafts.iter_mut().zip(&order) {
+            *part = texts[i].as_str().unwrap();
+        }
     }
+    let original = |k: usize| order.get(k).map_or(k, |&(_, i)| i);
     let first_match =
-        ledger.draft_parts(prefix, &drafts, suffix).map_err(|(k, e)| format!("plans[{}]: {e}", ranked[k].1))?;
+        ledger.draft_parts(prefix, &drafts, suffix).map_err(|(k, e)| format!("plans[{}]: {e}", original(k)))?;
     if let Some(k) = first_match(proof) {
-        let (cost, i) = ranked[k];
+        let i = original(k);
+        let cost = cost_at(i);
         let text = draft_text(plans, drafts[k]);
         let draft = Draft { policy, text: &text, cost: cost as i64 };
         if let Some(item) = draft_above(ledger, who, draft, (session, cache), 0, &mut None, None)? {
@@ -17443,6 +17464,13 @@ fn shared_proof_columns_enforce_shape_and_budget() {
     assert_eq!(columns["policy"]["required"], json!(["ids"]));
     assert_eq!(columns["texts"]["maxItems"], MAX_PLANS);
     assert_eq!(columns["wrap"]["maxItems"], 2);
+    assert_eq!(columns["costs"]["oneOf"][2]["properties"]["step"]["maximum"], MAX_COST);
+    for costs in [json!(0), json!(MAX_COST), json!({"first":0,"step":MAX_COST}), json!({"first":MAX_COST,"step":0})] {
+        let mut input = args.clone();
+        input["plans"]["costs"] = costs;
+        assert!(tool.accepts(&mut input));
+    }
+    assert_eq!(draft_rate(&json!({"first":0,"step":u64::MAX}), 1), None);
     for wrap in [json!(null), json!(["a"]), json!(["a", "b", "c"]), json!([0, ""])] {
         let mut bad = args.clone();
         bad["plans"]["wrap"] = wrap;
@@ -17451,6 +17479,13 @@ fn shared_proof_columns_enforce_shape_and_budget() {
     for (field, value) in [
         ("/best_only", json!(false)),
         ("/plans/costs", json!([1])),
+        ("/plans/costs", json!(-1)),
+        ("/plans/costs", json!(MAX_COST + 1)),
+        ("/plans/costs", json!({"first":1,"step":MAX_COST})),
+        ("/plans/costs", json!({"first":1,"step":u64::MAX})),
+        ("/plans/costs", json!({"first":1,"step":-1})),
+        ("/plans/costs", json!({"first":1})),
+        ("/plans/costs", json!({"first":0,"step":1,"extra":0})),
         ("/plans/costs/1", json!(MAX_COST + 1)),
         ("/plans/costs/0", json!(-1)),
         ("/plans/texts/1", json!("")),
@@ -17585,6 +17620,13 @@ fn linked_draft_comparison_binds_only_the_winning_text() {
     let column_review = links(chosen)["review"].clone();
     assert_eq!(column_review["params"], review["params"]);
     assert_eq!(column_review["fields"][0]["from_request"], "/params/arguments/plans/texts/1");
+    for costs in
+        [cost.clone(), json!({"first":0,"step":cost}), json!([cost, cost, cost]), json!([MAX_COST, cost, cost])]
+    {
+        let mut request = compact.clone();
+        request["params"]["arguments"]["plans"]["costs"] = costs;
+        assert_eq!(run(&request, maker, false), run(&compact, maker, false));
+    }
     let mut bad = compact.clone();
     bad["params"]["arguments"]["plans"]["texts"][2] = json!("y".repeat(4097));
     let error = run(&bad, maker, false);
