@@ -5902,6 +5902,7 @@ const SWEEP_SLOTS: usize = DRAFT_GROUPS * 64;
 
 #[derive(Default)]
 struct DraftCache {
+    preferred: u8,
     evict_oldest: bool,
     active: Option<Box<DraftGroup>>,
     recent: std::collections::VecDeque<(usize, Box<DraftGroup>)>,
@@ -5996,6 +5997,11 @@ struct DraftGroup {
 }
 
 impl DraftGroup {
+    fn earnings_ceiling(&self, limit: usize) -> Option<u64> {
+        let page = self.prefix.get(..self.positive.min(limit))?;
+        Some(page.iter().map(|(std::cmp::Reverse((earned, ..)), ..)| earned).sum())
+    }
+
     fn winners(&self) -> &[DraftEntry] {
         if self.orders.is_empty() { &self.prefix[..self.prefix.len().min(64)] } else { &self.orders }
     }
@@ -6551,14 +6557,20 @@ fn shared_drafts(
             }
         }
     }
-    let matches = indices.iter().enumerate().filter_map(|(j, index)| index.map(|i| (j, i)));
+    const { assert!(DEMAND_LIMIT <= u8::MAX as usize) }
+    let first = usize::from(session.draft.preferred);
+    let matches = std::iter::once(first)
+        .chain((0..proofs.len()).filter(|&j| j != first))
+        .filter_map(|j| indices.get(j).copied().flatten().map(|i| (j, i)));
     let rows: Vec<_> = matches.clone().map(|(j, _)| assigned_draft(&proofs[j], cost)).collect();
     let mut batch = Some(rows.as_slice());
     let mut result = json!({"index":null,"proof_index":null,"item":null});
     let mut margin = 0;
     for ((j, i), policy) in matches.zip(&rows) {
         let draft = Draft { policy, text: texts[i].as_str().unwrap(), cost: cost as i64 };
-        if let Some(item) = draft_above(ledger, who, draft, (session, cache), margin, &mut batch, None)? {
+        let threshold = if margin > 0 && j < usize::from(session.draft.preferred) { margin - 1 } else { margin };
+        if let Some(item) = draft_above(ledger, who, draft, (session, cache), threshold, &mut batch, None)? {
+            session.draft.preferred = j as u8;
             margin = item["margin"].as_i64().unwrap();
             result["index"] = i.into();
             result["proof_index"] = j.into();
@@ -6826,6 +6838,12 @@ fn draft_above(
             }));
         }
         let group = session.draft.active.as_deref().unwrap();
+        if above >= 0
+            && let Some(ceiling) = group.earnings_ceiling(limit)
+            && (ceiling as i64 - cost <= above || ceiling < minimum.unwrap_or(0) || ceiling < remaining.unwrap_or(0))
+        {
+            return Ok(None);
+        }
         scanned = group.scanned;
         if group.positive > 0 {
             match accepts(proof) {
@@ -13183,7 +13201,7 @@ fn shared_drafts_keep_only_matches_and_expand_for_unseen_payers() {
     assert_eq!(s.draft.recent.len(), 2);
     for group in s.draft.recent.iter().map(|(_, g)| g).chain(s.draft.active.iter()) {
         assert!([1, 3, 5].iter().any(|&i| proofs[i] == group.proof));
-        assert_eq!(group.alternatives.get().is_some(), group.proof == proofs[5]);
+        assert!(group.alternatives.get().is_none());
     }
     for (i, count) in [(1, 2), (3, 2), (5, 3)] {
         let plan = json!({"ids":{"proof":proofs[i],"scope":"assigned"},"text":format!("z{i}"),"cost":2,"limit":64,"compare_payers":true,"max_per_payer":1});
@@ -13192,6 +13210,24 @@ fn shared_drafts_keep_only_matches_and_expand_for_unseen_payers() {
         assert_eq!(got["payer_comparison"]["counts"][0], count);
         assert_eq!(got, draft_plan(ledger, "m", &plan, &mut Session::default(), &cache).unwrap());
     }
+    assert!(s.draft.active.as_ref().unwrap().alternatives.get().is_some());
+    for (edit, expected) in [(format!("offer higher c 100 m {}", proofs[5]), 5), ("cancel higher c".into(), 1)] {
+        market.deals.add(&edit).unwrap();
+        let ledger = market.deals.read().unwrap();
+        let warm = shared_drafts(ledger, "m", &plans, &mut s, &cache).unwrap();
+        assert_eq!(warm["proof_index"], expected);
+        assert_eq!(warm, shared_drafts(ledger, "m", &plans, &mut Session::default(), &cache).unwrap());
+    }
+    for preferred in [0, 1, 3, 5, 7, 49] {
+        s.draft.preferred = preferred;
+        assert_eq!(shared_drafts(market.deals.read().unwrap(), "m", &plans, &mut s, &cache).unwrap(), result);
+        assert_eq!(s.draft.preferred, 1);
+    }
+    let group = s.draft.active.as_deref_mut().unwrap();
+    assert_eq!(group.earnings_ceiling(64), Some(1216));
+    group.prefix.truncate(63);
+    assert_eq!(group.earnings_ceiling(64), None);
+    assert_eq!(group.earnings_ceiling(63), Some(1197));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
