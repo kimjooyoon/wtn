@@ -296,6 +296,7 @@ fn uncertain_group_cost() {
         for lost in [0, 1, 4] {
             // 0: the reply is observed and rechecked, 1: all of verify_ids is read again.
             let mut times = [Vec::new(), Vec::new()];
+            let mut looks = Vec::new();
             let mut seen = [[0; 4]; 2];
             for _ in 0..ROUNDS {
                 for full in [false, true] {
@@ -314,6 +315,11 @@ fn uncertain_group_cost() {
                     let pay = json!({"tickets":plan["group_ticket"],"range_ids":true,"observe_on_error":!full});
                     let result = router.ask(0, "commit_group", pay)["structuredContent"].take();
                     router.wire = [0; 2];
+                    if !full {
+                        let clock = Instant::now();
+                        observe_uncertain(&mut router.m, &result).unwrap();
+                        looks.push(clock.elapsed().as_nanos() as f64 / 1000.0);
+                    }
                     let clock = Instant::now();
                     let (calls, reads, held) = if full {
                         let query =
@@ -335,6 +341,7 @@ fn uncertain_group_cost() {
                     [calls, reads, held, router.wire[0]].into_iter().zip(all).for_each(|(n, all)| *all += n);
                 }
             }
+            say_time(&format!("uncertain.{slots}x{each}.lost{lost}.observe_in_reply"), looks);
             for ((name, times), [calls, reads, held, bytes]) in ["partial", "full"].into_iter().zip(times).zip(seen) {
                 let name = format!("uncertain.{slots}x{each}.lost{lost}.{name}");
                 println!("measured {name}.extra_calls {} calls", calls / ROUNDS);
