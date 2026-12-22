@@ -2645,6 +2645,32 @@ fn snapshot_totals_count_each_claim_once_and_reject_selectors() {
 }
 
 #[test]
+fn large_frames_keep_exact_boundaries_across_fragmented_reads() {
+    use std::io::{BufReader, Read};
+    let split = crate::mcp::LARGE_FRAME;
+    for limit in [split - 1, split, split + 1, crate::mcp::LIMIT, crate::STREAM_LIMIT] {
+        for n in [split - 1, split, split + 1, limit - 1, limit, limit + 1, limit + 2] {
+            let source = std::io::repeat(b'a').take((n - 1) as u64).chain(&b"\nok\n"[..]);
+            let mut input = BufReader::with_capacity(317, source);
+            let mut line = Vec::new();
+            let read = crate::read_frame(&mut input, &mut line, limit).unwrap();
+            assert_eq!(read, n.min(limit + 1));
+            assert_eq!(line.len(), read);
+            assert_eq!(line.ends_with(b"\n"), n <= limit + 1);
+            assert_eq!(crate::read_frame(&mut input, &mut line, limit).unwrap(), 3);
+            assert_eq!(line, b"ok\n");
+        }
+    }
+    for n in [split, split + 1, crate::mcp::LIMIT] {
+        let mut input = BufReader::with_capacity(997, std::io::repeat(b'b').take(n as u64));
+        let mut line = Vec::new();
+        assert_eq!(crate::read_frame(&mut input, &mut line, crate::mcp::LIMIT).unwrap(), n);
+        assert!(line.iter().all(|&b| b == b'b'));
+        assert_eq!(crate::read_frame(&mut input, &mut line, crate::mcp::LIMIT).unwrap(), 0);
+    }
+}
+
+#[test]
 fn bounded_frames_preserve_boundaries_and_discard_only_the_bad_line() {
     use std::io::{BufReader, Read};
     let mut bytes = Vec::new();

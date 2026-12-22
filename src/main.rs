@@ -74,7 +74,12 @@ fn read_frame(input: &mut impl BufRead, line: &mut Vec<u8>, limit: usize) -> io:
     use io::Read;
     line.clear();
     let first = limit.min(mcp::LIMIT);
-    let mut n = input.take(first as u64).read_until(b'\n', line)?;
+    let small = first.min(mcp::LARGE_FRAME);
+    let mut n = input.take(small as u64).read_until(b'\n', line)?;
+    if n == small && n < first && !line.ends_with(b"\n") {
+        line.reserve_exact(first - small);
+        n += input.take((first - small) as u64).read_until(b'\n', line)?;
+    }
     if n == first && !line.ends_with(b"\n") {
         let tail = limit - first + 1;
         line.reserve_exact(tail);

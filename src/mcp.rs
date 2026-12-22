@@ -13,6 +13,7 @@ use wtn::{MAX_BATCH_COST, id_word as name, ordered_range, profitable_prefix};
 
 const VERSION: &str = "2025-11-25";
 pub(super) const LIMIT: usize = 1024 * 1024;
+pub(super) const LARGE_FRAME: usize = 64 * 1024;
 
 fn json_bytes(value: &impl serde::Serialize) -> usize {
     struct Count(usize);
@@ -12059,10 +12060,10 @@ fn write_reply(output: &mut impl Write, response: &Value) -> io::Result<()> {
 }
 
 pub(super) fn recycle_input(line: &mut Vec<u8>, previous_large: &mut bool) {
-    let large = line.len() > 64 * 1024;
+    let large = line.len() > LARGE_FRAME;
     let capacity = line.capacity();
     if capacity > LIMIT
-        || (capacity > 64 * 1024 && !(large && *previous_large))
+        || (capacity > LARGE_FRAME && !(large && *previous_large))
         || (capacity > 8192 && capacity > 4 * line.len())
     {
         *line = Vec::new();
