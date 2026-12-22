@@ -2225,19 +2225,7 @@ impl Tool {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let screened = args["screened"] == true;
                 let assigned_only = args["assigned_only"] == true;
-                let current = ledger.demand_marker(first);
-                let rank = if let Some(d) = &mut session.demand
-                    && d.rank.screened == screened
-                    && d.rank.assigned_only == assigned_only
-                    && d.rank.refresh(ledger, first, &d.marker, &current).is_some()
-                {
-                    d.marker = current;
-                    &mut d.rank
-                } else {
-                    session.demand = None;
-                    let rank = plan_work(ledger, first, None, screened, assigned_only)?;
-                    &mut session.demand.insert(Box::new(Demand { marker: current, rank })).rank
-                };
+                let rank = session.demand_rank(ledger, first, screened, assigned_only)?;
                 rank.page(ledger, first, args, args["limit"].as_u64().unwrap_or(10) as usize)
             }
             "plan_work" => {
@@ -4210,6 +4198,54 @@ struct Group {
 struct Demand {
     marker: deals::DemandMarker,
     rank: Ranking,
+    alternate: Option<Box<Ranking>>,
+}
+
+impl Session {
+    fn demand_rank(
+        &mut self,
+        ledger: &deals::Ledger,
+        who: &str,
+        screened: bool,
+        assigned_only: bool,
+    ) -> Result<&mut Ranking, String> {
+        let marker = ledger.demand_marker(who);
+        let matches = |r: &Ranking| r.screened == screened && r.assigned_only == assigned_only;
+        let mut alternate = None;
+        if let Some(mut d) = self.demand.take() {
+            let unchanged = marker.skipped_since(&d.marker) == Some(0);
+            if !unchanged {
+                d.alternate = None;
+            }
+            if matches(&d.rank) {
+                if unchanged || d.rank.refresh(ledger, who, &d.marker, &marker).is_some() {
+                    d.marker = marker;
+                    return Ok(&mut self.demand.insert(d).rank);
+                }
+            } else if unchanged {
+                if d.rank.assigned_only == assigned_only && d.rank.tail.is_none() && d.rank.rows.len() == d.rank.total {
+                    d.rank.screened = screened;
+                    d.rank.sort(false);
+                    d.rank.drop_hidden_ids();
+                    return Ok(&mut self.demand.insert(d).rank);
+                }
+                if d.rank.rows.len() <= DEMAND_LIMIT && d.rank.budget().1 <= 32 * 1024 {
+                    for (_, group) in &mut d.rank.rows {
+                        group.ids = None;
+                    }
+                    if let Some(other) = &mut d.alternate
+                        && matches(other)
+                    {
+                        std::mem::swap(&mut d.rank, other);
+                        return Ok(&mut self.demand.insert(d).rank);
+                    }
+                    alternate = Some(Box::new(d.rank));
+                }
+            }
+        }
+        let rank = plan_work(ledger, who, None, screened, assigned_only)?;
+        Ok(&mut self.demand.insert(Box::new(Demand { marker, rank, alternate })).rank)
+    }
 }
 
 struct Ranking {
@@ -4615,11 +4651,15 @@ impl Ranking {
                     return None;
                 }
             }
-            for (_, g) in self.rows.iter_mut().skip(DEMAND_LIMIT) {
-                g.ids = None;
-            }
+            self.drop_hidden_ids();
         }
         Some(())
+    }
+
+    fn drop_hidden_ids(&mut self) {
+        for (_, g) in self.rows.iter_mut().skip(DEMAND_LIMIT) {
+            g.ids = None;
+        }
     }
 
     fn page(&mut self, ledger: &deals::Ledger, who: &str, args: &Value, top: usize) -> Result<Value, String> {
@@ -11823,6 +11863,77 @@ fn packed_demand_keeps_nonempty_suffixes_at_unicode_boundaries() {
         assert_eq!(OrderIds::bytes(&list, names.len()), bytes);
         assert_eq!(OrderIds::render(&list, names.len(), false).unwrap(), json!(names));
         assert!(OrderIds::render(&list, 2, true).is_err());
+    }
+}
+
+#[test]
+fn switching_demand_modes_matches_fresh_scans_across_edits_and_actors() {
+    for size in [50, 128, 641, 4096] {
+        let dir = std::env::temp_dir().join(format!("wtn-demand-modes-{size}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("market.deals");
+        let mut data = String::from("deposit a 1000000\ndeposit b 1000000\n");
+        for i in 0..size {
+            let rule = format!("has item{i}");
+            let proof = format!("check-{}", deals::hash(rule.as_bytes()));
+            let (a, b) = if i % 2 == 0 { (100, 2) } else { (40, 40) };
+            data += &format!("check {}\noffer a{i} a {a} m {proof}\noffer b{i} b {b} {proof}\n", market::hex(&rule));
+        }
+        std::fs::write(&path, data).unwrap();
+        let mut m = Market::connect(dir.to_str().unwrap());
+        let mut session = Session::default();
+        let mut first = None;
+        for (step, (who, screened, assigned)) in [
+            ("m", false, false),
+            ("m", true, false),
+            ("m", false, false),
+            ("m", true, false),
+            ("m", true, false),
+            ("m", false, false),
+            ("m", false, true),
+            ("m", false, false),
+            ("other", false, true),
+            ("other", false, false),
+            ("m", true, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if step == 4 {
+                let proof = deals::hash(b"has item1");
+                writeln!(
+                    std::fs::OpenOptions::new().append(true).open(&path).unwrap(),
+                    "cancel a1 a\noffer replacement a 400 m check-{proof}"
+                )
+                .unwrap();
+            }
+            let ledger = m.deals.read().unwrap();
+            let mut args = json!({"cost":0,"include_ids":true});
+            if screened {
+                args["costs"] = json!([0, 1, 38, 39, 99]);
+            }
+            let rank = session.demand_rank(ledger, who, screened, assigned).unwrap();
+            let page = rank.page(ledger, who, &args, DEMAND_LIMIT).unwrap();
+            let mut fresh = plan_work(ledger, who, None, screened, assigned).unwrap();
+            assert_eq!(page, fresh.page(ledger, who, &args, DEMAND_LIMIT).unwrap());
+            assert!(rank.rows.iter().skip(DEMAND_LIMIT).all(|(_, g)| g.ids.is_none()));
+            if step == 0 {
+                first = Some(rank.rows.as_ptr());
+            } else if step == 2 {
+                assert_eq!(first, Some(rank.rows.as_ptr()));
+            }
+            let alternate = session.demand.as_ref().unwrap().alternate.as_deref();
+            if step == 1 {
+                assert_eq!(alternate.is_some(), size > 640);
+            }
+            if step == 4 || step == 8 {
+                assert!(alternate.is_none());
+            }
+            if let Some(other) = alternate {
+                assert!(other.rows.iter().all(|(_, g)| g.ids.is_none()));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
