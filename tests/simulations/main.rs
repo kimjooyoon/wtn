@@ -1,5 +1,6 @@
 // Offline comparisons on seeded synthetic markets. Payments, refusals and audits are those of real `wtn`
 // processes; people, failures and prices are models. Test points only: no cash.
+mod competition;
 mod cost;
 mod plans;
 mod reports;
