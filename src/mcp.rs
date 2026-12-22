@@ -4390,6 +4390,7 @@ fn demand_choices(args: &Value) -> impl Iterator<Item = (usize, i64, usize)> + '
 }
 
 struct Demand {
+    id_limit: usize,
     key: Option<(String, String)>,
     marker: deals::DemandMarker,
     rank: Ranking,
@@ -4397,9 +4398,32 @@ struct Demand {
 }
 
 const DEMAND_ID_BYTES: usize = 32 * 1024;
-const RECENT_DEMAND: usize = 7;
+const RECENT_DEMAND_BYTES: usize = 384 * 1024;
+const RECENT_DEMAND: usize = 32;
 
 impl Demand {
+    fn compact(&mut self) -> usize {
+        self.alternate = None;
+        self.rank.rows.truncate(DEMAND_LIMIT);
+        self.rank.rows.shrink_to_fit();
+        self.rank.thresholds.shrink_to_fit();
+        for (_, g) in &mut self.rank.rows {
+            g.payers.clear();
+        }
+        self.rank.incremental = false;
+        self.rank.tail = None;
+        self.id_limit = self.rank.id_bytes().max(4096);
+        let (owner, version) = self.key.as_ref().unwrap();
+        size_of::<Self>()
+            + owner.capacity()
+            + version.capacity()
+            + owner.len()
+            + self.id_limit
+            + self.rank.thresholds.capacity() * size_of::<i64>()
+            + self.rank.rows.capacity() * size_of::<(lines::Name, Group)>()
+            + self.rank.rows.iter().map(|(name, _)| name.len() + size_of::<OrderIds>()).sum::<usize>()
+    }
+
     fn page(&mut self, ledger: &deals::Ledger, who: &str, args: &Value, top: usize) -> Result<Value, String> {
         if args["include_ids"] == true
             && let Some(other) = &mut self.alternate
@@ -4413,7 +4437,7 @@ impl Demand {
                 }
             }
         }
-        self.rank.page_with_alternate(ledger, who, args, top, self.alternate.as_deref_mut())
+        self.rank.page_with_alternate(ledger, who, args, top, self.alternate.as_deref_mut(), self.id_limit)
     }
 }
 
@@ -4433,36 +4457,31 @@ impl RouterCache {
             && !slot.as_deref().is_some_and(exact)
         {
             let recent = &mut self.recent_demand;
-            if recent.front().and_then(|d| d.key.as_ref()).is_some_and(|(_, v)| v != revision) {
+            if recent.front().and_then(|(_, d)| d.key.as_ref()).is_some_and(|(_, v)| v != revision) {
                 recent.clear();
             }
-            if let Some(i) = recent.iter().position(|d| exact(d) && matches(&d.rank)) {
+            if let Some(i) = recent.iter().position(|(_, d)| exact(d) && matches(&d.rank)) {
                 if i != 0 {
                     let hit = recent.remove(i).unwrap();
                     recent.push_front(hit);
                 }
-                return Ok(recent.front_mut().unwrap());
+                return Ok(&mut recent.front_mut().unwrap().1);
             }
             if let Some(mut d) =
                 slot.take_if(|d| d.key.as_ref().is_some_and(|(owner, v)| owner != who && v == revision))
             {
-                d.alternate = None;
-                d.rank.rows.truncate(DEMAND_LIMIT);
-                d.rank.rows.shrink_to_fit();
-                d.rank.thresholds.shrink_to_fit();
-                for (_, g) in &mut d.rank.rows {
-                    g.payers.clear();
-                }
-                d.rank.incremental = false;
-                d.rank.tail = None;
-                self.demand_admissions = self.demand_admissions.wrapping_add(1);
-                if recent.len() == RECENT_DEMAND {
-                    recent.pop_back();
-                }
-                if self.demand_admissions.is_multiple_of(8) {
-                    recent.push_front(d);
-                } else {
-                    recent.push_back(d);
+                let bytes = d.compact();
+                if bytes <= RECENT_DEMAND_BYTES {
+                    let mut used = recent.iter().map(|(size, _)| size).sum::<usize>();
+                    while recent.len() >= RECENT_DEMAND || used + bytes > RECENT_DEMAND_BYTES {
+                        used -= recent.pop_back().unwrap().0;
+                    }
+                    self.demand_admissions = self.demand_admissions.wrapping_add(1);
+                    if self.demand_admissions.is_multiple_of(8) {
+                        recent.push_front((bytes, d));
+                    } else {
+                        recent.push_back((bytes, d));
+                    }
                 }
             }
         }
@@ -4503,7 +4522,7 @@ impl RouterCache {
             }
         }
         let rank = plan_work(ledger, who, None, screened, assigned_only)?;
-        Ok(slot.insert(Box::new(Demand { key: key(), marker, rank, alternate })))
+        Ok(slot.insert(Box::new(Demand { id_limit: DEMAND_ID_BYTES, key: key(), marker, rank, alternate })))
     }
 }
 
@@ -4926,7 +4945,7 @@ impl Ranking {
     }
 
     fn page(&mut self, ledger: &deals::Ledger, who: &str, args: &Value, top: usize) -> Result<Value, String> {
-        self.page_with_alternate(ledger, who, args, top, None)
+        self.page_with_alternate(ledger, who, args, top, None, DEMAND_ID_BYTES)
     }
 
     fn curve(
@@ -5000,6 +5019,7 @@ impl Ranking {
         args: &Value,
         top: usize,
         alternate: Option<&mut Ranking>,
+        id_limit: usize,
     ) -> Result<Value, String> {
         if args["curve_only"] == true {
             return self.curve(ledger, who, args, top, None);
@@ -5011,7 +5031,7 @@ impl Ranking {
         let matched = if self.screened { count(cost) } else { self.total };
         let n = if top == 0 { matched } else { matched.min(top) };
         let mut missing = std::collections::BTreeMap::new();
-        let mut room = DEMAND_ID_BYTES;
+        let mut room = id_limit;
         if include_ids {
             let max_bytes = if packed { LIMIT } else { LIMIT / 2 };
             let mut bytes = 0;
@@ -9623,7 +9643,7 @@ struct PhaseBaseline {
 #[derive(Default)]
 struct RouterCache {
     demand: [Option<Box<Demand>>; 2],
-    recent_demand: std::collections::VecDeque<Box<Demand>>,
+    recent_demand: std::collections::VecDeque<(usize, Box<Demand>)>,
     demand_admissions: u8,
     buyer_remaining: Option<u64>,
     ledger_limit: Option<u64>,
@@ -16460,30 +16480,36 @@ fn recent_demand_bounds_history_and_matches_fresh_pages_across_actor_changes() {
     let m = run(&mut cache, 0, "m", true, false, false);
     assert_eq!(m["matched_by_cost"][0], 160);
     run(&mut cache, 1, "n", true, false, true);
-    let compact = cache.recent_demand.front().unwrap();
+    let compact = &cache.recent_demand.front().unwrap().1;
     assert_eq!(compact.rank.rows.len(), DEMAND_LIMIT);
     assert_eq!(compact.rank.thresholds.len(), 160);
     assert!(compact.rank.rows.iter().all(|(_, g)| g.payers.is_empty()));
     let ptr = compact.rank.rows.as_ptr();
     assert_eq!(m, run(&mut cache, 0, "m", true, false, false));
-    assert_eq!(ptr, cache.recent_demand.front().unwrap().rank.rows.as_ptr());
+    assert_eq!(ptr, cache.recent_demand.front().unwrap().1.rank.rows.as_ptr());
     run(&mut cache, 0, "m", false, false, false);
     run(&mut cache, 1, "n", true, true, true);
     run(&mut cache, 0, "m", true, true, true);
-    for i in 0..12 {
+    for i in 0..45 {
         run(&mut cache, i % 2, &format!("actor{i}"), false, false, false);
+        let recent = &cache.recent_demand;
+        assert!(recent.iter().map(|(bytes, _)| bytes).sum::<usize>() <= RECENT_DEMAND_BYTES);
+        assert!(recent.iter().all(|(_, d)| d.rank.id_bytes() <= d.id_limit));
+    }
+    assert!((9..RECENT_DEMAND).contains(&cache.recent_demand.len()));
+    cache = RouterCache::default();
+    for i in 0..RECENT_DEMAND + 3 {
+        run(&mut cache, i % 2, &format!("empty{i}"), false, true, false);
     }
     assert_eq!(cache.recent_demand.len(), RECENT_DEMAND);
-    let mut hits = 0;
-    for i in 0..36 {
+    cache = RouterCache::default();
+    for i in 0..18 {
         let name = format!("actor{}", i % 9);
-        if cache.recent_demand.iter().any(|d| d.key.as_ref().is_some_and(|(owner, _)| owner == &name)) {
-            hits += 1;
+        if (9..17).contains(&i) {
+            assert!(cache.recent_demand.iter().any(|(_, d)| d.key.as_ref().is_some_and(|(owner, _)| owner == &name)));
         }
         run(&mut cache, i % 2, &name, false, false, false);
     }
-    assert!(hits > 0);
-    assert_eq!(cache.recent_demand.len(), RECENT_DEMAND);
     run(&mut cache, 0, "m", true, false, false);
     run(&mut cache, 1, "n", true, false, false);
     writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "cancel m0 a").unwrap();
