@@ -18240,3 +18240,92 @@ fn distinct_sellers_fit_one_slot_with_a_guarded_pick() {
     assert_eq!(cache.answer(&mut market, &page, 1).unwrap(), expected);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn overlapping_slot_watches_match_independent_ranked_proofs() {
+    let dir = std::env::temp_dir().join(format!("wtn-overlap-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let x = format!("sha256-{}", deals::hash(b"x"));
+    let y = format!("sha256-{}", deals::hash(b"y"));
+    let delta = format!(
+        "offer j01 p 50 {x}\noffer j02 p 800 {x}\noffer j03 p 90 m {y}\noffer j05 p 120 n {x}\noffer j07 p 50 {y}\n"
+    );
+    let sets = [
+        (json!({"prefix":"j","first":"01","gaps":"2 2 4"}), json!(["j01", "j03", "j05"])),
+        (json!({"prefix":"j","first":"03","gaps":"2 2"}), json!(["j03", "j05", "j07"])),
+        (json!(["j08", "j10"]), json!([])),
+    ];
+    let mut previous = None;
+    for actor in ["m", "n"] {
+        let base = format!(
+            "deposit p 5000\noffer sx p 20 {x}\nprove sx {actor} 78\noffer sy p 20 {y}\nprove sy {actor} 79\noffer outside p 900 {x}\n"
+        );
+        std::fs::write(&path, &base).unwrap();
+        let mut market = Market::connect(dir.to_str().unwrap());
+        let mut cache = RouterCache::default();
+        let mut slots =
+            [0, 1, 2].map(|i| Session { slot: Some(i), ready: true, reset_watches: true, ..Session::default() });
+        let mut calls = 0;
+        let mut bytes = 0;
+        let mut send = |i: usize, name: &str, args: Value| {
+            let mut req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args,"_meta":{"io.github.kimjooyoon/session":i,"io.github.kimjooyoon/structuredOnly":true}}});
+            if name == "initialize" {
+                req["method"] = json!(name);
+                req["params"] = json!({"_meta":{"io.github.kimjooyoon/session":i}});
+            }
+            calls += 1;
+            bytes += json_bytes(&req) + 1;
+            let mut out = reply(&mut market, Some(actor), false, &mut slots, &mut cache, req).unwrap();
+            bytes += json_bytes(&out) + 1;
+            assert!(out["result"].is_object(), "{out}");
+            out["result"].take()
+        };
+        if let Some(token) = previous {
+            let stale = send(0, "reuse_exact", json!({"unit_cost":1,"min_margin":1,"prepare":true,"watch":token}));
+            assert!(stale["content"][0]["text"].as_str().is_some_and(|s| s.starts_with("watch_expired")), "{stale}");
+        }
+        let watches = [0, 1, 2].map(|i| {
+            send(i, "watch_phases", json!({"ids":sets[i].0,"counts_only":true}))["structuredContent"]["watch"].take()
+        });
+        previous = Some(watches[0].clone());
+        std::fs::write(&path, format!("{base}{delta}")).unwrap();
+        let alerts = send(0, "phase_alerts", json!({}));
+        assert_eq!(alerts["structuredContent"]["pending"], json!([0, 1]), "{alerts}");
+        let mut independent = Market::connect(dir.to_str().unwrap());
+        for i in [1, 2, 0] {
+            let mut args = json!({"unit_cost":1,"min_margin":1,"prepare":true,"limit":10,"watch":watches[i]});
+            let mut actual = send(i, "reuse_exact", args.clone());
+            let a = &mut actual["structuredContent"];
+            assert!(a["watch"].is_string(), "{a}");
+            args.as_object_mut().unwrap().remove("watch");
+            args["candidates"] = sets[i].1.clone();
+            let req =
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"reuse_exact","arguments":args}});
+            let single = Session { ready: true, ..Session::default() };
+            let expected =
+                reply(&mut independent, Some(actor), false, &mut [single], &mut RouterCache::default(), req).unwrap();
+            let b = &expected["result"]["structuredContent"];
+            assert!(b["ids"].is_array(), "{expected}");
+            for field in ["revision", "ids", "sources", "earned", "margin", "eligible"] {
+                assert_eq!(a[field], b[field], "{field} {actor} {i} {a} {b}");
+            }
+            if i == 2 {
+                assert_eq!(a["ids"], json!([]));
+            } else {
+                let (first, source) = if actor == "m" { ("j03", "sy") } else { ("j05", "sx") };
+                assert_eq!(a["ids"], json!([first, if i == 0 { "j01" } else { "j07" }]));
+                assert_eq!(a["sources"], json!([source, if i == 0 { "sx" } else { "sy" }]));
+            }
+            send(i, "initialize", json!({}));
+            let expired =
+                send(i, "reuse_exact", json!({"unit_cost":1,"min_margin":1,"prepare":true,"watch":a["watch"]}));
+            assert!(
+                expired["content"][0]["text"].as_str().is_some_and(|s| s.starts_with("watch_expired")),
+                "{expired}"
+            );
+        }
+        println!("actor={actor} calls={calls} bytes={bytes}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
