@@ -11,6 +11,8 @@ pub(super) fn visited() {
 mod tests {
     use super::super::*;
     use super::VISITED;
+    use std::cmp::Reverse;
+    use std::collections::{BTreeMap, HashMap};
     use std::io::Write as _;
     use std::path::PathBuf;
     use std::time::Instant;
@@ -151,6 +153,222 @@ mod tests {
             show("change", visits, times);
             let other = timed(&mut m, &mut cache, "n");
             show("other_maker", other.1, vec![other.2]);
+        }
+    }
+
+    /// The live orders of one group, ranked by sorting all of them.
+    struct Sorted(BTreeMap<String, (String, u64)>);
+
+    impl Sorted {
+        fn market(name: &str, payers: usize, count: usize) -> (Folder, Self) {
+            use std::fmt::Write as _;
+            let mut data = check("has x");
+            (0..payers).for_each(|p| writeln!(data, "deposit p{p} 1000000000").unwrap());
+            let mut live = BTreeMap::new();
+            for i in 0..count {
+                let order = Self::order(i, payers, 10 + (i * 31 % 997) as u64);
+                data += &order.0;
+                live.insert(order.1, order.2);
+            }
+            (Folder::new(name, &data), Self(live))
+        }
+
+        fn order(i: usize, payers: usize, reward: u64) -> (String, String, (String, u64)) {
+            let (id, payer) = (format!("j{i}"), format!("p{}", i * 7 % payers));
+            let line = format!("offer {id} {payer} {reward} {}{}\n", ["m ", ""][i % 2], proof("has x"));
+            (line, id, (payer, reward - deals::fee(reward)))
+        }
+
+        fn page(&self, cap: usize) -> (Vec<&str>, u64) {
+            let mut all: Vec<_> = self.0.iter().map(|(id, (payer, earned))| (Reverse(earned), id, payer)).collect();
+            all.sort();
+            let mut taken = HashMap::<&str, usize>::new();
+            all.retain(|(.., payer)| {
+                let n = taken.entry(payer).or_default();
+                *n += 1;
+                *n <= cap
+            });
+            all.truncate(64);
+            (all.iter().map(|row| row.1.as_str()).collect(), all.iter().map(|row| row.0.0).sum())
+        }
+
+        fn agrees(&self, page: &Value, cap: usize) {
+            let (ids, earned) = self.page(cap);
+            assert_eq!((&page["ids"], &page["earned"]), (&json!(ids), &json!(earned)));
+            assert_eq!(page["eligible"], self.0.len());
+        }
+
+        /// One change of the kind, and the payer cap to ask with afterwards.
+        fn step(&mut self, folder: &Folder, kind: &str, i: usize, payers: usize) -> usize {
+            if kind == "limit" {
+                return [1, 64, 7, 2, 33][i % 5];
+            }
+            if kind == "payer" {
+                let (id, payer) = (format!("q{i}"), format!("late{}", i / 2));
+                let reward = [12, 1100][i % 2];
+                folder.append(&format!("deposit {payer} 5000\noffer {id} {payer} {reward} {}\n", proof("has x")));
+                self.0.insert(id, (payer, reward - deals::fee(reward)));
+                return [1, 2, 40][i % 3];
+            }
+            if kind == "new" {
+                let (line, id, order) = Self::order(1_000_000 + i, payers, 900 + (i * 13 % 200) as u64);
+                folder.append(&line);
+                self.0.insert(id, order);
+            } else {
+                let id = self.page(64).0[i * 5 % 64].to_owned();
+                let (payer, _) = self.0.remove(&id).unwrap();
+                folder.append(&format!("cancel {id} {payer}\n"));
+            }
+            64
+        }
+    }
+
+    fn check(rule: &str) -> String {
+        format!("check {}\n", market::hex(rule))
+    }
+
+    fn draft(m: &mut Market, session: &mut Session, group: &str, cap: usize) -> (Value, usize) {
+        let ledger = m.deals.read().unwrap();
+        let args = json!({"text":group,"cost":5,"limit":64,"max_per_payer":cap,
+            "ids":{"proof":proof(&format!("has {group}")),"scope":"both"}});
+        counted(|| draft_plan(ledger, "m", &args, session, &RouterCache::default()).unwrap())
+    }
+
+    #[test]
+    fn added_orders_join_the_kept_candidates_without_a_rescan() {
+        for payers in [2, 17, 257] {
+            for kind in ["limit", "new", "cancel", "payer"] {
+                let (folder, mut sorted) = Sorted::market(&format!("{kind}{payers}"), payers, 1024);
+                let (mut m, mut session) = (folder.market(), Session::default());
+                let (page, visits) = draft(&mut m, &mut session, "x", 64);
+                sorted.agrees(&page, 64);
+                assert_eq!(visits, 1024);
+                for i in 0..40 {
+                    let cap = sorted.step(&folder, kind, i, payers);
+                    let (page, visits) = draft(&mut m, &mut session, "x", cap);
+                    sorted.agrees(&page, cap);
+                    assert!(kind != "new" || visits == 0, "{payers} payers, order {i}: {visits}");
+                    assert_eq!(draft(&mut m, &mut session, "x", cap), (page, 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn the_orders_visited_after_each_change() {
+        for payers in [2, 17, 257] {
+            for count in [4096, 32768, 131_072] {
+                for kind in ["limit", "new", "cancel"] {
+                    let (folder, mut sorted) = Sorted::market(&format!("{kind}{payers}-{count}"), payers, count);
+                    let (mut m, mut session) = (folder.market(), Session::default());
+                    draft(&mut m, &mut session, "x", 64);
+                    let mut total = 0;
+                    for i in 0..32 {
+                        let cap = sorted.step(&folder, kind, i, payers);
+                        let (page, visits) = draft(&mut m, &mut session, "x", cap);
+                        sorted.agrees(&page, cap);
+                        total += visits;
+                    }
+                    println!("measured draft.{kind}.{payers}p.{count}.visited {total} orders/32_changes");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn drafts_rescan_once_when_the_history_of_changes_is_too_short() {
+        let (folder, mut sorted) = Sorted::market("gap", 17, 4096);
+        let (mut m, mut session) = (folder.market(), Session::default());
+        draft(&mut m, &mut session, "x", 64);
+        for (edits, rescans) in [(64, false), (65, true), (1, false), (300, true)] {
+            for i in 0..edits {
+                sorted.step(&folder, ["new", "cancel"][i % 2], 1000 * edits + i, 17);
+            }
+            let (page, visits) = draft(&mut m, &mut session, "x", 64);
+            sorted.agrees(&page, 64);
+            assert_eq!(visits >= sorted.0.len(), rescans, "{edits} edits: {visits}");
+            assert_eq!(draft(&mut m, &mut session, "x", 64), (page, 0));
+        }
+    }
+
+    #[derive(Default)]
+    struct Cost {
+        visits: usize,
+        times: Vec<f64>,
+        bytes: usize,
+        recovery: Vec<f64>,
+    }
+
+    /// Every group is asked four times between changes; every fourth change loses the history.
+    fn alternate(count: usize, groups: usize, windows: usize, policy: &str) -> Cost {
+        let folder = Folder::new(&format!("{policy}{groups}"), &orders(count, 17, groups));
+        let (mut m, mut session, mut cost) = (folder.market(), Session::default(), Cost::default());
+        let mut requests: Vec<_> = (0..4 * groups).map(|i| (i % groups, [64, 3][i / groups % 2])).collect();
+        if policy == "sorted" {
+            requests.sort_by_key(|r| r.0);
+        }
+        for window in 0..windows {
+            let burst = window % 4 == 3;
+            for i in 0..if burst { 200 } else { 1 } {
+                let rule = proof(&format!("has g{}", (window + i) % groups));
+                folder.append(&format!(
+                    "offer w{window}-{i} p1 99 m {rule}\ncancel j{} p{}\n",
+                    window * 200 + i,
+                    (window * 200 + i) * 7 % 17
+                ));
+            }
+            m.deals.read().unwrap();
+            let mut recovery = 0.0;
+            for &(group, cap) in &requests {
+                if policy == "single" {
+                    session.draft.recent.clear();
+                }
+                let group = format!("g{group}");
+                let start = Instant::now();
+                let (page, visits) = draft(&mut m, &mut session, &group, cap);
+                let time = start.elapsed().as_secs_f64() * 1e6;
+                assert_eq!(page, draft(&mut m, &mut Session::default(), &group, cap).0, "{policy} {group}");
+                cost.visits += visits;
+                cost.times.push(time);
+                recovery += if visits > 0 { time } else { 0.0 };
+                if policy == "sorted" {
+                    session.draft.recent.clear();
+                }
+                cost.bytes = cost.bytes.max(session.draft.recent.iter().map(|g| g.0).sum());
+            }
+            if burst {
+                cost.recovery.push(recovery);
+            }
+        }
+        cost.bytes += session.draft.active.as_mut().unwrap().park();
+        cost.times.sort_by(f64::total_cmp);
+        cost.recovery.sort_by(f64::total_cmp);
+        cost
+    }
+
+    #[test]
+    fn alternating_groups_are_as_cheap_as_sorted_requests() {
+        for groups in [2, 8, 64] {
+            let [kept, single, sorted] = ["kept", "single", "sorted"].map(|policy| alternate(4096, groups, 4, policy));
+            assert!(kept.visits <= sorted.visits, "{groups} groups: {} {}", kept.visits, sorted.visits);
+            assert!(kept.visits * 3 < single.visits, "{groups} groups: {} {}", kept.visits, single.visits);
+            assert!(kept.bytes <= LIMIT + single.bytes, "{groups} groups: {}", kept.bytes);
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn the_price_of_alternating_groups() {
+        for groups in [2, 8, 64] {
+            for policy in ["kept", "single", "sorted"] {
+                let cost = alternate(65_536, groups, 16, policy);
+                let name = format!("alternate.{groups}.{policy}");
+                println!("measured {name}.visited {} orders", cost.visits);
+                println!("measured {name}.p95.us {:.1} us", cost.times[cost.times.len() * 95 / 100]);
+                println!("measured {name}.bytes {} bytes", cost.bytes);
+                println!("measured {name}.recovery.us {:.1} us", cost.recovery[cost.recovery.len() / 2]);
+            }
         }
     }
 }

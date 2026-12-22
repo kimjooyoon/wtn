@@ -6056,6 +6056,7 @@ impl DraftCache {
         }
         let Some(rows) = ledger.dense_offers(who, scope != "assigned", scope != "open", None) else { return false };
         for (id, c) in rows {
+            rescan::visited();
             if let Some(group) = sweep.0.get_mut(c.proof) {
                 DraftSweep::collect(group, id, &c);
             }
@@ -6154,7 +6155,7 @@ impl DraftGroup {
             return None;
         }
         let picks = pick_cap(&self.prefix, cap, 64);
-        (complete || picks.len() == 64).then_some(picks)
+        (complete || picks.len() == 64.min(cap.saturating_mul(self.payer_bound))).then_some(picks)
     }
 
     fn refill(&mut self, ledger: &deals::Ledger, who: &str, cap: usize, positive: usize) -> Option<Vec<DraftEntry>> {
@@ -6169,6 +6170,7 @@ impl DraftGroup {
                 continue;
             }
             for (id, c) in ledger.proof_offers(who, assigned, u64::MAX) {
+                rescan::visited();
                 if rank.past_cutoff(c.amount, &id) {
                     break;
                 }
@@ -6214,6 +6216,7 @@ impl DraftGroup {
             }
             let (fee, payout) = c.reward.split_fee();
             let earned = payout.earned;
+            let known = self.prefix.iter().any(|(_, payer, _)| *payer == c.payer);
             if earned > 0 && !self.prefix.is_empty() {
                 let order = Reverse((earned, Reverse(lines::Name::from(id)), fee.sum(), payout.free));
                 match self.prefix.binary_search_by(|(old, ..)| old.cmp(&order)) {
@@ -6231,7 +6234,9 @@ impl DraftGroup {
                 scanned += 1;
                 if earned != 0 {
                     positive += 1;
-                    self.payer_bound = self.payer_bound.saturating_add(1);
+                    if !known {
+                        self.payer_bound = self.payer_bound.saturating_add(1);
+                    }
                     if let Some(choices) = self.alternatives.get_mut() {
                         choices.add(id, fee.sum(), payout, &c.payer, c.assigned, 64);
                         extended = true;
@@ -6443,6 +6448,7 @@ impl DraftGroup {
             choices.0.extend(self.prefix.iter().filter(|(_, payer, _)| covered.contains_key(payer.as_str())).cloned());
         }
         let mut consider = |id: &str, c: deals::ClaimView<'_>| {
+            rescan::visited();
             if c.proof == self.proof && !covered.contains_key(c.payer) {
                 let (fee, payout) = c.reward.split_fee();
                 if payout.earned > 0 {
@@ -6915,7 +6921,7 @@ fn draft_above(
             let matches = counts.map(|n| (0..2).filter(|&i| sides[i]).map(|i| n[i]).sum());
             let mut payer_bound = usize::MAX;
             if let Some(rows) = ledger.dense_offers(who, public, assigned, matches) {
-                let track_payers = compare || !session.draft.recent.is_empty();
+                let track_payers = compare || max_per_payer < 64 || !session.draft.recent.is_empty();
                 let mut sweep = (max_per_payer == 64
                     && session.draft.recent.len() == 2
                     && session
@@ -6928,6 +6934,7 @@ fn draft_above(
                 let mut cutoff = None;
                 let mut matches = rows
                     .filter(|(id, c)| {
+                        rescan::visited();
                         if c.proof == proof {
                             return true;
                         }
@@ -6990,7 +6997,7 @@ fn draft_above(
                         continue;
                     }
                     let offers = ledger.proof_offers(who, i == 1, cached.map_or(u64::MAX, |g| g.most));
-                    for (id, c) in offers.filter(|(_, c)| c.proof == proof).take(count) {
+                    for (id, c) in offers.inspect(|_| rescan::visited()).filter(|(_, c)| c.proof == proof).take(count) {
                         let (fee, payout) = count_reward(c.reward);
                         if payout.earned > 0 {
                             prefix.add(&id, fee, payout, c.payer, !c.by.is_empty());
