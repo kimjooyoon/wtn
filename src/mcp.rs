@@ -2261,7 +2261,13 @@ impl Tool {
                     .map(<market::BuyGuard as serde::Deserialize>::deserialize)
                     .transpose()
                     .map_err(|e| e.to_string())?;
-                let receipt = m.buy(first, Some(arg("quote_id")), actor, guard, cache.buyer_remaining.as_mut())?;
+                let receipt = m.buy(
+                    first,
+                    Some(arg("quote_id")),
+                    actor,
+                    guard,
+                    cache.buyer_remaining.as_mut().map(|left| (left, cache.ledger_limit)),
+                )?;
                 let mut result = json!({"receipt":receipt});
                 if let Some(left) = cache.buyer_remaining {
                     result["buyer_remaining"] = left.into();
@@ -8870,6 +8876,7 @@ struct PhaseBaseline {
 #[derive(Default)]
 struct RouterCache {
     buyer_remaining: Option<u64>,
+    ledger_limit: Option<u64>,
     baseline: Option<Box<PhaseBaseline>>,
     phases: Option<Box<PhasePage>>,
     quotes: Quotes,
@@ -10171,6 +10178,13 @@ fn dispatch(
     };
     const SLOTS: &str = "io.github.kimjooyoon/initializeSlots";
     const NAMES: &str = "io.github.kimjooyoon/toolNames";
+    if let Some(limit) = cache.ledger_limit {
+        let ledger = match m.deals.read() {
+            Ok(ledger) => ledger,
+            Err(reason) => return Some(error(id, -32603, &reason)),
+        };
+        cache.buyer_remaining = Some(limit.saturating_sub(ledger.committed(actor.unwrap())));
+    }
     let buyer = cache.buyer_remaining;
     let tools = TOOLS.iter().filter(|t| match t.0 {
         name if buyer.is_some() => matches!(
@@ -10227,8 +10241,12 @@ fn dispatch(
             } else {
                 json!({"enum":names})
             };
-            result["capabilities"]["experimental"][navigation::KEY] =
-                navigation::entry(multiplex.then_some(slot), choices, linked, buyer);
+            result["capabilities"]["experimental"][navigation::KEY] = navigation::entry(
+                multiplex.then_some(slot),
+                choices,
+                linked,
+                buyer.map(|left| (left, cache.ledger_limit)),
+            );
             result
         }
         "ping" => json!({}),
@@ -10428,7 +10446,7 @@ pub(super) fn recycle_input(line: &mut Vec<u8>, previous_large: &mut bool) {
 }
 
 pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
-    const USAGE: &str = "wtn FOLDER mcp [--sessions 2..256] [--as WHO | --sponsor WHO | --buyer WHO POINTS]";
+    const USAGE: &str = "wtn FOLDER mcp [--sessions 2..256] [--as WHO | --sponsor WHO | --buyer WHO POINTS | --ledger-buyer WHO POINTS]";
     let (count, options) = match options {
         [flag, n, rest @ ..] if flag == "--sessions" => {
             let count = n.parse::<usize>().ok().filter(|v| (2..=256).contains(v)).ok_or(USAGE)?;
@@ -10437,11 +10455,15 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
         _ => (1, options),
     };
     let mut buyer_remaining = None;
+    let mut ledger_limit = None;
     let sponsor = options.first().is_some_and(|s| s == "--sponsor");
     let actor = match options {
         [] => None,
-        [flag, who, limit] if flag == "--buyer" && name(who) => {
+        [flag, who, limit] if matches!(flag.as_str(), "--buyer" | "--ledger-buyer") && name(who) => {
             buyer_remaining = Some(limit.parse::<u64>().map_err(|_| USAGE)?);
+            if flag == "--ledger-buyer" {
+                ledger_limit = buyer_remaining;
+            }
             Some(who.as_str())
         }
         [flag, who] if (flag == "--as" || sponsor) && name(who) => Some(who.as_str()),
@@ -10455,7 +10477,7 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
     let mut sessions: Vec<_> =
         (0..count).map(|i| Session { slot: (count > 1).then_some(i as u8), ..Session::default() }).collect();
     let mut line = Vec::new();
-    let mut cache = RouterCache { buyer_remaining, ..RouterCache::default() };
+    let mut cache = RouterCache { buyer_remaining, ledger_limit, ..RouterCache::default() };
     let mut catalog = Catalog::new(actor);
     let mut previous_large = false;
     loop {

@@ -21,11 +21,12 @@ fn catalog(slot: Option<usize>, names: &[&str]) -> Value {
     json!({"href":"wtn:tools","method":"tools/list","params":{"_meta":meta}})
 }
 
-pub(super) fn entry(slot: Option<usize>, choices: Value, linked: bool, buyer: Option<u64>) -> Value {
+pub(super) fn entry(slot: Option<usize>, choices: Value, linked: bool, buyer: Option<(u64, Option<u64>)>) -> Value {
     let mut all = catalog(slot, &[]);
     all["fields"] = json!([{"path":"/params/_meta/io.github.kimjooyoon~1toolNames","type":"array","minItems":1,"uniqueItems":true,"items":choices}]);
-    if let Some(remaining) = buyer {
-        return json!({"buyer":{"remaining":remaining,"scope":"process","charge":["cost","stake"],"refill":false},"_links":{"start":catalog(slot,&["balance","quotes","buy","receipts"]),"catalog":all}});
+    if let Some((remaining, limit)) = buyer {
+        let scope = if limit.is_some() { "ledger" } else { "process" };
+        return json!({"buyer":{"remaining":remaining,"scope":scope,"charge":["cost","stake"],"refill":false},"_links":{"start":catalog(slot,&["balance","quotes","buy","receipts"]),"catalog":all}});
     }
     let mut links = json!({"start":catalog(slot,&["work","demand","quote","reuse_costs","ledger_head"]),"catalog":all});
     if linked {

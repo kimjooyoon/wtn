@@ -7042,3 +7042,71 @@ fn buyer_limit_is_shared_across_slots_and_checked_again_on_append() {
     drop(input);
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn ledger_buyers_serialize_across_workers_and_restarts() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-ledger-cap-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    fs::write(
+        dir.0.join("market.needs"),
+        "product p by bob gives x cost=5\nneed n by ann wants x\nneed m by ann wants x\n",
+    )
+    .unwrap();
+    let ledger = dir.0.join("market.deals");
+    fs::write(&ledger, "deposit ann 100\ndeposit bob 100\noffer old ann 3\ncancel old ann\npay ann bob 2 gift\n")
+        .unwrap();
+    let run = |need: &str, barrier: Option<&std::sync::Barrier>| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_wtn"))
+            .arg(&dir.0)
+            .args(["mcp", "--ledger-buyer", "ann", "16"])
+            .env("LINES_CACHE", dir.0.join("cache"))
+            .env("LINES_KEYS", dir.0.join("keys"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut send = |method: &str, params: Value| {
+            writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})).unwrap();
+            let response: Value = serde_json::from_str(&output.next().unwrap().unwrap()).unwrap();
+            response["result"].clone()
+        };
+        let init = send("initialize", json!({}));
+        let left = "io.github.kimjooyoon/buyerRemaining";
+        let q = send("tools/call", json!({"name":"quote","arguments":{"need":need}}));
+        let id = &q["structuredContent"]["quote_id"];
+        let won = if let Some(sync) = barrier {
+            sync.wait();
+            assert_eq!(init["_meta"][left], 10);
+            assert!(id.is_string(), "{q}");
+            let buy = send("tools/call", json!({"name":"buy","arguments":{"need":need,"quote_id":id}}));
+            assert_eq!(send("ping", json!({}))["_meta"][left], 0);
+            if buy["isError"] == true {
+                assert!(buy.to_string().contains("buyer budget exceeded"), "{buy}");
+                false
+            } else {
+                assert_eq!(buy["structuredContent"]["buyer_remaining"], 0);
+                true
+            }
+        } else {
+            assert_eq!(init["_meta"][left], 0);
+            assert!(id.is_null());
+            assert_eq!(q["structuredContent"]["refused"], "buyer budget exceeded");
+            false
+        };
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        won
+    };
+    let sync = std::sync::Barrier::new(2);
+    let first = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| run("n", Some(&sync)));
+        let second = run("m", Some(&sync));
+        let first = worker.join().unwrap();
+        assert_ne!(first, second);
+        first
+    });
+    run(if first { "m" } else { "n" }, None);
+    assert_eq!(fs::read_to_string(ledger).unwrap().lines().filter(|l| l.starts_with("offer ")).count(), 2);
+}

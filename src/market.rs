@@ -10,7 +10,7 @@ pub const START: &str = "\
 wtn FOLDER wait WHO: what WHO can do now, as lines to ask here; if that is nothing new, waits until there is something
 wtn FOLDER batch -: does the lines in the input, but for those with a #: take it away if it is true; if the last is `wait WHO`, the same call then waits for what is next
 wtn FOLDER next WHO: all that WHO can do, also what was told before; for a start after a break
-wtn FOLDER mcp: local MCP tools over stdio. Read-only unless started with --as WHO, --sponsor WHO or --buyer WHO POINTS
+wtn FOLDER mcp: local MCP tools over stdio. Read-only unless started with --as WHO, --sponsor WHO, --buyer WHO POINTS or --ledger-buyer WHO POINTS
 wtn FOLDER help WORDS: the tools and statements that have these words";
 
 pub const TRADE: &str = "\
@@ -194,7 +194,7 @@ impl Market {
         expected: Option<&str>,
         actor: Option<&str>,
         guard: Option<BuyGuard>,
-        remaining: Option<&mut u64>,
+        budget: Option<(&mut u64, Option<u64>)>,
     ) -> Result<String, String> {
         let order = Order::plan(self.needs.read()?, self.deals.read()?, need)?;
         if actor.is_some_and(|who| who != order.payer) {
@@ -231,7 +231,10 @@ impl Market {
             if let Some(reason) = order.price.refused(ledger, &order.offers, &order.payer, purse.sum()) {
                 return Err(reason);
             }
-            if let Some(left) = remaining {
+            if let Some((left, limit)) = budget {
+                if let Some(cap) = limit {
+                    *left = cap.saturating_sub(ledger.committed(&order.payer));
+                }
                 *left = left
                     .checked_sub(order.price.cost)
                     .and_then(|n| n.checked_sub(order.price.stake))
