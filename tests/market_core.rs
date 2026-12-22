@@ -14,7 +14,7 @@ struct Folder(PathBuf);
 
 impl Folder {
     fn new(name: &str, needs: &str, deals: &str) -> Folder {
-        let folder = std::env::temp_dir().join(format!("wtn-core-{name}-{}", std::process::id()));
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("core-{name}-{}", std::process::id()));
         fs::create_dir(&folder).unwrap();
         fs::write(folder.join("market.needs"), needs).unwrap();
         fs::write(folder.join("market.deals"), deals).unwrap();
@@ -33,22 +33,22 @@ struct Run {
     ms: f64,
     cpu: f64,
     rss: f64,
-    cycles: Option<u64>,
+    cycles: Option<[u64; 2]>,
 }
 
 #[cfg(target_os = "macos")]
-fn cycles(child: u32) -> Option<u64> {
+fn cycles(child: u32) -> Option<[u64; 2]> {
     // Only an ended child that nobody has waited for yet has its last count.
     let mut about = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
     let mut usage = unsafe { std::mem::zeroed::<libc::rusage_info_v4>() };
     let ended = unsafe { libc::waitid(libc::P_PID, child, &mut about, libc::WEXITED | libc::WNOWAIT) } == 0;
     let to = (&raw mut usage).cast();
     let known = ended && unsafe { libc::proc_pid_rusage(child as i32, libc::RUSAGE_INFO_V4, to) } == 0;
-    known.then_some(usage.ri_cycles).filter(|n| *n > 0)
+    known.then_some([usage.ri_cycles, usage.ri_instructions]).filter(|n| n[0] > 0)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn cycles(_: u32) -> Option<u64> {
+fn cycles(_: u32) -> Option<[u64; 2]> {
     None
 }
 
@@ -138,19 +138,23 @@ fn the_cost_of_a_large_snapshot() {
     }
 }
 
+fn quoted(count: usize, sellers: usize) -> Folder {
+    let mut needs = "need n by ann wants".to_string();
+    (0..count).for_each(|i| write!(needs, " t{i}").unwrap());
+    needs.push('\n');
+    (0..count).for_each(|i| writeln!(needs, "product p{i} by m{:03}x gives t{i} cost=5", i % sellers).unwrap());
+    let mut deals = "deposit ann 100000\n".to_string();
+    (0..sellers).for_each(|i| writeln!(deals, "deposit m{i:03}x 20").unwrap());
+    Folder::new("quotes", &needs, &deals)
+}
+
 #[test]
 #[ignore = "a measurement"]
 fn the_cost_of_quotes_with_many_offers() {
     const QUOTES: usize = 10_000;
     for count in [1, 10, 100] {
         for (kind, sellers) in [("one_seller", 1), ("each_its_own", count)] {
-            let mut needs = "need n by ann wants".to_string();
-            (0..count).for_each(|i| write!(needs, " t{i}").unwrap());
-            needs.push('\n');
-            (0..count).for_each(|i| writeln!(needs, "product p{i} by m{:03}x gives t{i} cost=5", i % sellers).unwrap());
-            let mut deals = "deposit ann 100000\n".to_string();
-            (0..sellers).for_each(|i| writeln!(deals, "deposit m{i:03}x 20").unwrap());
-            let folder = Folder::new("quotes", &needs, &deals);
+            let folder = quoted(count, sellers);
             let input = "n\n".repeat(QUOTES);
             for (program, path) in programs() {
                 let runs: Vec<Run> =
@@ -243,7 +247,8 @@ fn the_cost_of_recovering_lost_instructions() {
                         assert_eq!(right.len(), active);
                     }
                     let after = notes(&folder.0);
-                    let changed = after.iter().filter(|(path, note)| before.get(*path) != Some(note)).count();
+                    let changed =
+                        after.iter().filter(|(path, note)| before.get(*path).unwrap_or(&Vec::new()) != *note).count();
                     let missing = right.iter().filter(|(who, deeds)| told.get(*who) != Some(deeds)).count();
                     let extra = told.keys().filter(|who| !right.contains_key(*who)).count();
                     let sum = wrong.entry(way).or_default();
@@ -353,11 +358,10 @@ fn the_costs_of_build_profiles() {
     let wanted = std::env::var("WTN_PROFILES").unwrap_or_default();
     let profiles: Vec<_> =
         profiles.into_iter().filter(|(name, _)| wanted.is_empty() || wanted.split(',').any(|w| w == *name)).collect();
-    let folder = million_deals();
-    let mut runs: Vec<[Vec<Run>; 2]> = profiles.iter().map(|_| Default::default()).collect();
+    let mut runs: Vec<Vec<Run>> = profiles.iter().map(|_| Vec::new()).collect();
     for round in 0..=ROUNDS {
         fs::write(&edited, code.replace(text, &format!("{text} {round}"))).unwrap();
-        for ((name, settings), [builds, replays]) in profiles.iter().zip(&mut runs) {
+        for ((name, settings), builds) in profiles.iter().zip(&mut runs) {
             let target = work.join(name);
             let configs: Vec<String> = settings.iter().map(|one| format!("profile.release.{one}")).collect();
             let mut args = vec!["build", "--quiet", "--locked", "--release", "--bin", "wtn", "--target-dir"];
@@ -365,23 +369,38 @@ fn the_costs_of_build_profiles() {
             configs.iter().for_each(|config| args.extend(["--config", config]));
             let build = build(&source, &args);
             // The first one builds everything.
-            if round == 0 {
-                continue;
+            if round > 0 {
+                builds.push(build);
             }
-            builds.push(build);
-            _ = fs::remove_dir_all(folder.0.join("cache"));
-            replays.push(run(&target.join("release/wtn"), &folder.0, &["audit"], b""));
         }
     }
-    for ((name, _), [builds, replays]) in profiles.iter().zip(&runs) {
+    for ((name, _), builds) in profiles.iter().zip(&runs) {
         costs(&format!("profile.{name}.build"), builds);
-        costs(&format!("profile.{name}.replay"), replays);
-        let cycles: Option<Vec<f64>> = replays.iter().map(|run| Some(run.cycles? as f64 / 1e9)).collect();
-        if let Some(cycles) = cycles {
-            measured(&format!("profile.{name}.replay.cycles"), at(cycles, 50), "Gcycles");
-        }
         let size = fs::metadata(work.join(name).join("release/wtn")).unwrap().len();
         measured(&format!("profile.{name}.size"), size as f64 / 1024.0, "KiB");
+    }
+    let (deals, quotes) = (million_deals(), quoted(10, 10));
+    let many = "n\n".repeat(10_000);
+    let works: [(&str, &Folder, &[&str], &[u8]); 2] =
+        [("replay", &deals, &["audit"], b""), ("quotes", &quotes, &["quote", "-"], many.as_bytes())];
+    for (kind, folder, args, input) in works {
+        let mut runs: Vec<Vec<Run>> = profiles.iter().map(|_| Vec::new()).collect();
+        for _ in 0..ROUNDS {
+            for ((name, _), runs) in profiles.iter().zip(&mut runs) {
+                _ = fs::remove_dir_all(folder.0.join("cache"));
+                runs.push(run(&work.join(name).join("release/wtn"), &folder.0, args, input));
+            }
+        }
+        for ((name, _), runs) in profiles.iter().zip(&runs) {
+            let name = format!("profile.{name}.{kind}");
+            costs(&name, runs);
+            for (i, unit) in ["Gcycles", "Ginstructions"].into_iter().enumerate() {
+                let counts: Option<Vec<f64>> = runs.iter().map(|run| Some(run.cycles?[i] as f64 / 1e9)).collect();
+                if let Some(counts) = counts {
+                    measured(&format!("{name}.{}", unit.to_lowercase()), at(counts, 50), unit);
+                }
+            }
+        }
     }
 }
 
