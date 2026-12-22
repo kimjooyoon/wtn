@@ -12173,6 +12173,25 @@ fn dispatch(
             let mut empty = json!({});
             let args = params.get_mut("arguments").unwrap_or(&mut empty);
             if !tool.accepts(args) {
+                if tool.0 == "draft_plans"
+                    && let Some(plans) = args["plans"].as_array()
+                    && plans.len() <= MAX_PLANS
+                {
+                    for (index, plan) in plans.iter().enumerate() {
+                        for &(field, kind) in draft_item().2 {
+                            if let Limit(max) = kind
+                                && let Some(value) = plan.get(field)
+                                && !value.as_u64().is_some_and(|n| (1..=max).contains(&n))
+                            {
+                                let path = format!("/plans/{index}/{field}");
+                                let mut response =
+                                    self::error(id, -32602, &format!("{path}: expected integer 1..={max}"));
+                                response["error"]["data"] = json!({"path":path,"minimum":1,"maximum":max});
+                                return Some(Response::Json(response));
+                            }
+                        }
+                    }
+                }
                 return Some(error(
                     id,
                     -32602,

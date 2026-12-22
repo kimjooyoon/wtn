@@ -5431,6 +5431,11 @@ fn shared_draft_sets_match_independent_pages_and_fallback() {
         }
     }
     let mut calls = vec![("draft_plans", json!({"who":"m","plans":plans}))];
+    for (index, field, value) in [(0, "limit", json!(65)), (23, "max_per_payer", json!(0)), (47, "limit", json!("1"))] {
+        let mut invalid = calls[0].1.clone();
+        invalid["plans"][index][field] = value;
+        calls.push(("draft_plans", invalid));
+    }
     calls.extend(plans.into_iter().map(|mut plan| {
         plan["who"] = json!("m");
         ("draft_plan", plan)
@@ -5439,7 +5444,12 @@ fn shared_draft_sets_match_independent_pages_and_fallback() {
     let items = replies[0]["result"]["structuredContent"]["items"].as_array().unwrap();
     assert_eq!(items.len(), 48);
     assert_eq!(items[0]["eligible"], 800);
-    for (item, single) in items.iter().zip(&replies[1..]) {
+    for (reply, path) in replies[1..4].iter().zip(["/plans/0/limit", "/plans/23/max_per_payer", "/plans/47/limit"]) {
+        assert_eq!(reply["error"]["code"], -32602);
+        assert_eq!(reply["error"]["data"], json!({"path":path,"minimum":1,"maximum":64}));
+        assert!(reply["error"]["message"].as_str().unwrap().len() < 100);
+    }
+    for (item, single) in items.iter().zip(&replies[4..]) {
         assert_eq!(*item, single["result"]["structuredContent"]);
     }
 }
