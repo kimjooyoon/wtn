@@ -1,6 +1,8 @@
 #[cfg(target_os = "macos")]
 #[path = "../pages.rs"]
 mod pages;
+#[cfg(target_os = "macos")]
+const MAPPED_ALLOCATION: usize = 32 << 10;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
@@ -152,7 +154,9 @@ struct Scratch {
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        if !self.dir.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -174,10 +178,21 @@ impl Scratch {
     }
 
     fn validate(&mut self, genesis: &Genesis) -> Result<&deals::Ledger> {
+        self.verify(genesis, false)
+    }
+
+    fn verify(&mut self, genesis: &Genesis, release: bool) -> Result<&deals::Ledger> {
         self.needs.read()?;
+        if release {
+            self.needs.reopen();
+        }
         let ledger = self.ledger.read()?;
         if genesis.fixed.as_ref().is_some_and(|fixed| fixed.issued != ledger.issued) {
             return Err("additional issuance on a fixed chain".into());
+        }
+        if release {
+            fs::remove_dir_all(&self.dir)?;
+            self.dir.clear();
         }
         Ok(ledger)
     }
@@ -314,14 +329,15 @@ where
     serializer.collect_seq(rows.clone())
 }
 
-fn check_names(names: &[String]) -> Result<()> {
+fn check_names(names: &[impl AsRef<str>]) -> Result<()> {
     if !(1..=256).contains(&names.len()) {
         return Err("supply-many requires a checkpoint and 1..256 wallets".into());
     }
     let mut seen = BTreeSet::new();
     for name in names {
+        let name = name.as_ref();
         lines::events::name(name, lines::events::NAME)?;
-        if name.is_empty() || !seen.insert(name) {
+        if name.is_empty() || (names.len() > 1 && !seen.insert(name)) {
             return Err("expected distinct nonempty wallets".into());
         }
     }
@@ -331,13 +347,14 @@ fn check_names(names: &[String]) -> Result<()> {
 fn stream_pages(
     summary: &lines::Value,
     ledger: &deals::Ledger,
-    opening: &HashMap<String, deals::Purse>,
+    opening: &HashMap<lines::Name, deals::Purse>,
     multiple: bool,
 ) -> Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut line = Vec::new();
     let mut response = Vec::new();
+    let mut names = Vec::<lines::Name>::new();
     loop {
         line.clear();
         if input.by_ref().take(65537).read_until(b'\n', &mut line)? == 0 {
@@ -346,13 +363,14 @@ fn stream_pages(
         if line.len() > 65536 {
             return Err("request exceeds 64 KiB".into());
         }
-        let names = serde_json::from_slice::<Vec<String>>(&line);
-        if let Ok(names) = names
+        let mut decoder = serde_json::Deserializer::from_slice(&line);
+        if Deserialize::deserialize_in_place(&mut decoder, &mut names).is_ok()
+            && decoder.end().is_ok()
             && check_names(&names).is_ok()
         {
             let zero = deals::Purse::default();
             let items = names.iter().map(|who| {
-                let first = multiple.then(|| opening.get(who).unwrap_or(&zero));
+                let first = multiple.then(|| opening.get(who.as_str()).unwrap_or(&zero));
                 Wallet::read(ledger, who, first).compact()
             });
             response.clear();
@@ -360,6 +378,7 @@ fn stream_pages(
             response.push(b'\n');
             output.write_all(&response)?;
         } else {
+            names = Vec::new();
             writeln!(output, r#"{{"error":"invalid_wallets"}}"#)?;
         }
         output.flush()?;
@@ -455,7 +474,7 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
             if stream {
                 for (place, purse) in ledger.places() {
                     if let deals::Place::Person(name) = place {
-                        opening.insert(name.to_string(), purse);
+                        opening.insert(name, purse);
                     }
                 }
             }
@@ -475,7 +494,7 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
             if count == 0 {
                 return Err("nothing finalized".into());
             }
-            let ledger = scratch.validate(&genesis)?;
+            let ledger = scratch.verify(&genesis, true)?;
             let mut summary = lines::json!({"height":count,"head":parent,"fixed":genesis.fixed.is_some(),
                 "reserve_rewards":genesis.fixed.as_ref().and_then(|f| f.agents.as_ref()),
                 "issued":ledger.issued,"expired":ledger.expired,"withdrawn":ledger.withdrawn,"fees":ledger.fees});

@@ -228,6 +228,7 @@ fn fixed_allocation_pins_owners_and_rejects_reissuance_after_expiry() {
     let query = r#"["bob","ann"]"#;
     writeln!(input, "{query}").unwrap();
     assert_eq!(replies.next().unwrap().unwrap(), pinned);
+    assert!(!dir.0.join(format!("b/.replay-{}", stream.id())).exists());
     fs::File::open(dir.0.join("b/genesis")).unwrap().try_lock().unwrap();
     let page: lines::Value = chain(&["b", "supply-many", &head, "bob", "ann"], "").parse().unwrap();
     compact_supply_matches(&dir, &page);
@@ -252,6 +253,14 @@ fn fixed_allocation_pins_owners_and_rejects_reissuance_after_expiry() {
     let large = serde_json::to_string(&(0..257).map(|n| format!("id{n}")).collect::<Vec<_>>()).unwrap();
     let requests = format!("not-json\n[]\n[\"ann\",\"ann\"]\n[\"a b\"]\n{large}\n[\"new\",\"ann\"]\n");
     let output = chain(&args, &requests);
+    let mixed = r#"["ann"] []
+["bob",false]
+["\u0061nn","bob"]
+["bob"]"#;
+    let expected_pair = chain(&["b", "supply-many", "--compact", &latest, "ann", "bob"], "");
+    let expected_one = chain(&["b", "supply-many", "--compact", &latest, "bob"], "");
+    let invalid = r#"{"error":"invalid_wallets"}"#;
+    assert_eq!(chain(&args, mixed), format!("{invalid}\n{invalid}\n{expected_pair}\n{expected_one}"));
     let expected = chain(&["b", "supply-many", "--compact", &latest, "new", "ann"], "");
     assert_eq!(output, format!("{}{expected}", concat!(r#"{"error":"invalid_wallets"}"#, "\n").repeat(5)));
     assert!(reject(&args, &" ".repeat(65537)).contains("64 KiB"));

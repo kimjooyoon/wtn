@@ -2,6 +2,8 @@ mod market;
 mod mcp;
 #[cfg(target_os = "macos")]
 mod pages;
+#[cfg(target_os = "macos")]
+const MAPPED_ALLOCATION: usize = 512 << 10;
 #[cfg(test)]
 mod tests;
 mod wait;

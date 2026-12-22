@@ -6,7 +6,7 @@ static MEMORY: Pages = Pages;
 
 struct Pages;
 
-const LARGE: usize = 512 << 10;
+const LARGE: usize = super::MAPPED_ALLOCATION;
 
 fn mapped(layout: Layout) -> bool {
     layout.size() >= LARGE && layout.align() <= 4096
