@@ -112,7 +112,7 @@ pub(super) fn poll(slot: Option<usize>, name: &str, args: &Value, page: &Value, 
     Some(read_link(slot, tool, options, structured))
 }
 
-fn read_link(slot: Option<usize>, name: &str, args: Value, structured: bool) -> Value {
+pub(super) fn read_link(slot: Option<usize>, name: &str, args: Value, structured: bool) -> Value {
     let mut link = call(slot, name, args);
     if structured {
         link["params"]["_meta"][STRUCTURED] = true.into();

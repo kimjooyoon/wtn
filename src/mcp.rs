@@ -621,6 +621,12 @@ const TOOLS: &[Tool] = &[
             ("needs", Names(64)),
             ("since", OptionalName),
             (
+                "shared",
+                Flag(
+                    "Group pages by snapshot. Check once via needs.check for all matching pages. Reuse each only for its original inputs on valid:true. Otherwise refresh.",
+                ),
+            ),
+            (
                 "compact",
                 Flag(
                     "Return one item per distinct need in first-seen order. positions maps every input to its zero-based item, including errors.",
@@ -1235,6 +1241,13 @@ impl Tool {
         let mut schema = json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
             "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,BuyGuard|Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|Policy|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
         schema["inputSchema"]["properties"] = props;
+        if self.0 == "quotes" {
+            let input = &mut schema["inputSchema"];
+            let ids = input["properties"]["needs"].take();
+            input["properties"]["needs"] = json!({"oneOf":[ids,{"type":"object","required":["check"],"additionalProperties":false,"properties":{"check":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}]});
+            input["if"] = json!({"properties":{"needs":{"type":"object"}}});
+            input["then"] = json!({"maxProperties":1});
+        }
         if self.0 == "receipts" {
             let input = &mut schema["inputSchema"];
             input["properties"]["max_bytes"]["description"] = json!(
@@ -1279,6 +1292,13 @@ impl Tool {
     }
 
     fn accepts(&self, args: &mut Value) -> bool {
+        if self.0 == "quotes"
+            && let Some(check) = args["needs"].as_object()
+        {
+            return args.as_object().is_some_and(|a| a.len() == 1)
+                && check.len() == 1
+                && args["needs"]["check"].as_str().is_some_and(watch_token);
+        }
         if self.0 == "receipts" && args["retain"] == true && args.get("max_bytes").is_none() {
             return false;
         }
@@ -9860,16 +9880,30 @@ impl Quotes {
         if self.needs != needs || self.deals != deals {
             *self = Self { needs, deals, ..Self::default() };
         }
-        let fields = if let Some(since) = args["since"].as_str() {
+        let mut fields = Value::Null;
+        let check = args["needs"].get("check").and_then(Value::as_str);
+        if check.is_some() || args["shared"] == true {
+            let snapshot =
+                deals::hash(&serde_json::to_vec(&("quote-snapshot-v1", &self.needs, &self.deals, buyer)).unwrap());
+            if let Some(token) = check {
+                return Ok(Payload::Plain(if token == snapshot {
+                    json!({"valid":true,"snapshot":snapshot})
+                } else {
+                    json!({"valid":false})
+                }));
+            }
+            fields["snapshot"] = snapshot.into();
+        }
+        if let Some(since) = args["since"].as_str() {
             let key = ("quotes-v1", &self.needs, &self.deals, buyer, &args["needs"], args["compact"] == true);
             let revision = deals::hash(&serde_json::to_vec(&key).unwrap());
-            if since == revision {
-                return Ok(Payload::Plain(json!({"revision":revision,"unchanged":true})));
+            let same = since == revision;
+            fields["revision"] = revision.into();
+            if same {
+                fields["unchanged"] = true.into();
+                return Ok(Payload::Plain(fields));
             }
-            json!({"revision":revision})
-        } else {
-            Value::Null
-        };
+        }
         let batch = args["needs"].as_array().is_some_and(|ids| {
             let mut seen = std::collections::HashSet::with_capacity(ids.len());
             args["compact"] == true || ids.iter().all(|id| seen.insert(id.as_str()))
@@ -10410,6 +10444,16 @@ fn dispatch(
                             sponsor,
                         );
                         let route = multiplex.then_some(slot);
+                        if tool.0 == "quotes"
+                            && let Some(check) = fields["snapshot"].as_str()
+                        {
+                            meta[navigation::KEY]["_links"]["check"] = navigation::read_link(
+                                route,
+                                "quotes",
+                                json!({"needs":{"check":check}}),
+                                structured_only,
+                            );
+                        }
                         if let Some(next) = navigation::next(route, tool.0, args, fields, structured_only) {
                             meta[navigation::KEY]["_links"]["next"] = next;
                         } else if let Some(poll) = navigation::poll(route, tool.0, args, fields, structured_only) {
@@ -14846,5 +14890,68 @@ fn quote_polls_bind_inputs_and_budget_and_preserve_links() {
     assert_eq!(updated["items"][0]["balance"], 101);
     std::fs::write(&catalog, format!("{products}product q by bob gives x cost=2\n")).unwrap();
     assert_eq!(run("ann", 6, &next).0["items"][0]["cost"], 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shared_quote_check_spans_slots_but_expires_on_budget_or_market_changes() {
+    let dir = std::env::temp_dir().join(format!("wtn-check-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let needs = dir.join("market.needs");
+    let deals = dir.join("market.deals");
+    let products = "product p by bob gives x cost=3\nneed n by ann wants x\nneed m by ann wants x\n";
+    let money = "deposit ann 100\ndeposit bob 100\n";
+    std::fs::write(&needs, products).unwrap();
+    std::fs::write(&deals, money).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions: [Session; 2] =
+        std::array::from_fn(|i| Session { ready: true, slot: Some(i as u8), ..Session::default() });
+    let mut cache = RouterCache::default();
+    let mut send = |who: &str, left: u64, params: &Value| {
+        cache.buyer_remaining = Some(left);
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params});
+        reply(&mut market, Some(who), false, &mut sessions, &mut cache, request).unwrap()
+    };
+    let query = |slot: usize, args: Value| json!({"name":"quotes","arguments":args,"_meta":{"io.github.kimjooyoon/session":slot,(navigation::KEY):true,(navigation::STRUCTURED):true}});
+    let first = query(0, json!({"needs":["n","n","missing"],"compact":true,"since":"start","shared":true}));
+    let second = query(1, json!({"needs":["m"],"shared":true}));
+    let a = send("ann", 6, &first);
+    let b = send("ann", 6, &second);
+    let page = &a["result"]["structuredContent"];
+    let snapshot = &page["snapshot"];
+    assert!(snapshot.is_string(), "{a}");
+    assert_eq!(*snapshot, b["result"]["structuredContent"]["snapshot"]);
+    assert_ne!(page["items"][0]["quote_id"], b["result"]["structuredContent"]["items"][0]["quote_id"]);
+    let links = &a["result"]["_meta"][navigation::KEY]["_links"];
+    let check = &links["check"]["params"];
+    assert_eq!(*check, query(0, json!({"needs":{"check":snapshot}})));
+    let fresh = send("ann", 6, check);
+    assert_eq!(fresh["result"]["structuredContent"], json!({"valid":true,"snapshot":snapshot}));
+    assert_eq!(fresh["result"]["_meta"][navigation::KEY]["_links"]["check"]["params"], *check);
+    let unchanged = send("ann", 6, &links["poll"]["params"]);
+    assert_eq!(
+        unchanged["result"]["structuredContent"],
+        json!({"unchanged":true,"revision":page["revision"],"snapshot":snapshot})
+    );
+    for args in [
+        json!({"needs":{"check":snapshot},"since":"start"}),
+        json!({"needs":{"check":snapshot,"n":1}}),
+        json!({"needs":{"check":"bad"}}),
+        json!({"needs":{"check":snapshot},"compact":false}),
+        json!({"needs":{"check":snapshot},"shared":true}),
+    ] {
+        assert_eq!(send("ann", 6, &query(0, args))["error"]["code"], -32602);
+    }
+    let expired = |r: Value| {
+        assert_eq!(r["result"]["structuredContent"], json!({"valid":false}));
+        assert!(r["result"]["_meta"][navigation::KEY]["_links"].get("check").is_none());
+    };
+    expired(send("ann", 5, check));
+    expired(send("bob", 6, check));
+    std::fs::write(&deals, format!("{money}deposit ann 1\n")).unwrap();
+    expired(send("ann", 6, check));
+    let updated = send("ann", 6, &second);
+    std::fs::write(&needs, format!("{products}product q by bob gives x cost=2\n")).unwrap();
+    expired(send("ann", 6, &updated["result"]["_meta"][navigation::KEY]["_links"]["check"]["params"]));
     std::fs::remove_dir_all(dir).unwrap();
 }
