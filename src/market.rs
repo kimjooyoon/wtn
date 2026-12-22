@@ -793,7 +793,7 @@ pub(crate) struct Quote {
 pub(crate) struct QuoteTemplate {
     quote: Quote,
     offers: std::rc::Rc<Vec<String>>,
-    joined: String,
+    bytes: usize,
     suffix: usize,
 }
 
@@ -804,12 +804,21 @@ impl QuoteTemplate {
             && self.quote.matches(doc, ledger, old, next)
     }
 
-    pub(crate) fn render(&mut self, need: &str, cached: Option<&str>) -> (lines::Value, std::rc::Rc<Vec<String>>) {
+    pub(crate) fn in_page(&self) -> bool {
+        std::rc::Rc::strong_count(&self.offers) > 1
+    }
+
+    pub(crate) fn render(
+        &self,
+        need: &str,
+        cached: Option<&str>,
+        joined: &mut String,
+    ) -> (lines::Value, std::rc::Rc<Vec<String>>) {
         if let Some(id) = cached {
             return (self.quote.clone().render_lines(need, None, Some(id.to_owned())), self.offers.clone());
         }
-        let joined = &mut self.joined;
         joined.clear();
+        joined.reserve(self.bytes + need.len() * self.offers.len());
         for line in self.offers.iter() {
             if !joined.is_empty() {
                 joined.push('\n');
@@ -917,14 +926,9 @@ impl Quote {
         let mut bytes = 0;
         for line in &mut offers {
             line.replace_range("offer ".len().."offer ".len() + old.len(), "");
-            bytes += line.len() + old.len() + 1;
+            bytes += line.len() + 1;
         }
-        Ok(QuoteTemplate {
-            quote: self,
-            offers: std::rc::Rc::new(offers),
-            joined: String::with_capacity(bytes),
-            suffix,
-        })
+        Ok(QuoteTemplate { quote: self, offers: std::rc::Rc::new(offers), bytes, suffix })
     }
 
     fn quote_id(&self, lines: &str) -> Option<String> {

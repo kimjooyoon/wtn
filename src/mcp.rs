@@ -11113,18 +11113,18 @@ struct QuoteRow(Value, Option<Rc<Vec<String>>>);
 
 #[derive(Default)]
 struct QuoteSize {
-    shared: Option<(Rc<Vec<String>>, usize)>,
+    shared: Vec<(Rc<Vec<String>>, usize)>,
 }
 
 impl QuoteSize {
     fn bytes(&mut self, row: &QuoteRow) -> usize {
         let Some(offers) = &row.1 else { return json_bytes(row) };
         let Some(need) = row.0["need"].as_str() else { return json_bytes(row) };
-        let extra = match &self.shared {
-            Some((last, n)) if Rc::ptr_eq(last, offers) => *n,
+        let extra = match self.shared.iter().rev().find(|(known, _)| Rc::ptr_eq(known, offers)) {
+            Some((_, n)) => *n,
             _ => {
                 let n = json_bytes(offers.as_ref()) - 2;
-                self.shared = Some((offers.clone(), n));
+                self.shared.push((offers.clone(), n));
                 n
             }
         };
@@ -11186,13 +11186,13 @@ impl serde::Serialize for QuoteRow {
 fn factor_offers(rows: &mut [QuoteRow]) {
     let mut plans = std::collections::HashMap::new();
     let mut links = Vec::new();
-    let mut last = None;
+    let mut sources = Vec::<(&Rc<Vec<String>>, usize)>::new();
     for (i, QuoteRow(row, shared)) in rows.iter().enumerate() {
         let Some(need) = row["need"].as_str() else { continue };
-        if let (Some(offers), Some((previous, index))) = (shared, last)
-            && Rc::ptr_eq(previous, offers)
+        if let Some(offers) = shared
+            && let Some((_, index)) = sources.iter().rev().find(|(known, _)| Rc::ptr_eq(known, offers))
         {
-            links.push((i, index));
+            links.push((i, *index));
             continue;
         }
         fn suffix<'a>(line: &'a str, need: &str) -> Option<&'a str> {
@@ -11208,7 +11208,7 @@ fn factor_offers(rows: &mut [QuoteRow]) {
         let Some(parts) = parts.filter(|p| !p.is_empty()) else { continue };
         let index = *plans.entry(parts).or_insert(i);
         if let Some(offers) = shared {
-            last = Some((offers, index));
+            sources.push((offers, index));
         }
         if index != i {
             links.push((i, index));
@@ -11355,47 +11355,53 @@ impl Quotes {
             args["compact"] == true || ids.len() == 1 || ids.windows(2).any(|pair| pair[0] != pair[1])
         });
         let share = batch && args["needs"].as_array().is_some_and(|ids| ids.len() > 1);
-        let mut template: Option<(usize, market::QuoteTemplate)> = None;
-        let source =
-            |id: &str, index: usize, q: market::Quote, template: &mut Option<(usize, market::QuoteTemplate)>| {
-                if !share {
-                    return QuoteRow::from(q.render(id, batch));
+        type Plans = Vec<(usize, market::QuoteTemplate)>;
+        let mut plans = Plans::new();
+        let mut joined = String::new();
+        let source = |id: &str, index: usize, q: market::Quote, plans: &mut Plans, joined: &mut String| {
+            if !share {
+                return QuoteRow::from(q.render(id, batch));
+            }
+            match q.template(id) {
+                Ok(plan) => {
+                    let (value, offers) = plan.render(id, None, joined);
+                    plans.push((index, plan));
+                    QuoteRow(value, Some(offers))
                 }
-                match q.template(id) {
-                    Ok(mut plan) => {
-                        let (value, offers) = plan.render(id, None);
-                        *template = Some((index, plan));
-                        QuoteRow(value, Some(offers))
-                    }
-                    Err(q) => QuoteRow::from(q.render(id, batch)),
-                }
-            };
+                Err(q) => QuoteRow::from(q.render(id, batch)),
+            }
+        };
         let mut quote = |id: &str| {
+            plans.retain(|(_, plan)| plan.in_page());
             if let Some((index, (_, reply, _))) =
                 self.entries.iter().enumerate().rev().find(|(_, (key, _, _))| key.as_ref() == id)
             {
-                if let Some((i, plan)) = &mut template
-                    && *i == index
-                {
-                    let (value, offers) = plan.render(id, None);
+                if let Some((_, plan)) = plans.iter().rev().find(|(i, _)| *i == index) {
+                    let (value, offers) = plan.render(id, None, &mut joined);
                     return Ok(QuoteRow(value, Some(offers)));
                 }
                 let text = Self::unpack(reply)?;
                 let saved: market::Quote = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-                return Ok(source(id, index, saved, &mut template));
+                if self.aliases.is_empty() {
+                    return Ok(saved.render(id, batch).into());
+                }
+                return Ok(source(id, index, saved, &mut plans, &mut joined));
             }
             let mut render =
                 |index: usize, next: Option<&needs::Statement>, cached: Option<&str>| -> Option<QuoteRow> {
                     let (old, packed, _) = &self.entries[index];
                     if batch {
-                        if !matches!(template, Some((i, _)) if i == index) {
+                        let slot = plans.iter().rposition(|(i, _)| *i == index).unwrap_or(plans.len());
+                        if slot == plans.len() {
                             let q: market::Quote = serde_json::from_str(&Self::unpack(packed).ok()?).ok()?;
-                            template = q.template(old).ok().map(|f| (index, f));
+                            if let Ok(plan) = q.template(old) {
+                                plans.push((index, plan));
+                            }
                         }
-                        if let Some((_, plan)) = &mut template
+                        if let Some((_, plan)) = plans.get(slot)
                             && next.is_none_or(|n| plan.accepts(doc, ledger, old, n))
                         {
-                            let (value, offers) = plan.render(id, cached);
+                            let (value, offers) = plan.render(id, cached, &mut joined);
                             return Some(QuoteRow(value, Some(offers)));
                         }
                     }
@@ -11458,7 +11464,7 @@ impl Quotes {
             let size = id.len() + packed.as_deref().unwrap_or_else(|e| e).len();
             if size <= 8192 {
                 if self.bytes + self.aliases.len() + size > 8192 * slots.min(16) || self.entries.len() >= 256 {
-                    template = None;
+                    plans.clear();
                     self.aliases.clear();
                 }
                 while self.bytes + size > 8192 * slots.min(16) || self.entries.len() >= 256 {
@@ -11467,7 +11473,7 @@ impl Quotes {
                 }
                 self.bytes += size;
                 self.entries.push_back((id.into(), packed, tag));
-                return reply.map(|q| source(id, self.entries.len() - 1, q, &mut template));
+                return reply.map(|q| source(id, self.entries.len() - 1, q, &mut plans, &mut joined));
             }
             reply.map(|q| q.render(id, batch).into())
         };
@@ -14382,7 +14388,22 @@ fn interleaved_quotes_drop_aliases_on_eviction_or_revision() {
     let mut m = Market::connect(dir.to_str().unwrap());
     let mut cache = Quotes::default();
     let args = json!({"needs":["n","m","longer","z"]});
-    let page = cache.answer(&mut m, &args, 1).unwrap();
+    let mut check = |args: &Value| {
+        let page = cache.payload(&mut m, args, 1, None).unwrap();
+        let Payload::Quotes { items: OrderedQuotes(rows, _), .. } = &page else { panic!() };
+        let offers = |i: usize| rows[i].1.as_ref().unwrap();
+        assert!(Rc::ptr_eq(offers(0), offers(2)));
+        assert!(Rc::ptr_eq(offers(1), offers(3)));
+        assert!(!Rc::ptr_eq(offers(0), offers(1)));
+        assert_ne!(rows[0].0["quote_id"], rows[2].0["quote_id"]);
+        serde_json::to_value(page).unwrap()
+    };
+    let page = check(&args);
+    assert_eq!(check(&args), page);
+    let reverse = check(&json!({"needs":["z","longer","m","n"]}));
+    for i in 0..4 {
+        assert_eq!(reverse["items"][i], page["items"][3 - i]);
+    }
     assert_eq!(cache.entries.len(), 2);
     assert_eq!(cache.answer(&mut m, &json!({"need":"longer"}), 1).unwrap()["offers"][0], "offer longer.p ann 4 bob");
     assert_eq!(cache.answer(&mut m, &json!({"need":"z"}), 1).unwrap()["cost"], 2);
