@@ -3419,7 +3419,7 @@ fn sparse_group(ledger: &deals::Ledger, who: &str, plans: &[Value]) -> Option<Ve
         return None;
     }
     let mut active = Vec::new();
-    for id in ledger.proof_ids_below(who, count / 32)? {
+    ledger.visit_proof_ids_below(who, count / 32, |id| {
         if let Some(suffix) = id.strip_prefix(prefix)
             && suffix.len() == width
             && suffix.as_bytes()[0].is_ascii_digit()
@@ -3427,7 +3427,7 @@ fn sparse_group(ledger: &deals::Ledger, who: &str, plans: &[Value]) -> Option<Ve
         {
             active.push(n);
         }
-    }
+    })?;
     active.sort_unstable();
     Some(active)
 }
@@ -7557,15 +7557,15 @@ impl Arrivals {
                 keys.push(key);
             };
             let count = self.ids.len();
-            if count >= 4096
-                && let Some(active) = ledger.proof_ids_below(who, count / 8)
+            if count < 4096
+                || ledger
+                    .visit_proof_ids_below(who, count / 8, |id| {
+                        if let Some(i) = id.strip_prefix(&self.prefix).and_then(|s| self.ids.position(s)) {
+                            consider(i, id);
+                        }
+                    })
+                    .is_none()
             {
-                for id in active {
-                    if let Some(i) = id.strip_prefix(&self.prefix).and_then(|s| self.ids.position(s)) {
-                        consider(i, &id);
-                    }
-                }
-            } else {
                 let mut buffer = lines::Name::default();
                 for i in 0..count {
                     consider(i, self.ids.get(&self.prefix, i).resolve(&mut buffer));
