@@ -63,15 +63,18 @@ impl Buyer {
     fn prepare(&mut self, open: &[String]) -> (Vec<String>, Value) {
         let (ids, pay) = if self.mode == Mode::Group {
             let half = open.len().div_ceil(2);
-            let plans: Vec<_> = open.chunks(half).enumerate().map(|(slot, ids)| {
-                json!({"slot":slot,"candidates":ids,"unit_cost":1,"min_margin":1,"limit":half})
-            }).collect();
+            let plans: Vec<_> = open
+                .chunks(half)
+                .enumerate()
+                .map(|(slot, ids)| json!({"slot":slot,"candidates":ids,"unit_cost":1,"min_margin":1,"limit":half}))
+                .collect();
             let plan = self.agent.call("prepare_group", json!({"plans":plans,"range_ids":true,"group_ticket":true}));
             let ids = plan["results"].as_array().unwrap().iter().flat_map(planned).collect();
             (ids, json!({"tickets":plan["group_ticket"],"range_ids":true}))
         } else {
             let next = matches!(self.mode, Mode::SummaryNext | Mode::EarningsNext);
-            let mut args = json!({"prepare":true,"candidates":open,"unit_cost":1,"min_margin":1,"limit":self.n,"range_ids":true});
+            let mut args =
+                json!({"prepare":true,"candidates":open,"unit_cost":1,"min_margin":1,"limit":self.n,"range_ids":true});
             if next {
                 args["retain"] = true.into();
             }
@@ -147,11 +150,16 @@ fn settle(mode: Mode, fault: Fault, n: usize) -> Cost {
         assert_eq!(paid["status"], "paid");
         if fault == Some(Fault::Receipt) {
             // On the wire this is what attach_earnings answers when the ledger can't give the receipt.
-            let rows = if mode == Mode::Group { paid["results"].as_array_mut().unwrap() } else { std::slice::from_mut(&mut paid) };
+            let rows = if mode == Mode::Group {
+                paid["results"].as_array_mut().unwrap()
+            } else {
+                std::slice::from_mut(&mut paid)
+            };
             let mut from = 0;
             let count = rows.len();
             for row in rows {
-                let to = if count == 1 { ids.len() } else { from + row["earnings"]["count"].as_u64().unwrap() as usize };
+                let to =
+                    if count == 1 { ids.len() } else { from + row["earnings"]["count"].as_u64().unwrap() as usize };
                 let fields = row.as_object_mut().unwrap();
                 fields.remove("earnings");
                 fields.remove("next");
@@ -165,8 +173,11 @@ fn settle(mode: Mode, fault: Fault, n: usize) -> Cost {
         let rows = paid["results"].as_array().map_or(std::slice::from_ref(&paid), Vec::as_slice);
         let failed = rows.iter().any(|row| row.get("earnings_error").is_some() || row.get("reconcile_ids").is_some());
         let settled = if failed {
-            let named: Vec<String> =
-                rows.iter().filter(|row| row["reconcile_ids"].is_string()).flat_map(|row| expand(&row["reconcile_ids"])).collect();
+            let named: Vec<String> = rows
+                .iter()
+                .filter(|row| row["reconcile_ids"].is_string())
+                .flat_map(|row| expand(&row["reconcile_ids"]))
+                .collect();
             buyer.reconcile(if named.is_empty() { &ids } else { &named })
         } else {
             ids
@@ -203,7 +214,11 @@ fn failed_payouts_name_every_job_to_review_and_pay_each_once() {
     for mode in MODES {
         for fault in FAULTS {
             let cost = extra(mode, fault, 8);
-            assert_eq!((cost.again == 0, cost.calls == 0), (fault == Fault::None, fault == Fault::None), "{mode:?} {fault:?}");
+            assert_eq!(
+                (cost.again == 0, cost.calls == 0),
+                (fault == Fault::None, fault == Fault::None),
+                "{mode:?} {fault:?}"
+            );
             assert!(cost.again <= 16 && cost.calls <= 4, "{mode:?} {fault:?} {cost:?}");
         }
     }
