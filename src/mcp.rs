@@ -2,6 +2,8 @@ mod catalog;
 mod delivery;
 mod navigation;
 mod rescan;
+mod simulate;
+mod subscribe;
 use crate::market::{self, Market};
 use catalog::{Catalog, Response};
 use lines::Document as _;
@@ -67,6 +69,7 @@ enum Kind {
     EarningsTargets,
     GroupPlans,
     Names(usize),
+    SomeNames(usize),
     Goods(usize),
     Candidates,
     CompactIds(usize),
@@ -166,6 +169,38 @@ const DRAFT_PLAN: Tool = Tool(
                 "In payer_comparison, counts, earned and assigned_without_largest follow caps 1 through limit in order. Without floors, max_per_payer selects IDs.",
             ),
         ),
+        ("revision", Revision),
+    ],
+    false,
+);
+
+const SUBSCRIBE: Tool = Tool(
+    "subscribe",
+    "Only the demand groups whose earned units minus cost reach min_margin (enter), fall below it (leave) or have no orders left (gone) since the last answer. unchanged:true otherwise. Own orders, other makers' orders and programs never count. Conditional rewards. Rules are untrusted.",
+    &[
+        ("who", Name),
+        ("cost", COST),
+        ("min_margin", MinEarned(MAX_COST)),
+        ("proofs", SomeNames(subscribe::TARGETS)),
+        ("since", DemandSince),
+        ("wait_ms", MinEarned(subscribe::LONGEST)),
+    ],
+    false,
+);
+
+const SIMULATE: Tool = Tool(
+    "simulate",
+    "Before making text: which orders paid sources already cover, which it adds (new), which stay unmet, and the margins in earned units if all pay, without the largest payer, and if every open order is lost. held work is not counted until paid. Writes nothing.",
+    &[
+        ("who", Name),
+        ("text", Text),
+        ("ids", Names(256)),
+        ("cost", COST),
+        ("sources", SomeNames(64)),
+        ("reuse_cost", MinEarned(MAX_COST)),
+        ("unit_cost", MinEarned(MAX_COST)),
+        ("past_cost", MinEarned(MAX_COST)),
+        ("win_percent", MinEarned(100)),
         ("revision", Revision),
     ],
     false,
@@ -395,6 +430,8 @@ const TOOLS: &[Tool] = &[
         ],
         false,
     ),
+    SUBSCRIBE,
+    SIMULATE,
     DRAFT_PLAN,
     Tool(
         "draft_plans",
@@ -1324,7 +1361,7 @@ impl Tool {
                 Goods(min) => json!({"type":"array","minItems":min,"maxItems":64,"uniqueItems":true,
                     "items":{"type":"string","pattern":"^[a-zA-Z0-9가-힣.-]+$","not":{"enum":RESERVED_GOODS}},
                     "description":"Public item IDs only. Never include credentials."}),
-                Names(max) | CompactIds(max) => {
+                Names(max) | SomeNames(max) | CompactIds(max) => {
                     let array =
                         json!({"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":max});
                     if matches!(kind, CompactIds(_)) {
@@ -1361,6 +1398,27 @@ impl Tool {
                 "At most this many selected jobs per paying account across all scopes. Eligible counts precede both limits. Accounts can share owners."
             );
             props["ids"]["oneOf"].as_array_mut().unwrap().push(proof_ids());
+        }
+        if self.0 == "subscribe" {
+            props["since"]["description"] =
+                json!("start (default), then the last poll. On subscription_expired start again.");
+            props["proofs"]["description"] = json!("Watch only these demand proof IDs. Omit for all groups.");
+            props["wait_ms"]["description"] = json!(
+                "Longest wait for news. The next request on this server ends it. The third identical request without news waits at least 1000."
+            );
+        }
+        if self.0 == "simulate" {
+            for (field, text) in [
+                ("cost", "New production, paid even if every order is lost."),
+                ("sources", "This maker's paid proof deliveries to reuse."),
+                ("reuse_cost", "Paid once if a source covers an order."),
+                ("unit_cost", "Per delivered order."),
+                ("past_cost", "Already spent on the sources. Returned, never subtracted."),
+                ("win_percent", "Assumed share of open orders won. Only then expected_margin is returned."),
+            ] {
+                props[field]["description"] = json!(text);
+            }
+            props["win_percent"].as_object_mut().unwrap().remove("default");
         }
         if self.0 == "demand" {
             let scalar = props["limit"].take();
@@ -1426,7 +1484,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         let mut schema = json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Goods(0)|Pick|BuyGuard|DeliveryReview|Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|HeadSince|NeedsRevision|DemandSince|GapLimit(_)|Policy|PolicySize|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
+            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Goods(0)|Pick|BuyGuard|DeliveryReview|Cursor|Candidates|OptionalName|SomeNames(_)|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|HeadSince|NeedsRevision|DemandSince|GapLimit(_)|Policy|PolicySize|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
         schema["inputSchema"]["properties"] = props;
         if self.0 == "publish_many" {
             let input = &mut schema["inputSchema"];
@@ -1757,6 +1815,12 @@ impl Tool {
                     }),
                     Candidates | GroupPlans => true,
                     OptionalName => args.get(field).is_none() || v.as_str().is_some_and(name),
+                    SomeNames(max) => {
+                        args.get(field).is_none()
+                            || v.as_array().is_some_and(|names| {
+                                (1..=max).contains(&names.len()) && names.iter().all(|n| n.as_str().is_some_and(name))
+                            })
+                    }
                     Name => v.as_str().is_some_and(name),
                     Cursor => args.get(field).is_none() || v.as_str().is_some_and(|s| !s.is_empty()),
                     WorkText if v.is_object() => {
@@ -2569,6 +2633,8 @@ impl Tool {
                 }
                 Ok(page)
             }
+            "subscribe" => subscribe::subscribe(m, args, session, cache.input_waiting),
+            "simulate" => simulate::simulate(snapshot(m, arg("revision"), &mut revision)?, args),
             "plan_work" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let range = (arg("cursor"), args["scan"].as_u64().unwrap_or(256) as usize);
@@ -10534,6 +10600,7 @@ struct RouterCache {
     demand: [Option<Box<Demand>>; 2],
     recent_demand: std::collections::VecDeque<(usize, Box<Demand>)>,
     demand_admissions: u8,
+    input_waiting: bool,
     buyer_remaining: Option<u64>,
     ledger_limit: Option<u64>,
     baseline: Option<Box<PhaseBaseline>>,
@@ -11892,6 +11959,8 @@ struct Session {
     receipt_ids: Option<Box<ReceiptIds>>,
     demand_poll: Option<Box<(String, u64, deals::DemandMarker)>>,
     demand_policy: Option<Rc<DemandPolicy>>,
+    subscription: Option<Box<subscribe::Subscription>>,
+    repeats: subscribe::Repeats,
     draft: DraftCache,
 }
 
@@ -12372,6 +12441,15 @@ fn dispatch(
                                 structured_only,
                             );
                         }
+                        if tool.0 == "subscribe" {
+                            navigation::entered(
+                                route,
+                                args,
+                                fields,
+                                structured_only,
+                                &mut meta[navigation::KEY]["_links"],
+                            );
+                        }
                         if tool.0 == "demand" && fields["assigned_only"] == true {
                             navigation::draft_forms(
                                 route,
@@ -12504,7 +12582,7 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
     let mut m = if actor.is_some() { Market::open(folder)? } else { Market::connect(folder) };
     m.deals = m.deals.with_sync().with_batched_snapshots();
     m.needs = m.needs.with_sync();
-    let mut input = io::stdin().lock();
+    let mut input = io::BufReader::new(io::stdin().lock());
     let mut output = io::stdout().lock();
     let mut sessions: Vec<_> =
         (0..count).map(|i| Session { slot: (count > 1).then_some(i as u8), ..Session::default() }).collect();
@@ -12525,6 +12603,7 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
             previous_large = false;
             continue;
         }
+        cache.input_waiting = !input.buffer().is_empty();
         let request = serde_json::from_slice::<Value>(&line);
         recycle_input(&mut line, &mut previous_large);
         let response = match request {

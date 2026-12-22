@@ -115,6 +115,21 @@ mod tests {
     }
 
     #[test]
+    fn a_subscription_applies_changes_without_visiting_orders() {
+        let folder = Folder::new("subscribe", &orders(600, 5, 4));
+        let (mut m, mut session) = (folder.market(), Session::default());
+        let mut args = json!({"who":"m","cost":0,"min_margin":100_000,"since":"start"});
+        let mut ask =
+            |m: &mut Market, args: &Value| counted(|| subscribe::subscribe(m, args, &mut session, true).unwrap());
+        let (page, visits) = ask(&mut m, &args);
+        assert!(page["changes"] == json!([]) && visits >= 400);
+        args["since"] = page["poll"].clone();
+        folder.append(&format!("offer big p1 200000 m {}\n", proof("has g2")));
+        let (page, visits) = ask(&mut m, &args);
+        assert_eq!((&page["changes"][0]["reason"], visits), (&json!("enter"), 0));
+    }
+
+    #[test]
     #[ignore = "a measurement"]
     fn the_price_of_reading_a_million_orders() {
         const ORDERS: usize = 1_000_000;

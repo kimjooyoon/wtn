@@ -114,3 +114,96 @@ fn the_price_of_changed_limits_new_orders_and_cancellations() {
         }
     }
 }
+
+const HELLO: &str = "68656c6c6f";
+
+#[test]
+fn three_orders_earn_65_or_10_or_lose_the_whole_production() {
+    let mut data = check("has hello");
+    for p in ["a", "b", "c"] {
+        data += &format!("deposit {p} 1000\noffer {p}1 {p} 60 {}\n", proof("has hello"));
+    }
+    let market = Market::new("scenarios", &data);
+    let mut agent = Agent::new(&market.0, &[]);
+    let mut args = json!({"who":"m","text":"hello","ids":["a1","b1","c1"],"cost":100,"unit_cost":2});
+    let page = agent.ok("simulate", args.clone());
+    assert_eq!(page["new"], json!(["a1", "b1", "c1"]));
+    assert_eq!(
+        page["make"],
+        json!({"earned":171,"cost":106,"margin":65,"margin_without_largest_payer":10,"margin_if_open_lost":-100})
+    );
+    args["win_percent"] = 50.into();
+    assert_eq!(agent.ok("simulate", args.clone())["make"]["expected_margin"], -18, "82.5 of 165, less 100");
+    market.append(&format!("offer a2 a 60 m {}\n", proof("has hello")));
+    args["ids"] = json!(["a1", "b1", "c1", "a2"]);
+    let page = agent.ok("simulate", args.clone());
+    assert_eq!(page["make"]["margin"], 120);
+    assert_eq!(page["make"]["margin_without_largest_payer"], 10, "both orders of a leave together");
+    assert_eq!(page["make"]["margin_if_open_lost"], 57 - 2 - 100);
+    args["cost"] = 0.into();
+    assert_eq!(agent.ok("simulate", args)["make"]["margin"], 220);
+}
+
+#[test]
+fn every_order_is_in_one_set_or_excluded_for_a_reason() {
+    let program = "0061736d0100000001070160027f7f017f030201000503010001071202066d656d6f7279020005636865636b00000a22012000200141024620002d000041014b20002d000020002d00016c41dd014671710b";
+    let judge = "check-26f6687f4fdabf869184130edf4a428a548b89c6c11d74f2b9ab799a51b95d0d";
+    let mut data = check("has hello") + &check("has v2") + &check("has old") + &format!("check {program}\n");
+    data += "deposit a 1000\ndeposit m 1000\ngrant gift 500\n";
+    let (hello, v2, old) = (proof("has hello"), proof("has v2"), proof("has old"));
+    data += &format!("offer src a 20 {old}\nprove src m 6f6c64\noffer done a 20 {hello}\nprove done n {HELLO}\n");
+    data +=
+        &format!("offer fits a 20 {hello}\noffer again a 20 m {old}\noffer newer a 20 {v2}\noffer prog a 20 {judge}\n");
+    data += &format!("offer free gift 60 {hello}\noffer mine m 20 {hello}\noffer rival a 20 n {hello}\n");
+    data += "offer opinion a 20\noffer held a 20\nclaim held m\n";
+    let market = Market::new("sets", &data);
+    let ids = ["fits", "again", "newer", "prog", "free", "mine", "rival", "opinion", "held", "done", "none", "fits"];
+    let mut args = json!({"who":"m","text":"hello","ids":ids,"cost":10,"sources":["src"],"reuse_cost":3,"past_cost":500,"unit_cost":1});
+    let mut agent = Agent::new(&market.0, &[]);
+    let page = agent.ok("simulate", args.clone());
+    assert_eq!(
+        json!([page["covered"], page["new"], page["unmet"], page["held"]]),
+        json!([["again"], ["fits"], ["newer"], ["held"]])
+    );
+    let reasons = json!({"duplicate":["fits"],"free_only":["free"],"judged":["opinion"],"missing":["none"],
+        "other_maker":["rival"],"own":["mine"],"paid":["done"],"program":["prog"]});
+    assert_eq!(page["excluded"], reasons);
+    assert_eq!(page["past_cost"], 500, "told apart, not subtracted");
+    assert_eq!(page["reuse"]["margin"], 19 - 3 - 1);
+    assert_eq!(page["make"]["margin"], 2 * 19 - 13 - 2);
+    assert_eq!(page["gain"], 19 - 1 - 10);
+    args["revision"] = "latest".into();
+    let revision = agent.ok("simulate", args.clone())["revision"].clone();
+    market.append(&format!("offer late a 20 {hello}\n"));
+    args["revision"] = revision;
+    let stale = agent.call("simulate", args.clone());
+    assert!(stale["result"]["content"][0]["text"].as_str().unwrap().starts_with("ledger_changed"));
+    args["revision"] = "latest".into();
+    args["sources"] = json!(["done"]);
+    assert_eq!(agent.call("simulate", args)["result"]["isError"], true, "another maker's source");
+}
+
+#[test]
+fn a_simulation_changes_nothing_and_equals_the_earnings_of_the_delivery() {
+    let (hello, old) = (proof("has hello"), proof("has old"));
+    let mut data =
+        check("has hello") + &check("has old") + "deposit a 1000\ndeposit b 1000\ngrant b 40\ndeposit m 50\n";
+    data += &format!("offer src a 20 {old}\nprove src m 6f6c64\n");
+    data += &format!("offer n1 a 61 {hello}\noffer n2 b 77 m {hello}\noffer o1 a 33 {old}\noffer o2 b 45 m {old}\n");
+    let market = Market::new("settled", &data);
+    let mut agent = Agent::new(&market.0, &["--as", "m"]);
+    let people = json!({"people":["a","b","m"]});
+    let state = |agent: &mut Agent| {
+        let phases = agent.ok("phases", json!({"ids":["src","n1","n2","o1","o2"]}));
+        (agent.ok("balances", people.clone()), phases, market.ledger().claims().len())
+    };
+    let before = (state(&mut agent), std::fs::read(market.0.join("market.deals")).unwrap());
+    let args = json!({"who":"m","text":"hello","ids":["n1","n2","o1","o2"],"cost":40,"unit_cost":3,"sources":["src"],"reuse_cost":5});
+    let page = agent.ok("simulate", args);
+    assert_eq!(before, (state(&mut agent), std::fs::read(market.0.join("market.deals")).unwrap()));
+    agent.ok("give_many", json!({"ids":page["new"],"text":"hello"}));
+    agent.ok("reuse_many", json!({"ids":page["covered"],"source":"src"}));
+    let paid = agent.ok("earnings", json!({"who":"m","ids":["n1","n2","o1","o2"],"cost":40 + 5 + 4 * 3}));
+    let difference = paid["margin"].as_i64().unwrap() - page["make"]["margin"].as_i64().unwrap();
+    assert_eq!((difference, &paid["earned"]), (0, &page["make"]["earned"]));
+}
