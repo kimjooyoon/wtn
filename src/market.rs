@@ -780,16 +780,25 @@ impl Order {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Quote {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "t")]
     stable_from: Option<u64>,
+    #[serde(rename = "p")]
     payer: String,
+    #[serde(rename = "o")]
     offers: Vec<String>,
+    #[serde(rename = "c")]
     cost: u64,
+    #[serde(rename = "s")]
     stake: u64,
+    #[serde(rename = "b")]
     balance: u64,
+    #[serde(rename = "f")]
     free: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "w")]
     warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "r")]
     refused: Option<String>,
 }
 

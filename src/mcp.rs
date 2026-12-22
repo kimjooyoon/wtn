@@ -11631,7 +11631,9 @@ impl Quotes {
             if let Some(policy) = pick {
                 let Payload::CompactQuotes { items, positions, fields } = page else { unreachable!() };
                 let result = pick_quote(&items, &positions, fields, policy)?;
-                if overflow && let Payload::Plain(answer) = &result {
+                if (overflow || items.len() >= 32)
+                    && let Payload::Plain(answer) = &result
+                {
                     let key = pick_key();
                     let size = key.len() + json_bytes(answer);
                     if size <= 8192 {
@@ -18216,5 +18218,40 @@ fn crowded_pick_binds_both_revisions_buyer_policy_and_order() {
         json!([" # b0b isn't bob"])
     );
     assert!(cache.picked.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn distinct_sellers_fit_one_slot_with_a_guarded_pick() {
+    let dir = std::env::temp_dir().join(format!("wtn-distinct-page-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut catalog = String::new();
+    let mut funds = String::from("deposit buyer 90000\n");
+    let mut names = Vec::new();
+    let mut sellers = Vec::new();
+    for i in 0..64 {
+        let seller = format!("vendor{i:03}");
+        catalog += &format!("product p{i} by {seller} gives g{i} cost={}\nneed task{i} by buyer wants g{i}\n", 66 - i);
+        funds += &format!("deposit {seller} 90000\n");
+        names.push(format!("task{i}"));
+        sellers.push(seller);
+    }
+    std::fs::write(dir.join("market.needs"), catalog).unwrap();
+    std::fs::write(dir.join("market.deals"), funds).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut cache = Quotes::default();
+    let page = json!({"needs":names,"compact":true,"factor":true});
+    let expected = cache.answer(&mut market, &page, 1).unwrap();
+    assert_eq!(cache.entries.len(), 64);
+    let pick =
+        json!({"needs":names,"pick":{"payer":"buyer","max_cost":100,"max_stake":100,"reserve":1000,"sellers":sellers}});
+    let selected = cache.answer(&mut market, &pick, 1).unwrap();
+    assert_eq!(selected["winner"], expected["items"][63]);
+    assert_eq!(selected["eligible"], 64);
+    let (key, answer) = cache.picked.as_ref().unwrap();
+    assert!(cache.bytes + cache.aliases.len() + key.len() + answer.len() <= 8192);
+    assert_eq!(cache.entries.len(), 64);
+    assert_eq!(cache.answer(&mut market, &pick, 1).unwrap(), selected);
+    assert_eq!(cache.answer(&mut market, &page, 1).unwrap(), expected);
     std::fs::remove_dir_all(dir).unwrap();
 }
