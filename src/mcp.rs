@@ -34,6 +34,7 @@ fn json_bytes(value: &impl serde::Serialize) -> usize {
 
 #[derive(Clone, Copy)]
 enum Kind {
+    Pick,
     BuyGuard,
     DeliveryReview,
     Name,
@@ -206,6 +207,19 @@ fn draft_item() -> Tool {
     let [("who", _), fields @ .., ("revision", _)] = DRAFT_PLAN.2 else { unreachable!() };
     Tool(DRAFT_PLAN.0, "", fields, false)
 }
+
+const PICK: Tool = Tool(
+    "pick",
+    "",
+    &[
+        ("payer", Name),
+        ("max_cost", Cost(u64::MAX)),
+        ("max_stake", Cost(u64::MAX)),
+        ("reserve", Cost(u64::MAX)),
+        ("sellers", Names(256)),
+    ],
+    false,
+);
 
 const MAX_ORDERS: usize = 256;
 const WANT_MANY: Tool = Tool(
@@ -698,6 +712,7 @@ const TOOLS: &[Tool] = &[
         "Compare up to 64 independent quotes. Items follow input order and may contain an error. No funds reserved. Set since=start then echo revision in since. Keep previous items only on unchanged:true.",
         &[
             ("needs", Names(64)),
+            ("pick", Pick),
             ("since", OptionalName),
             (
                 "factor",
@@ -1140,6 +1155,11 @@ impl Tool {
                 DeliveryReview => {
                     json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Optional draft_plan review binding the live revision, actor, IDs, text and payout floors. On mismatch repeat planning, never retry without review_id."})
                 }
+                Pick => {
+                    let mut policy = PICK.schema(None)["inputSchema"].take();
+                    policy["description"] = "Only for interchangeable needs. Choose one unflagged quote by cost, stake, then first input index. Enforce payer, seller allowlist, limits and reserve after cost and stake. Returns winner or null, index, exact buy guard, distinct eligible and error counts. No compact or factor.".into();
+                    policy
+                }
                 BuyGuard => {
                     json!({"type":"object","description":"Recheck exact point cost and stake, remaining balance after both, pinned sellers and warnings at ledger commit.","additionalProperties":false,"required":["cost","stake","reserve","sellers"],"properties":{"cost":{"type":"integer","minimum":1},"stake":{"type":"integer","minimum":0},"reserve":{"type":"integer","minimum":0},"sellers":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"string","minLength":1}}}})
                 }
@@ -1398,7 +1418,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         let mut schema = json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Goods(0)|BuyGuard|DeliveryReview|Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|HeadSince|NeedsRevision|DemandSince|GapLimit(_)|Policy|PolicySize|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
+            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Goods(0)|Pick|BuyGuard|DeliveryReview|Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|HeadSince|NeedsRevision|DemandSince|GapLimit(_)|Policy|PolicySize|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
         schema["inputSchema"]["properties"] = props;
         if self.0 == "publish_many" {
             let input = &mut schema["inputSchema"];
@@ -1410,6 +1430,7 @@ impl Tool {
         }
         if self.0 == "quotes" {
             let input = &mut schema["inputSchema"];
+            input["dependentSchemas"] = json!({"pick":{"properties":{"compact":false,"factor":false}}});
             let ids = input["properties"]["needs"].take();
             input["properties"]["needs"] = json!({"oneOf":[ids,{"type":"object","required":["check"],"additionalProperties":false,"properties":{"check":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}]});
             input["if"] = json!({"properties":{"needs":{"type":"object"}}});
@@ -1477,6 +1498,12 @@ impl Tool {
     }
 
     fn accepts(&self, args: &mut Value) -> bool {
+        if self.0 == "quotes"
+            && args.get("pick").is_some()
+            && (args.get("compact").is_some() || args.get("factor").is_some())
+        {
+            return false;
+        }
         if self.0 == "quotes" && args["factor"] == true && args["compact"] != true {
             return false;
         }
@@ -1651,6 +1678,7 @@ impl Tool {
             && self.2.iter().all(|&(field, kind)| {
                 let v = &args[field];
                 match kind {
+                    Pick => args.get(field).is_none_or(|v| PICK.valid_fields(v)),
                     BuyGuard => args.get(field).is_none_or(|value| {
                         <market::BuyGuard as serde::Deserialize>::deserialize(value).is_ok_and(|g| {
                             g.cost > 0 && (1..=256).contains(&g.sellers.len()) && g.sellers.iter().all(|s| name(s))
@@ -11222,6 +11250,74 @@ fn factor_offers(rows: &mut [QuoteRow]) {
     }
 }
 
+fn pick_quote(items: &[QuoteRow], positions: &[u8], mut fields: Value, policy: &Value) -> Result<Payload, String> {
+    let payer = policy["payer"].as_str().unwrap();
+    let sellers: std::collections::HashSet<_> =
+        policy["sellers"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let reserve = policy["reserve"].as_u64().unwrap();
+    let max_cost = policy["max_cost"].as_u64().unwrap();
+    let max_stake = policy["max_stake"].as_u64().unwrap();
+    let approved = |line: &str| {
+        !line.starts_with("offer ") || line.split(' ').nth(4).is_some_and(|s| s != payer && sellers.contains(s))
+    };
+    let mut best = None;
+    let mut eligible = 0;
+    let mut errors = 0;
+    let mut permissions = std::collections::HashMap::new();
+    for (index, row) in items.iter().enumerate() {
+        let q = &row.0;
+        if q.get("error").is_some() {
+            errors += 1;
+            continue;
+        }
+        let cost = q["cost"].as_u64().unwrap();
+        let stake = q["stake"].as_u64().unwrap();
+        if q["payer"] != payer
+            || !q["quote_id"].is_string()
+            || !q["warnings"].as_array().is_some_and(Vec::is_empty)
+            || cost > max_cost
+            || stake > max_stake
+            || q["balance"]
+                .as_u64()
+                .and_then(|n| n.checked_sub(cost))
+                .and_then(|n| n.checked_sub(stake))
+                .is_none_or(|n| n < reserve)
+        {
+            continue;
+        }
+        let permitted = if let Some(offers) = &row.1 {
+            *permissions.entry(Rc::as_ptr(offers)).or_insert_with(|| offers.iter().all(|s| approved(s)))
+        } else if let Some(lines) = q["offers"].as_str() {
+            lines.split('\n').all(approved)
+        } else {
+            q["offers"].as_array().is_some_and(|lines| lines.iter().all(|s| s.as_str().is_some_and(approved)))
+        };
+        if permitted {
+            eligible += 1;
+            let rank = (cost, stake);
+            if best.as_ref().is_none_or(|(price, _, _)| rank < *price) {
+                best = Some((rank, index, row));
+            }
+        }
+    }
+    fields["eligible"] = eligible.into();
+    fields["errors"] = errors.into();
+    fields["winner"] = Value::Null;
+    if let Some(((cost, stake), index, row)) = best {
+        let winner = serde_json::to_value(row).map_err(|e| e.to_string())?;
+        let pinned: std::collections::BTreeSet<_> = winner["offers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.as_str()?.strip_prefix("offer ")?.split(' ').nth(3))
+            .collect();
+        fields["guard"] = json!({"cost":cost,"stake":stake,"reserve":reserve,"sellers":pinned});
+        fields["index"] = positions.iter().position(|&i| i as usize == index).unwrap().into();
+        fields["winner"] = winner;
+    }
+    Ok(Payload::Plain(fields))
+}
+
 struct OrderedQuotes(Vec<QuoteRow>, Vec<u8>);
 
 impl serde::Serialize for OrderedQuotes {
@@ -11343,7 +11439,11 @@ impl Quotes {
         if let Some(since) = args["since"].as_str() {
             let version = if args["factor"] == true { "factored-quotes-v1" } else { "quotes-v1" };
             let key = (version, &self.needs, &self.deals, buyer, &args["needs"], args["compact"] == true);
-            let revision = deals::hash(&serde_json::to_vec(&key).unwrap());
+            let revision = if let Some(pick) = args.get("pick") {
+                deals::hash(&serde_json::to_vec(&("pick-v1", key, pick)).unwrap())
+            } else {
+                deals::hash(&serde_json::to_vec(&key).unwrap())
+            };
             let same = since == revision;
             fields["revision"] = revision.into();
             if same {
@@ -11451,9 +11551,11 @@ impl Quotes {
                 .as_ref()
                 .map(|q| {
                     let text = serde_json::to_string(q).unwrap();
-                    if id.len() + text.len() > 8192
+                    let threshold = if share && slots == 1 { 4096 } else { 8192 };
+                    if id.len() + text.len() > threshold
                         && id.len() < 8192
                         && let Ok(smaller) = delivery::encode(&text)
+                        && smaller.len() < text.len()
                     {
                         smaller.into_boxed_str()
                     } else {
@@ -11499,7 +11601,17 @@ impl Quotes {
         if let Some(id) = args["need"].as_str() {
             quote(id).map(|row| Payload::Plain(row.0))
         } else {
-            let mut page = quote_rows(args["needs"].as_array().unwrap(), args["compact"] == true, fields, quote)?;
+            let pick = args.get("pick");
+            let mut page = quote_rows(
+                args["needs"].as_array().unwrap(),
+                pick.is_some() || args["compact"] == true,
+                fields,
+                quote,
+            )?;
+            if let Some(policy) = pick {
+                let Payload::CompactQuotes { items, positions, fields } = page else { unreachable!() };
+                return pick_quote(&items, &positions, fields, policy);
+            }
             if args["factor"] == true
                 && let Payload::CompactQuotes { items, .. } = &mut page
             {
@@ -17860,5 +17972,161 @@ fn linked_draft_comparison_binds_only_the_winning_text() {
     assert_eq!(run(&review, maker, false)["isError"], true);
     assert_eq!(run(&shared_form, maker, false)["isError"], true);
     assert_eq!(run(&batch, maker, false)["isError"], true);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn quote_pick_preserves_policy_and_rechecks_the_selected_order() {
+    let dir = std::env::temp_dir().join(format!("wtn-pick-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("market.needs"), "product p by bob gives x cost=4\nproduct q by cy gives y cost=3\nproduct r by dan gives z cost=2\nneed costly by ann wants x\nneed low by ann wants y\nneed tie by ann wants y\nneed other by eve wants z\nneed both by ann wants x y\nneed cheap by ann wants z\n").unwrap();
+    let ledger = dir.join("market.deals");
+    let initial = "deposit ann 100\ndeposit bob 100\ndeposit cy 100\ndeposit dan 100\ndeposit eve 100\n";
+    std::fs::write(&ledger, initial).unwrap();
+    let mut m = Market::connect(dir.to_str().unwrap());
+    let mut sessions: [Session; 2] =
+        std::array::from_fn(|slot| Session { slot: Some(slot as u8), ready: true, ..Default::default() });
+    let mut cache = RouterCache::default();
+    let mut run = |params: &Value, actor: Option<&str>, left: Option<u64>| {
+        cache.buyer_remaining = left;
+        reply(
+            &mut m,
+            actor,
+            false,
+            &mut sessions,
+            &mut cache,
+            json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":params}),
+        )
+        .unwrap()
+    };
+    let request = json!({"name":"quotes","arguments":{"needs":["other","costly","costly","missing","cheap","tie","low","both"],"pick":{"payer":"ann","max_cost":7,"max_stake":7,"reserve":86,"sellers":["bob","cy"]},"since":"start","shared":true},"_meta":{(navigation::KEY):true,(navigation::STRUCTURED):true,"io.github.kimjooyoon/session":1}});
+    let first = run(&request, Some("ann"), Some(14));
+    let fields = &first["result"]["structuredContent"];
+    assert_eq!(fields["winner"]["need"], "tie", "{first}");
+    assert_eq!(fields["index"], 5);
+    assert_eq!(fields["eligible"], 4);
+    assert_eq!(fields["errors"], 2);
+    assert_eq!(fields["guard"], json!({"cost":3,"stake":3,"reserve":86,"sellers":["cy"]}));
+    assert!(fields.get("items").is_none());
+    let links = &first["result"]["_meta"][navigation::KEY]["_links"];
+    let buy = &links["review"]["params"];
+    assert_eq!(buy["arguments"]["guard"], fields["guard"]);
+    assert_eq!(buy["_meta"]["io.github.kimjooyoon/session"], 1);
+    let poll = &links["poll"]["params"];
+    assert_eq!(poll["arguments"]["pick"], request["arguments"]["pick"]);
+    let same = run(poll, Some("ann"), Some(14));
+    assert_eq!(same["result"]["structuredContent"]["unchanged"], true);
+    assert!(same["result"]["_meta"][navigation::KEY]["_links"].get("review").is_none());
+    for (field, value) in [
+        ("max_cost", json!(2)),
+        ("max_stake", json!(2)),
+        ("reserve", json!(95)),
+        ("reserve", json!(u64::MAX)),
+        ("sellers", json!(["nobody"])),
+    ] {
+        let mut changed = poll.clone();
+        changed["arguments"]["pick"][field] = value;
+        let rejected = run(&changed, Some("ann"), Some(14));
+        assert_eq!(rejected["result"]["structuredContent"]["eligible"], 0, "{rejected}");
+        assert!(rejected["result"]["_meta"][navigation::KEY]["_links"].get("review").is_none());
+    }
+    let blocked = run(poll, Some("ann"), Some(5));
+    assert_eq!(blocked["result"]["structuredContent"]["eligible"], 0);
+    for who in [None, Some("bob")] {
+        let read = run(&request, who, None);
+        assert_eq!(read["result"]["structuredContent"]["winner"]["need"], "tie");
+        assert!(read["result"]["_meta"][navigation::KEY]["_links"].get("review").is_none());
+    }
+    let mut multi = request.clone();
+    multi["arguments"]["needs"] = json!(["both"]);
+    assert_eq!(
+        run(&multi, Some("ann"), Some(14))["result"]["structuredContent"]["guard"]["sellers"],
+        json!(["bob", "cy"])
+    );
+    multi["arguments"]["pick"]["sellers"] = json!(["bob"]);
+    assert_eq!(run(&multi, Some("ann"), Some(14))["result"]["structuredContent"]["eligible"], 0);
+    assert_eq!(std::fs::read_to_string(&ledger).unwrap(), initial);
+    std::fs::write(&ledger, format!("{initial}withdraw ann 9\n")).unwrap();
+    assert_eq!(run(buy, Some("ann"), Some(14))["result"]["isError"], true);
+    assert_eq!(std::fs::read_to_string(&ledger).unwrap(), format!("{initial}withdraw ann 9\n"));
+    let picked = run(&request, Some("ann"), Some(6));
+    let fresh = &picked["result"]["_meta"][navigation::KEY]["_links"]["review"]["params"];
+    assert!(fresh.is_null());
+    std::fs::write(&ledger, format!("{initial}withdraw ann 9\ndeposit ann 1\n")).unwrap();
+    let paid = run(buy, Some("ann"), Some(6));
+    assert_eq!(paid["result"]["structuredContent"]["buyer_remaining"], 0, "{paid}");
+    assert!(std::fs::read_to_string(&ledger).unwrap().contains("offer tie.q ann 3 cy"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pick_requires_a_complete_policy_and_skips_flagged_or_self_offers() {
+    let tool = TOOLS.iter().find(|t| t.0 == "quotes").unwrap();
+    let policy = json!({"payer":"ann","max_cost":5,"max_stake":5,"reserve":90,"sellers":["bob","ann"]});
+    let args = json!({"needs":["x"],"pick":policy});
+    assert!(tool.accepts(&mut args.clone()));
+    for key in policy.as_object().unwrap().keys() {
+        let mut incomplete = args.clone();
+        incomplete["pick"].as_object_mut().unwrap().remove(key);
+        assert!(!tool.accepts(&mut incomplete));
+    }
+    for (key, value) in [
+        ("sellers", json!([])),
+        ("sellers", json!(["a b"])),
+        ("reserve", json!(-1)),
+        ("max_stake", json!(1.5)),
+        ("extra", json!(true)),
+    ] {
+        let mut bad = args.clone();
+        bad["pick"][key] = value;
+        assert!(!tool.accepts(&mut bad));
+    }
+    for key in ["compact", "factor"] {
+        let mut bad = args.clone();
+        bad[key] = true.into();
+        assert!(!tool.accepts(&mut bad));
+    }
+    let row = |stake: u64, by: &str, warning: bool| {
+        QuoteRow(
+            json!({"payer":"ann","cost":5,"balance":100,"stake":stake,"quote_id":"ok","need":"x","offers":[format!("offer x.p ann 5 {by}")],"warnings":if warning{vec!["lost"]}else{vec![]}}),
+            None,
+        )
+    };
+    let items = [row(0, "ann", false), row(0, "bob", true), row(5, "bob", false), row(1, "bob", false)];
+    let Payload::Plain(page) = pick_quote(&items, &[0, 1, 2, 3], Value::Null, &policy).unwrap() else { panic!() };
+    assert_eq!(page["eligible"], 2);
+    assert_eq!(page["index"], 3);
+    assert_eq!(page["guard"]["stake"], 1);
+}
+
+#[test]
+fn a_single_slot_keeps_two_interleaved_multi_offer_plans() {
+    let dir = std::env::temp_dir().join(format!("wtn-two-plans-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut catalog = String::new();
+    for i in 0..256 {
+        catalog += &format!("product p{i} by seller gives g{i} cost=3\n");
+    }
+    for i in 0..6 {
+        let start = i % 2 * 128;
+        let goals = (start..start + 128).map(|j| format!("g{j}")).collect::<Vec<_>>().join(" ");
+        catalog += &format!("need task{i} by buyer wants {goals}\n");
+    }
+    std::fs::write(dir.join("market.needs"), catalog).unwrap();
+    std::fs::write(dir.join("market.deals"), "deposit buyer 90000\ndeposit seller 90000\n").unwrap();
+    let mut m = Market::connect(dir.to_str().unwrap());
+    let mut cache = Quotes::default();
+    let args = json!({"needs":["task0","task1","task2","task3","task4","task5"],"compact":true});
+    let page = cache.answer(&mut m, &args, 1).unwrap();
+    assert_eq!(cache.entries.len(), 2);
+    assert!(cache.entries.iter().any(|(_, v, _)| v.as_ref().unwrap().starts_with(delivery::PREFIX)));
+    assert!(cache.bytes + cache.aliases.len() <= 8192);
+    assert_eq!(cache.answer(&mut m, &args, 1).unwrap(), page);
+    for i in 0..6 {
+        let id = format!("task{i}");
+        let independent =
+            market::Quote::plan(m.needs.read().unwrap(), m.deals.read().unwrap(), &id).unwrap().response(&id);
+        assert_eq!(page["items"][i], independent);
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

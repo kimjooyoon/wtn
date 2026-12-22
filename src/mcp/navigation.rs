@@ -312,6 +312,19 @@ pub(super) fn transitions(
             {
                 links["review"] = call(slot, "buy", json!({"need":value["need"],"quote_id":value["quote_id"]}));
             }
+            "quotes"
+                if write
+                    && value["winner"]["payer"].as_str() == actor
+                    && value["winner"]["quote_id"].is_string()
+                    && value["guard"].is_object() =>
+            {
+                let winner = &value["winner"];
+                links["review"] = call(
+                    slot,
+                    "buy",
+                    json!({"need":winner["need"],"quote_id":winner["quote_id"],"guard":value["guard"]}),
+                );
+            }
             "review_reward"
                 if sponsor
                     && actor.is_some()
