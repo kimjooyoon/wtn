@@ -4,6 +4,7 @@ mod navigation;
 mod rescan;
 mod simulate;
 mod subscribe;
+mod turns;
 use crate::market::{self, Market};
 use catalog::{Catalog, Response};
 use lines::Document as _;
@@ -2638,7 +2639,7 @@ impl Tool {
                 }
                 Ok(page)
             }
-            "subscribe" => subscribe::subscribe(m, args, session, cache.input_waiting),
+            "subscribe" => subscribe::subscribe(m, args, session, cache.input_waiting, cache.inbox.as_deref()),
             "simulate" => simulate::simulate(snapshot(m, arg("revision"), &mut revision)?, args),
             "plan_work" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
@@ -10646,6 +10647,7 @@ struct RouterCache {
     recent_demand: std::collections::VecDeque<(usize, Box<Demand>)>,
     demand_admissions: u8,
     input_waiting: bool,
+    inbox: Option<std::sync::Arc<turns::Inbox>>,
     buyer_remaining: Option<u64>,
     ledger_limit: Option<u64>,
     baseline: Option<Box<PhaseBaseline>>,
@@ -12192,6 +12194,23 @@ fn phase_alerts(m: &mut Market, sessions: &[Session], args: &Value, cache: &mut 
     Ok(result)
 }
 
+// The slot a request is for, or None if it wants no answer.
+fn route(request: &Value, slots: usize) -> Result<Option<usize>, Value> {
+    let id = &request["id"];
+    if request["jsonrpc"] != "2.0"
+        || !request["method"].is_string()
+        || (request.get("id").is_some() && !id.is_string() && !id.is_i64() && !id.is_u64())
+    {
+        return Err(error(&Value::Null, -32600, "Invalid request"));
+    }
+    if request.get("id").is_none() || slots == 1 {
+        return Ok(request.get("id").map(|_| 0));
+    }
+    let slot = request["params"]["_meta"]["io.github.kimjooyoon/session"].as_u64().filter(|&n| n < slots as u64);
+    slot.map(|n| Some(n as usize))
+        .ok_or_else(|| error(id, -32602, "Expected a valid params._meta[io.github.kimjooyoon/session] index"))
+}
+
 fn dispatch(
     m: &mut Market,
     actor: Option<&str>,
@@ -12200,28 +12219,15 @@ fn dispatch(
     cache: &mut RouterCache,
     mut request: Value,
 ) -> Option<Response> {
+    let multiplex = sessions.len() > 1;
+    let slot = match route(&request, sessions.len()) {
+        Ok(slot) => slot?,
+        Err(refusal) => return Some(Response::Json(refusal)),
+    };
     let error = |id: &Value, code, message: &str| Response::Json(error(id, code, message));
     let mut params = request.get_mut("params").map(Value::take).unwrap_or_default();
     let id = &request["id"];
     let method = request["method"].as_str();
-    if request["jsonrpc"] != "2.0"
-        || method.is_none()
-        || (request.get("id").is_some() && !id.is_string() && !id.is_i64() && !id.is_u64())
-    {
-        return Some(error(&Value::Null, -32600, "Invalid request"));
-    }
-    request.get("id")?;
-    let multiplex = sessions.len() > 1;
-    let slot = if !multiplex {
-        0
-    } else {
-        let Some(index) =
-            params["_meta"]["io.github.kimjooyoon/session"].as_u64().filter(|&n| n < sessions.len() as u64)
-        else {
-            return Some(error(id, -32602, "Expected a valid params._meta[io.github.kimjooyoon/session] index"));
-        };
-        index as usize
-    };
     const SLOTS: &str = "io.github.kimjooyoon/initializeSlots";
     const NAMES: &str = "io.github.kimjooyoon/toolNames";
     if let Some(limit) = cache.ledger_limit
@@ -12628,36 +12634,30 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
     let mut m = if actor.is_some() { Market::open(folder)? } else { Market::connect(folder) };
     m.deals = m.deals.with_sync().with_batched_snapshots();
     m.needs = m.needs.with_sync();
-    let mut input = io::BufReader::new(io::stdin().lock());
-    let mut output = io::stdout().lock();
     let mut sessions: Vec<_> =
         (0..count).map(|i| Session { slot: (count > 1).then_some(i as u8), ..Session::default() }).collect();
-    let mut line = Vec::new();
-    let mut cache = RouterCache { buyer_remaining, ledger_limit, ..RouterCache::default() };
+    let inbox = (count > 1).then(|| turns::Inbox::open(count));
+    let mut frames = if inbox.is_none() { Some(turns::Frames::stdin()) } else { None };
+    let mut cache = RouterCache { inbox: inbox.clone(), buyer_remaining, ledger_limit, ..RouterCache::default() };
     let mut catalog = Catalog::new(actor);
-    let mut previous_large = false;
     loop {
-        let n = crate::read_frame(&mut input, &mut line, LIMIT).map_err(|e| e.to_string())?;
-        if n == 0 {
-            m.deals.finish_snapshot();
-            return Ok(());
-        }
-        if n > LIMIT {
-            write_reply(&mut output, &error(&Value::Null, -32600, "MCP request exceeds 1 MiB"))
-                .map_err(|e| e.to_string())?;
-            line = Vec::new();
-            previous_large = false;
-            continue;
-        }
-        cache.input_waiting = !input.buffer().is_empty();
-        let request = serde_json::from_slice::<Value>(&line);
-        recycle_input(&mut line, &mut previous_large);
-        let response = match request {
-            Ok(request) => dispatch(&mut m, actor, sponsor, &mut sessions, &mut cache, request),
-            Err(_) => Some(Response::Json(error(&Value::Null, -32700, "Parse error"))),
+        let frame = if let Some(frames) = &mut frames {
+            let frame = frames.next()?;
+            cache.input_waiting = frames.is_waiting();
+            frame
+        } else {
+            inbox.as_ref().unwrap().take()?.map(Ok)
+        };
+        let response = match frame {
+            None => {
+                m.deals.finish_snapshot();
+                return Ok(());
+            }
+            Some(Ok((_, request))) => dispatch(&mut m, actor, sponsor, &mut sessions, &mut cache, request),
+            Some(Err(refusal)) => Some(Response::Json(refusal)),
         };
         if let Some(response) = response {
-            catalog.write(&mut output, response).map_err(|e| e.to_string())?;
+            catalog.write(&mut io::stdout().lock(), response).map_err(|e| e.to_string())?;
         }
     }
 }

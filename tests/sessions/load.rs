@@ -10,12 +10,12 @@ const JOBS: usize = 200;
 const REPEATS: usize = 3;
 const DEADLINE: Duration = Duration::from_secs(10);
 
-fn text(id: &str) -> Value {
+pub fn text(id: &str) -> Value {
     json!({"id":id,"text":format!("done {id}")})
 }
 
 // `orders` as (id, maker); an empty maker leaves the order open to all.
-fn market(orders: impl Iterator<Item = (String, String)>) -> String {
+pub fn market(orders: impl Iterator<Item = (String, String)>) -> String {
     let check = format!("check-{}", deals::hash(RULES.as_bytes()));
     let mut offers = String::new();
     let mut count = 0;
@@ -32,7 +32,7 @@ fn independent(participants: usize, jobs: usize) -> String {
 }
 
 // Deliveries written for each order.
-fn paid(dir: &Dir) -> BTreeMap<String, usize> {
+pub fn paid(dir: &Dir) -> BTreeMap<String, usize> {
     let mut paid = BTreeMap::new();
     for line in dir.read().lines() {
         if let Some(id) = line.strip_prefix("prove ").and_then(|rest| rest.split(' ').next()) {
@@ -42,7 +42,7 @@ fn paid(dir: &Dir) -> BTreeMap<String, usize> {
     paid
 }
 
-fn adds_up(dir: &Dir) -> Value {
+pub fn adds_up(dir: &Dir) -> Value {
     let mut mcp = Mcp::open(&dir.0, &[]);
     let audit = mcp.call(None, "audit", json!({}));
     mcp.close();
