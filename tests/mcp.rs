@@ -6493,6 +6493,78 @@ fn repeated_quotes_follow_both_documents_and_preserve_request_order() {
 }
 
 #[test]
+fn a_quote_dies_with_its_sellers_or_funding_and_the_last_one_buys_once() {
+    for order in [[1, 2, 3], [3, 2, 1]] {
+        let [a, b] = if order[0] == 1 { ["1", "2"] } else { ["2", "1"] };
+        let retract = |i: &str| format!("retract x{i} by s{i}\n");
+        let grant = |n: u64| format!("grant ann {n}\n");
+        let steps = [
+            ([String::new(), String::new()], (a, 2, 0)),
+            ([retract(a), String::new()], (b, 2, 0)),
+            ([String::new(), grant(1)], (b, 2, 1)),
+            ([retract(b), grant(1)], ("3", 3, 2)),
+            ([String::new(), grant(9)], ("3", 3, 3)),
+            ([String::new(), grant(9)], ("3", 3, 3)),
+        ];
+        let dir = Sandbox(std::env::temp_dir().join(format!("wtn-old-quotes-{}-{}", order[0], std::process::id())));
+        fs::create_dir(&dir.0).unwrap();
+        let paths = ["market.needs", "market.deals"].map(|name| dir.0.join(name));
+        let products = order.map(|i| format!("product x{i} by s{i} gives x cost={}\n", 2 + i / 3)).concat();
+        fs::write(&paths[0], format!("{products}need n by ann wants x\n")).unwrap();
+        fs::write(&paths[1], "deposit ann 100\ndeposit s1 100\ndeposit s2 100\ndeposit s3 100\n").unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_wtn"))
+            .arg(&dir.0)
+            .args(["mcp", "--as", "ann"])
+            .env("LINES_CACHE", dir.0.join("cache"))
+            .env("LINES_KEYS", dir.0.join("keys"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut send = |method: &str, params: Value| {
+            writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})).unwrap();
+            serde_json::from_str::<Value>(&output.next().unwrap().unwrap()).unwrap()["result"].take()
+        };
+        send("initialize", json!({}));
+        let mut call = |name: &str, args: Value| send("tools/call", json!({"name":name,"arguments":args}));
+        let bytes = || paths.each_ref().map(|path| fs::read(path).unwrap());
+        let mut ids: Vec<Value> = Vec::new();
+        for (lines, (seller, cost, free)) in steps {
+            for (path, line) in paths.iter().zip(lines) {
+                fs::OpenOptions::new().append(true).open(path).unwrap().write_all(line.as_bytes()).unwrap();
+            }
+            let quote = call("quote", json!({"need":"n"}))["structuredContent"].take();
+            assert_eq!(call("quotes", json!({"needs":["n"]}))["structuredContent"]["items"][0], quote);
+            assert_eq!(quote["cost"], cost, "{quote}");
+            assert_eq!(quote["spend"], json!({"free":free,"earned":cost - free}), "{quote}");
+            assert_eq!(quote["offers"], json!([format!("offer n.x{seller} ann {cost} s{seller}")]));
+            let before = bytes();
+            for old in ids.iter().filter(|old| **old != quote["quote_id"]) {
+                assert_eq!(call("buy", json!({"need":"n","quote_id":old}))["isError"], true);
+            }
+            assert_eq!(bytes(), before);
+            ids.push(quote["quote_id"].clone());
+        }
+        assert_eq!(ids[4], ids[5], "more free points than the cost change nothing");
+        ids.dedup();
+        assert_eq!(ids.iter().map(Value::to_string).collect::<std::collections::BTreeSet<_>>().len(), 5);
+        let before = bytes();
+        let buy = json!({"need":"n","quote_id":ids[4]});
+        assert_ne!(call("buy", buy.clone())["isError"], true);
+        assert_eq!(call("buy", buy)["isError"], true);
+        let after = bytes();
+        assert_eq!(after[0], before[0]);
+        assert_eq!(after[1].strip_prefix(&before[1][..]).unwrap(), b"offer n.x3 ann 3 s3\n");
+        let left = call("balances", json!({"people":["ann"]}))["structuredContent"]["accounts"]["ann"].take();
+        assert_eq!((&left["free"], &left["earned"]), (&json!(17), &json!(100)));
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+#[test]
 fn exact_ranges_keep_tickets_and_feed_earnings_across_retained_pages() {
     let dir = Sandbox(std::env::temp_dir().join(format!("wtn-range-ticket-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
