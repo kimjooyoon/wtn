@@ -2,6 +2,7 @@
 // processes; people, failures and prices are models. Test points only: no cash.
 mod competition;
 mod cost;
+mod history;
 mod plans;
 mod reports;
 
