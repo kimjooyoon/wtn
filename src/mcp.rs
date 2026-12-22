@@ -1151,25 +1151,29 @@ impl Tool {
                     let mut policy = draft_policy().schema(None)["inputSchema"].take();
                     policy["properties"]["ids"] = proof_ids();
                     let wrap = draft_wrap_schema();
+                    let texts = draft_texts_schema();
                     let cost = json!({"type":"integer","minimum":0,"maximum":MAX_COST});
                     json!({"oneOf":[{"type":"array","minItems":1,"maxItems":MAX_PLANS,
                     "items":draft_item().schema(None)["inputSchema"]},
                     {"type":"object","description":"best_only=true. One proof policy. costs is a shared integer, one integer per text, or first+i*step from i=0. All costs must fit the same bounds.",
                     "additionalProperties":false,"required":["policy","texts","costs"],"properties":{"policy":policy,
-                    "wrap":wrap,"texts":{"type":"array","minItems":1,"maxItems":MAX_PLANS,"items":{"type":"string","minLength":1}},
+                    "wrap":wrap,"texts":texts,
                     "costs":{"oneOf":[cost,{"type":"array","minItems":1,"maxItems":MAX_PLANS,"items":cost},
                     {"type":"object","required":["first","step"],"additionalProperties":false,"properties":{"first":cost,"step":cost}}]}}},
                     {"type":"object","description":"best_only=true. At most 128 proof/text pairs. Assigned jobs only, limit 64, margin excluding largest payer must be positive. First proof_index then text index on ties.",
                     "additionalProperties":false,"required":["proofs","texts","cost"],"properties":{
                     "proofs":{"type":"array","uniqueItems":true,"minItems":1,"maxItems":DEMAND_LIMIT,"items":proof_ids()["properties"]["proof"]},
-                    "wrap":wrap,"texts":{"type":"array","minItems":1,"maxItems":MAX_PLANS,"items":{"type":"string","minLength":1}},
+                    "wrap":wrap,"texts":texts,
                     "cost":{"type":"integer","minimum":0,"maximum":63_999_999_999u64}}}]})
                 }
                 Name | OptionalName => {
                     json!({"type":"string","minLength":1,"description":"ID without whitespace, quotes or #"})
                 }
                 WorkText => {
-                    json!({"oneOf":[{"type":"string","minLength":1},{"type":"array","minItems":1,"maxItems":MAX_PLANS,"items":{"type":"string","minLength":1}}],"description":"Up to 4096 bytes per text. Arrays return each job once with text_index of the first match (zero-based). Keep order and revision across pages."})
+                    let texts = draft_texts_schema();
+                    json!({"oneOf":[{"type":"string","minLength":1},texts,{"type":"object","additionalProperties":false,
+                    "required":["texts","wrap"],"properties":{"texts":texts,"wrap":wrap_schema("")}}],
+                    "description":"Up to 4096 bytes per joined text. For multiple drafts return each job once with text_index of the first match (zero-based). Keep original text input and revision across pages."})
                 }
                 Text | Cursor => json!({"type":"string","minLength":1}),
                 Costs | CompareCosts => json!({"type":"array","minItems":1,"maxItems":256,
@@ -1683,12 +1687,9 @@ impl Tool {
                     Drafts if v.is_object() => {
                         args["best_only"] == true
                             && v.as_object().unwrap().len() == 3 + usize::from(v.get("wrap").is_some())
-                            && v.get("wrap").is_none_or(|w| {
-                                w.as_array().is_some_and(|parts| parts.len() == 2 && parts.iter().all(Value::is_string))
-                            })
+                            && v.get("wrap").is_none_or(valid_wrap)
                             && v["texts"].as_array().is_some_and(|texts| {
-                                (1..=MAX_PLANS).contains(&texts.len())
-                                    && texts.iter().all(|t| t.as_str().is_some_and(|s| !s.is_empty()))
+                                valid_texts(texts)
                                     && if let Some(proofs) = v["proofs"].as_array() {
                                         v["cost"].as_u64().is_some_and(|c| c < 64_000_000_000)
                                             && (1..=DEMAND_LIMIT).contains(&proofs.len())
@@ -1718,10 +1719,12 @@ impl Tool {
                     OptionalName => args.get(field).is_none() || v.as_str().is_some_and(name),
                     Name => v.as_str().is_some_and(name),
                     Cursor => args.get(field).is_none() || v.as_str().is_some_and(|s| !s.is_empty()),
-                    WorkText if v.is_array() => v.as_array().is_some_and(|a| {
-                        (1..=MAX_PLANS).contains(&a.len())
-                            && a.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty()))
-                    }),
+                    WorkText if v.is_object() => {
+                        v.as_object().unwrap().len() == 2
+                            && valid_wrap(&v["wrap"])
+                            && v["texts"].as_array().is_some_and(|a| valid_texts(a))
+                    }
+                    WorkText if v.is_array() => v.as_array().is_some_and(|a| valid_texts(a)),
                     Text | WorkText => v.as_str().is_some_and(|s| !s.is_empty()),
                     Costs if v == "curve" || v == "ceiling" => true,
                     CompareCosts if args.get(field).is_none() => true,
@@ -2614,7 +2617,7 @@ impl Tool {
             "match_work" | "match_paid" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 if self.0 == "match_work" {
-                    if let Some(texts) = args["text"].as_array() {
+                    if let Some(texts) = work_texts(&args["text"]) {
                         match_texts(ledger, first, args, texts)
                     } else {
                         let mut accepts = ledger.draft(arg("text"))?;
@@ -6574,8 +6577,29 @@ fn assigned_draft(proof: &Value, cost: u64) -> Value {
     json!({"ids":{"proof":proof,"scope":"assigned"},"limit":64,"cost":cost,"min_assigned_without_largest":cost+1})
 }
 
+fn draft_texts_schema() -> Value {
+    json!({"type":"array","minItems":1,"maxItems":MAX_PLANS,"items":{"type":"string","minLength":1}})
+}
+
+fn valid_texts(texts: &[Value]) -> bool {
+    (1..=MAX_PLANS).contains(&texts.len()) && texts.iter().all(|t| t.as_str().is_some_and(|s| !s.is_empty()))
+}
+
+fn valid_wrap(v: &Value) -> bool {
+    v.as_array().is_some_and(|parts| parts.len() == 2 && parts.iter().all(Value::is_string))
+}
+
+fn wrap_schema(note: &str) -> Value {
+    json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"string"},
+        "description":format!("[prefix,suffix]. Join prefix + texts[i] + suffix verbatim, max 4096 UTF-8 bytes.{note}")})
+}
+
 fn draft_wrap_schema() -> Value {
-    json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"string"},"description":"[prefix,suffix]. Join prefix + texts[i] + suffix verbatim, max 4096 UTF-8 bytes. Follow concat_from_request in order."})
+    wrap_schema(" Follow concat_from_request in order.")
+}
+
+fn work_texts(v: &Value) -> Option<&[Value]> {
+    v.as_array().or_else(|| v.get("texts")?.as_array()).map(Vec::as_slice)
 }
 
 fn draft_wrap(plans: &Value) -> (&str, &str) {
@@ -7147,16 +7171,24 @@ fn match_texts(ledger: &deals::Ledger, who: &str, args: &Value, texts: &[Value])
         })
         .unzip();
     drop(seen);
-    let first = ledger.draft_texts(&texts).map_err(|(i, e)| format!("text[{}]: {e}", original[i]))?;
+    let input = &args["text"];
+    let (prefix, suffix) = draft_wrap(input);
+    let first = ledger.draft_parts(prefix, &texts, suffix).map_err(|(i, e)| {
+        let path = if input.is_object() { "text.texts" } else { "text" };
+        format!("{path}[{}]: {e}", original[i])
+    })?;
     let hashes = std::cell::OnceCell::new();
     let mut remaining = 256;
     let mut checks = std::collections::HashMap::new();
     match_work(ledger, who, args, |proof| {
         if let Some(hash) = proof.strip_prefix("sha256-") {
             let ids = hashes.get_or_init(|| {
+                use sha2::{Digest, Sha256};
                 let mut ids = std::collections::HashMap::with_capacity(texts.len());
+                let base = Sha256::new_with_prefix(prefix);
                 for (i, text) in texts.iter().enumerate() {
-                    ids.entry(deals::hash(text.as_bytes())).or_insert(original[i]);
+                    let digest = base.clone().chain_update(text.as_bytes()).chain_update(suffix).finalize();
+                    ids.entry(lines::to_hex(&digest)).or_insert(original[i]);
                 }
                 ids
             });
@@ -7225,7 +7257,7 @@ fn match_work(
             items.push(Value::String(id.to_string()));
         } else {
             let mut item = json!({"id":&*id,"payer":c.payer,"assigned":!c.by.is_empty(),"gross":c.amount,"fee":fee,"net":net,"earned":net_earned});
-            if args["text"].is_array() {
+            if work_texts(&args["text"]).is_some() {
                 item["text_index"] = index.into();
             }
             items.push(item);
@@ -11823,7 +11855,7 @@ fn dispatch(
             if linked
                 && args.get("revision").is_none()
                 && ((tool.0 == "draft_plans" && args["best_only"] == true)
-                    || (tool.0 == "match_work" && args["text"].is_array()))
+                    || (tool.0 == "match_work" && work_texts(&args["text"]).is_some()))
             {
                 args["revision"] = "latest".into();
             }

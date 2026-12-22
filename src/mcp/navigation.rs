@@ -51,7 +51,7 @@ pub(super) fn next(slot: Option<usize>, name: &str, args: &Value, page: &Value, 
         return Some(read_link(slot, "read", json!({"id":args["id"].as_str()?,"zlib":true}), structured));
     }
     let cursor = page["next_cursor"].as_str().filter(|s| !s.is_empty())?;
-    if name == "match_work" && args["text"].is_array() {
+    if name == "match_work" && super::work_texts(&args["text"]).is_some() {
         let mut next = json!({"who":args["who"],"cursor":cursor,"revision":page["revision"].as_str()?});
         for key in ["limit", "min_earned"] {
             if let Some(v) = args.get(key) {
@@ -59,8 +59,7 @@ pub(super) fn next(slot: Option<usize>, name: &str, args: &Value, page: &Value, 
             }
         }
         let mut link = read_link(slot, name, next, structured);
-        link["fields"] =
-            json!([{"path":"/params/arguments/text","from_request":"/params/arguments/text","type":"array"}]);
+        link["fields"] = json!([{"path":"/params/arguments/text","from_request":"/params/arguments/text","type":if args["text"].is_object(){"object"}else{"array"}}]);
         return Some(link);
     }
     if name == "receipts"
@@ -660,6 +659,12 @@ mod tests {
         );
         assert_eq!(link["fields"][0]["from_request"], "/params/arguments/text");
         assert!(!link.to_string().contains("private"));
+        let mut wrapped = request.clone();
+        wrapped["text"] = json!({"wrap":["private","suffix"],"texts":["one","two"]});
+        let mut object = next(Some(1), "match_work", &wrapped, &page, true).unwrap();
+        assert_eq!(object["fields"][0]["type"], "object");
+        object["fields"][0]["type"] = "array".into();
+        assert_eq!(object, link);
         for name in ["match_work", "give", "commit_exact", "offer_changes"] {
             assert!(next(None, name, &json!({"text":"private"}), &page, false).is_none());
         }

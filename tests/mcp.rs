@@ -576,6 +576,51 @@ fn draft_market_scan_pages_past_misses_and_estimates_real_settlement() {
 }
 
 #[test]
+fn wrapped_matches_preserve_exact_bytes_and_original_indices() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-wrap-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let prefix = "시작 한";
+    let suffix = "서 끝";
+    let full = format!("{prefix}글 보고{suffix}");
+    let rule = "has 한글 보고서".as_bytes();
+    fs::write(
+        &path,
+        format!(
+            "deposit p 1000\ncheck {}\noffer a p 80 check-{}\noffer b p 70 maker sha256-{}\n",
+            lines::to_hex(rule),
+            deals::hash(rule),
+            deals::hash(full.as_bytes())
+        ),
+    )
+    .unwrap();
+    let query = |text: Value| ("match_work", json!({"who":"maker","text":text,"revision":"latest"}));
+    let mut wrapped = json!({"wrap":[prefix,suffix],"texts":["no","no","글 보고","글 보고"]});
+    let mut calls = vec![
+        query(json!([format!("{prefix}no{suffix}"), format!("{prefix}no{suffix}"), full, full])),
+        query(wrapped.clone()),
+        query(json!({"wrap":["a".repeat(4092),"!"],"texts":["한"]})),
+        query(json!({"wrap":["a".repeat(4092),"!"],"texts":["한","한","한!"]})),
+    ];
+    for value in [json!([""]), json!(null), json!(["", 2]), json!(["", "", ""])] {
+        wrapped["wrap"] = value;
+        calls.push(query(wrapped.clone()));
+    }
+    calls.push(query(json!({"wrap":["",""],"texts":["x"],"extra":1})));
+    calls.push(query(json!({"wrap":["",""],"texts":[]})));
+    calls.push(query(json!({"texts":["x"]})));
+    let replies = session(&dir.0, &[], calls);
+    let page = &replies[1]["result"]["structuredContent"];
+    assert_eq!(page, &replies[0]["result"]["structuredContent"]);
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    assert!(page["items"].as_array().unwrap().iter().all(|item| item["text_index"] == 2));
+    assert!(!page.to_string().contains(prefix));
+    assert_eq!(replies[2]["result"]["structuredContent"]["scanned"], 2);
+    assert!(replies[3]["result"]["content"][0]["text"].as_str().unwrap().contains("text.texts[2]"));
+    assert!(replies[4..].iter().all(|r| r["error"]["code"] == -32602));
+}
+
+#[test]
 fn match_variants_keep_first_text_once_and_resume_before_unchecked_rules() {
     let dir = Sandbox(std::env::temp_dir().join(format!("wtn-variants-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
