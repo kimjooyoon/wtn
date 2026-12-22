@@ -421,6 +421,33 @@ fn answered(ledger: &deals::Ledger, plans: &[Value], most: usize) -> Answers {
     Answers { items, visits, seconds, held }
 }
 
+/// 64 rules are read once for all drafts, and a 65th in the last order by each draft again.
+#[test]
+fn one_rule_above_the_limit_gives_the_same_answers() {
+    for rules in [SHARED_RULES, SHARED_RULES + 1] {
+        let mut ledger = deals::Ledger::default();
+        ledger.add(0, "deposit p 1000000").unwrap();
+        for i in 0..200 + rules {
+            let rule = if i < 200 { i % SHARED_RULES } else { i - 200 };
+            let text = format!("has r{rule:02}");
+            if i < SHARED_RULES || i + 1 == 200 + rules {
+                let _ = ledger.add(0, &format!("check {}", market::hex(&text)));
+            }
+            ledger.add(0, &format!("offer j{i:03} p {} check-{}", 20 + i % 7, deals::hash(text.as_bytes()))).unwrap();
+        }
+        ledger.settle();
+        let count = 200 + rules;
+        let ids: Vec<_> = (0..count).map(|i| format!("j{i:03}")).collect();
+        let plan = |i: usize| json!({"ids":ids,"text":format!("r{:02} r63 r64", i * 9),"cost":1,"limit":64});
+        let plans: Vec<_> = (0..7).map(plan).collect();
+        let set = DraftSet::collect(&ledger, "m", &plans).unwrap();
+        assert_eq!((set.groups.len(), set.complete), (SHARED_RULES, rules == SHARED_RULES));
+        let [alone, shared] = [0, SHARED_RULES].map(|most| answered(&ledger, &plans, most));
+        assert_eq!(shared.items, alone.items);
+        assert!(shared.items.iter().all(|item| item["earned"].as_i64() > Some(0)), "{}", shared.items[0]);
+    }
+}
+
 #[test]
 fn nine_rules_in_parts_answer_like_drafts_alone_at_every_payer_limit() {
     for (payers, skewed, late) in [(9, false, true), (64, true, false), (512, false, false)] {
