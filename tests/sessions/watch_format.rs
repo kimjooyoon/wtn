@@ -21,8 +21,8 @@ pub fn listed(list: &Value) -> Vec<usize> {
         return ranges.iter().flat_map(|r| number(&r[0])..number(&r[1])).collect();
     }
     if let Some(runs) = list["runs"].as_array() {
-        let run = |r: &Value| (0..number(&r[2])).map(move |i| i).map(|i| number(&r[0]) + i * number(&r[1])).collect();
-        return runs.iter().flat_map(|r| -> Vec<usize> { run(r) }).collect();
+        let run = |r: &Value| -> Vec<usize> { (0..number(&r[2])).map(|i| number(&r[0]) + i * number(&r[1])).collect() };
+        return runs.iter().flat_map(run).collect();
     }
     let (start, hex) = (number(&list["start"]), list["hex"].as_str().unwrap());
     let byte = |j: usize| u8::from_str_radix(&hex[2 * j..2 * j + 2], 16).unwrap();
