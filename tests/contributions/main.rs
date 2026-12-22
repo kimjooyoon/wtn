@@ -4,6 +4,7 @@ mod agent;
 mod bodies;
 mod floors;
 mod reorder;
+mod resale;
 mod rewards;
 mod sdk;
 
