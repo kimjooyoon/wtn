@@ -2,7 +2,7 @@
 #[path = "../pages.rs"]
 mod pages;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const FILES: [&str; 2] = ["market.needs", "market.deals"];
 const LIMIT: u64 = 4 * 1024 * 1024;
-const HELP: &str = "wtn-chain NODE key | init MARKET PUBLIC_KEY... | init-fixed MARKET PUBLIC_KEY... | init-agents MARKET RESERVE KEY REWARDS KEY VALIDATOR_KEYS... | supply WHO [EXPECTED_HEAD] | supply-many [--compact] EXPECTED_HEAD WHO... | propose MARKET | vote | commit | status [EXPECTED_HEAD] | restore NEW_FOLDER [EXPECTED_HEAD] | export HEIGHT";
+const HELP: &str = "wtn-chain NODE key | init MARKET PUBLIC_KEY... | init-fixed MARKET PUBLIC_KEY... | init-agents MARKET RESERVE KEY REWARDS KEY VALIDATOR_KEYS... | supply WHO [EXPECTED_HEAD] | supply-many [--compact] EXPECTED_HEAD WHO... | supply-stream EXPECTED_HEAD | propose MARKET | vote | commit | status [EXPECTED_HEAD] | restore NEW_FOLDER [EXPECTED_HEAD] | export HEIGHT";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -283,19 +283,23 @@ impl<'a> Wallet<'a> {
     }
 }
 
-fn page(summary: lines::Value, items: impl Iterator<Item = impl Serialize> + Clone, capacity: usize) -> Result<String> {
+fn page(
+    summary: &lines::Value,
+    items: impl Iterator<Item = impl Serialize> + Clone,
+    capacity: usize,
+) -> Result<String> {
     let mut bytes = Vec::with_capacity(capacity);
     serde_json::to_writer(&mut bytes, &SupplyPage { summary, items })?;
     Ok(String::from_utf8(bytes)?)
 }
 
 #[derive(Serialize)]
-struct SupplyPage<I: Iterator + Clone>
+struct SupplyPage<'a, I: Iterator + Clone>
 where
     I::Item: Serialize,
 {
     #[serde(flatten)]
-    summary: lines::Value,
+    summary: &'a lines::Value,
     #[serde(serialize_with = "serialize_rows")]
     items: I,
 }
@@ -308,6 +312,58 @@ where
     I::Item: Serialize,
 {
     serializer.collect_seq(rows.clone())
+}
+
+fn check_names(names: &[String]) -> Result<()> {
+    if !(1..=256).contains(&names.len()) {
+        return Err("supply-many requires a checkpoint and 1..256 wallets".into());
+    }
+    let mut seen = BTreeSet::new();
+    for name in names {
+        lines::events::name(name, lines::events::NAME)?;
+        if name.is_empty() || !seen.insert(name) {
+            return Err("expected distinct nonempty wallets".into());
+        }
+    }
+    Ok(())
+}
+
+fn stream_pages(
+    summary: &lines::Value,
+    ledger: &deals::Ledger,
+    opening: &HashMap<String, deals::Purse>,
+    multiple: bool,
+) -> Result<()> {
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    let mut line = Vec::new();
+    let mut response = Vec::new();
+    loop {
+        line.clear();
+        if input.by_ref().take(65537).read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
+        }
+        if line.len() > 65536 {
+            return Err("request exceeds 64 KiB".into());
+        }
+        let names = serde_json::from_slice::<Vec<String>>(&line);
+        if let Ok(names) = names
+            && check_names(&names).is_ok()
+        {
+            let zero = deals::Purse::default();
+            let items = names.iter().map(|who| {
+                let first = multiple.then(|| opening.get(who).unwrap_or(&zero));
+                Wallet::read(ledger, who, first).compact()
+            });
+            response.clear();
+            serde_json::to_writer(&mut response, &SupplyPage { summary, items })?;
+            response.push(b'\n');
+            output.write_all(&response)?;
+        } else {
+            writeln!(output, r#"{{"error":"invalid_wallets"}}"#)?;
+        }
+        output.flush()?;
+    }
 }
 
 fn run(node: &Path, args: &[String]) -> Result<String> {
@@ -362,18 +418,15 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
         publish(node, "genesis", &serde_json::to_vec(&genesis)?)?;
         return digest(&genesis);
     }
+    let stream = command == "supply-stream";
     let compact = command == "supply-many" && args.get(1).is_some_and(|arg| arg == "--compact");
     let inputs = &args[1 + usize::from(compact)..];
     let (wallets, expected) = match (command, inputs) {
+        ("supply-stream", [head]) => (&[][..], Some(head)),
+        ("supply-stream", _) => return Err("supply-stream requires a checkpoint".into()),
         ("supply", [who] | [who, _]) => (std::slice::from_ref(who), inputs.get(1)),
-        ("supply-many", [head, names @ ..]) if (1..=256).contains(&names.len()) => {
-            let mut seen = BTreeSet::new();
-            for name in names {
-                lines::events::name(name, lines::events::NAME)?;
-                if name.is_empty() || !seen.insert(name) {
-                    return Err("expected distinct nonempty wallets".into());
-                }
-            }
+        ("supply-many", [head, names @ ..]) => {
+            check_names(names)?;
             (names, Some(head))
         }
         ("supply-many", _) => return Err("supply-many requires a checkpoint and 1..256 wallets".into()),
@@ -386,6 +439,7 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
     let genesis: Genesis = serde_json::from_slice(&bounded(&lock)?)?;
     let mut parent = digest(&genesis)?;
     let mut scratch = Scratch::new(node)?;
+    let mut opening = HashMap::new();
     let mut initial = Vec::new();
     let mut height = 1;
     let mut exported = None;
@@ -396,8 +450,15 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
         let block: Block = serde_json::from_slice(&bounded(File::open(node.join(format!("{height}.block")))?)?)?;
         parent = block.check(&genesis, height, &parent, true)?;
         scratch.append(&block)?;
-        if height == 1 && count > 1 && !wallets.is_empty() {
+        if height == 1 && count > 1 && (stream || !wallets.is_empty()) {
             let ledger = scratch.validate(&genesis)?;
+            if stream {
+                for (place, purse) in ledger.places() {
+                    if let deals::Place::Person(name) = place {
+                        opening.insert(name.to_string(), purse);
+                    }
+                }
+            }
             initial = wallets.iter().map(|who| balance(ledger, who)).collect();
         }
         if command == "export" && args.get(1) == Some(&height.to_string()) {
@@ -406,7 +467,7 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
         height += 1;
     }
     match (command, &args[1..]) {
-        ("supply" | "supply-many", _) if !wallets.is_empty() => {
+        ("supply" | "supply-many" | "supply-stream", _) if stream || !wallets.is_empty() => {
             let batch = command == "supply-many";
             if expected.is_some_and(|id| id != &parent) {
                 return Err("head does not match the trusted checkpoint".into());
@@ -419,7 +480,7 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
                 "reserve_rewards":genesis.fixed.as_ref().and_then(|f| f.agents.as_ref()),
                 "issued":ledger.issued,"expired":ledger.expired,"withdrawn":ledger.withdrawn,"fees":ledger.fees});
             let mut rows = wallets.iter().enumerate().map(|(i, who)| Wallet::read(ledger, who, initial.get(i)));
-            if compact {
+            if compact || stream {
                 summary["day"] = ledger.day.into();
                 summary["columns"] = lines::json!([
                     "who",
@@ -431,10 +492,15 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
                     "gross_rewards",
                     "last_paid_day"
                 ]);
-                return page(summary, rows.map(Wallet::compact), 512 + wallets.len() * 40);
+                if stream {
+                    drop(lock);
+                    stream_pages(&summary, ledger, &opening, count > 1)?;
+                    return Ok(String::new());
+                }
+                return page(&summary, rows.map(Wallet::compact), 512 + wallets.len() * 40);
             }
             if batch {
-                return page(summary, rows, 384 + wallets.len() * 200);
+                return page(&summary, rows, 384 + wallets.len() * 200);
             }
             if let lines::Value::Object(fields) = serde_json::to_value(rows.next().unwrap())? {
                 summary.as_object_mut().unwrap().extend(fields);
@@ -500,7 +566,10 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    println!("{}", run(Path::new(args.first().ok_or(HELP)?), &args[1..])?);
+    let output = run(Path::new(args.first().ok_or(HELP)?), &args[1..])?;
+    if !output.is_empty() {
+        println!("{output}");
+    }
     Ok(())
 }
 

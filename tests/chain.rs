@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -145,7 +145,10 @@ fn compact_supply_matches(dir: &Sandbox, page: &lines::Value) {
     let mut args = vec!["b", "supply-many", "--compact", page["head"].as_str().unwrap()];
     let rows = page["items"].as_array().unwrap();
     args.extend(rows.iter().map(|v| v["who"].as_str().unwrap()));
-    let mut compact: lines::Value = run(dir, CHAIN, &args, "", true).parse().unwrap();
+    let raw = run(dir, CHAIN, &args, "", true);
+    let request = serde_json::to_string(&args[4..]).unwrap();
+    assert_eq!(run(dir, CHAIN, &["b", "supply-stream", args[3]], &request, true), raw);
+    let mut compact: lines::Value = raw.parse().unwrap();
     let obj = compact.as_object_mut().unwrap();
     assert_eq!(
         obj.remove("columns").unwrap(),
@@ -212,6 +215,20 @@ fn fixed_allocation_pins_owners_and_rejects_reissuance_after_expiry() {
         heads[0].clone()
     };
     let head = finalize(first);
+    let pinned = chain(&["b", "supply-many", "--compact", &head, "bob", "ann"], "");
+    let mut stream = Command::new(CHAIN)
+        .current_dir(&dir.0)
+        .args(["b", "supply-stream", &head])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = stream.stdin.take().unwrap();
+    let mut replies = BufReader::new(stream.stdout.take().unwrap()).lines();
+    let query = r#"["bob","ann"]"#;
+    writeln!(input, "{query}").unwrap();
+    assert_eq!(replies.next().unwrap().unwrap(), pinned);
+    fs::File::open(dir.0.join("b/genesis")).unwrap().try_lock().unwrap();
     let page: lines::Value = chain(&["b", "supply-many", &head, "bob", "ann"], "").parse().unwrap();
     compact_supply_matches(&dir, &page);
     assert_eq!(page["items"][0]["first_block_available"]["free"], 50);
@@ -225,6 +242,19 @@ fn fixed_allocation_pins_owners_and_rejects_reissuance_after_expiry() {
     market(&["market", "want", "pending", "ann", "5", "starts hello"]);
     assert!(reject(&["other", "init-fixed", "market", a, b, c], "").contains("only keys"));
     let latest = finalize(chain(&["a", "propose", "market"], ""));
+    writeln!(input, "{query}").unwrap();
+    drop(input);
+    assert_eq!(replies.next().unwrap().unwrap(), pinned);
+    assert!(replies.next().is_none());
+    assert!(stream.wait().unwrap().success());
+    assert!(reject(&["b", "supply-stream", &head], "").contains("checkpoint"));
+    let args = ["b", "supply-stream", &latest];
+    let large = serde_json::to_string(&(0..257).map(|n| format!("id{n}")).collect::<Vec<_>>()).unwrap();
+    let requests = format!("not-json\n[]\n[\"ann\",\"ann\"]\n[\"a b\"]\n{large}\n[\"new\",\"ann\"]\n");
+    let output = chain(&args, &requests);
+    let expected = chain(&["b", "supply-many", "--compact", &latest, "new", "ann"], "");
+    assert_eq!(output, format!("{}{expected}", concat!(r#"{"error":"invalid_wallets"}"#, "\n").repeat(5)));
+    assert!(reject(&args, &" ".repeat(65537)).contains("64 KiB"));
     assert!(reject(&["b", "supply", "ann", &head], "").contains("checkpoint"));
     assert!(reject(&["b", "supply-many", &head, "bob", "ann"], "").contains("checkpoint"));
     let summary: lines::Value = chain(&["c", "supply", "ann", &latest], "").parse().unwrap();
