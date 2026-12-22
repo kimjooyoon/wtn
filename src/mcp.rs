@@ -34,6 +34,7 @@ fn json_bytes(value: &impl serde::Serialize) -> usize {
 #[derive(Clone, Copy)]
 enum Kind {
     BuyGuard,
+    DeliveryReview,
     Name,
     Text,
     Amount,
@@ -964,6 +965,7 @@ const TOOLS: &[Tool] = &[
             ("text", Text),
             ("min_total_earned", MinEarned(64_000_000_000)),
             ("min_assigned_without_largest", MinEarned(64_000_000_000)),
+            ("review_id", DeliveryReview),
             ("reuse", Flag("Store one public copy per proof ID. Requires upgraded readers.")),
         ],
         true,
@@ -1108,6 +1110,9 @@ impl Tool {
         let mut props = json!({});
         for &(field, kind) in self.2 {
             props[field] = match kind {
+                DeliveryReview => {
+                    json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Optional draft_plan review binding the live revision, actor, IDs, text and payout floors. On mismatch repeat planning, never retry without review_id."})
+                }
                 BuyGuard => {
                     json!({"type":"object","description":"Recheck exact point cost and stake, remaining balance after both, pinned sellers and warnings at ledger commit.","additionalProperties":false,"required":["cost","stake","reserve","sellers"],"properties":{"cost":{"type":"integer","minimum":1},"stake":{"type":"integer","minimum":0},"reserve":{"type":"integer","minimum":0},"sellers":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"string","minLength":1}}}})
                 }
@@ -1345,7 +1350,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         let mut schema = json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Goods(0)|BuyGuard|Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|NeedsRevision|DemandSince|GapLimit(_)|Policy|PolicySize|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
+            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Goods(0)|BuyGuard|DeliveryReview|Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|NeedsRevision|DemandSince|GapLimit(_)|Policy|PolicySize|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
         schema["inputSchema"]["properties"] = props;
         if self.0 == "publish_many" {
             let input = &mut schema["inputSchema"];
@@ -1655,7 +1660,7 @@ impl Tool {
                     Flag(_) => args.get(field).is_none() || v.is_boolean(),
                     NeedsRevision if v == "latest" => true,
                     DemandSince if v == "start" => true,
-                    Policy | IfRevision | CommitRevision | NeedsRevision | DemandSince => {
+                    DeliveryReview | Policy | IfRevision | CommitRevision | NeedsRevision | DemandSince => {
                         args.get(field).is_none()
                             || v.as_str().is_some_and(|r| {
                                 r.len() == 64 && r.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
@@ -8622,6 +8627,22 @@ fn want_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
     Ok(result)
 }
 
+fn delivery_review(revision: &str, who: &str, args: &Value, text: &Value) -> String {
+    deals::hash(
+        &serde_json::to_vec(&(
+            "wtn delivery v1",
+            revision,
+            who,
+            &args["ids"],
+            text,
+            &args["min_total_earned"],
+            &args["min_assigned_without_largest"],
+            &args["reuse"],
+        ))
+        .unwrap(),
+    )
+}
+
 fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
     use std::fmt::Write;
     let ids = &args["ids"];
@@ -8655,7 +8676,7 @@ fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
         }
         writeln!(events, "{event} {id} {who} {body}").unwrap();
     }
-    m.deals.add_if(&events, |ledger| {
+    let check = |ledger: &deals::Ledger| -> Result<(), String> {
         let mut assigned = AssignedPayout::default();
         for id in seen {
             let c = proof_job(ledger, id, who)?;
@@ -8670,7 +8691,9 @@ fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
         if let Some(floor) = payer_floor {
             remaining = assigned.without_largest();
             if remaining < floor {
-                return Err(format!("Assigned earnings without largest payer {remaining} below min_assigned_without_largest {floor}. Nothing published."));
+                return Err(format!(
+                    "Assigned earnings without largest payer {remaining} below min_assigned_without_largest {floor}. Nothing published."
+                ));
             }
         }
         if let Some(floor) = minimum
@@ -8679,7 +8702,17 @@ fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
             return Err(format!("Batch earns {earned} after fees, below min_total_earned {floor}. Nothing published."));
         }
         Ok(())
-    })?;
+    };
+    if let Some(review) = args["review_id"].as_str() {
+        let (ledger, revision) = m.deals.read_versioned()?;
+        if delivery_review(&revision, who, args, &args["text"]) != review {
+            return Err("delivery_changed: repeat draft_plan with latest revision before publication".into());
+        }
+        check(ledger)?;
+        m.deals.add_at(&events, &revision)?;
+    } else {
+        m.deals.add_if(&events, check)?;
+    }
     let mut receipt = json!({"status":"paid","ids":ids,"who":who,"gross":gross,"fee":fee,"net":gross-fee});
     if let Some(source) = prior {
         receipt["source"] = json!(source);
@@ -11474,6 +11507,20 @@ fn dispatch(
                                 "revision":fields["revision"],"cost":winner["cost"],"limit":winner["limit"]}),
                                 structured_only,
                             );
+                        }
+                        if tool.0 == "demand"
+                            && fields["assigned_only"] == true
+                            && let Some(forms) = navigation::draft_forms(route, fields, structured_only)
+                        {
+                            meta[navigation::KEY]["_links"]["draft"] = forms;
+                        }
+                        if tool.0 == "draft_plan"
+                            && !sponsor
+                            && actor.is_some()
+                            && fields["who"].as_str() == actor
+                            && let Some(review) = navigation::delivery(route, fields, args, structured_only)
+                        {
+                            meta[navigation::KEY]["_links"]["review"] = review;
                         }
                         if tool.0 == "quotes"
                             && let Some(check) = fields["snapshot"].as_str()
@@ -16824,4 +16871,78 @@ fn shared_policy_choices_preserve_limits_and_isolate_slot_resets() {
         &slots[0].demand_policy.as_ref().unwrap().choices,
         &slots[2].demand_policy.as_ref().unwrap().choices
     ));
+}
+
+#[test]
+fn assigned_demand_reviews_bind_publication_and_revision() {
+    let dir = std::env::temp_dir().join(format!("wtn-assigned-review-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let proof = deals::hash(b"has x");
+    let mut data = format!(
+        "deposit a 1000\ndeposit b 1000\ncheck 6861732078\noffer left a 40 m check-{proof}\noffer right b 20 m check-{proof}\noffer public b 200 check-{proof}\n"
+    );
+    std::fs::write(&path, &data).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions = [Session::default(), Session { ready: true, ..Session::default() }];
+    let mut cache = RouterCache::default();
+    let mut run = |link: &Value, actor: Option<&str>, sponsor: bool| {
+        let req = json!({"jsonrpc":"2.0","method":link["method"],"id":1,"params":link["params"]});
+        let res = reply(&mut market, actor, sponsor, &mut sessions, &mut cache, req).unwrap();
+        assert!(res.get("error").is_none(), "{res}");
+        res["result"].clone()
+    };
+    let links = |v: Value| v["_meta"][navigation::KEY]["_links"].clone();
+    let start = navigation::read_link(
+        Some(1),
+        "demand",
+        json!({"who":"m","screened":true,"assigned_only":true,"cost":19,"curve_only":true,"costs":[19,18],"limit":[1,1],"winner_only":true,"include_ids":true,"since":"start","save_policy":true,"delta":true}),
+        true,
+    );
+    let maker = Some("m");
+    let mut draft = links(run(&start, maker, false))["draft"][0].clone();
+    assert_eq!(draft["params"]["arguments"]["cost"], 18);
+    assert_eq!(draft["params"]["arguments"]["min_assigned_without_largest"], 19);
+    draft["params"]["arguments"]["text"] = "no".into();
+    assert!(links(run(&draft, maker, false))["review"].is_null());
+    draft["params"]["arguments"]["text"] = "example draft".into();
+    for (actor, sponsor) in [(None, false), (Some("other"), false), (maker, true)] {
+        assert!(links(run(&draft, actor, sponsor))["review"].is_null());
+    }
+    let preview = run(&draft, maker, false);
+    assert!(!preview.to_string().contains("example draft"));
+    let mut review = links(preview)["review"].clone();
+    assert_eq!(review["requires_review"], true, "{review}");
+    assert_eq!(review["params"]["arguments"]["ids"], json!(["left", "right"]));
+    assert_eq!(review["params"]["arguments"]["min_total_earned"], 57);
+    review["params"]["arguments"]["text"] = "example draft".into();
+    for (k, v) in [
+        ("text", json!("example changed")),
+        ("min_total_earned", json!(1)),
+        ("min_assigned_without_largest", json!(0)),
+        ("ids", json!(["left", "public"])),
+        ("reuse", json!(true)),
+    ] {
+        let mut changed = review.clone();
+        changed["params"]["arguments"][k] = v;
+        assert_eq!(run(&changed, maker, false)["isError"], true, "{k}");
+    }
+    assert_eq!(run(&review, Some("other"), false)["isError"], true);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), data);
+    data += "deposit c 10\n";
+    std::fs::write(&path, &data).unwrap();
+    assert_eq!(run(&review, maker, false)["isError"], true);
+    assert_eq!(run(&draft, maker, false)["isError"], true);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), data);
+    let mut fresh = links(run(&start, maker, false))["draft"][0].clone();
+    fresh["params"]["arguments"]["text"] = "example draft".into();
+    let mut paid = links(run(&fresh, maker, false))["review"].clone();
+    paid["params"]["arguments"]["text"] = "example draft".into();
+    let receipt = run(&paid, maker, false);
+    assert_eq!(receipt["structuredContent"]["earned"], 57, "{receipt}");
+    assert_eq!(receipt["structuredContent"]["assigned_without_largest"], 19);
+    let settled = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(run(&paid, maker, false)["isError"], true);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), settled);
+    std::fs::remove_dir_all(dir).unwrap();
 }

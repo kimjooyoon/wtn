@@ -133,6 +133,52 @@ pub(super) fn read_link(slot: Option<usize>, name: &str, args: Value, structured
     link
 }
 
+fn text_form(slot: Option<usize>, name: &str, args: Value, structured: bool) -> Value {
+    let mut form = read_link(slot, name, args, structured);
+    form["fields"] = json!([{"path":"/params/arguments/text","type":"string","minLength":1}]);
+    form
+}
+
+pub(super) fn draft_forms(slot: Option<usize>, page: &Value, structured: bool) -> Option<Value> {
+    let winner = &page["winner"];
+    let cost = winner["cost"].as_u64()?;
+    let revision = page["revision"].as_str().filter(|r| super::watch_token(r))?;
+    let items = winner["items"].as_array()?;
+    if cost >= 64_000_000_000 || items.is_empty() || page["who"].as_str()?.len() > lines::events::LONG_NAME {
+        return None;
+    }
+    Some(Value::Array(
+        items
+            .iter()
+            .map(|item| {
+                text_form(
+                    slot,
+                    "draft_plan",
+                    json!({"who":page["who"],"ids":{"proof":item["proof"],"scope":"assigned"},"revision":revision,
+        "limit":64,"cost":cost,"min_assigned_without_largest":cost+1}),
+                    structured,
+                )
+            })
+            .collect(),
+    ))
+}
+
+pub(super) fn delivery(slot: Option<usize>, page: &Value, args: &Value, structured: bool) -> Option<Value> {
+    let revision = page["revision"].as_str().filter(|r| super::watch_token(r))?;
+    let floor = page["assigned_without_largest"].as_u64()?;
+    if args["ids"]["scope"] != "assigned"
+        || floor <= page["cost"].as_u64()?
+        || args.get("min_assigned_without_largest").is_none()
+    {
+        return None;
+    }
+    let mut terms = json!({"ids":page["ids"],"min_total_earned":page["earned"],"min_assigned_without_largest":floor});
+    terms["review_id"] = super::delivery_review(revision, page["who"].as_str()?, &terms, &args["text"]).into();
+    let mut link = text_form(slot, "give_many", terms, structured);
+    link["requires_review"] = true.into();
+    Some(link)
+}
+
 fn call(slot: Option<usize>, name: &str, args: Value) -> Value {
     json!({"href":format!("wtn:tool/{name}"),"method":"tools/call","params":{"name":name,"arguments":args,"_meta":metadata(slot)}})
 }
