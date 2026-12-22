@@ -313,7 +313,7 @@ fn million_deals() -> Folder {
     let mut deals = String::new();
     (0..2000).for_each(|u| writeln!(deals, "deposit u{u} 10000000").unwrap());
     (0..500).for_each(|m| writeln!(deals, "deposit m{m} 100000000").unwrap());
-    for deal in 0..1_000_000 {
+    for deal in 0..1_000_000u64 {
         let p = deal * 7919 % 2000;
         let (who, price, maker) = (deal % 2000, 2 + p % 9, p % 500);
         writeln!(deals, "offer x{deal}.p{p} u{who} {price} m{maker}\nclaim x{deal}.p{p} m{maker}").unwrap();
@@ -382,5 +382,25 @@ fn the_costs_of_build_profiles() {
         }
         let size = fs::metadata(work.join(name).join("release/wtn")).unwrap().len();
         measured(&format!("profile.{name}.size"), size as f64 / 1024.0, "KiB");
+    }
+}
+
+#[test]
+#[ignore = "a measurement"]
+fn the_cost_of_quotes_whose_first_sellers_fail() {
+    for sellers in [3, 100] {
+        for failing in [0, 1, 2] {
+            let mut needs = "need n by ann wants x\n".to_string();
+            (0..sellers).for_each(|i| writeln!(needs, "product p{i} by m{i:03}x gives x cost={}", 2 + i).unwrap());
+            let mut deals = "deposit ann 100000\n".to_string();
+            (failing..sellers).for_each(|i| writeln!(deals, "deposit m{i:03}x 1000").unwrap());
+            let folder = Folder::new("failing", &needs, &deals);
+            let input = "n\n".repeat(10_000);
+            let path = Path::new(env!("CARGO_BIN_EXE_wtn"));
+            let runs: Vec<Run> = (0..ROUNDS).map(|_| run(path, &folder.0, &["quote", "-"], input.as_bytes())).collect();
+            let first: Value = serde_json::from_slice(runs[0].said.split(|b| *b == b'\n').next().unwrap()).unwrap();
+            assert_eq!(first["offers"], json!([format!("offer n.p{failing} ann {} m{failing:03}x", 2 + failing)]));
+            costs(&format!("quote.of{sellers}.failing{failing}"), &runs);
+        }
     }
 }

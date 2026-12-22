@@ -902,6 +902,7 @@ impl Quote {
         Some(quote)
     }
 
+    #[cfg(test)]
     pub(crate) fn plan(document: &Document, deals: &Ledger, need: &str) -> Result<Self, String> {
         Self::plan_with(document, &mut SellerChecks::new(deals), need)
     }
@@ -981,7 +982,15 @@ impl Quote {
 }
 
 pub fn quote(document: &Document, deals: &Ledger, need: &str) -> Result<lines::Value, String> {
-    let mut value = Quote::plan(document, deals, need)?.response(need);
+    quote_with(document, &mut SellerChecks::new(deals), need)
+}
+
+pub(crate) fn quote_with(
+    document: &Document,
+    sellers: &mut SellerChecks<'_>,
+    need: &str,
+) -> Result<lines::Value, String> {
+    let mut value = Quote::plan_with(document, sellers, need)?.response(need);
     value["buy"] = lines::json!(value["quote_id"].as_str().map(|id| format!("buy {need} if={id}")));
     Ok(value)
 }

@@ -103,6 +103,7 @@ fn stream(
     let tail = format!(",\"phase\":\"paid\",\"reward\":null,\"stake\":null,\"today\":{}}}\n", ledger.day);
     let mut claims = ledger.claim_views();
     let mut phases = ledger.phase_labels();
+    let mut sellers = market::SellerChecks::new(ledger);
     let mut line = Vec::new();
     let mut previous_large = false;
     loop {
@@ -154,7 +155,7 @@ fn stream(
                 if !argument.is_empty() && !argument.trim_start().starts_with('#') {
                     Err("quote - needs one name per line".to_string())
                 } else {
-                    market::quote(document, ledger, name)
+                    market::quote_with(document, &mut sellers, name)
                 }
             } else if name == "phase_totals" {
                 if argument.is_empty() {
