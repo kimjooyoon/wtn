@@ -266,7 +266,7 @@ const TOOLS: &[Tool] = &[
             (
                 "curve_only",
                 Flag(
-                    "Requires screened and costs. Omit items and IDs. For each cost, matched_by_cost counts all matches and margin_by_cost sums the lower of the two screened margins per group up to limit. Conditional points only.",
+                    "Requires screened and costs. Omit items and IDs unless winner_only and include_ids are both true. For each cost, matched_by_cost counts all matches and margin_by_cost sums the lower of the two screened margins per group up to limit. Conditional points only.",
                 ),
             ),
             ("revision", Revision),
@@ -287,7 +287,7 @@ const TOOLS: &[Tool] = &[
             (
                 "winner_only",
                 Flag(
-                    "Requires curve_only. Return winner with the highest positive screened margin, first index on ties, or null. Follow details at this revision. Refresh winner on every revision change.",
+                    "Requires curve_only. Return winner with the highest positive screened margin, first index on ties, or null. Set include_ids to embed winner.items at the winning cost, or follow details at this revision. Refresh winner on every revision change.",
                 ),
             ),
             ("limit", Limit(DEMAND_LIMIT as u64)),
@@ -1394,7 +1394,7 @@ impl Tool {
                 {"if":{"required":["policy"]},"then":{"required":["since"],"maxProperties":4}}
             ]);
             input["if"] = json!({"required":["curve_only"],"properties":{"curve_only":{"const":true}}});
-            input["then"] = json!({"required":["screened","costs"],"properties":{"screened":{"const":true},"include_ids":{"const":false},"packed":{"const":false}}});
+            input["then"] = json!({"required":["screened","costs"],"properties":{"screened":{"const":true}},"if":{"required":["include_ids"],"properties":{"include_ids":{"const":true}}},"then":{"required":["winner_only"],"properties":{"winner_only":{"const":true}}},"else":{"properties":{"packed":{"const":false}}}});
             input["else"] = json!({"properties":{"limit":{"type":"integer"},"winner_only":{"const":false}}});
         }
         if self.0 == "reuse_costs" {
@@ -1478,7 +1478,8 @@ impl Tool {
                 || args["limit"].as_array().is_some_and(|a| {
                     args["curve_only"] != true || args["costs"].as_array().map(Vec::len) != Some(a.len())
                 })
-                || (args["curve_only"] == true && (args.get("costs").is_none() || args["include_ids"] == true))
+                || (args["curve_only"] == true
+                    && (args.get("costs").is_none() || (args["include_ids"] == true && args["winner_only"] != true)))
                 || (args["delta"] == true && args.get("since").is_none())
                 || (args.get("since").is_some() && args.get("revision").is_some() && args["revision"] != "latest")
                 || (args.get("costs").is_some() && args["screened"] != true))
@@ -2345,7 +2346,24 @@ impl Tool {
                     return Ok(json!({"unchanged":true}));
                 }
                 let version = if shared { revision.as_deref().or(internal.as_deref()) } else { None };
-                let rows = if policy.is_some() || args["curve_only"] == true { 0 } else { limit };
+                let ids = policy.as_ref().map_or_else(
+                    || (winner && args["include_ids"] == true).then(|| args["packed"] == true),
+                    |p| p.packed_ids,
+                );
+                let rows = if ids.is_some() {
+                    if let Some(p) = &policy {
+                        p.choices.iter().map(|c| c.2).max().unwrap_or(limit)
+                    } else {
+                        args["limit"]
+                            .as_array()
+                            .and_then(|a| a.iter().filter_map(Value::as_u64).max())
+                            .map_or(limit, |n| n as usize)
+                    }
+                } else if policy.is_some() || args["curve_only"] == true {
+                    0
+                } else {
+                    limit
+                };
                 let demand = cache.demand_rank(ledger, first, screened, assigned_only, version, rows)?;
                 demand.keep = demand.keep.max(rows);
                 let reuse = delta
@@ -2362,6 +2380,13 @@ impl Tool {
                 } else {
                     demand.page(ledger, first, args, limit)?
                 };
+                if let Some(packed) = ids
+                    && let Some(count) = page["winner"]["count"].as_u64()
+                {
+                    let selection = json!({"cost":page["winner"]["cost"],"include_ids":true,"packed":packed});
+                    let mut selected = demand.page(ledger, first, &selection, count as usize)?;
+                    page["winner"]["items"] = selected["items"].take();
+                }
                 if delta
                     && !winner
                     && let Some(version) = &revision
@@ -4389,6 +4414,7 @@ struct Group {
 }
 
 struct DemandPolicy {
+    packed_ids: Option<bool>,
     token: String,
     who: String,
     cost: u64,
@@ -4410,6 +4436,7 @@ impl DemandPolicy {
         let token = deals::hash(&serde_json::to_vec(&("demand-policy-v1", slot, args)).unwrap());
         Self {
             token,
+            packed_ids: (args["include_ids"] == true).then(|| args["packed"] == true),
             who: args["who"].as_str().unwrap().to_owned(),
             cost: args["cost"].as_u64().unwrap(),
             assigned: args["assigned_only"] == true,
@@ -11361,7 +11388,8 @@ fn dispatch(
                             sponsor,
                         );
                         let route = multiplex.then_some(slot);
-                        if tool.0 == "demand" && fields["winner"].is_object() {
+                        if tool.0 == "demand" && fields["winner"].is_object() && fields["winner"].get("items").is_none()
+                        {
                             let winner = &fields["winner"];
                             meta[navigation::KEY]["_links"]["details"] = navigation::read_link(
                                 route,
@@ -16346,6 +16374,18 @@ fn demand_winner_binds_capacity_and_links_only_profitable_revisions() {
     assert_eq!(details["params"]["arguments"]["assigned_only"], true);
     assert_eq!(details["params"]["_meta"][navigation::STRUCTURED], true);
     assert_eq!(run(details)["structuredContent"]["items"].as_array().unwrap().len(), 2);
+    for packed in [false, true] {
+        let mut inline = args.clone();
+        inline["include_ids"] = true.into();
+        inline["packed"] = packed.into();
+        let result = run(&link(inline));
+        let mut expected = details.clone();
+        expected["params"]["arguments"]["include_ids"] = true.into();
+        expected["params"]["arguments"]["packed"] = packed.into();
+        assert_eq!(result["structuredContent"]["winner"]["items"], run(&expected)["structuredContent"]["items"]);
+        assert_eq!(result["structuredContent"]["revision"], page["revision"]);
+        assert!(result["_meta"][navigation::KEY]["_links"].get("details").is_none());
+    }
     let mut live = args;
     live["since"] = "start".into();
     live["delta"] = true.into();
@@ -16370,6 +16410,9 @@ fn demand_winner_binds_capacity_and_links_only_profitable_revisions() {
             .len(),
         3
     );
+    next["params"]["arguments"]["include_ids"] = true.into();
+    next["params"]["arguments"]["since"] = fresh["structuredContent"]["poll"].clone();
+    assert_eq!(run(&next)["structuredContent"]["winner"]["items"].as_array().unwrap().len(), 3);
     next["params"]["arguments"]["costs"] = json!([19, 20, 21]);
     let none = run(&next);
     assert_eq!(none["structuredContent"].get("winner"), Some(&Value::Null));
@@ -16401,13 +16444,18 @@ fn saved_demand_polls_are_bounded_isolated_and_replaced_only_on_success() {
         .unwrap()
     };
     let mut args = json!({"who":"m","cost":0,"costs":[5,2,2,2],"limit":[1,2,1,2],"winner_only":true,"curve_only":true,"screened":true,"assigned_only":true,"since":"start","save_policy":true});
+    args["include_ids"] = true.into();
+    args["packed"] = true.into();
     let first = run(0, args.clone());
     let result = &first["result"];
     let page = &result["structuredContent"];
     assert_eq!(page["winner"]["index"], 1, "{first}");
+    assert_eq!(page["winner"]["items"].as_array().unwrap().len(), 1);
     let poll = &result["_meta"][navigation::KEY]["_links"]["poll"]["params"]["arguments"];
     assert_eq!(*poll, json!({"who":"m","cost":0,"policy":page["policy"],"since":page["poll"]}));
     assert_eq!(run(0, poll.clone())["result"]["structuredContent"]["unchanged"], true);
+    writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "deposit other 1").unwrap();
+    assert_eq!(run(0, poll.clone())["result"]["structuredContent"]["winner"], page["winner"]);
     let other = run(1, args.clone());
     assert_ne!(other["result"]["structuredContent"]["policy"], page["policy"]);
     assert_eq!(run(1, poll.clone())["result"]["isError"], true);
