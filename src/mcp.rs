@@ -7412,11 +7412,14 @@ impl RetainedIds {
         let low = number(ranks[0]);
         let high = number(*ranks.last().unwrap());
         let digits = |v: u32| width.max(v.max(1).ilog10() as usize + 1);
-        if digits(low) != digits(high) {
-            let mut ids: Vec<_> =
-                ranks.into_iter().map(|i| lines::name!("{:0width$}", number(i), width = width)).collect();
-            ids.sort_unstable();
-            return Self::Names(ids);
+        let max_digits = digits(high);
+        if digits(low) != max_digits {
+            let mut values: Box<[u32]> = ranks.into_iter().map(number).collect();
+            values.sort_unstable_by_key(|&n| {
+                let len = digits(n);
+                (n * 10u32.pow((max_digits - len) as u32), len)
+            });
+            return Self::Numbers { values, width };
         }
         let stride = ranks.get(1).map_or(0, |&i| number(i) - low);
         if ranks.windows(2).all(|w| number(w[1]) - number(w[0]) == stride) {
@@ -14196,6 +14199,8 @@ fn retained_numeric_storage_preserves_padding_and_lexical_ties() {
         ("00001", 2, vec![0, 7, 14, 21]),
         ("00001", 7, vec![0, 7, 14, 30]),
         ("098", 1, vec![1, 2, 7, 9999]),
+        ("000", 1, vec![0, 1, 10, 100, 101, 999, 1000, 1001, 10000, 100000000, 999999999]),
+        ("0", 1, (0..32768).collect()),
         ("999999999", 1, vec![0]),
         ("0", 1, vec![1, 9, 10, 11]),
         ("000000000", 1, vec![0, 4, 999999999]),
@@ -14208,6 +14213,7 @@ fn retained_numeric_storage_preserves_padding_and_lexical_ties() {
             .collect::<Vec<_>>();
         expected.sort();
         let ids = RetainedIds::numbers(first, step, ranks);
+        assert!(!matches!(ids, RetainedIds::Names(_)));
         let mut buffer = lines::Name::default();
         let actual = (0..ids.len()).map(|i| ids.get("고객-", i).resolve(&mut buffer).to_string()).collect::<Vec<_>>();
         assert_eq!(actual, expected);
