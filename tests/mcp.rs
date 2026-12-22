@@ -1550,6 +1550,32 @@ fn ledger_head_detects_same_day_changes_and_matches_fresh_phases() {
     assert_ne!(page(2)["revision"], page(4)["revision"]);
     assert_eq!(page(4)["day"], 1);
     assert_eq!(replies[5]["error"]["code"], -32602);
+    let check = ("ledger_head", json!({"since":page(4)["revision"]}));
+    let checks = session_after(
+        &dir.0,
+        &[],
+        vec![
+            check.clone(),
+            check.clone(),
+            ("ledger_head", json!({"since":"latest"})),
+            ("ledger_head", json!({"since":"F".repeat(64)})),
+            check,
+        ],
+        |i| match i {
+            0 => writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "deposit payer 1").unwrap(),
+            3 => writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "invalid").unwrap(),
+            _ => {}
+        },
+    );
+    assert_eq!(checks[0]["result"]["structuredContent"], json!({"unchanged":true}));
+    let changed = &checks[1]["result"]["structuredContent"];
+    assert_eq!(changed["unchanged"], false);
+    assert_eq!(changed["day"], 1);
+    assert_ne!(changed["revision"], page(4)["revision"]);
+    for reply in &checks[2..4] {
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+    assert_eq!(checks[4]["result"]["isError"], true);
 }
 
 #[test]

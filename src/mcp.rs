@@ -45,6 +45,7 @@ enum Kind {
     Drafts,
     Listings,
     OrderGroups,
+    HeadSince,
     IfRevision,
     NeedsRevision,
     DemandSince,
@@ -725,8 +726,8 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "ledger_head",
-        "Get the current deals day and revision. Reuse a cached ledger query only for the same inputs and matching latest revision in this session. Refreshes the session snapshot.",
-        &[],
+        "Get the current deals day and revision. Reuse cached ledger results only for identical inputs in this session at the same revision. Refreshes the session snapshot.",
+        &[("since", HeadSince)],
         false,
     ),
     Tool("audit", "Check conservation of issued tokens.", &[], false),
@@ -1201,6 +1202,9 @@ impl Tool {
                     "description":"Live demand only. Omit revision or use latest. Send start, then echo poll in since. On unchanged:true keep the page and update poll and revision if present. Otherwise replace all three."}),
                 NeedsRevision => json!({"type":"string","pattern":"^(latest|[0-9a-f]{64})$",
                     "description":"Use latest or the last gaps needs_revision for this market. On unchanged=true keep your result. Otherwise replace it and its revision."}),
+                HeadSince => {
+                    json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Check a live revision. Only unchanged:true permits reuse. On change or error discard dependent results and refresh original queries."})
+                }
                 IfRevision => {
                     json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Require this exact revision for preview or preparation. Never publishes."})
                 }
@@ -1385,7 +1389,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         let mut schema = json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Goods(0)|BuyGuard|DeliveryReview|Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|NeedsRevision|DemandSince|GapLimit(_)|Policy|PolicySize|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
+            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Goods(0)|BuyGuard|DeliveryReview|Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|HeadSince|NeedsRevision|DemandSince|GapLimit(_)|Policy|PolicySize|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
         schema["inputSchema"]["properties"] = props;
         if self.0 == "publish_many" {
             let input = &mut schema["inputSchema"];
@@ -1733,7 +1737,7 @@ impl Tool {
                     Flag(_) => args.get(field).is_none() || v.is_boolean(),
                     NeedsRevision if v == "latest" => true,
                     DemandSince if v == "start" => true,
-                    DeliveryReview | Policy | IfRevision | CommitRevision | NeedsRevision | DemandSince => {
+                    DeliveryReview | Policy | HeadSince | IfRevision | CommitRevision | NeedsRevision | DemandSince => {
                         args.get(field).is_none()
                             || v.as_str().is_some_and(|r| {
                                 r.len() == 64 && r.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
@@ -2133,7 +2137,11 @@ impl Tool {
             "phase_totals" => Ok(phase_totals(snapshot(m, arg("revision"), &mut revision)?)),
             "ledger_head" => {
                 let (ledger, current) = m.deals.read_versioned()?;
-                Ok(json!({"day":ledger.day,"revision":current}))
+                match args.get("since") {
+                    Some(previous) if previous == &current => Ok(json!({"unchanged":true})),
+                    Some(_) => Ok(json!({"unchanged":false,"day":ledger.day,"revision":current})),
+                    None => Ok(json!({"day":ledger.day,"revision":current})),
+                }
             }
             "watch_activity" => {
                 let (ledger, current) = session.watch_view(m)?;
@@ -11856,6 +11864,12 @@ fn dispatch(
                         {
                             meta[navigation::KEY]["_links"]["review"] = review;
                         }
+                        if matches!(tool.0, "draft_plan" | "draft_plans" | "match_work" | "match_paid")
+                            && let Some(revision) = fields["revision"].as_str().filter(|r| watch_token(r))
+                        {
+                            meta[navigation::KEY]["_links"]["check"] =
+                                navigation::read_link(route, "ledger_head", json!({"since":revision}), structured_only);
+                        }
                         if tool.0 == "quotes"
                             && let Some(check) = fields["snapshot"].as_str()
                         {
@@ -17559,6 +17573,10 @@ fn linked_draft_comparison_binds_only_the_winning_text() {
     assert_eq!(chosen["structuredContent"]["proof_index"], 0, "{chosen}");
     assert_eq!(chosen["structuredContent"]["index"], 1);
     assert!(!chosen.to_string().contains("private xy draft"));
+    let check = links(chosen.clone())["check"].clone();
+    assert_eq!(check["params"]["arguments"], json!({"since":chosen["structuredContent"]["revision"]}));
+    assert_eq!(check["params"]["name"], "ledger_head");
+    assert_eq!(run(&check, maker, false)["structuredContent"], json!({"unchanged":true}));
     let shared_review = links(chosen)["review"].clone();
     assert_eq!(shared_review["fields"][0]["from_request"], "/params/arguments/plans/texts/1");
     let mut variants = shared_form.clone();
@@ -17639,7 +17657,11 @@ fn linked_draft_comparison_binds_only_the_winning_text() {
     for (key, value) in [("revision", json!("snapshot")), ("best_only", json!(false))] {
         let mut other = batch.clone();
         other["params"]["arguments"][key] = value;
-        assert!(links(run(&other, maker, false))["review"].is_null());
+        let nav = links(run(&other, maker, false));
+        assert!(nav["review"].is_null());
+        if key == "revision" {
+            assert!(nav["check"].is_null());
+        }
     }
     compact["params"]["arguments"]["plans"]["wrap"] = json!(["private ", " draft"]);
     compact["params"]["arguments"]["plans"]["texts"] = json!(["bad", "xy", "y"]);
@@ -17662,6 +17684,9 @@ fn linked_draft_comparison_binds_only_the_winning_text() {
     let paid = run(&review, maker, false);
     assert_eq!(paid["structuredContent"]["ids"], json!(["ay", "by"]), "{paid}");
     assert_eq!(paid["structuredContent"]["earned"], 38);
+    let changed = run(&check, maker, false);
+    assert_eq!(changed["structuredContent"]["unchanged"], false);
+    assert_ne!(changed["structuredContent"]["revision"], check["params"]["arguments"]["since"]);
     assert_eq!(run(&review, maker, false)["isError"], true);
     assert_eq!(run(&shared_form, maker, false)["isError"], true);
     assert_eq!(run(&batch, maker, false)["isError"], true);
