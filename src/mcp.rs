@@ -11,6 +11,13 @@ use std::rc::Rc;
 use wtn::job_ids::{JobNumbers, compact_ids, job_range, push_job_number};
 use wtn::{MAX_BATCH_COST, id_word as name, ordered_range, profitable_prefix};
 
+macro_rules! mark {
+    ($at:literal) => {
+        #[cfg(test)]
+        settlement::mark($at);
+    };
+}
+
 const VERSION: &str = "2025-11-25";
 pub(super) const LIMIT: usize = 1024 * 1024;
 pub(super) const LARGE_FRAME: usize = 64 * 1024;
@@ -3695,6 +3702,7 @@ impl GroupTicket {
 }
 
 fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Value) -> Result<Value, String> {
+    mark!("start");
     let order = GroupTicket::resolve(sessions, &args["tickets"])?;
     let mut slots = Vec::with_capacity(order.len());
     let mut events = Vec::with_capacity(order.len());
@@ -3728,11 +3736,16 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Valu
     let mut receipts = Vec::with_capacity(parts.len());
     let maker = deals::Place::Person(who.into());
     let reviewed = slots.iter().any(|&(slot, _, _)| sessions[slot].pending.as_ref().unwrap().settlement.is_some());
+    mark!("built");
     let write = m.deals.add_parts_observed(
         &parts,
         &revision,
-        |ledger| reviewed.then(|| (ledger.purse(&maker), ledger.fees.sum())),
+        |ledger| {
+            mark!("locked");
+            reviewed.then(|| (ledger.purse(&maker), ledger.fees.sum()))
+        },
         |ledger, balances| {
+            mark!("applied");
             let mut read = ledger.claim_views();
             for (i, (&(slot, _, jobs), text)) in slots.iter().zip(&parts).enumerate() {
                 if let Some(review) = &sessions[slot].pending.as_ref().unwrap().settlement
@@ -3753,9 +3766,13 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Valu
                 }
                 receipts.push((amounts, counts));
             }
+            mark!("receipted");
             ledger.day
         },
     );
+    mark!("published");
+    #[cfg(test)]
+    let write = settlement::faulted(write);
     let (next, day) = match write {
         Ok(pair) => pair,
         Err(error) => {
@@ -3931,8 +3948,34 @@ fn observe_uncertain(m: &mut Market, result: &Value) -> Result<Value, String> {
     } else {
         earnings(ledger, who, Jobs::Input(ids), result["cost"].as_i64().unwrap(), true)?
     };
+    if let Some(recheck) = unproven(result, &observed) {
+        observed["recheck"] = recheck;
+    }
     observed["revision"] = revision.into();
     Ok(observed)
+}
+
+fn unproven(result: &Value, observed: &Value) -> Option<Value> {
+    let (who, ids) = (&result["who"], &result["verify_ids"]);
+    let Some(costs) = result["verify_costs"].as_array() else {
+        return (observed["counts"]["paid"] != observed["count"])
+            .then(|| json!({"who":who,"ids":ids,"cost":result["cost"]}));
+    };
+    let open: Vec<bool> = observed["rows"].as_array()?.iter().map(|row| row[8]["paid"] != row[7]).collect();
+    if !open.contains(&true) {
+        return None;
+    }
+    fn kept<T>((one, open): (T, &bool)) -> Option<T> {
+        open.then_some(one)
+    }
+    let ids = if let Some(ranges) = ids["ranges"].as_array() {
+        json!({"ranges":ranges.iter().zip(&open).filter_map(kept).collect::<Vec<_>>()})
+    } else {
+        let owners = costs.iter().zip(&open).flat_map(|(c, open)| (0..c["count"].as_u64().unwrap()).map(move |_| open));
+        joined_ids(ids.as_str()?.split(' ').zip(owners).filter_map(kept))
+    };
+    let cost: Vec<_> = costs.iter().zip(&open).filter_map(kept).collect();
+    Some(json!({"who":who,"ids":ids,"cost":cost}))
 }
 
 fn verification_ids(parts: &[&str], range_ids: bool) -> Value {
@@ -12408,6 +12451,9 @@ fn dispatch(
     response["result"] = result;
     Some(Response::Json(response))
 }
+
+#[cfg(test)]
+mod settlement;
 
 #[cfg(test)]
 fn reply(
