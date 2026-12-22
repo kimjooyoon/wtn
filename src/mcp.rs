@@ -2345,7 +2345,9 @@ impl Tool {
                     return Ok(json!({"unchanged":true}));
                 }
                 let version = if shared { revision.as_deref().or(internal.as_deref()) } else { None };
-                let demand = cache.demand_rank(ledger, first, screened, assigned_only, version)?;
+                let rows = if policy.is_some() || args["curve_only"] == true { 0 } else { limit };
+                let demand = cache.demand_rank(ledger, first, screened, assigned_only, version, rows)?;
+                demand.keep = demand.keep.max(rows);
                 let reuse = delta
                     && !winner
                     && session.demand_poll.as_deref().is_some_and(|(version, day, marker)| {
@@ -4390,6 +4392,7 @@ fn demand_choices(args: &Value) -> impl Iterator<Item = (usize, i64, usize)> + '
 }
 
 struct Demand {
+    keep: usize,
     id_limit: usize,
     key: Option<(String, String)>,
     marker: deals::DemandMarker,
@@ -4404,7 +4407,7 @@ const RECENT_DEMAND: usize = 32;
 impl Demand {
     fn compact(&mut self) -> usize {
         self.alternate = None;
-        self.rank.rows.truncate(DEMAND_LIMIT);
+        self.rank.rows.truncate(self.keep);
         self.rank.rows.shrink_to_fit();
         self.rank.thresholds.shrink_to_fit();
         for (_, g) in &mut self.rank.rows {
@@ -4412,7 +4415,7 @@ impl Demand {
         }
         self.rank.incremental = false;
         self.rank.tail = None;
-        self.id_limit = self.rank.id_bytes().max(4096);
+        self.id_limit = self.rank.id_bytes().max((self.rank.rows.len() * 256).min(4096));
         let (owner, version) = self.key.as_ref().unwrap();
         size_of::<Self>()
             + owner.capacity()
@@ -4449,6 +4452,7 @@ impl RouterCache {
         screened: bool,
         assigned_only: bool,
         version: Option<&str>,
+        rows: usize,
     ) -> Result<&mut Demand, String> {
         let slot = &mut self.demand[usize::from(assigned_only)];
         let matches = |r: &Ranking| r.screened == screened && r.assigned_only == assigned_only;
@@ -4461,11 +4465,15 @@ impl RouterCache {
                 recent.clear();
             }
             if let Some(i) = recent.iter().position(|(_, d)| exact(d) && matches(&d.rank)) {
-                if i != 0 {
-                    let hit = recent.remove(i).unwrap();
-                    recent.push_front(hit);
+                let rank = &recent[i].1.rank;
+                if rank.rows.len() >= rows.min(rank.total) {
+                    if i != 0 {
+                        let hit = recent.remove(i).unwrap();
+                        recent.push_front(hit);
+                    }
+                    return Ok(&mut recent.front_mut().unwrap().1);
                 }
-                return Ok(&mut recent.front_mut().unwrap().1);
+                recent.remove(i);
             }
             if let Some(mut d) =
                 slot.take_if(|d| d.key.as_ref().is_some_and(|(owner, v)| owner != who && v == revision))
@@ -4522,7 +4530,7 @@ impl RouterCache {
             }
         }
         let rank = plan_work(ledger, who, None, screened, assigned_only)?;
-        Ok(slot.insert(Box::new(Demand { id_limit: DEMAND_ID_BYTES, key: key(), marker, rank, alternate })))
+        Ok(slot.insert(Box::new(Demand { keep: 0, id_limit: DEMAND_ID_BYTES, key: key(), marker, rank, alternate })))
     }
 }
 
@@ -12303,7 +12311,7 @@ fn switching_demand_modes_matches_fresh_scans_across_edits_and_actors() {
             if screened {
                 args["costs"] = json!([0, 1, 38, 39, 99]);
             }
-            let demand = cache.demand_rank(ledger, who, screened, assigned, None).unwrap();
+            let demand = cache.demand_rank(ledger, who, screened, assigned, None, DEMAND_LIMIT).unwrap();
             let page = demand.page(ledger, who, &args, DEMAND_LIMIT).unwrap();
             let rank = &demand.rank;
             let mut fresh = plan_work(ledger, who, None, screened, assigned).unwrap();
@@ -16455,9 +16463,20 @@ fn recent_demand_bounds_history_and_matches_fresh_pages_across_actor_changes() {
     let mut cache = RouterCache::default();
     let mut slots: [Session; 2] =
         std::array::from_fn(|i| Session { slot: Some(i as u8), ready: true, ..Session::default() });
-    let mut run = |cache: &mut RouterCache, slot: usize, who: &str, screened: bool, assigned: bool, version: bool| {
+    let mut fetch = |cache: &mut RouterCache,
+                     slot: usize,
+                     who: &str,
+                     screened: bool,
+                     assigned: bool,
+                     version: bool,
+                     limit: usize| {
         let mut args =
-            json!({"who":who,"cost":0,"limit":50,"screened":screened,"assigned_only":assigned,"include_ids":true});
+            json!({"who":who,"cost":0,"limit":limit,"screened":screened,"assigned_only":assigned,"include_ids":true});
+        if limit == 0 {
+            args["limit"] = json!([1, 20, 50]);
+            args["curve_only"] = true.into();
+            args.as_object_mut().unwrap().remove("include_ids");
+        }
         if version {
             args["revision"] = "latest".into();
         }
@@ -16470,12 +16489,28 @@ fn recent_demand_bounds_history_and_matches_fresh_pages_across_actor_changes() {
             let mut result = reply(&mut market, None, false, &mut slots, c, req).unwrap();
             let page = result["result"]["structuredContent"].take();
             assert_eq!(page["revision"].is_string(), version);
-            assert!(page["items"].is_array(), "{result}");
+            if limit == 0 {
+                assert!(page["margin_by_cost"].is_array(), "{result}");
+            } else {
+                assert!(page["items"].is_array(), "{result}");
+            }
             page
         };
         let page = query(cache);
         assert_eq!(page, query(&mut RouterCache::default()));
         page
+    };
+    for limit in [0, 4, 50] {
+        let page = fetch(&mut cache, 0, "m", true, false, true, limit);
+        fetch(&mut cache, 1, "n", true, false, true, limit);
+        let retained = &cache.recent_demand.front().unwrap().1;
+        assert_eq!(retained.rank.rows.len(), limit);
+        assert_eq!(retained.rank.thresholds.len(), 160);
+        assert_eq!(page, fetch(&mut cache, 0, "m", true, false, true, limit));
+    }
+    cache = RouterCache::default();
+    let mut run = |cache: &mut RouterCache, slot: usize, who: &str, screened: bool, assigned: bool, version: bool| {
+        fetch(cache, slot, who, screened, assigned, version, 50)
     };
     let m = run(&mut cache, 0, "m", true, false, false);
     assert_eq!(m["matched_by_cost"][0], 160);
