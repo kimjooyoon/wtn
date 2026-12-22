@@ -316,7 +316,7 @@ dependencies = [
 [[package]]
 name = "needs"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/needs#a9857f8c4a383da857acc442ed9f98ca55ce3bca"
+source = "git+https://github.com/kimjooyoon/needs#cfae4a1b4a7e3454b691f16f95ec8b70f7958dc6"
 dependencies = [
  "bytemuck",
  "lines",
