@@ -2488,11 +2488,15 @@ impl Tool {
                     let mut margin = 0;
                     let mut next = 0;
                     while next < plans.len() {
-                        let Some(i) = draft_candidate(ledger, plans, &mut next)? else { continue };
-                        if let Some(item) = evaluate(i, margin)? {
-                            margin = item["margin"].as_i64().unwrap();
-                            index = json!(i);
-                            best = item;
+                        let mut candidates = draft_candidates(ledger, plans, &mut next)?;
+                        while candidates != 0 {
+                            let i = candidates.trailing_zeros() as usize;
+                            candidates &= candidates - 1;
+                            if let Some(item) = evaluate(i, margin)? {
+                                margin = item["margin"].as_i64().unwrap();
+                                index = json!(i);
+                                best = item;
+                            }
                         }
                     }
                     let mut result = json!({"index":index});
@@ -6415,35 +6419,46 @@ impl<'a> DraftSet<'a> {
     }
 }
 
-fn draft_candidate(ledger: &deals::Ledger, plans: &[Value], next: &mut usize) -> Result<Option<usize>, String> {
+fn draft_candidates(ledger: &deals::Ledger, plans: &[Value], next: &mut usize) -> Result<u128, String> {
+    const { assert!(MAX_PLANS <= u128::BITS as usize) }
     let start = *next;
-    let first = &plans[start];
     *next += 1;
-    let Some(proof) = first["ids"]["proof"].as_str() else { return Ok(Some(start)) };
-    while let Some(plan) = plans.get(*next) {
-        if !["ids", "limit", "max_per_payer", "min_total_earned", "min_assigned_without_largest", "compare_payers"]
-            .iter()
-            .all(|&key| plan[key] == first[key])
-        {
-            break;
-        }
+    if plans[start]["ids"].get("proof").is_none() {
+        return Ok(1 << start);
+    }
+    while plans.get(*next).is_some_and(|plan| plan["ids"].get("proof").is_some()) {
         *next += 1;
     }
     if *next == start + 1 {
-        return Ok(Some(start));
+        return Ok(1 << start);
     }
-    let mut best = None;
-    let mut cost = u64::MAX;
+    let mut ranked = Vec::with_capacity(*next - start);
     for (offset, plan) in plans[start..*next].iter().enumerate() {
         let i = start + offset;
-        let mut accepts = ledger.draft(plan["text"].as_str().unwrap()).map_err(|e| format!("plans[{i}]: {e}"))?;
-        let price = plan["cost"].as_u64().unwrap();
-        if accepts(proof) == Some(true) && price < cost {
-            cost = price;
-            best = Some(i);
+        let _ = ledger.draft(plan["text"].as_str().unwrap()).map_err(|e| format!("plans[{i}]: {e}"))?;
+        ranked.push((plan["cost"].as_u64().unwrap(), i));
+    }
+    ranked.sort_unstable();
+    let mut groups = std::collections::BTreeSet::new();
+    let mut candidates = 0;
+    for (_, i) in ranked {
+        let plan = &plans[i];
+        let proof = plan["ids"]["proof"].as_str().unwrap();
+        let key = (
+            proof,
+            plan["ids"]["scope"].as_str(),
+            plan["limit"].as_u64().unwrap_or(10),
+            plan["max_per_payer"].as_u64().unwrap_or(64),
+            plan["min_total_earned"].as_u64(),
+            plan["min_assigned_without_largest"].as_u64(),
+            plan["compare_payers"] == true,
+        );
+        if !groups.contains(&key) && ledger.draft(plan["text"].as_str().unwrap())?(proof) == Some(true) {
+            groups.insert(key);
+            candidates |= 1 << i;
         }
     }
-    Ok(best)
+    Ok(candidates)
 }
 
 fn draft_plan(

@@ -7525,6 +7525,16 @@ fn best_proof_runs_match_independent_drafts_and_reject_late_errors() {
         group[3]["cost"] = json!(4);
         calls.extend([request(&group, false), request(&group, true)]);
     }
+    for (i, alternative) in plans.iter_mut().enumerate() {
+        alternative["limit"] = json!(if i % 2 == 0 { 1 } else { 64 });
+        alternative["cost"] = json!(if i == 127 { 0 } else { 1 });
+    }
+    plans[127]["text"] = json!("x");
+    calls.extend([request(&plans, false), request(&plans, true)]);
+    plans[123]["cost"] = json!(0);
+    plans[123]["payer_summary"] = json!(true);
+    calls.extend([request(&plans, false), request(&plans, true)]);
+    plans[127]["cost"] = json!(20);
     plans[0]["cost"] = json!(0);
     plans[127]["text"] = json!("x".repeat(4097));
     calls.push(request(&plans, true));
