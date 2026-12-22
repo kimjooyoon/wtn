@@ -44,7 +44,7 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
         match options.first() {
             None => 40,
             Some(&"--sponsor") => 42,
-            _ => 52,
+            _ => 53,
         }
     );
     let replies = calls
@@ -7276,4 +7276,61 @@ fn agent_listings_move_gaps_without_spending() {
     }
     assert_eq!(fs::read(path).unwrap(), before);
     assert_eq!(fs::read_to_string(funds).unwrap(), "deposit ann 10\ndeposit bob 16\n");
+}
+
+#[test]
+fn signed_listings_guard_the_whole_batch() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-batch-listings-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_wtn"))
+        .arg(&dir.0)
+        .args(["key", "agent"])
+        .env("LINES_KEYS", dir.0.join("keys"))
+        .env("LINES_CACHE", dir.0.join("cache"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let path = dir.0.join("market.needs");
+    let before = fs::read(&path).unwrap();
+    let item = |i| json!({"id":format!("n{i}"),"wants":["api"],"budget":4});
+    let mut items = (0..511).map(item).collect::<Vec<_>>();
+    items.push(json!({"id":"api1","gives":["api"],"cost":5}));
+    let call = |opts: &[&str], args| session(&dir.0, opts, vec![("publish_many", args)]).remove(0);
+    let actor = &["--as", "agent"][..];
+    let request = json!({"items":items});
+    for opts in [&[][..], &["--sponsor", "pool"][..]] {
+        assert_eq!(call(opts, request.clone())["error"]["code"], -32602);
+    }
+    for bad in [
+        json!([]),
+        json!([item(0),{"id":"b","gives":["has"],"cost":1}]),
+        json!([{"id":"x","gives":["y"],"budget":3,"wants":["q"]}]),
+        json!((0..513).map(item).collect::<Vec<_>>()),
+    ] {
+        assert_eq!(call(actor, json!({"items":bad}))["error"]["code"], -32602);
+    }
+    let preview = call(actor, request.clone());
+    let rev = &preview["result"]["structuredContent"]["commit_revision"];
+    assert!(rev.is_string(), "{preview}");
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let submit = json!({"items":items,"commit_revision":rev});
+    assert_eq!(call(actor, json!({"items":[item(0),item(0)],"commit_revision":rev}))["result"]["isError"], true);
+    assert_eq!(call(&["--as", "other"], submit.clone())["result"]["isError"], true);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let replies = std::thread::scope(|scope| {
+        let a = scope.spawn(|| call(actor, submit.clone()));
+        let b = call(actor, submit.clone());
+        [a.join().unwrap(), b]
+    });
+    assert_eq!(replies.iter().filter(|r| r["result"]["isError"] == true).count(), 1);
+    let done = replies.iter().find(|r| r["result"]["structuredContent"]["count"] == 512).unwrap();
+    let after = fs::read(&path).unwrap();
+    let next = &done["result"]["structuredContent"]["commit_revision"];
+    assert_ne!(next, rev);
+    assert_eq!(call(actor, json!({"items":[item(700)],"commit_revision":rev}))["result"]["isError"], true);
+    assert_eq!(call(actor, json!({"items":[item(700),item(0)],"commit_revision":next}))["result"]["isError"], true);
+    assert_eq!(call(actor, request)["result"]["isError"], true);
+    assert_eq!(fs::read(&path).unwrap(), after);
+    let gaps = session(&dir.0, &[], vec![("gaps", json!({"top":0}))]);
+    assert_eq!(gaps[0]["result"]["structuredContent"]["too_dear_count"], 511);
 }

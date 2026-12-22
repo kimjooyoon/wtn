@@ -41,6 +41,7 @@ enum Kind {
     Costs,
     CompareCosts,
     Drafts,
+    Listings,
     OrderGroups,
     IfRevision,
     NeedsRevision,
@@ -238,6 +239,20 @@ fn valid_order_columns(group: &Value) -> bool {
 fn valid_reward(v: &Value) -> bool {
     v.as_u64().is_some_and(|n| (2..=1_000_000_000).contains(&n))
 }
+
+const PUBLISH_NEED: Tool = Tool(
+    "publish_need",
+    "Publish an agent need with a point ceiling. No payment or reservation. Follow with gaps or quote.",
+    &[("id", Name), ("wants", Goods(1)), ("budget", Cost(1_000_000_000)), ("has", Goods(0))],
+    true,
+);
+const PUBLISH_PRODUCT: Tool = Tool(
+    "publish_product",
+    "List agent outputs and optional required inputs for points. No payment or delivery guarantee. Follow with gaps.",
+    &[("id", Name), ("gives", Goods(1)), ("cost", Cost(1_000_000_000)), ("takes", Goods(0))],
+    true,
+);
+const MAX_LISTINGS: usize = 512;
 
 const TOOLS: &[Tool] = &[
     Tool(
@@ -722,16 +737,12 @@ const TOOLS: &[Tool] = &[
         &[("need", Name)],
         false,
     ),
+    PUBLISH_NEED,
+    PUBLISH_PRODUCT,
     Tool(
-        "publish_need",
-        "Publish an agent need with a point ceiling. No payment or reservation. Follow with gaps or quote.",
-        &[("id", Name), ("wants", Goods(1)), ("budget", Cost(1_000_000_000)), ("has", Goods(0))],
-        true,
-    ),
-    Tool(
-        "publish_product",
-        "List agent outputs and optional required inputs for points. No payment or delivery guarantee. Follow with gaps.",
-        &[("id", Name), ("gives", Goods(1)), ("cost", Cost(1_000_000_000)), ("takes", Goods(0))],
+        "publish_many",
+        "Preview public needs and products together. Repeat items with commit_revision from this preview or the previous publish_many result. Stale writes fail. No payments. Use gaps after commit.",
+        &[("items", Listings), ("commit_revision", CommitRevision)],
         true,
     ),
     Tool(
@@ -1063,6 +1074,8 @@ impl Tool {
                     json!({"type":"object","description":"Recheck exact point cost and stake, remaining balance after both, pinned sellers and warnings at ledger commit.","additionalProperties":false,"required":["cost","stake","reserve","sellers"],"properties":{"cost":{"type":"integer","minimum":1},"stake":{"type":"integer","minimum":0},"reserve":{"type":"integer","minimum":0},"sellers":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"string","minLength":1}}}})
                 }
                 OrderGroups => order_schema(),
+                Listings => json!({"type":"array","minItems":1,"maxItems":MAX_LISTINGS,
+                    "items":{"oneOf":[PUBLISH_NEED.schema(None)["inputSchema"],PUBLISH_PRODUCT.schema(None)["inputSchema"]]}}),
                 Drafts => json!({"type":"array","minItems":1,"maxItems":MAX_PLANS,
                     "items":draft_item().schema(None)["inputSchema"]}),
                 Name | OptionalName => {
@@ -1509,6 +1522,16 @@ impl Tool {
                                 count <= MAX_ORDERS
                             })
                     }),
+                    Listings => v.as_array().is_some_and(|items| {
+                        (1..=MAX_LISTINGS).contains(&items.len())
+                            && items.iter().all(|item| {
+                                if item.get("wants").is_some() {
+                                    PUBLISH_NEED.valid_fields(item)
+                                } else {
+                                    PUBLISH_PRODUCT.valid_fields(item)
+                                }
+                            })
+                    }),
                     Drafts => v.as_array().is_some_and(|plans| {
                         let item = draft_item();
                         (1..=MAX_PLANS).contains(&plans.len()) && plans.iter().all(|p| item.valid_fields(p))
@@ -1717,30 +1740,7 @@ impl Tool {
         let first = self.2.first().map_or("", |p| arg(p.0));
         let mut revision = None;
         let mut answer = match self.0 {
-            "publish_need" | "publish_product" => {
-                let who = actor.filter(|s| good(s)).ok_or("invalid market actor")?;
-                let (kind, inputs, outputs, price, op) = if self.0 == "publish_need" {
-                    ("need", "has", "wants", "budget", "cost<=")
-                } else {
-                    ("product", "takes", "gives", "cost", "cost=")
-                };
-                let mut line = format!("{kind} {first} by {who}");
-                for field in [inputs, outputs] {
-                    if let Some(items) = args[field].as_array().filter(|xs| !xs.is_empty()) {
-                        line.push(' ');
-                        line.push_str(field);
-                        for item in items {
-                            line.push(' ');
-                            line.push_str(item.as_str().ok_or("expected item")?);
-                        }
-                    }
-                }
-                line.push_str(&format!(" {op}{}", args[price]));
-                m.needs.add(&line)?;
-                Ok(
-                    json!({"id":first,"author":who,"status":"published","next":if kind=="need" {json!({"name":"quote","arguments":{"need":first}})} else {json!({"name":"gaps","arguments":{"top":10}})}}),
-                )
-            }
+            "publish_many" | "publish_need" | "publish_product" => publish_listings(m, actor, args),
             "complain" => {
                 let who = actor.ok_or("read-only session")?;
                 let text = arg("text").trim();
@@ -2443,6 +2443,60 @@ impl Tool {
         }
         Ok(answer)
     }
+}
+
+fn publish_listings(m: &mut Market, actor: Option<&str>, args: &Value) -> Result<Value, String> {
+    use std::fmt::Write as _;
+    let who = actor.filter(|s| good(s)).ok_or("invalid market actor")?;
+    let batch = args.get("items").and_then(Value::as_array);
+    let items = batch.map_or(std::slice::from_ref(args), Vec::as_slice);
+    let mut lines = String::new();
+    let preview =
+        if batch.is_some() && args.get("commit_revision").is_none() { Some(m.needs.read_versioned()?) } else { None };
+    let mut ids = std::collections::HashSet::new();
+    for (index, item) in items.iter().enumerate() {
+        let id = item["id"].as_str().ok_or("missing listing ID")?;
+        lines::events::name(id, lines::events::NAME)?;
+        if items.len() > 1 && !ids.insert(id) {
+            return Err(format!("duplicate listing at items[{index}]"));
+        }
+        if let Some((doc, _)) = &preview {
+            if doc.get(id, |_, _| ()).is_some() {
+                return Err(format!("existing listing at items[{index}]"));
+            }
+            continue;
+        }
+        let (kind, inputs, outputs, price, op) = if item.get("wants").is_some() {
+            ("need", "has", "wants", "budget", "cost<=")
+        } else {
+            ("product", "takes", "gives", "cost", "cost=")
+        };
+        write!(lines, "{kind} {id} by {who}").unwrap();
+        for field in [inputs, outputs] {
+            if let Some(goods) = item[field].as_array().filter(|xs| !xs.is_empty()) {
+                write!(lines, " {field}").unwrap();
+                for good in goods {
+                    lines.push(' ');
+                    lines.push_str(good.as_str().ok_or("expected item")?);
+                }
+            }
+        }
+        writeln!(lines, " {op}{}", item[price]).unwrap();
+    }
+    let count = items.len();
+    if let Some((_, revision)) = preview {
+        return Ok(json!({"author":who,"count":count,"status":"preview","commit_revision":revision}));
+    }
+    let gaps = json!({"name":"gaps","arguments":{"top":10}});
+    if batch.is_none() {
+        m.needs.add(&lines)?;
+        let next =
+            if args.get("wants").is_some() { json!({"name":"quote","arguments":{"need":args["id"]}}) } else { gaps };
+        return Ok(json!({"id":args["id"],"author":who,"status":"published","next":next}));
+    }
+    let revision = args["commit_revision"].as_str().ok_or("expected commit revision")?;
+    let next = m.needs.add_at(&lines, revision)?;
+    Ok(json!({"author":who,"count":count,"status":"published","commit_revision":next,"next":gaps}))
 }
 
 fn demand_gaps(m: &mut Market, since: &str, args: &Value) -> Result<Value, String> {
