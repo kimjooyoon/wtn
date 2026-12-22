@@ -190,3 +190,51 @@ fn fixed_allocation_pins_owners_and_rejects_reissuance_after_expiry() {
         assert!(!dir.0.join("b/3.vote").exists());
     }
 }
+
+#[test]
+fn agent_genesis_binds_equal_wallets_and_pays_for_verified_work() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-agents-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    fs::create_dir(dir.0.join("market")).unwrap();
+    let chain = |args: &[&str], input: &str| run(&dir, CHAIN, args, input, true);
+    let market = |args: &[&str]| run(&dir, MARKET, args, "", true);
+    let nodes = ["a", "b", "c"];
+    let keys = nodes.map(|n| chain(&[n, "key"], ""));
+    let [a, b, c] = keys.each_ref().map(String::as_str);
+    for who in ["reserve", "rewards", "agent"] {
+        market(&["market", "key", who]);
+    }
+    let log = fs::read_to_string(dir.0.join("market/market.deals")).unwrap();
+    let key = |name: &str| {
+        log.lines().find(|s| s.starts_with(&format!("key {name} "))).unwrap().split_whitespace().nth(2).unwrap()
+    };
+    let (r, p) = (key("reserve"), key("rewards"));
+    let init = |node, rk, pk, ok| {
+        run(&dir, CHAIN, &[node, "init-agents", "market", "reserve", rk, "rewards", pk, a, b, c], "", ok)
+    };
+    market(&["market", "add", "deposit reserve 100"]);
+    market(&["market", "add", "deposit rewards 99"]);
+    assert!(init("a", r, p, false).contains("half"));
+    market(&["market", "add", "deposit rewards 1"]);
+    assert!(init("a", r, r, false).contains("distinct"));
+    assert!(init("a", p, r, false).contains("matching"));
+    let ids = nodes.map(|n| init(n, r, p, true));
+    assert!(ids.iter().all(|id| id == &ids[0]));
+    let finalize = || {
+        let first = chain(&["a", "propose", "market"], "");
+        let signed = nodes.iter().fold(first, |s, n| chain(&[n, "vote"], &s));
+        let heads = nodes.map(|n| chain(&[n, "commit"], &signed));
+        assert!(heads.iter().all(|h| h == &heads[0]));
+        heads[0].clone()
+    };
+    finalize();
+    market(&["market", "want", "job", "rewards", "10", "starts hello"]);
+    market(&["market", "give", "job", "agent", "hello"]);
+    let head = finalize();
+    let supply = |who| chain(&["c", "supply", who, &head], "").parse::<lines::Value>().unwrap();
+    assert_eq!(supply("reserve")["available"]["earned"], 100);
+    assert_eq!(supply("rewards")["first_block_available"]["earned"], 100);
+    assert_eq!(supply("rewards")["available"]["earned"], 90);
+    assert_eq!(supply("agent")["reserve_rewards"][1], "rewards");
+    assert!(supply("agent")["available"]["earned"].as_u64().unwrap() > 0);
+}

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const FILES: [&str; 2] = ["market.needs", "market.deals"];
 const LIMIT: u64 = 4 * 1024 * 1024;
-const HELP: &str = "wtn-chain NODE key | init MARKET PUBLIC_KEY... | init-fixed MARKET PUBLIC_KEY... | supply WHO [EXPECTED_HEAD] | propose MARKET | vote | commit | status [EXPECTED_HEAD] | restore NEW_FOLDER [EXPECTED_HEAD] | export HEIGHT";
+const HELP: &str = "wtn-chain NODE key | init MARKET PUBLIC_KEY... | init-fixed MARKET PUBLIC_KEY... | init-agents MARKET RESERVE KEY REWARDS KEY VALIDATOR_KEYS... | supply WHO [EXPECTED_HEAD] | propose MARKET | vote | commit | status [EXPECTED_HEAD] | restore NEW_FOLDER [EXPECTED_HEAD] | export HEIGHT";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +30,8 @@ struct Genesis {
 struct Allocation {
     ledger_hash: String,
     issued: deals::Purse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agents: Option<[String; 2]>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -204,6 +206,27 @@ impl Scratch {
     }
 }
 
+fn agent_split(ledger: &deals::Ledger, events: &str, wallets: &[String]) -> Result<[String; 2]> {
+    let [reserve, reserve_key, rewards, rewards_key] = wallets else { return Err(HELP.into()) };
+    if reserve == rewards || public(reserve_key)? == public(rewards_key)? {
+        return Err("distinct reserve and rewards wallets required".into());
+    }
+    for (name, key) in [(reserve, reserve_key), (rewards, rewards_key)] {
+        let mut registered = events.lines().filter_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next()? == "key" && words.next()? == name).then(|| words.next()).flatten()
+        });
+        if registered.next() != Some(key.as_str()) || registered.next().is_some() {
+            return Err("expected one matching wallet key".into());
+        }
+        let balance = ledger.purse(&deals::Place::Person(name.as_str().into()));
+        if ledger.issued.free != 0 || balance.earned.checked_mul(2) != Some(ledger.issued.earned) {
+            return Err("each wallet must hold half of non-expiring issuance".into());
+        }
+    }
+    Ok([reserve.clone(), rewards.clone()])
+}
+
 fn run(node: &Path, args: &[String]) -> Result<String> {
     let command = args.first().ok_or(HELP)?.as_str();
     if command == "key" && args.len() == 1 {
@@ -215,9 +238,10 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
         }
         return Ok(lines::to_hex(signing_key(node)?.verifying_key().as_bytes()));
     }
-    if matches!(command, "init" | "init-fixed") && args.len() >= 5 {
-        let validators: BTreeSet<_> = args[2..].iter().cloned().collect();
-        if validators.len() != args.len() - 2 || validators.len() > 64 {
+    let first = if command == "init-agents" { 6 } else { 2 };
+    if matches!(command, "init" | "init-fixed" | "init-agents") && args.len() >= first + 3 {
+        let validators: BTreeSet<_> = args[first..].iter().cloned().collect();
+        if validators.len() != args.len() - first || validators.len() > 64 {
             return Err("use 3 to 64 distinct validators".into());
         }
         for id in &validators {
@@ -233,7 +257,7 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
         };
         let mut genesis = Genesis { validators, roots: [root(FILES[0])?, root(FILES[1])?], fixed: None };
         fs::DirBuilder::new().recursive(true).mode(0o700).create(node)?;
-        if command == "init-fixed" {
+        if command != "init" {
             let scratch = Scratch::new(node)?;
             let block = scratch.proposal(Path::new(&args[1]), 1, &digest(&genesis)?, &genesis)?;
             if !block.events[1]
@@ -242,11 +266,16 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
             {
                 return Err("initial ledger accepts only keys, grants and deposits".into());
             }
-            let issued = scratch.validate(&genesis)?.read()?.issued;
+            let mut store = scratch.validate(&genesis)?;
+            let ledger = store.read()?;
+            let issued = ledger.issued;
             if issued.sum() == 0 {
                 return Err("empty allocation".into());
             }
-            genesis.fixed = Some(Allocation { ledger_hash: deals::hash(block.events[1].as_bytes()), issued });
+            let agents = (command == "init-agents")
+                .then(|| agent_split(ledger, &block.events[1], &args[2..first]))
+                .transpose()?;
+            genesis.fixed = Some(Allocation { ledger_hash: deals::hash(block.events[1].as_bytes()), issued, agents });
         }
         publish(node, "genesis", &serde_json::to_vec(&genesis)?)?;
         return digest(&genesis);
@@ -287,7 +316,7 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
             let mut store = scratch.validate(&genesis)?;
             let ledger = store.read()?;
             let available = ledger.purse(&deals::Place::Person(who.as_str().into()));
-            Ok(lines::json!({"height":height-1,"head":parent,"fixed":genesis.fixed.is_some(),"who":who,"first_block_available":initial,"available":available,
+            Ok(lines::json!({"height":height-1,"head":parent,"fixed":genesis.fixed.is_some(),"who":who,"reserve_rewards":genesis.fixed.as_ref().and_then(|f| f.agents.as_ref()),"first_block_available":initial,"available":available,
             "usage":wtn::usage(ledger,who),"issued":ledger.issued,"expired":ledger.expired,"withdrawn":ledger.withdrawn,"fees":ledger.fees}).to_string())
         }
         ("status", [] | [_]) | ("export", [_]) | ("restore", [_] | [_, _]) => {
