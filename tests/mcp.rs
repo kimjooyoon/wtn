@@ -6188,6 +6188,14 @@ fn multiplex_keeps_previews_and_watches_in_their_own_sessions() {
     assert_eq!(data(send(1, "phase_alerts", json!({})))["inactive"], json!([0]));
     fails(send(0, "commit_exact", json!({"ticket":a["ticket"]})), "preview_expired");
     fails(send(0, "phase_changes", json!({"watch":a["watch"]})), "watch_expired");
+    let before = fs::read(&path).unwrap();
+    let prepare = json!({"candidates":["j"],"unit_cost":1,"min_margin":1,"prepare":true});
+    let fresh = data(send(0, "reuse_exact", prepare.clone()));
+    assert!(fresh["ticket"].is_string());
+    assert_ne!(fresh["ticket"], a["ticket"]);
+    fails(send(0, "commit_exact", json!({"ticket":a["ticket"]})), "preview_expired");
+    assert_eq!(data(send(0, "reuse_exact", prepare))["ticket"], fresh["ticket"]);
+    assert_eq!(fs::read(&path).unwrap(), before);
     data(send(1, "commit_exact", json!({"ticket":b["ticket"]})));
     fails(send(1, "commit_exact", json!({"ticket":b["ticket"]})), "preview_expired");
     assert_eq!(data(send(0, "phase_alerts", json!({})))["pending"], json!([1]));

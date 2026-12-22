@@ -3548,7 +3548,7 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
             if !eligible {
                 return Err(format!("slot {slot}: no eligible batch"));
             }
-            let ticket = exact_ticket(&revision, unit, minimum, &old.events.hash, session.slot, true);
+            let ticket = exact_ticket(&revision, unit, minimum, &old.events.hash, session, true);
             if let Value::Array(fields) = &mut plan {
                 fields.extend([
                     facts.scanned.into(),
@@ -3580,7 +3580,7 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
                 }),
             )
         } else {
-            let mut temp = Session { slot: session.slot, ..Session::default() };
+            let mut temp = Session { slot: session.slot, epoch: session.epoch, ..Session::default() };
             let view = ExactView::Shared {
                 ledger,
                 revision: &revision,
@@ -8028,11 +8028,14 @@ impl BatchSummary {
     }
 }
 
-fn exact_ticket(revision: &str, unit: u64, minimum: u64, hash: &str, slot: Option<u8>, groupable: bool) -> String {
+fn exact_ticket(revision: &str, unit: u64, minimum: u64, hash: &str, session: &Session, groupable: bool) -> String {
     use std::fmt::Write;
     let mut binding = format!("{revision} {unit} {minimum} {hash}");
-    if let Some(slot) = slot {
-        write!(binding, " session {slot}").unwrap();
+    if let Some(slot) = session.slot {
+        use sha2::Digest;
+        static ROUTER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let router = ROUTER.get_or_init(|| lines::to_hex(&ticket_hash(b"wtn router v1").finalize()));
+        write!(binding, " session {router} {slot} {}", session.epoch).unwrap();
     }
     if groupable {
         binding.push_str(" groupable");
@@ -8607,7 +8610,7 @@ fn exact_plan(
             result["ids"] = selection.ids.clone();
             result["source"] = json!(selection.source);
             if eligible {
-                let ticket = exact_ticket(&revision, unit, minimum, &batch.events.hash, session.slot, groupable);
+                let ticket = exact_ticket(&revision, unit, minimum, &batch.events.hash, session, groupable);
                 result["ticket"] = json!(ticket);
                 session.pending = Some(Box::new(Prepared {
                     count: batch.count,
@@ -8634,7 +8637,7 @@ fn exact_plan(
                 session.declined = Some(summary);
                 return result;
             }
-            let ticket = exact_ticket(&revision, price, required, &events.digest(end), session.slot, groupable);
+            let ticket = exact_ticket(&revision, price, required, &events.digest(end), session, groupable);
             result["ticket"] = json!(ticket);
             session.pending = Some(Box::new(Prepared {
                 count: summary.totals.count.try_into().expect("bounded preview count"),
@@ -9105,7 +9108,7 @@ fn exact_plan(
             return Ok(result);
         }
         let hash = deals::hash(events.as_bytes());
-        let ticket = exact_ticket(&revision, unit, minimum, &hash, session.slot, groupable);
+        let ticket = exact_ticket(&revision, unit, minimum, &hash, session, groupable);
         debug_assert_eq!(events.len(), event_bytes);
         let range = stored_range.or_else(|| {
             compress.then(|| {
@@ -11844,6 +11847,7 @@ impl Quotes {
 
 #[derive(Default)]
 struct Session {
+    epoch: u32,
     ready: bool,
     slot: Option<u8>,
     reset_watches: bool,
@@ -12118,17 +12122,22 @@ fn dispatch(
                     return Some(error(id, -32602, "initializeSlots requires all slots to be unused"));
                 }
                 for session in sessions.iter_mut() {
+                    session.epoch = 1;
                     session.ready = true;
                     session.reset_watches = true;
                 }
             } else {
                 let session = &mut sessions[slot];
+                let Some(epoch) = session.epoch.checked_add(u32::from(multiplex)) else {
+                    return Some(error(id, -32000, "Session generation exhausted, restart router"));
+                };
                 if let Some(receipt) = &mut cache.receipt {
                     receipt.invalidate_bundle(session.slot);
                     receipt.watches.retain(|w| w.slot != session.slot);
                     trim_watches(&mut receipt.watches);
                 }
-                *session = Session { ready: true, slot: session.slot, reset_watches: true, ..Session::default() };
+                *session =
+                    Session { ready: true, slot: session.slot, epoch, reset_watches: true, ..Session::default() };
             }
             let mut result = json!({"protocolVersion":VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"wtn","version":env!("CARGO_PKG_VERSION")}});
             if all.is_some() {
@@ -12644,6 +12653,13 @@ fn initialize_slots_checks_every_slot_before_changing_any() {
         assert!(meta["io.github.kimjooyoon/toolNames"].is_array());
         assert!(sessions.iter().enumerate().all(|(i, s)| s.ready && s.reset_watches && s.slot == Some(i as u8)));
         assert_eq!(init(&mut sessions, 0, json!(count))["error"]["code"], -32602);
+        assert!(sessions.iter().all(|s| s.epoch == 1));
+        sessions[0].epoch = u32::MAX;
+        let req =
+            json!({"jsonrpc":"2.0","method":"initialize","id":8,"params":{"_meta":{"io.github.kimjooyoon/session":0}}});
+        let rejected = reply(&mut market, None, false, &mut sessions, &mut cache, req).unwrap();
+        assert_eq!(rejected["error"]["code"], -32000);
+        assert_eq!(sessions[0].epoch, u32::MAX);
     }
 }
 
