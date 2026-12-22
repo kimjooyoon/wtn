@@ -89,8 +89,10 @@ pub(super) fn poll(slot: Option<usize>, name: &str, args: &Value, page: &Value, 
         "earnings" | "earnings_changes" => ("earnings_changes", json!({})),
         "demand" if args.get("since").is_some() => {
             let mut options = args.clone();
-            if page["unchanged"] != true {
-                options["since"] = page["poll"].as_str()?.into();
+            if let Some(token) = page["poll"].as_str() {
+                options["since"] = token.into();
+            } else if page["unchanged"] != true {
+                return None;
             }
             return Some(read_link(slot, name, options, structured));
         }

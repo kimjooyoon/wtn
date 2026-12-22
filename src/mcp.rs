@@ -265,6 +265,12 @@ const TOOLS: &[Tool] = &[
             ("costs", CompareCosts),
             ("revision", Revision),
             ("since", DemandSince),
+            (
+                "delta",
+                Flag(
+                    "Requires since. Reuse unchanged demand across unrelated ledger edits. On unchanged:true keep the page and apply any returned revision and poll together.",
+                ),
+            ),
             ("limit", Limit(DEMAND_LIMIT as u64)),
             (
                 "include_ids",
@@ -1123,7 +1129,7 @@ impl Tool {
                     "Example requests per missing item (default 0 in compact mode). Positive adds a zero-based index into samples as the third missing column."
                 }}),
                 DemandSince => json!({"type":"string","pattern":"^(start|[0-9a-f]{64})$",
-                    "description":"Live demand only. Omit revision or use latest. Send start, then echo poll in since. On unchanged:true keep the prior page, poll and revision. Otherwise replace all three."}),
+                    "description":"Live demand only. Omit revision or use latest. Send start, then echo poll in since. On unchanged:true keep the page and update poll and revision if present. Otherwise replace all three."}),
                 NeedsRevision => json!({"type":"string","pattern":"^(latest|[0-9a-f]{64})$",
                     "description":"Use latest or the last gaps needs_revision for this market. On unchanged=true keep your result. Otherwise replace it and its revision."}),
                 IfRevision => {
@@ -1425,6 +1431,7 @@ impl Tool {
         }
         if self.0 == "demand"
             && ((args["packed"] == true && args["include_ids"] != true)
+                || (args["delta"] == true && args.get("since").is_none())
                 || (args.get("since").is_some() && args.get("revision").is_some() && args["revision"] != "latest")
                 || (args.get("costs").is_some() && args["screened"] != true))
         {
@@ -2233,10 +2240,11 @@ impl Tool {
                 let screened = args["screened"] == true;
                 let assigned_only = args["assigned_only"] == true;
                 let limit = args["limit"].as_u64().unwrap_or(10) as usize;
-                let poll = since.map(|_| {
+                let delta = args["delta"] == true;
+                let token = |version: &str| {
                     let key = (
-                        "demand-v1",
-                        &revision,
+                        if delta { "demand-delta-v1" } else { "demand-v1" },
+                        version,
                         first,
                         &args["cost"],
                         &args["costs"],
@@ -2247,12 +2255,22 @@ impl Tool {
                         args["packed"] == true,
                     );
                     deals::hash(&serde_json::to_vec(&key).unwrap())
-                });
+                };
+                let poll = since.and(revision.as_deref()).map(token);
                 if since.is_some() && since == poll.as_deref() {
                     return Ok(json!({"unchanged":true}));
                 }
                 let demand = session.demand_rank(ledger, first, screened, assigned_only)?;
-                let mut page = demand.page(ledger, first, args, limit)?;
+                let reuse = delta
+                    && demand
+                        .prior
+                        .as_ref()
+                        .is_some_and(|(version, day)| *day == ledger.day && since.is_some_and(|s| s == token(version)));
+                let mut page =
+                    if reuse { json!({"unchanged":true}) } else { demand.page(ledger, first, args, limit)? };
+                if delta {
+                    demand.prior = revision.clone().map(|version| (version, ledger.day));
+                }
                 if let Some(poll) = poll {
                     page["poll"] = poll.into();
                 }
@@ -4228,6 +4246,7 @@ struct Group {
 
 struct Demand {
     marker: deals::DemandMarker,
+    prior: Option<(String, u64)>,
     rank: Ranking,
     alternate: Option<Box<Ranking>>,
 }
@@ -4266,6 +4285,7 @@ impl Session {
         if let Some(mut d) = self.demand.take() {
             let unchanged = marker.skipped_since(&d.marker) == Some(0);
             if !unchanged {
+                d.prior = None;
                 d.alternate = None;
             }
             if matches(&d.rank) {
@@ -4292,7 +4312,7 @@ impl Session {
             }
         }
         let rank = plan_work(ledger, who, None, screened, assigned_only)?;
-        Ok(self.demand.insert(Box::new(Demand { marker, rank, alternate })))
+        Ok(self.demand.insert(Box::new(Demand { marker, prior: None, rank, alternate })))
     }
 }
 
@@ -15537,6 +15557,61 @@ fn warm_alias_templates_follow_each_source_and_recompute_quote_ids() {
         assert_eq!(cold["items"][i], planned);
         assert_eq!(compact["items"][compact["positions"][j].as_u64().unwrap() as usize], planned);
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn demand_delta_advances_live_links_only_for_unchanged_rows() {
+    let dir = std::env::temp_dir().join(format!("wtn-demand-delta-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let proof = deals::hash(b"has x");
+    std::fs::write(&path, format!("check 6861732078\ndeposit a 500\noffer first a 40 m check-{proof}\n")).unwrap();
+    let append =
+        |event: &str| writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "{event}").unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions = [Session { ready: true, ..Session::default() }];
+    let mut cache = RouterCache::default();
+    let mut run = |args: &Value| {
+        let params = navigation::read_link(None, "demand", args.clone(), true)["params"].take();
+        let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":params});
+        let mut reply = reply(&mut market, None, false, &mut sessions, &mut cache, request).unwrap();
+        let result = &mut reply["result"];
+        let next = result["_meta"][navigation::KEY]["_links"]["poll"]["params"]["arguments"].take();
+        (result["structuredContent"].take(), next, reply["error"]["code"].take())
+    };
+    let mut args = json!({"who":"m","cost":1,"include_ids":true,"delta":true});
+    assert_eq!(run(&args).2, -32602);
+    args["since"] = "start".into();
+    let (first, poll, _) = run(&args);
+    assert_eq!(first["items"][0]["assigned_ids"], json!(["first"]));
+    append(&format!("offer other a 10 n check-{proof}"));
+    let (idle, next, _) = run(&poll);
+    assert_eq!(idle["unchanged"], true);
+    assert!(idle.get("items").is_none());
+    assert_ne!(idle["revision"], first["revision"]);
+    assert_ne!(idle["poll"], first["poll"]);
+    assert_eq!(next["since"], idle["poll"]);
+    assert_eq!(next["delta"], true);
+    assert_eq!(run(&next).0, json!({"unchanged":true}));
+    let replay = run(&poll).0;
+    assert_eq!(replay["items"], first["items"]);
+    assert_eq!(replay["revision"], idle["revision"]);
+    let mut changed = next.clone();
+    changed["cost"] = 2.into();
+    assert_eq!(run(&changed).0["cost"], 2);
+    append(&format!("cancel first a\noffer replacement a 40 m check-{proof}"));
+    let (full, after, _) = run(&next);
+    assert_eq!(full["items"][0]["assigned_ids"], json!(["replacement"]));
+    append("day");
+    let (tomorrow, later, _) = run(&after);
+    assert_ne!(tomorrow["day"], full["day"]);
+    assert!(tomorrow["items"].is_array());
+    append("deposit unrelated 10");
+    let mut legacy = later.clone();
+    legacy["delta"] = false.into();
+    assert!(run(&legacy).0["items"].is_array());
+    assert_eq!(run(&later).0["unchanged"], true);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
