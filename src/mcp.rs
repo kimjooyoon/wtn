@@ -277,6 +277,12 @@ const TOOLS: &[Tool] = &[
                     "Requires since. Reuse unchanged demand across unrelated ledger edits. On unchanged:true keep the page and apply any returned revision and poll together.",
                 ),
             ),
+            (
+                "winner_only",
+                Flag(
+                    "Requires curve_only. Return winner with the highest positive screened margin, first index on ties, or null. Follow details at this revision. Refresh winner on every revision change.",
+                ),
+            ),
             ("limit", Limit(DEMAND_LIMIT as u64)),
             (
                 "include_ids",
@@ -1260,6 +1266,11 @@ impl Tool {
                 "description":"Use a demand proof ID. Select all matching offers at this read, including new arrivals."
             }));
         }
+        if self.0 == "demand" {
+            let scalar = props["limit"].take();
+            props["limit"] = json!({"oneOf":[scalar,{"type":"array","minItems":1,"maxItems":256,"items":scalar,
+                "description":"Only with curve_only. One group limit per cost in input order."}]});
+        }
         if self.0 == "reuse_costs" {
             for key in ["min_margin", "limit"] {
                 let scalar = props[key].take();
@@ -1366,6 +1377,12 @@ impl Tool {
             input["if"] = json!({"required":["windows"]});
             input["then"] = json!({"properties":{"ids":{"type":"object","required":["first","count"]},"counts_only":{"const":true}}});
         }
+        if self.0 == "demand" {
+            let input = &mut schema["inputSchema"];
+            input["if"] = json!({"required":["curve_only"],"properties":{"curve_only":{"const":true}}});
+            input["then"] = json!({"required":["screened","costs"],"properties":{"screened":{"const":true},"include_ids":{"const":false},"packed":{"const":false}}});
+            input["else"] = json!({"properties":{"limit":{"type":"integer"},"winner_only":{"const":false}}});
+        }
         if self.0 == "reuse_costs" {
             let input = &mut schema["inputSchema"];
             input["if"] = json!({"properties":{"costs":{"const":"ceiling"}}});
@@ -1437,6 +1454,10 @@ impl Tool {
         }
         if self.0 == "demand"
             && ((args["packed"] == true && args["include_ids"] != true)
+                || (args["winner_only"] == true && args["curve_only"] != true)
+                || args["limit"].as_array().is_some_and(|a| {
+                    args["curve_only"] != true || args["costs"].as_array().map(Vec::len) != Some(a.len())
+                })
                 || (args["curve_only"] == true && (args.get("costs").is_none() || args["include_ids"] == true))
                 || (args["delta"] == true && args.get("since").is_none())
                 || (args.get("since").is_some() && args.get("revision").is_some() && args["revision"] != "latest")
@@ -1674,7 +1695,8 @@ impl Tool {
                     }
                     Scan => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=256).contains(&n)),
                     MinEarned(max) | Limit(max)
-                        if self.0 == "reuse_costs" && args["costs"] == "ceiling" && v.is_array() =>
+                        if v.is_array()
+                            && ((self.0 == "reuse_costs" && args["costs"] == "ceiling") || self.0 == "demand") =>
                     {
                         let low = u64::from(matches!(kind, Limit(_)));
                         let values = v.as_array().unwrap();
@@ -2243,14 +2265,19 @@ impl Tool {
             }
             "demand" => {
                 let since = args["since"].as_str();
-                let ledger = snapshot(m, if since.is_some() { "latest" } else { arg("revision") }, &mut revision)?;
+                let winner = args["winner_only"] == true;
+                let live = since.is_some() || (winner && args.get("revision").is_none());
+                let ledger = snapshot(m, if live { "latest" } else { arg("revision") }, &mut revision)?;
                 let screened = args["screened"] == true;
                 let assigned_only = args["assigned_only"] == true;
                 let limit = args["limit"].as_u64().unwrap_or(10) as usize;
                 let delta = args["delta"] == true;
                 let token = |version: &str| {
+                    let default_limit = Value::from(limit);
                     let key = (
                         match (args["curve_only"] == true, delta) {
+                            (true, true) if winner => "demand-winner-delta-v1",
+                            (true, false) if winner => "demand-winner-v1",
                             (true, true) => "demand-curve-delta-v1",
                             (true, false) => "demand-curve-v1",
                             (false, true) => "demand-delta-v1",
@@ -2260,7 +2287,7 @@ impl Tool {
                         first,
                         &args["cost"],
                         &args["costs"],
-                        limit,
+                        args.get("limit").unwrap_or(&default_limit),
                         screened,
                         assigned_only,
                         args["include_ids"] == true,
@@ -2274,6 +2301,7 @@ impl Tool {
                 }
                 let demand = session.demand_rank(ledger, first, screened, assigned_only)?;
                 let reuse = delta
+                    && !winner
                     && demand
                         .prior
                         .as_ref()
@@ -4765,21 +4793,53 @@ impl Ranking {
         let matched = if self.screened { count(cost) } else { self.total };
         if args["curve_only"] == true {
             let costs = args["costs"].as_array().ok_or("Missing costs")?;
+            let limits = args["limit"].as_array();
+            let only = args["winner_only"] == true;
             let mut sums = [0i128; DEMAND_LIMIT + 1];
-            for (i, &threshold) in self.thresholds.iter().take(top).enumerate() {
+            let cap = if limits.is_some() { DEMAND_LIMIT } else { top };
+            for (i, &threshold) in self.thresholds.iter().take(cap).enumerate() {
                 sums[i + 1] = sums[i] + i128::from(threshold);
             }
-            let mut counts = Vec::with_capacity(costs.len());
-            let mut margins = Vec::with_capacity(costs.len());
-            for price in costs {
+            let size = if only { 0 } else { costs.len() };
+            let mut counts = Vec::with_capacity(size);
+            let mut margins = Vec::with_capacity(size);
+            let mut best = 0;
+            let mut winner = None;
+            for (i, price) in costs.iter().enumerate() {
                 let price = price.as_i64().unwrap();
-                let hits = count(price);
-                let n = hits.min(top);
-                counts.push(hits);
-                margins.push(u64::try_from(sums[n] - n as i128 * i128::from(price)).map_err(|_| "Margin overflow")?);
+                let limit = limits.map_or(top, |a| a[i].as_u64().unwrap() as usize);
+                let hits = if only {
+                    let prefix = &self.thresholds[..limit.min(self.thresholds.len())];
+                    if prefix.last().is_some_and(|&v| v > price) {
+                        prefix.len()
+                    } else {
+                        prefix.partition_point(|&v| v > price)
+                    }
+                } else {
+                    count(price)
+                };
+                let n = hits.min(limit);
+                let margin = u64::try_from(sums[n] - n as i128 * i128::from(price)).map_err(|_| "Margin overflow")?;
+                if !only {
+                    counts.push(hits);
+                    margins.push(margin);
+                } else if margin > best {
+                    best = margin;
+                    winner = Some((i, price, limit, n));
+                }
             }
-            let page = json!({"day":ledger.day,"who":who,"cost":cost,"matched":matched,"groups":self.total,
-                "assigned_only":self.assigned_only,"limit":top,"matched_by_cost":counts,"margin_by_cost":margins});
+            let mut page = json!({"day":ledger.day,"who":who,"cost":cost,"matched":matched,"groups":self.total,
+                "assigned_only":self.assigned_only});
+            if only {
+                page["winner"] = winner.map_or(
+                    Value::Null,
+                    |(i, price, limit, n)| json!({"index":i,"cost":price,"limit":limit,"count":n,"margin":best}),
+                );
+            } else {
+                page["limit"] = limits.map_or_else(|| top.into(), |_| args["limit"].clone());
+                page["matched_by_cost"] = counts.into();
+                page["margin_by_cost"] = margins.into();
+            }
             if json_bytes(&page) > LIMIT / 2 {
                 return Err("Demand curve too large.".into());
             }
@@ -11051,6 +11111,16 @@ fn dispatch(
                             sponsor,
                         );
                         let route = multiplex.then_some(slot);
+                        if tool.0 == "demand" && fields["winner"].is_object() {
+                            let winner = &fields["winner"];
+                            meta[navigation::KEY]["_links"]["details"] = navigation::read_link(
+                                route,
+                                "demand",
+                                json!({"who":fields["who"],"screened":true,"assigned_only":fields["assigned_only"],
+                                "revision":fields["revision"],"cost":winner["cost"],"limit":winner["limit"]}),
+                                structured_only,
+                            );
+                        }
                         if tool.0 == "quotes"
                             && let Some(check) = fields["snapshot"].as_str()
                         {
@@ -15989,5 +16059,70 @@ fn listing_tickets_are_isolated_bounded_and_single_use() {
         std::fs::read_to_string(path).unwrap(),
         "need n by a wants api cost<=5\nproduct np by a gives api cost=6\n"
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn demand_winner_binds_capacity_and_links_only_profitable_revisions() {
+    let dir = std::env::temp_dir().join(format!("wtn-winner-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let mut data = String::from("deposit a 1000\ndeposit b 1000\n");
+    for (i, x) in ["x", "y", "z"].iter().enumerate() {
+        let proof = deals::hash(format!("has {x}").as_bytes());
+        data += &format!(
+            "check 68617320{:02x}\noffer a{i} a 20 m check-{proof}\noffer b{i} b 20 m check-{proof}\n",
+            x.as_bytes()[0]
+        );
+    }
+    std::fs::write(&path, data).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions = [Session::default(), Session { ready: true, ..Session::default() }];
+    let mut cache = RouterCache::default();
+    let mut run = |link: &Value| {
+        let request = json!({"jsonrpc":"2.0","method":link["method"],"id":1,"params":link["params"]});
+        let reply = reply(&mut market, None, false, &mut sessions, &mut cache, request).unwrap();
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["result"].clone()
+    };
+    let args = json!({"who":"m","screened":true,"assigned_only":true,"cost":0,"curve_only":true,"costs":[0,5,5],"limit":[1,2,2],"winner_only":true});
+    let link = |a| navigation::read_link(Some(1), "demand", a, true);
+    let first = run(&link(args.clone()));
+    let page = &first["structuredContent"];
+    assert_eq!(page["winner"], json!({"index":1,"cost":5,"limit":2,"margin":28,"count":2}));
+    assert!(page.get("margin_by_cost").is_none());
+    let details = &first["_meta"][navigation::KEY]["_links"]["details"];
+    assert_eq!(details["params"]["arguments"]["revision"], page["revision"]);
+    assert_eq!(details["params"]["arguments"]["assigned_only"], true);
+    assert_eq!(details["params"]["_meta"][navigation::STRUCTURED], true);
+    assert_eq!(run(details)["structuredContent"]["items"].as_array().unwrap().len(), 2);
+    let mut live = args;
+    live["since"] = "start".into();
+    live["delta"] = true.into();
+    let result = run(&link(live));
+    let mut poll = result["_meta"][navigation::KEY]["_links"]["poll"].clone();
+    assert_eq!(run(&poll)["structuredContent"]["unchanged"], true);
+    poll["params"]["arguments"]["limit"][2] = 3.into();
+    let result = run(&poll);
+    assert_eq!(result["structuredContent"]["winner"]["index"], 2);
+    let mut next = result["_meta"][navigation::KEY]["_links"]["poll"].clone();
+    next["params"]["arguments"]["winner_only"] = false.into();
+    assert_eq!(run(&next)["structuredContent"]["margin_by_cost"], json!([19, 28, 42]));
+    next["params"]["arguments"]["winner_only"] = true.into();
+    writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "deposit other 1").unwrap();
+    assert_eq!(run(details)["isError"], true);
+    let fresh = run(&next);
+    assert_ne!(fresh["structuredContent"]["revision"], page["revision"]);
+    assert_eq!(
+        run(&fresh["_meta"][navigation::KEY]["_links"]["details"])["structuredContent"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    next["params"]["arguments"]["costs"] = json!([19, 20, 21]);
+    let none = run(&next);
+    assert_eq!(none["structuredContent"].get("winner"), Some(&Value::Null));
+    assert!(none["_meta"][navigation::KEY]["_links"].get("details").is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }

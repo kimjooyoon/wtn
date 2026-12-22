@@ -7449,3 +7449,30 @@ fn demand_curve_matches_limited_screened_pages_at_every_price() {
         }
     }
 }
+
+#[test]
+fn demand_limits_reject_unpaired_and_out_of_range_options() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-limit-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    fs::write(dir.0.join("market.deals"), "").unwrap();
+    let mut args =
+        json!({"who":"m","screened":true,"curve_only":true,"cost":0,"costs":vec![0;256],"limit":vec![50;256]});
+    let mut calls = vec![("demand", args.clone())];
+    for bad in
+        [json!([]), json!([1]), json!(vec![51; 256]), json!(vec![0; 256]), json!(vec![true; 256]), json!(vec![1; 257])]
+    {
+        let mut invalid = args.clone();
+        invalid["limit"] = bad;
+        calls.push(("demand", invalid));
+    }
+    args["curve_only"] = false.into();
+    calls.push(("demand", args.clone()));
+    args["limit"] = 1.into();
+    args["winner_only"] = true.into();
+    calls.push(("demand", args));
+    let replies = session(&dir.0, &[], calls);
+    assert_eq!(replies[0]["result"]["structuredContent"]["margin_by_cost"], json!(vec![0; 256]));
+    for r in &replies[1..] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+}
