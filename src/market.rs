@@ -783,7 +783,50 @@ pub(crate) struct Quote {
     refused: Option<String>,
 }
 
+pub(crate) struct QuoteTemplate {
+    quote: Quote,
+    offers: std::rc::Rc<Vec<String>>,
+    bytes: usize,
+    suffix: usize,
+}
+
+impl QuoteTemplate {
+    pub(crate) fn accepts(&self, doc: &Document, ledger: &Ledger, old: &str, next: &Statement) -> bool {
+        self.quote.refused.is_none()
+            && lines::events::name(next.name, lines::events::LONG_NAME.saturating_sub(self.suffix)).is_ok()
+            && self.quote.matches(doc, ledger, old, next)
+    }
+
+    pub(crate) fn render(&self, need: &str) -> (lines::Value, std::rc::Rc<Vec<String>>) {
+        let mut joined = String::with_capacity(self.bytes + need.len() * self.offers.len());
+        for line in self.offers.iter() {
+            if !joined.is_empty() {
+                joined.push('\n');
+            }
+            joined.push_str("offer ");
+            joined.push_str(need);
+            joined.push_str(&line["offer ".len()..]);
+        }
+        (self.quote.clone().render_lines(need, false, joined), self.offers.clone())
+    }
+}
+
 impl Quote {
+    fn matches(&self, document: &Document, deals: &Ledger, old: &str, next: &Statement) -> bool {
+        document.get(old, |previous, _| {
+            let mut candidate = next.clone();
+            candidate.name = previous.name;
+            candidate.budget = previous.budget;
+            candidate == *previous
+                && (next.budget == previous.budget
+                    || self
+                        .stable_from
+                        .is_some_and(|threshold| next.budget.unwrap_or(u64::MAX) >= threshold.max(self.cost)))
+        }) == Some(true)
+            && deals.called(old).next().is_none()
+            && deals.called(next.name).next().is_none()
+    }
+
     pub(crate) fn rebind(
         document: &Document,
         deals: &Ledger,
@@ -792,17 +835,8 @@ impl Quote {
         packed: &str,
     ) -> Option<Self> {
         let need = next.name;
-        let (same, old_budget) = document.get(old, |previous, _| {
-            let mut candidate = next.clone();
-            candidate.name = previous.name;
-            candidate.budget = previous.budget;
-            (candidate == *previous, previous.budget)
-        })?;
-        if !same || deals.called(old).next().is_some() || deals.called(need).next().is_some() {
-            return None;
-        }
         let quote = Self::renamed(old, need, packed)?;
-        if next.budget != old_budget && next.budget.unwrap_or(u64::MAX) < quote.stable_from?.max(quote.cost) {
+        if !quote.matches(document, deals, old, next) {
             return None;
         }
         for line in &quote.offers {
@@ -860,28 +894,15 @@ impl Quote {
         self.render_lines(need, packed, joined)
     }
 
-    pub(crate) fn template(
-        old: &str,
-        packed: &str,
-    ) -> Option<impl Fn(&str) -> (lines::Value, std::rc::Rc<Vec<String>>) + use<>> {
+    pub(crate) fn template(old: &str, packed: &str) -> Option<QuoteTemplate> {
         let mut quote = Self::renamed(old, "", packed)?;
         let offers = std::rc::Rc::new(std::mem::take(&mut quote.offers));
-        if offers.is_empty() || offers.iter().any(|s| s.contains('\n')) {
+        if offers.iter().any(|s| s.contains('\n')) {
             return None;
         }
-        let bytes = offers.iter().map(|s| s.len() + 1).sum::<usize>();
-        Some(move |need: &str| {
-            let mut joined = String::with_capacity(bytes + need.len() * offers.len());
-            for line in offers.iter() {
-                if !joined.is_empty() {
-                    joined.push('\n');
-                }
-                joined.push_str("offer ");
-                joined.push_str(need);
-                joined.push_str(&line["offer ".len()..]);
-            }
-            (quote.clone().render_lines(need, false, joined), offers.clone())
-        })
+        let bytes = offers.iter().map(|s| s.len() + 1).sum();
+        let suffix = offers.iter().map(|s| s["offer ".len()..].split(' ').next().unwrap().len()).max()?;
+        Some(QuoteTemplate { quote, offers, bytes, suffix })
     }
 
     fn render_lines(self, need: &str, packed: bool, joined: String) -> lines::Value {

@@ -9905,8 +9905,7 @@ impl Quotes {
             }
         }
         let batch = args["needs"].as_array().is_some_and(|ids| {
-            let mut seen = std::collections::HashSet::with_capacity(ids.len());
-            args["compact"] == true || ids.iter().all(|id| seen.insert(id.as_str()))
+            args["compact"] == true || ids.len() == 1 || ids.windows(2).any(|pair| pair[0] != pair[1])
         });
         let mut template = None;
         let mut quote = |id: &str| {
@@ -9915,20 +9914,30 @@ impl Quotes {
                 let saved: market::Quote = serde_json::from_str(&text).map_err(|e| e.to_string())?;
                 return Ok(QuoteRow::from(saved.render(id, batch)));
             }
-            if let Some(index) = self.alias(id) {
+            let mut render = |index: usize, next: Option<&needs::Statement>| -> Option<QuoteRow> {
                 let (old, packed, _) = &self.entries[index];
                 if batch {
                     if !matches!(template, Some((i, _)) if i == index) {
-                        template = market::Quote::template(old, &Self::unpack(packed)?).map(|f| (index, f));
+                        template = market::Quote::template(old, &Self::unpack(packed).ok()?).map(|f| (index, f));
                     }
-                    if let Some((_, render)) = &template {
-                        let (value, offers) = render(id);
-                        return Ok(QuoteRow(value, Some(offers)));
+                    if let Some((_, plan)) = &template
+                        && next.is_none_or(|n| plan.accepts(doc, ledger, old, n))
+                    {
+                        let (value, offers) = plan.render(id);
+                        return Some(QuoteRow(value, Some(offers)));
                     }
                 }
-                if let Some(q) = market::Quote::renamed(old, id, &Self::unpack(packed)?) {
-                    return Ok(q.render(id, batch).into());
-                }
+                let text = Self::unpack(packed).ok()?;
+                let q = match next {
+                    Some(n) => market::Quote::rebind(doc, ledger, old, n, &text)?,
+                    None => market::Quote::renamed(old, id, &text)?,
+                };
+                Some(q.render(id, batch).into())
+            };
+            if let Some(index) = self.alias(id)
+                && let Some(row) = render(index, None)
+            {
+                return Ok(row);
             }
             let mut tag = 0;
             let shared = doc.get(id, |n, _| {
@@ -9936,9 +9945,9 @@ impl Quotes {
                 let mut hash = DefaultHasher::new();
                 (n.by, &n.has, &n.wants, n.liked, n.every).hash(&mut hash);
                 tag = hash.finish();
-                let (index, (old, packed, _)) =
+                let (index, _) =
                     self.entries.iter().enumerate().rev().find(|(_, (_, value, key))| *key == tag && value.is_ok())?;
-                Some((index, market::Quote::rebind(doc, ledger, old, n, &Self::unpack(packed).ok()?)?))
+                Some((index, render(index, Some(n))?))
             });
             if let Some(Some((index, q))) = shared {
                 if let Ok(len) = u8::try_from(id.len())
@@ -9948,7 +9957,7 @@ impl Quotes {
                     self.aliases.extend([index as u8, len]);
                     self.aliases.extend_from_slice(id.as_bytes());
                 }
-                return Ok(q.render(id, batch).into());
+                return Ok(q);
             }
             let reply = market::Quote::plan(doc, ledger, id);
             let packed = reply
@@ -14954,4 +14963,38 @@ fn shared_quote_check_spans_slots_but_expires_on_budget_or_market_changes() {
     std::fs::write(&needs, format!("{products}product q by bob gives x cost=2\n")).unwrap();
     expired(send("ann", 6, &updated["result"]["_meta"][navigation::KEY]["_links"]["check"]["params"]));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cold_quote_templates_share_only_fresh_compatible_offers() {
+    let path = std::env::temp_dir().join(format!("wtn-cold-template-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let long = "긴".repeat(33);
+    let ids = ["source", "next", "next", "한글", &long, "used", "old", "limited", "source"];
+    let mut text = String::from("product p by bob gives x cost=3\nproduct q by cy gives y cost=2\n");
+    for id in ["source", "next", "한글", &long, "used", "old"] {
+        text += &format!("need {id} by ann wants x y\n");
+    }
+    text += "need limited by ann wants x y cost<=4\n";
+    std::fs::write(path.join("market.needs"), text).unwrap();
+    std::fs::write(path.join("market.deals"),"deposit ann 100\ndeposit bob 50\ndeposit cy 50\noffer used.p ann 3 bob\noffer old.p ann 3 bob\ncancel old.p ann\n").unwrap();
+    let mut m = Market::connect(path.to_str().unwrap());
+    let mut cache = Quotes::default();
+    let page = cache.payload(&mut m, &json!({"needs":ids}), 1, None).unwrap();
+    let Payload::Quotes { items: OrderedQuotes(rows, _), .. } = &page else { panic!() };
+    let shared = rows[1].1.as_ref().unwrap();
+    for row in &rows[2..4] {
+        assert!(Rc::ptr_eq(shared, row.1.as_ref().unwrap()));
+    }
+    for id in ["used", "old", "limited"] {
+        assert!(cache.alias(id).is_none());
+    }
+    let page = serde_json::to_value(page).unwrap();
+    for (i, id) in ids.into_iter().enumerate() {
+        let expected = market::Quote::plan(m.needs.read().unwrap(), m.deals.read().unwrap(), id)
+            .map(|q| q.response(id))
+            .unwrap_or_else(|error| json!({"id":id,"error":error}));
+        assert_eq!(page["items"][i], expected, "{id}");
+    }
+    std::fs::remove_dir_all(path).unwrap();
 }
