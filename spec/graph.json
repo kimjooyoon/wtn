@@ -15,7 +15,7 @@
 {"id":"watch","in":["mcp"],"out":["cursor.policy"],"op":"persist last successful cursor","guard":["same slot","apply deltas before replacing token","expiry or lost reply requires resync","zero-based positions"],"src":["src/mcp.rs"]},
 {"id":"find","in":["mcp"],"out":["statements"],"op":"mcp.read","src":["src/mcp.rs#\"find\""]},
 {"id":"why","in":["mcp"],"out":["provenance"],"op":"mcp.read","src":["src/mcp.rs#\"why\""]},
-{"id":"gaps","in":["mcp"],"out":["unmet.needs"],"op":"mcp.read","src":["src/mcp.rs#\"gaps\""]},
+{"id":"gaps","in":["mcp"],"out":["unmet.needs","needs_revision=latest => missing,missing_count,too_dear,too_dear_count,needs_revision","needs_revision=prior => unchanged:true or replacement"],"op":"mcp.read","guard":["omit needs_revision for text","reuse only for same market and matching needs revision","deals changes do not invalidate demand"],"src":["src/mcp.rs#\"gaps\"","src/mcp.rs#fn demand_gaps("],"test":["tests/mcp.rs#fn demand_poll_tracks_needs_across_sessions_and_external_changes("]},
 {"id":"next","in":["mcp","actions"],"out":["actions"],"op":"mcp.read","guard":["does not consume wait notifications"],"src":["src/mcp.rs#\"next\""]},
 {"id":"ledger_head","in":["mcp"],"out":["day","revision"],"op":"mcp.read","guard":["reuse only for same inputs and revision"],"src":["src/mcp.rs#\"ledger_head\""],"test":["tests/mcp.rs#fn ledger_head_detects_same_day_changes_and_matches_fresh_phases("]},
 {"id":"audit","in":["mcp"],"out":["conservation"],"op":"mcp.read","src":["src/mcp.rs#\"audit\""]},

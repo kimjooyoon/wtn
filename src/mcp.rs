@@ -43,6 +43,7 @@ enum Kind {
     Drafts,
     OrderGroups,
     IfRevision,
+    NeedsRevision,
     Policy,
     Scan,
     ItemBytes,
@@ -703,7 +704,12 @@ const TOOLS: &[Tool] = &[
         false,
     ),
     Tool("why", "Explain a statement or claim.", &[("name", Name)], false),
-    Tool("gaps", "List needs the current market cannot satisfy.", &[], false),
+    Tool(
+        "gaps",
+        "List unmet demand. Omit needs_revision for text. Use latest for structured counts and samples, then pass the returned needs_revision to poll.",
+        &[("needs_revision", NeedsRevision)],
+        false,
+    ),
     Tool(
         "quote",
         "Preview cost, funding split, warnings and stake. A non-null quote_id permits a guarded purchase.",
@@ -1067,6 +1073,8 @@ impl Tool {
                 Policy => {
                     json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Saved terms from this session. Requires prepare=true. Omit unit_cost, min_margin and costs."})
                 }
+                NeedsRevision => json!({"type":"string","pattern":"^(latest|[0-9a-f]{64})$",
+                    "description":"Use latest or the last gaps needs_revision for this market. On unchanged=true keep your result. Otherwise replace it and its revision."}),
                 IfRevision => {
                     json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Require this exact revision for preview or preparation. Never publishes."})
                 }
@@ -1245,7 +1253,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         let mut schema = json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,BuyGuard|Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|Policy|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
+            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,BuyGuard|Cursor|Candidates|OptionalName|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|NeedsRevision|Policy|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
         schema["inputSchema"]["properties"] = props;
         if self.0 == "quotes" {
             let input = &mut schema["inputSchema"];
@@ -1504,7 +1512,8 @@ impl Tool {
                     Cost(max) => v.as_u64().is_some_and(|n| n <= max),
                     WindowDelta => args.get(field).is_none() || v.is_boolean() || v == "runs",
                     Flag(_) => args.get(field).is_none() || v.is_boolean(),
-                    Policy | IfRevision | CommitRevision => {
+                    NeedsRevision if v == "latest" => true,
+                    Policy | IfRevision | CommitRevision | NeedsRevision => {
                         args.get(field).is_none()
                             || v.as_str().is_some_and(|r| {
                                 r.len() == 64 && r.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
@@ -2336,6 +2345,7 @@ impl Tool {
                 let call = format!("{first} {who} {} {}", args["reward"], arg("rules"));
                 m.want(&call, args["maker"].as_str()).map(|s| json!({"receipt":s}))
             }
+            "gaps" if !first.is_empty() => demand_gaps(m, first),
             "find" | "why" | "gaps" => m.ask(self.0, first).map(|s| json!({"text":s})),
             tool => {
                 let question =
@@ -2371,6 +2381,17 @@ impl Tool {
         }
         Ok(answer)
     }
+}
+
+fn demand_gaps(m: &mut Market, since: &str) -> Result<Value, String> {
+    if since != "latest" && m.needs.read_versioned()?.1 == since {
+        return Ok(json!({"unchanged":true}));
+    }
+    let (document, revision) = m.needs.ready_versioned(["gaps"])?;
+    let question = needs::TOOL.questions.iter().find(|q| q.name == "gaps").ok_or("missing gaps question")?;
+    let mut result = (question.answer)(document, "")?;
+    result["needs_revision"] = Value::String(revision);
+    Ok(result)
 }
 
 struct ReceiptIds {

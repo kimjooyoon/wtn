@@ -7110,3 +7110,56 @@ fn ledger_buyers_serialize_across_workers_and_restarts() {
     run(if first { "m" } else { "n" }, None);
     assert_eq!(fs::read_to_string(ledger).unwrap().lines().filter(|l| l.starts_with("offer ")).count(), 2);
 }
+
+#[test]
+fn demand_poll_tracks_needs_across_sessions_and_external_changes() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-demand-poll-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.needs");
+    let base = "need one by a wants x\nneed two by b wants x\n";
+    fs::write(&path, base).unwrap();
+    let poll = |r: &str| ("gaps", json!({"needs_revision":r}));
+    let get = |value: &Value| value["result"]["structuredContent"].clone();
+    let first = session(&dir.0, &[], vec![("gaps", json!({})), poll("latest")]);
+    assert!(get(&first[0])["text"].as_str().unwrap().contains("people 2"));
+    let snapshot = get(&first[1]);
+    assert_eq!(snapshot["missing"][0]["people"], 2);
+    assert_eq!(snapshot["missing"][0]["needs"], json!(["one", "two"]));
+    let revision = snapshot["needs_revision"].as_str().unwrap();
+    assert_eq!(revision.len(), 64);
+    let r = session_after(
+        &dir.0,
+        &[],
+        vec![poll(revision), poll(revision), poll(revision), poll(revision), poll("latest")],
+        |i| match i {
+            0 => fs::write(dir.0.join("market.deals"), "deposit a 42\n").unwrap(),
+            1 => writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "retract one by a").unwrap(),
+            2 => writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "product p by c gives x cost=1")
+                .unwrap(),
+            _ => {}
+        },
+    );
+    assert_eq!(get(&r[0]), json!({"unchanged":true}));
+    assert_eq!(get(&r[1]), get(&r[0]));
+    let changed = get(&r[2]);
+    assert_ne!(changed["needs_revision"], revision);
+    assert_eq!(changed["missing"][0]["people"], 1);
+    assert_eq!(changed["missing"][0]["needs"], json!(["two"]));
+    let solved = get(&r[3]);
+    assert_eq!(solved["missing_count"], 0);
+    assert_eq!(solved, get(&r[4]));
+    assert_ne!(solved["needs_revision"], changed["needs_revision"]);
+    let invalid = session(
+        &dir.0,
+        &[],
+        vec![
+            poll("snapshot"),
+            poll(""),
+            poll(&"A".repeat(64)),
+            poll(&"a".repeat(63)),
+            ("gaps", json!({"needs_revision":null})),
+        ],
+    );
+    assert!(invalid.iter().all(|v| v["error"]["code"] == -32602));
+    assert!(!dir.0.join("keys").exists());
+}
