@@ -1026,6 +1026,10 @@ fn campaign(program: &Path, all: &[Mutant], choice: Choice, seed: u64, most: usi
             match result {
                 Ok(stats) => tally.valid += usize::from(stats.paid > 0),
                 Err(why) => {
+                    if let Err(why) = play(&case, genuine(), 0) {
+                        eprintln!("{why}\n{}", case.command());
+                        std::process::exit(1);
+                    }
                     alive.retain(|one| *one != mutant);
                     tally.found.push(Found { mutant, seed, run, after, why, case });
                 }
@@ -1139,12 +1143,16 @@ fn save_group_cases() {
         }
         done
     };
-    let least: BTreeMap<Case, String> = quiet(|| {
+    let mut least: BTreeMap<Case, String> = quiet(|| {
         thread::scope(|scope| {
             let workers: Vec<_> = (0..8).map(|_| scope.spawn(work)).collect();
             workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect()
         })
     });
+    // Seed 0: the program itself was wrong. No mistake finds those again.
+    let own = fs::read_to_string(SAVED).unwrap();
+    let own = own.lines().filter(|line| line.contains(" | 0 | ")).filter_map(|line| line.split_once(" | "));
+    least.extend(own.map(|(case, about)| (Case::parse(case), about.into())));
     let lines: String = least.iter().map(|(case, about)| format!("{case} | {about}\n")).collect();
     fs::write(SAVED, lines).unwrap();
 }

@@ -3733,6 +3733,10 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Valu
     }
     let revision = revision.unwrap().clone();
     let parts: Vec<&str> = events.iter().map(|text| text.as_ref()).collect();
+    // A write refused halfway would cost every slot its watches. A group ticket was checked when it was prepared.
+    if args["tickets"].is_array() && group_overlaps(parts.iter().copied(), count) {
+        return Err("Overlapping jobs in group".into());
+    }
     let mut receipts = Vec::with_capacity(parts.len());
     let maker = deals::Place::Person(who.into());
     let reviewed = slots.iter().any(|&(slot, _, _)| sessions[slot].pending.as_ref().unwrap().settlement.is_some());

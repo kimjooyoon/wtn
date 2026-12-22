@@ -12,7 +12,7 @@
 1; Group 0 79 0 | 1000124 | prepare_group: reply["columns"] = columns().map(Value::from).collect(); -> 
 1; Group 0 126 0 | 1000050 | prepare_group: reply["eligible"] = true.into(); -> reply["eligible"] = false.into();
 1; Exact 0 0 76; Exact 1 0 79 | 1000479 | exact_ticket: write!(binding, " session {router} {slot} {}", session.epoch).unwrap(); -> 
-1; Watch 0 0 0; Group 0 43 0; Exact 0 220 190; Pay 0 233 0; Poll 0 0 0 | 1001333 | disjoint_ranges: common = Some(1); -> 
+1; Watch 0 0 0; Group 0 43 0; Exact 0 220 190; Pay 0 233 0; Poll 0 0 0 | 0 | commit_group: a refused overlap lost the watches of all slots
 256; Group 0 0 0; Pay 0 0 0 | 1000132 | commit_group: receipts.push((amounts, counts)); -> 
 256; Group 0 0 72; Group 0 5 201 | 1001875 | reviewed_ranges: && origin.is_none_or(|prior| Rc::ptr_eq(prior, &checked.maker)) -> || origin.is_none_or(|prior| Rc::ptr_eq(prior, &checked.maker))
 256; Group 0 0 120 | 1000439 | group_overlaps: ids.sort_unstable(); -> 
