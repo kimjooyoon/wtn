@@ -11369,9 +11369,22 @@ struct Quotes {
     entries: std::collections::VecDeque<(Box<str>, PackedQuote, u64)>,
     bytes: usize,
     aliases: Vec<u8>,
+    picked: Option<(Box<str>, Box<str>)>,
 }
 
 impl Quotes {
+    fn make_room(&mut self, size: usize, capacity: usize) -> bool {
+        if self.bytes + self.aliases.len() + size <= capacity && self.entries.len() < 256 {
+            return false;
+        }
+        self.aliases.clear();
+        while self.bytes + size > capacity || self.entries.len() >= 256 {
+            let (key, old, _) = self.entries.pop_front().unwrap();
+            self.bytes -= key.len() + old.as_deref().unwrap_or_else(|e| e).len();
+        }
+        true
+    }
+
     fn unpack(entry: &PackedQuote) -> Result<Cow<'_, str>, String> {
         let text = entry.as_deref().map_err(|e| e.to_string())?;
         if text.starts_with(delivery::PREFIX) {
@@ -11451,12 +11464,24 @@ impl Quotes {
                 return Ok(Payload::Plain(fields));
             }
         }
+        let pick = args.get("pick");
+        let pick_key = || deals::hash(&serde_json::to_vec(&(buyer, args)).unwrap());
+        if let Some((key, answer)) = &self.picked
+            && pick.is_some()
+            && **key == pick_key()
+        {
+            return serde_json::from_str(answer).map(Payload::Plain).map_err(|e| e.to_string());
+        }
+        self.picked = None;
+        let capacity = 8192 * slots.min(16);
+        let mut overflow = false;
         let batch = args["needs"].as_array().is_some_and(|ids| {
             args["compact"] == true || ids.len() == 1 || ids.windows(2).any(|pair| pair[0] != pair[1])
         });
         let share = batch && args["needs"].as_array().is_some_and(|ids| ids.len() > 1);
         type Plans = Vec<(usize, market::QuoteTemplate)>;
         let mut plans = Plans::new();
+        let mut sellers = market::SellerChecks::new(ledger);
         let mut joined = String::new();
         let source = |id: &str, index: usize, q: market::Quote, plans: &mut Plans, joined: &mut String| {
             if !share {
@@ -11529,7 +11554,7 @@ impl Quotes {
             });
             if let Some(Some((index, q))) = shared {
                 let used = self.aliases.len() + id.len() + 2;
-                let capacity = (8192 * slots.min(16)).saturating_sub(self.bytes).min(6144);
+                let capacity = capacity.saturating_sub(self.bytes).min(6144);
                 if let Ok(len @ 1..) = u8::try_from(id.len())
                     && used <= capacity
                 {
@@ -11546,7 +11571,7 @@ impl Quotes {
                 }
                 return Ok(q);
             }
-            let reply = market::Quote::plan(doc, ledger, id);
+            let reply = market::Quote::plan_with(doc, &mut sellers, id);
             let packed = reply
                 .as_ref()
                 .map(|q| {
@@ -11565,13 +11590,9 @@ impl Quotes {
                 .map_err(|e| Box::<str>::from(e.as_str()));
             let size = id.len() + packed.as_deref().unwrap_or_else(|e| e).len();
             if size <= 8192 {
-                if self.bytes + self.aliases.len() + size > 8192 * slots.min(16) || self.entries.len() >= 256 {
+                if self.make_room(size, capacity) {
                     plans.clear();
-                    self.aliases.clear();
-                }
-                while self.bytes + size > 8192 * slots.min(16) || self.entries.len() >= 256 {
-                    let (key, old, _) = self.entries.pop_front().unwrap();
-                    self.bytes -= key.len() + old.as_deref().unwrap_or_else(|e| e).len();
+                    overflow = true;
                 }
                 self.bytes += size;
                 self.entries.push_back((id.into(), packed, tag));
@@ -11601,7 +11622,6 @@ impl Quotes {
         if let Some(id) = args["need"].as_str() {
             quote(id).map(|row| Payload::Plain(row.0))
         } else {
-            let pick = args.get("pick");
             let mut page = quote_rows(
                 args["needs"].as_array().unwrap(),
                 pick.is_some() || args["compact"] == true,
@@ -11610,7 +11630,16 @@ impl Quotes {
             )?;
             if let Some(policy) = pick {
                 let Payload::CompactQuotes { items, positions, fields } = page else { unreachable!() };
-                return pick_quote(&items, &positions, fields, policy);
+                let result = pick_quote(&items, &positions, fields, policy)?;
+                if overflow && let Payload::Plain(answer) = &result {
+                    let key = pick_key();
+                    let size = key.len() + json_bytes(answer);
+                    if size <= 8192 {
+                        self.make_room(size, capacity);
+                        self.picked = Some((key.into(), serde_json::to_string(answer).unwrap().into()));
+                    }
+                }
+                return Ok(result);
             }
             if args["factor"] == true
                 && let Payload::CompactQuotes { items, .. } = &mut page
@@ -18128,5 +18157,64 @@ fn a_single_slot_keeps_two_interleaved_multi_offer_plans() {
             market::Quote::plan(m.needs.read().unwrap(), m.deals.read().unwrap(), &id).unwrap().response(&id);
         assert_eq!(page["items"][i], independent);
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn crowded_pick_binds_both_revisions_buyer_policy_and_order() {
+    let dir = std::env::temp_dir().join(format!("wtn-crowded-pick-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let needs = dir.join("market.needs");
+    let deals = dir.join("market.deals");
+    let mut catalog = String::new();
+    let mut ids = Vec::new();
+    for i in 0..64 {
+        ids.push(format!("task{i}"));
+        catalog += &format!(
+            "product alternative-product-number-{i} by b0b gives x{i} cost=5\nneed task{i} by ann wants x{i}\n"
+        );
+    }
+    let funds = "deposit ann 100\ndeposit b0b 100\n";
+    std::fs::write(&needs, &catalog).unwrap();
+    std::fs::write(&deals, funds).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut cache = Quotes::default();
+    let args = json!({"needs":ids,"pick":{"payer":"ann","max_cost":5,"max_stake":5,"reserve":90,"sellers":["b0b"]},"shared":true,"since":"start"});
+    let run = |cache: &mut Quotes, m: &mut Market, args: &Value, who: &str, mut left: u64| {
+        let page = cache.payload(m, args, 1, Some((who, &mut left, None))).unwrap();
+        let size = cache.picked.as_ref().map_or(0, |(key, value)| key.len() + value.len());
+        assert!(cache.bytes + cache.aliases.len() + size <= 8192);
+        serde_json::to_value(page).unwrap()
+    };
+    let first = run(&mut cache, &mut market, &args, "ann", 10);
+    assert_eq!(first["winner"]["need"], "task0");
+    assert!(cache.picked.is_some());
+    assert_eq!(run(&mut cache, &mut market, &args, "ann", 10), first);
+    let mut changed = args.clone();
+    changed["since"] = first["revision"].clone();
+    assert_eq!(run(&mut cache, &mut market, &changed, "ann", 10)["unchanged"], true);
+    assert_eq!(run(&mut cache, &mut market, &args, "ann", 9)["eligible"], 0);
+    assert_eq!(run(&mut cache, &mut market, &args, "eve", 10)["errors"], 64);
+    changed["pick"]["reserve"] = 91.into();
+    assert_eq!(run(&mut cache, &mut market, &changed, "ann", 10)["eligible"], 0);
+    changed["pick"] = args["pick"].clone();
+    changed["needs"].as_array_mut().unwrap().reverse();
+    assert_eq!(run(&mut cache, &mut market, &changed, "ann", 10)["winner"]["need"], "task63");
+    std::fs::write(&needs, format!("{catalog}product less by b0b gives x1 cost=4\n")).unwrap();
+    let cheaper = run(&mut cache, &mut market, &changed, "ann", 10);
+    assert_eq!(cheaper["winner"]["need"], "task1");
+    assert!(cache.picked.is_some());
+    std::fs::write(&deals, format!("{funds}deposit bob 100\n")).unwrap();
+    let guard = serde_json::from_value(cheaper["guard"].clone()).unwrap();
+    let error =
+        market.buy("task1", cheaper["winner"]["quote_id"].as_str(), Some("ann"), Some(guard), None).unwrap_err();
+    assert!(error.contains("newly flagged"), "{error}");
+    assert_eq!(run(&mut cache, &mut market, &changed, "ann", 10)["eligible"], 0);
+    assert_eq!(std::fs::read_to_string(&deals).unwrap(), format!("{funds}deposit bob 100\n"));
+    assert_eq!(
+        cache.answer(&mut market, &json!({"need":"task1"}), 1).unwrap()["warnings"],
+        json!([" # b0b isn't bob"])
+    );
+    assert!(cache.picked.is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }

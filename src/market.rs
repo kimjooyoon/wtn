@@ -218,11 +218,12 @@ impl Market {
                 {
                     return Err("purchase violates cost, stake or reserve guard".into());
                 }
+                let mut sellers = SellerChecks::new(ledger);
                 for offer in order.offers.iter().filter(|line| line.starts_with("offer ")) {
                     let seller = offer.split(' ').nth(4).ok_or("missing seller")?;
                     if seller == order.payer
                         || !guard.sellers.iter().any(|s| s == seller)
-                        || !warnings(ledger, offer).is_empty()
+                        || !sellers.warning(seller).is_empty()
                     {
                         return Err("seller not approved or newly flagged".into());
                     }
@@ -243,8 +244,9 @@ impl Market {
             Ok(())
         })?;
         let deals = self.deals.read()?;
+        let mut sellers = SellerChecks::new(deals);
         let said = |line: &String| match line.starts_with("offer ") {
-            true => format!("{}{}", line.replacen("offer", "offered", 1), warnings(deals, line)),
+            true => format!("{}{}", line.replacen("offer", "offered", 1), sellers.for_offer(line)),
             false => line.clone(),
         };
         Ok(order.offers.iter().map(said).collect::<Vec<_>>().join("\n"))
@@ -604,6 +606,7 @@ impl<'a> Actions<'a> {
         let mut has = has(deals, who);
         let (mut buys, mut waits) = (0, Vec::new());
         let known = Known::default();
+        let mut sellers = SellerChecks::new(deals);
         for need in self.personal_needs(who) {
             if buys == personal {
                 break;
@@ -629,7 +632,7 @@ impl<'a> Actions<'a> {
                 None => {
                     let cost = price.cost;
                     has -= cost;
-                    let warnings: String = offers.iter().map(|offer| warnings(deals, offer)).collect();
+                    let warnings: String = offers.iter().map(|offer| sellers.for_offer(offer)).collect();
                     buys += 1;
                     emit(format!("buy {need} # costs {cost}{}", warnings.replace(" #", ";")))?;
                 }
@@ -882,6 +885,11 @@ impl Quote {
     }
 
     pub(crate) fn plan(document: &Document, deals: &Ledger, need: &str) -> Result<Self, String> {
+        Self::plan_with(document, &mut SellerChecks::new(deals), need)
+    }
+
+    pub(crate) fn plan_with(document: &Document, sellers: &mut SellerChecks<'_>, need: &str) -> Result<Self, String> {
+        let deals = sellers.ledger;
         let Order { offers, payer, price, stable_from } = Order::plan(document, deals, need)?;
         let purse = deals.purse(&deals::Place::Person(payer.as_str().into()));
         let balance = purse.sum();
@@ -889,7 +897,7 @@ impl Quote {
         let warnings: Vec<_> = offers
             .iter()
             .filter(|s| s.starts_with("offer "))
-            .map(|s| warnings(deals, s))
+            .map(|s| sellers.for_offer(s))
             .filter(|s| !s.is_empty())
             .collect();
         Ok(Self {
@@ -1218,12 +1226,34 @@ fn has_failed(deals: &Ledger, product: &Statement, buyer: &str) -> Option<Phase>
     (last != Phase::Paid).then_some(last)
 }
 
-fn warnings(deals: &Ledger, offer: &str) -> String {
-    let maker = offer.split(' ').nth(4).unwrap_or_default();
-    let alike = deals.like(maker).map_or(String::new(), |other| format!(" # {maker} isn't {other}"));
-    match deals.lost(maker) {
-        0 => alike,
-        n => format!("{alike} # {maker} lost {n} disputes"),
+pub(crate) struct SellerChecks<'a> {
+    ledger: &'a Ledger,
+    checked: HashMap<lines::Name, String>,
+}
+
+impl<'a> SellerChecks<'a> {
+    pub(crate) fn new(ledger: &'a Ledger) -> Self {
+        Self { ledger, checked: HashMap::new() }
+    }
+
+    fn for_offer(&mut self, offer: &str) -> String {
+        self.warning(offer.split(' ').nth(4).unwrap_or_default())
+    }
+
+    fn warning(&mut self, maker: &str) -> String {
+        if let Some(text) = self.checked.get(maker) {
+            return text.clone();
+        }
+        if self.checked.len() == 256 {
+            self.checked.clear();
+        }
+        let alike = self.ledger.like(maker).map_or(String::new(), |other| format!(" # {maker} isn't {other}"));
+        let text = match self.ledger.lost(maker) {
+            0 => alike,
+            n => format!("{alike} # {maker} lost {n} disputes"),
+        };
+        self.checked.insert(maker.into(), text.clone());
+        text
     }
 }
 
@@ -1360,5 +1390,17 @@ fn streamed_quote_ids_match_the_original_encoding() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn seller_checks_keep_repeated_warnings_and_bound_distinct_names() {
+    let mut ledger = Ledger::default();
+    ledger.add(0, "deposit bob 100").unwrap();
+    let mut sellers = SellerChecks::new(&ledger);
+    for i in 0..520 {
+        assert_eq!(sellers.for_offer("offer n.p ann 5 b0b"), " # b0b isn't bob");
+        assert_eq!(sellers.warning(&format!("m{i}")), "");
+        assert!(sellers.checked.len() <= 256);
     }
 }
