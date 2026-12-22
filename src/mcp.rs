@@ -2337,13 +2337,14 @@ impl Tool {
                 if since.is_some() && since == poll.as_deref() {
                     return Ok(json!({"unchanged":true}));
                 }
-                let demand = session.demand_rank(ledger, first, screened, assigned_only)?;
+                let demand = cache.demand_rank(ledger, first, screened, assigned_only)?;
                 let reuse = delta
                     && !winner
-                    && demand
-                        .prior
-                        .as_ref()
-                        .is_some_and(|(version, day)| *day == ledger.day && since.is_some_and(|s| s == token(version)));
+                    && session.demand_poll.as_deref().is_some_and(|(version, day, marker)| {
+                        *day == ledger.day
+                            && demand.marker.skipped_since(marker) == Some(0)
+                            && since.is_some_and(|s| s == token(version))
+                    });
                 let mut page = if reuse {
                     json!({"unchanged":true})
                 } else if let Some(p) = &policy {
@@ -2351,8 +2352,16 @@ impl Tool {
                 } else {
                     demand.page(ledger, first, args, limit)?
                 };
-                if delta {
-                    demand.prior = revision.clone().map(|version| (version, ledger.day));
+                if delta
+                    && !winner
+                    && let Some(version) = &revision
+                {
+                    let poll = (version.clone(), ledger.day, demand.marker.clone());
+                    if let Some(prior) = session.demand_poll.as_deref_mut() {
+                        *prior = poll;
+                    } else {
+                        session.demand_poll = Some(Box::new(poll));
+                    }
                 }
                 if let Some(poll) = poll {
                     page["poll"] = poll.into();
@@ -2380,7 +2389,7 @@ impl Tool {
                 arg("cursor"),
                 args["min_earned"].as_u64().unwrap_or(0),
             ),
-            "draft_plan" => draft_plan(snapshot(m, arg("revision"), &mut revision)?, first, args, session),
+            "draft_plan" => draft_plan(snapshot(m, arg("revision"), &mut revision)?, first, args, session, cache),
             "draft_plans" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let plans = args["plans"].as_array().unwrap();
@@ -2394,7 +2403,7 @@ impl Tool {
                             shared = DraftSet::collect(ledger, first, &plans[i..]);
                         }
                     }
-                    draft_above(ledger, first, &plans[i], session, above, &mut batch, shared.as_ref())
+                    draft_above(ledger, first, &plans[i], (session, cache), above, &mut batch, shared.as_ref())
                         .map_err(|e| format!("plans[{i}]: {e}"))
                 };
                 if args["best_only"] == true {
@@ -4374,7 +4383,6 @@ fn demand_choices(args: &Value) -> impl Iterator<Item = (usize, i64, usize)> + '
 
 struct Demand {
     marker: deals::DemandMarker,
-    prior: Option<(String, u64)>,
     rank: Ranking,
     alternate: Option<Box<Ranking>>,
 }
@@ -4399,7 +4407,7 @@ impl Demand {
     }
 }
 
-impl Session {
+impl RouterCache {
     fn demand_rank(
         &mut self,
         ledger: &deals::Ledger,
@@ -4407,40 +4415,40 @@ impl Session {
         screened: bool,
         assigned_only: bool,
     ) -> Result<&mut Demand, String> {
+        let slot = &mut self.demand[usize::from(assigned_only)];
         let marker = ledger.demand_marker(who);
         let matches = |r: &Ranking| r.screened == screened && r.assigned_only == assigned_only;
         let mut alternate = None;
-        if let Some(mut d) = self.demand.take() {
+        if let Some(mut d) = slot.take() {
             let unchanged = marker.skipped_since(&d.marker) == Some(0);
             if !unchanged {
-                d.prior = None;
                 d.alternate = None;
             }
             if matches(&d.rank) {
                 if unchanged || d.rank.refresh(ledger, who, &d.marker, &marker).is_some() {
                     d.marker = marker;
-                    return Ok(self.demand.insert(d));
+                    return Ok(slot.insert(d));
                 }
             } else if unchanged {
                 if d.rank.assigned_only == assigned_only && d.rank.tail.is_none() && d.rank.rows.len() == d.rank.total {
                     d.rank.screened = screened;
                     d.rank.sort(false);
                     d.rank.drop_hidden_ids();
-                    return Ok(self.demand.insert(d));
+                    return Ok(slot.insert(d));
                 }
                 if d.rank.rows.len() <= DEMAND_LIMIT && d.rank.budget().1 <= 32 * 1024 {
                     if let Some(other) = &mut d.alternate
                         && matches(other)
                     {
                         std::mem::swap(&mut d.rank, other);
-                        return Ok(self.demand.insert(d));
+                        return Ok(slot.insert(d));
                     }
                     alternate = Some(Box::new(d.rank));
                 }
             }
         }
         let rank = plan_work(ledger, who, None, screened, assigned_only)?;
-        Ok(self.demand.insert(Box::new(Demand { marker, prior: None, rank, alternate })))
+        Ok(slot.insert(Box::new(Demand { marker, rank, alternate })))
     }
 }
 
@@ -6141,15 +6149,21 @@ impl<'a> DraftSet<'a> {
     }
 }
 
-fn draft_plan(ledger: &deals::Ledger, who: &str, args: &Value, session: &mut Session) -> Result<Value, String> {
-    Ok(draft_above(ledger, who, args, session, i64::MIN, &mut None, None)?.unwrap())
+fn draft_plan(
+    ledger: &deals::Ledger,
+    who: &str,
+    args: &Value,
+    session: &mut Session,
+    cache: &RouterCache,
+) -> Result<Value, String> {
+    Ok(draft_above(ledger, who, args, (session, cache), i64::MIN, &mut None, None)?.unwrap())
 }
 
 fn draft_above(
     ledger: &deals::Ledger,
     who: &str,
     args: &Value,
-    session: &mut Session,
+    (session, cache): (&mut Session, &RouterCache),
     above: i64,
     batch: &mut Option<&[Value]>,
     shared: Option<&DraftSet>,
@@ -6197,11 +6211,12 @@ fn draft_above(
             })
             .is_some_and(|plans| session.draft.prepare(ledger, who, plans, proof))
         {
-            let cached = session
+            let cached = cache
                 .demand
-                .as_ref()
+                .iter()
+                .flatten()
                 .filter(|d| (!d.rank.assigned_only || scope == "assigned") && marker.skipped_since(&d.marker).is_some())
-                .and_then(|d| d.rank.rows.iter().find(|(p, _)| p == proof).map(|(_, g)| g));
+                .find_map(|d| d.rank.rows.iter().find(|(p, _)| p == proof).map(|(_, g)| g));
             let mut positive = 0;
             let mut prefix = DraftRank::new(128, 128);
             let mut count_reward = |reward: deals::Purse| {
@@ -9552,6 +9567,7 @@ struct PhaseBaseline {
 
 #[derive(Default)]
 struct RouterCache {
+    demand: [Option<Box<Demand>>; 2],
     buyer_remaining: Option<u64>,
     ledger_limit: Option<u64>,
     baseline: Option<Box<PhaseBaseline>>,
@@ -10786,7 +10802,7 @@ struct Session {
     policy: Option<Rc<SavedPolicy>>,
     window_poll: Option<Box<WindowPoll>>,
     receipt_ids: Option<Box<ReceiptIds>>,
-    demand: Option<Box<Demand>>,
+    demand_poll: Option<Box<(String, u64, deals::DemandMarker)>>,
     demand_policy: Option<Rc<DemandPolicy>>,
     draft: DraftCache,
 }
@@ -12179,7 +12195,7 @@ fn switching_demand_modes_matches_fresh_scans_across_edits_and_actors() {
         }
         std::fs::write(&path, data).unwrap();
         let mut m = Market::connect(dir.to_str().unwrap());
-        let mut session = Session::default();
+        let mut cache = RouterCache::default();
         let mut first = None;
         for (step, (who, screened, assigned)) in [
             ("m", false, false),
@@ -12210,7 +12226,7 @@ fn switching_demand_modes_matches_fresh_scans_across_edits_and_actors() {
             if screened {
                 args["costs"] = json!([0, 1, 38, 39, 99]);
             }
-            let demand = session.demand_rank(ledger, who, screened, assigned).unwrap();
+            let demand = cache.demand_rank(ledger, who, screened, assigned).unwrap();
             let page = demand.page(ledger, who, &args, DEMAND_LIMIT).unwrap();
             let rank = &demand.rank;
             let mut fresh = plan_work(ledger, who, None, screened, assigned).unwrap();
@@ -12357,8 +12373,8 @@ fn alternating_drafts_refresh_before_reusing_candidates() {
     let mut check = |who: &str, proof: &str, text: &str, cap: usize| {
         let ledger = market.deals.read().unwrap();
         let args = json!({"ids":{"scope":"both","proof":proof},"text":text,"cost":1,"limit":64,"max_per_payer":cap});
-        let result = draft_plan(ledger, who, &args, &mut session).unwrap();
-        assert_eq!(result, draft_plan(ledger, who, &args, &mut Session::default()).unwrap());
+        let result = draft_plan(ledger, who, &args, &mut session, &RouterCache::default()).unwrap();
+        assert_eq!(result, draft_plan(ledger, who, &args, &mut Session::default(), &RouterCache::default()).unwrap());
         result
     };
     check("m", &x, "x", 64);
@@ -12435,8 +12451,8 @@ fn swept_groups_match_fresh_drafts_and_never_keep_partial_long_ids() {
     let check = |m: &mut Market, s: &mut Session, i: usize, cap: usize| {
         let ledger = m.deals.read().unwrap();
         let args = json!({"ids":{"scope":"assigned","proof":proofs[i]},"text":format!("text{i}"),"cost":1,"limit":64,"max_per_payer":cap,"compare_payers":true});
-        let got = draft_plan(ledger, "m", &args, s).unwrap();
-        assert_eq!(got, draft_plan(ledger, "m", &args, &mut Session::default()).unwrap());
+        let got = draft_plan(ledger, "m", &args, s, &RouterCache::default()).unwrap();
+        assert_eq!(got, draft_plan(ledger, "m", &args, &mut Session::default(), &RouterCache::default()).unwrap());
         got
     };
     for i in 0..3 {
@@ -12474,8 +12490,8 @@ fn short_draft_pages_survive_edits_and_expand_without_missing_winners() {
     let mut check = |s: &mut Session, i: usize, limit: usize, cap: usize| {
         let ledger = market.deals.read().unwrap();
         let args = json!({"ids":{"scope":"assigned","proof":proofs[i]},"text":format!("text{i}"),"cost":1,"limit":limit,"max_per_payer":cap});
-        let result = draft_plan(ledger, "m", &args, s).unwrap();
-        assert_eq!(result, draft_plan(ledger, "m", &args, &mut Session::default()).unwrap());
+        let result = draft_plan(ledger, "m", &args, s, &RouterCache::default()).unwrap();
+        assert_eq!(result, draft_plan(ledger, "m", &args, &mut Session::default(), &RouterCache::default()).unwrap());
         result
     };
     for i in 0..3 {
@@ -12521,7 +12537,7 @@ fn full_sweep_covers_page_boundaries_and_respects_the_cache_budget() {
         for (i, proof) in proofs.iter().enumerate() {
             let args =
                 json!({"ids":{"scope":"assigned","proof":proof},"text":format!("text{i}"),"cost":1,"limit":limit});
-            let got = draft_plan(ledger, "m", &args, &mut session).unwrap();
+            let got = draft_plan(ledger, "m", &args, &mut session, &RouterCache::default()).unwrap();
             let expected: Vec<_> = (0..limit).map(|j| format!("j{i}-{j:02}")).collect();
             assert_eq!(got["ids"], json!(expected));
             if i == 2 {
@@ -12565,8 +12581,8 @@ fn cold_batch_only_seeds_requested_proofs_at_their_largest_page() {
     assert_eq!(s.draft.recent.len(), 79);
     assert_eq!(s.draft.recent.iter().map(|(_, g)| g.prefix.len()).sum::<usize>(), 78);
     for plan in &plans {
-        let got = draft_plan(ledger, "m", plan, &mut s).unwrap();
-        assert_eq!(got, draft_plan(ledger, "m", plan, &mut Session::default()).unwrap());
+        let got = draft_plan(ledger, "m", plan, &mut s, &RouterCache::default()).unwrap();
+        assert_eq!(got, draft_plan(ledger, "m", plan, &mut Session::default(), &RouterCache::default()).unwrap());
     }
     for field in ["scope", "cap", "compare"] {
         let mut mixed = plans.clone();
@@ -12696,13 +12712,13 @@ fn draft_refill_restores_the_next_page_across_successive_departures() {
     let args = json!({"text":"x","ids":{"scope":"both","proof":proof},"limit":64,"cost":2,"compare_payers":true});
     for i in 0..=132 {
         let ledger = market.deals.read().unwrap();
-        let page = draft_plan(ledger, "m", &args, &mut session).unwrap();
+        let page = draft_plan(ledger, "m", &args, &mut session, &RouterCache::default()).unwrap();
         assert_eq!(page["ids"][0], format!("j{i:03}"));
         assert_eq!(page["payer_comparison"]["earned"][0], 247);
         let prefix = &session.draft.active.as_ref().unwrap().prefix;
         assert!(prefix.len() >= 64, "step {i}");
         if i % 65 <= 1 || i % 65 == 64 {
-            assert_eq!(page, draft_plan(ledger, "m", &args, &mut Session::default()).unwrap());
+            assert_eq!(page, draft_plan(ledger, "m", &args, &mut Session::default(), &RouterCache::default()).unwrap());
         }
         let payer = if i % 2 == 0 { "a" } else { "b" };
         market.deals.add(&format!("cancel j{i:03} {payer}")).unwrap();
@@ -12837,7 +12853,7 @@ fn shared_draft_sets_do_not_reuse_verdicts_across_rules_or_texts() {
     for (text, ids) in [("x", json!(["j0", "j1", "j6"])), ("y", json!(["j4", "j5"])), ("z", json!([]))] {
         for compare in [false, true] {
             let args = json!({"ids":"j0 j1 j2 j3 j4 j5 j6 j7","text":text,"cost":1,"compare_payers":compare});
-            let result = draft_plan(ledger, "m", &args, &mut session).unwrap();
+            let result = draft_plan(ledger, "m", &args, &mut session, &RouterCache::default()).unwrap();
             assert_eq!(result["ids"], ids);
             assert_eq!(result["skipped_programs"], 3);
             assert_eq!(result["scanned"], 8);
@@ -16288,5 +16304,57 @@ fn saved_demand_polls_are_bounded_isolated_and_replaced_only_on_success() {
     assert!(run(0, args)["result"]["structuredContent"]["policy"].is_string());
     assert_eq!(run(0, poll.clone())["result"]["isError"], true);
     assert_eq!(sessions[0].demand_policy.as_ref().unwrap().choices.len(), 50);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shared_demand_isolates_poll_history_and_rechecks_scope_actor_and_replacements() {
+    let dir = std::env::temp_dir().join(format!("wtn-shared-demand-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let proof = deals::hash(b"has x");
+    let initial = format!(
+        "check 6861732078\ndeposit a 1000\ndeposit b 1000\noffer left a 20 m check-{proof}\noffer right a 40 n check-{proof}\noffer public b 30 check-{proof}\n"
+    );
+    std::fs::write(&path, &initial).unwrap();
+    let append =
+        |line: &str| writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "{line}").unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut slots: [Session; 3] =
+        std::array::from_fn(|i| Session { slot: Some(i as u8), ready: true, ..Session::default() });
+    let mut cache = RouterCache::default();
+    let mut query = |slot: usize, who: &str, assigned: bool, since: &Value| {
+        let args = json!({"who":who,"cost":0,"include_ids":true,"assigned_only":assigned,"since":since,"delta":true});
+        let params = navigation::read_link(Some(slot), "demand", args, true)["params"].take();
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params});
+        let mut result = reply(&mut market, None, false, &mut slots, &mut cache, req).unwrap();
+        let page = result["result"]["structuredContent"].take();
+        assert!(page.is_object(), "{result}");
+        (page, cache.demand[usize::from(assigned)].as_ref().unwrap().rank.rows.as_ptr())
+    };
+    let start = json!("start");
+    let (a, ptr) = query(0, "m", false, &start);
+    assert_eq!(a["items"][0]["open_ids"], json!(["public"]));
+    let (b, other) = query(1, "m", false, &start);
+    assert_eq!(ptr, other);
+    assert_eq!(a, b);
+    append("deposit peer 1");
+    let (fresh, _) = query(2, "m", false, &a["poll"]);
+    assert_eq!(fresh["items"], a["items"]);
+    let (idle, _) = query(0, "m", false, &a["poll"]);
+    assert_eq!(idle["unchanged"], true);
+    assert_eq!(query(1, "m", false, &b["poll"]).0["unchanged"], true);
+    let (assigned, _) = query(2, "m", true, &start);
+    assert_eq!(assigned["items"][0]["open_ids"], json!([]));
+    append(&format!("cancel left a\noffer replacement a 20 m check-{proof}"));
+    let replacement = json!(["replacement"]);
+    assert_eq!(query(2, "m", true, &assigned["poll"]).0["items"][0]["assigned_ids"], replacement);
+    assert_eq!(query(1, "m", false, &idle["poll"]).0["items"][0]["assigned_ids"], replacement);
+    let (updated, _) = query(0, "m", false, &idle["poll"]);
+    assert_eq!(updated["items"][0]["assigned_ids"], replacement);
+    assert_eq!(query(1, "n", false, &start).0["items"][0]["assigned_ids"], json!(["right"]));
+    std::fs::write(&path, initial.replace("left", "rewritten")).unwrap();
+    let (changed, _) = query(0, "m", false, &updated["poll"]);
+    assert_eq!(changed["items"][0]["assigned_ids"], json!(["rewritten"]));
     std::fs::remove_dir_all(dir).unwrap();
 }
