@@ -7465,6 +7465,7 @@ struct Arrivals {
     prefix: String,
     ids: Rc<RetainedIds>,
     revision: String,
+    phases: Option<deals::PhaseMarker>,
     marker: Option<deals::ExactMarker>,
     ranked: Rc<[u16]>,
     paid: usize,
@@ -7534,10 +7535,18 @@ impl Arrivals {
         }
     }
 
+    fn outside_only(&self, ledger: &deals::Ledger) -> bool {
+        let (Some(marker), Some(phases)) = (&self.marker, &self.phases) else { return false };
+        ledger.exact_changes_since(marker).is_some()
+            && ledger.phase_ids_since(phases).is_some_and(|ids| {
+                ids.iter().all(|id| id.strip_prefix(&self.prefix).and_then(|s| self.ids.position(s)).is_none())
+            })
+    }
+
     fn rank(&mut self, ledger: &deals::Ledger, revision: &str, who: &str) -> impl Iterator<Item = RetainedId<'_>> {
         let full_key = |net: u32, gross: u32, i: u16| ((!net).to_be_bytes(), (!gross).to_be_bytes(), i);
         let marker = ledger.exact_marker(who);
-        if self.revision != revision && self.marker.as_ref() != Some(&marker) {
+        if self.revision != revision && self.marker.as_ref() != Some(&marker) && !self.outside_only(ledger) {
             let mut small = Vec::<u32>::new();
             let mut wide = Vec::new();
             let mut sources = ledger.paid_sources(who);
@@ -7613,6 +7622,9 @@ impl Arrivals {
                 );
             }
             self.paid = 0;
+        }
+        if self.ids.len() >= 256 && (self.phases.is_none() || self.marker.as_ref() != Some(&marker)) {
+            self.phases = Some(ledger.phase_marker());
         }
         self.marker = Some(marker);
         if self.revision != revision {
@@ -14420,6 +14432,48 @@ fn sparse_retained_positions_match_direct_scan_after_cancellation() {
     ledger.settle();
     assert!(ledger.proof_ids_below("m", 512).is_some());
     assert_eq!(read(&ledger), direct);
+}
+
+#[test]
+fn retained_rank_skips_only_disjoint_edits_with_complete_history() {
+    let mut ledger = deals::Ledger::default();
+    let proof = |text| format!("sha256-{}", deals::hash(text));
+    let x = proof(b"x");
+    let y = proof(b"y");
+    for line in [
+        "deposit p 1000000",
+        &format!("offer src p 10 {x}"),
+        "prove src m 78",
+        &format!("offer 한003 p 30 {x}"),
+        &format!("offer 한005 p 50 {y}"),
+        &format!("offer 한999 p 70 {x}"),
+    ] {
+        ledger.add(0, line).unwrap();
+    }
+    let mut set = Arrivals::watched(
+        deals::PhaseIds::Numbers { prefix: "한".into(), first: "001".into(), step: 2, ranks: (0..4096).collect() },
+        String::new(),
+    );
+    let read = |set: &mut Arrivals, l: &deals::Ledger, rev: &str| {
+        set.rank(l, rev, "m").map(|id| id.resolve(&mut lines::Name::default()).to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(read(&mut set, &ledger, "a"), ["한999", "한003"]);
+    let prior = set.ranked.clone();
+    for id in ["한0003", "한004", "한8193", "한-03", "다003"] {
+        ledger.add(0, &format!("offer {id} p 99 {x}")).unwrap();
+        assert_eq!(read(&mut set, &ledger, id), ["한999", "한003"]);
+        assert!(Rc::ptr_eq(&prior, &set.ranked));
+    }
+    ledger.add(0, &format!("offer src2 p 10 {y}")).unwrap();
+    ledger.add(0, "prove src2 m 79").unwrap();
+    assert_eq!(read(&mut set, &ledger, "b"), ["한999", "한005", "한003"]);
+    ledger.add(0, "cancel 한999 p").unwrap();
+    assert_eq!(read(&mut set, &ledger, "c"), ["한005", "한003"]);
+    ledger.add(0, &format!("offer 한8191 p 100 {x}")).unwrap();
+    for i in 0..256 {
+        ledger.add(0, &format!("offer outside{i} p 10 {x}")).unwrap();
+    }
+    assert_eq!(read(&mut set, &ledger, "d"), ["한8191", "한005", "한003"]);
 }
 
 #[test]
