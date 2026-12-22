@@ -164,6 +164,10 @@ pub(super) fn draft_forms(slot: Option<usize>, page: &Value, structured: bool, c
         );
         form["fields"] = json!([{"path":"/params/arguments/plans/texts","type":"array","minItems":1,
             "maxItems":super::MAX_PLANS/items.len(),"items":{"type":"string","minLength":1}}]);
+        let mut wrap = super::draft_wrap_schema();
+        wrap["path"] = "/params/arguments/plans/wrap".into();
+        wrap["optional"] = true.into();
+        form["fields"].as_array_mut().unwrap().push(wrap);
         links["compare"] = form;
         return;
     }
@@ -191,7 +195,9 @@ pub(super) fn draft_forms(slot: Option<usize>, page: &Value, structured: bool, c
 pub(super) fn delivery(slot: Option<usize>, page: &Value, args: &Value, structured: bool) -> Option<Value> {
     let revision = page["revision"].as_str().filter(|r| super::watch_token(r))?;
     let index = page["index"].as_u64();
-    let columns = args["plans"].is_object();
+    let plans = &args["plans"];
+    let columns = plans.is_object();
+    let wrapped = plans.get("wrap").is_some();
     let assigned = if let Some(j) = page["proof_index"].as_u64() {
         let plans = &args["plans"];
         Some(super::assigned_draft(plans["proofs"].get(usize::try_from(j).ok()?)?, plans["cost"].as_u64()?))
@@ -218,15 +224,30 @@ pub(super) fn delivery(slot: Option<usize>, page: &Value, args: &Value, structur
         return None;
     }
     let mut terms = json!({"ids":page["ids"],"min_total_earned":page["earned"],"min_assigned_without_largest":floor});
+    let full;
+    let text = if wrapped {
+        full = Value::String(super::draft_text(plans, text.as_str()?).into_owned());
+        &full
+    } else {
+        text
+    };
     terms["review_id"] = super::delivery_review(revision, page["who"].as_str()?, &terms, text).into();
     let mut link = text_form(slot, "give_many", terms, structured);
     if let Some(i) = index {
-        link["fields"][0]["from_request"] = if columns {
-            format!("/params/arguments/plans/texts/{i}")
+        if wrapped {
+            link["fields"][0]["concat_from_request"] = json!([
+                "/params/arguments/plans/wrap/0",
+                format!("/params/arguments/plans/texts/{i}"),
+                "/params/arguments/plans/wrap/1"
+            ]);
         } else {
-            format!("/params/arguments/plans/{i}/text")
+            link["fields"][0]["from_request"] = if columns {
+                format!("/params/arguments/plans/texts/{i}")
+            } else {
+                format!("/params/arguments/plans/{i}/text")
+            }
+            .into();
         }
-        .into();
     }
     link["requires_review"] = true.into();
     Some(link)
