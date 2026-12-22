@@ -3,6 +3,8 @@
 mod agent;
 mod bodies;
 mod floors;
+mod rewards;
+mod sdk;
 
 use agent::{Agent, Market};
 use serde_json::{Value, json};
