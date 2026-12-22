@@ -1,6 +1,7 @@
 mod catalog;
 mod delivery;
 mod navigation;
+mod rescan;
 use crate::market::{self, Market};
 use catalog::{Catalog, Response};
 use lines::Document as _;
@@ -4877,6 +4878,7 @@ struct Ranking {
     thresholds: Vec<i64>,
     incremental: bool,
     tail: Option<DemandTail>,
+    programs: std::collections::BTreeMap<lines::Name, usize>,
 }
 
 struct DemandTail {
@@ -4908,6 +4910,7 @@ fn plan_work(
         rank.skipped += other.skipped;
         rank.total += other.total;
         rank.rows.extend(other.rows);
+        rank.programs.extend(other.programs);
         rank.thresholds.extend(other.thresholds);
     }
     rank.sort_rows(true);
@@ -4943,6 +4946,7 @@ fn scan_work(
     let (mut scanned, mut skipped) = (0, 0);
     let mut bytes = 0;
     for (_, id, c) in jobs.by_ref().take(scan) {
+        rescan::visited();
         if only.is_some_and(|proof| c.proof != proof) {
             continue;
         }
@@ -5036,14 +5040,16 @@ fn scan_work(
     }
     let next = jobs.next().map(|(place, ..)| place);
     let mut incremental = summary && !streaming && (partition.is_some() || only.is_some() || scanned >= 256);
+    let mut programs = std::collections::BTreeMap::new();
     rows.retain(|(proof, g)| {
         if ledger.rules(proof).is_some() {
             return true;
         }
-        incremental = false;
         skipped += g.orders;
+        programs.insert(proof.clone(), g.orders);
         false
     });
+    incremental &= programs.len() <= MAX_PROGRAMS;
     let mut rank = Ranking {
         screened,
         assigned_only,
@@ -5055,6 +5061,7 @@ fn scan_work(
         thresholds: Vec::new(),
         incremental,
         tail: None,
+        programs,
     };
     let partial = summary
         && (partition.is_some()
@@ -5083,6 +5090,8 @@ fn scan_work(
     }
     Ok(Some((rank, bytes)))
 }
+
+const MAX_PROGRAMS: usize = 640;
 
 fn fits_demand_cache(groups: usize, pairs: usize, key_budget: usize) -> bool {
     groups <= 640 && pairs <= 2048 && key_budget <= 192 * 1024
@@ -5206,8 +5215,20 @@ impl Ranking {
             }
             let i = match self.rows.iter().position(|(proof, _)| proof == c.proof) {
                 Some(i) => i,
+                None if ledger.rules(&c.proof).is_none() => {
+                    let known = self.programs.entry(c.proof.clone()).or_default();
+                    *known = known.checked_add_signed(orders)?;
+                    if *known == 0 {
+                        self.programs.remove(&c.proof);
+                    }
+                    if self.programs.len() > MAX_PROGRAMS {
+                        return None;
+                    }
+                    self.scanned = self.scanned.checked_add_signed(orders)?;
+                    self.skipped = self.skipped.checked_add_signed(orders)?;
+                    continue;
+                }
                 None => {
-                    ledger.rules(&c.proof)?;
                     let mut g = Group::default();
                     if self.tail.is_some() {
                         if changed || changes.peek().is_some() || self.rows.len() >= 640 {
@@ -5475,6 +5496,10 @@ impl Ranking {
         page["items"] = Value::Array(items);
         if self.assigned_only {
             page["assigned_only"] = json!(true);
+        }
+        if !self.programs.is_empty() {
+            page["programs"] = json!({"groups":self.programs.len(),"orders":self.programs.values().sum::<usize>(),
+                "undeclared":["input","environment","verdict_version"]});
         }
         if top == 0 {
             page["next_cursor"] = json!(self.next);
@@ -13555,6 +13580,7 @@ fn partial_demand_matches_full_order_and_all_cost_thresholds() {
                 thresholds: Vec::new(),
                 incremental: false,
                 tail: None,
+                programs: Default::default(),
             };
             let mut expected: Vec<_> =
                 rank.rows.iter().map(|(p, g)| (std::cmp::Reverse(g.score(screened)), p.clone())).collect();
