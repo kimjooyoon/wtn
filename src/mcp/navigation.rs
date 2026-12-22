@@ -99,7 +99,7 @@ pub(super) fn poll(slot: Option<usize>, name: &str, args: &Value, page: &Value, 
         "phase_changes" => (name, args.clone()),
         "watch_activity" | "activity_changes" => ("activity_changes", json!({})),
         "earnings" | "earnings_changes" => ("earnings_changes", json!({})),
-        "demand" if args.get("since").is_some() => {
+        "demand" | "subscribe" if name == "subscribe" || args.get("since").is_some() => {
             let mut options = if let Some(policy) = page["policy"].as_str() {
                 json!({"who":args["who"],"cost":args["cost"],"policy":policy})
             } else {
@@ -174,6 +174,24 @@ pub(super) fn order_links(slot: Option<usize>, args: &Value, page: &Value, struc
         links["review"] = link;
     } else {
         links["preview_batch"] = link;
+    }
+}
+
+pub(super) fn entered(slot: Option<usize>, args: &Value, page: &Value, structured: bool, links: &mut Value) {
+    let forms: Vec<_> = page["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["reason"] == "enter")
+        .take(super::DEMAND_LIMIT)
+        .map(|c| {
+            let ids = json!({"proof":c["proof"],"scope":"both"});
+            let plan = json!({"who":args["who"],"cost":args["cost"],"ids":ids,"revision":page["revision"]});
+            text_form(slot, "draft_plan", plan, structured)
+        })
+        .collect();
+    if !forms.is_empty() {
+        links["draft"] = forms.into();
     }
 }
 
