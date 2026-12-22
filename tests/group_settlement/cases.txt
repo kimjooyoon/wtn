@@ -1,0 +1,18 @@
+1; Group 0 0 0 | 1000053 | prepare_group: reply["results"] = Value::Array(results); -> 
+1; Group 0 0 0; Group 0 248 0 | 1000170 | prepare_group: if args["if_revision"].as_str().is_some_and(|r| r != revision) { -> if args["if_revision"].as_str().is_some_and(|r| r == revision) {
+1; Group 0 0 0; Pay 0 0 0 | 1000408 | commit_group: results.push(item); -> 
+1; Group 0 0 0; Pay 0 0 7 | 1000356 | commit_group: reply["who"] = who.into(); -> 
+1; Group 0 0 0; Pay 0 0 29 | 1000131 | commit_group: .all(|((_, counts), (_, _, n))| usize::from(counts.0[ClaimLabel::Paid as usize]) == *n); -> .all(|((_, counts), (_, _, n))| usize::from(counts.0[ClaimLabel::Paid as usize]) != *n);
+1; Group 0 0 0; Pay 0 0 47 | 1000072 | commit_group: reply["rows"] = Value::Array(results); -> 
+1; Group 0 0 72 | 1000398 | prepare_group: reply["group_ticket"] = json!(group.key); -> 
+1; Group 0 0 75; Pay 0 0 0 | 1000238 | resolve: .find(|g| g.key == key) -> .find(|g| g.key != key)
+1; Group 0 0 116 | 1001159 | group_overlaps: ids.sort_unstable(); -> 
+1; Group 0 0 253 | 1001029 | prepare_group: let check_overlaps = previous.is_none() && !(range_ids && disjoint_candidates(&plans)); -> let check_overlaps = previous.is_none() && !(range_ids || disjoint_candidates(&plans));
+1; Group 0 126 0 | 1000050 | prepare_group: reply["eligible"] = true.into(); -> reply["eligible"] = false.into();
+1; Group 0 215 0 | 1000121 | prepare_group: reply["columns"] = columns().map(Value::from).collect(); -> 
+1; Watch 0 0 0; Group 0 43 0; Exact 0 220 190; Pay 0 233 0; Poll 0 0 0 | 0 | commit_group: a refused overlap lost the watches of all slots
+256; Group 0 0 0 | 1000013 | group_overlaps: return false; -> return true;
+256; Group 0 0 0; Pay 0 0 0 | 1000126 | commit_group: && let (Some(start), Some(end)) = (balances[i], balances[i + 1]) -> && let (Some(start), Some(end)) = (balances[i], balances[i - 1])
+256; Group 0 0 72; Group 0 1 72 | 1000387 | reviewed_ranges: && origin.is_none_or(|prior| Rc::ptr_eq(prior, &checked.maker)) -> || origin.is_none_or(|prior| Rc::ptr_eq(prior, &checked.maker))
+256; Group 0 32 72; Group 0 32 78; Pay 0 0 0 | 1000392 | prepare_group: groupable: true, -> groupable: false,
+256; Group 0 53 72; Group 0 53 72 | 1000110 | prepare_group: plan["source"] = range.source.clone().into(); -> 

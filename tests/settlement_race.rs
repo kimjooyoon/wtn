@@ -1,110 +1,19 @@
+mod common;
+
+use common::{Agent, Directory, Process};
 use serde_json::{Value, json};
-use std::{
-    fmt::Write as _,
-    fs,
-    io::{BufRead, BufReader, Write},
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::{Barrier, mpsc},
-    thread,
-    time::{Duration, Instant},
-};
+use std::{fmt::Write as _, fs, io::Write, sync::Barrier, thread};
 
-const WAIT: Duration = Duration::from_secs(30);
-
-struct Directory(PathBuf);
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+fn commit(agent: &mut Agent, barrier: &Barrier, plan: &Value) -> bool {
+    let params = json!({"name":"commit_exact","arguments":{"ticket":plan["ticket"]}});
+    barrier.wait();
+    let result = agent.request("tools/call", params);
+    if result["isError"] == true {
+        assert!(result["content"][0]["text"].as_str().unwrap().starts_with("ledger_changed"), "{result}");
+        return false;
     }
-}
-
-struct Process(Child);
-impl Process {
-    fn start(dir: &Path, args: &[&str]) -> Self {
-        Self(
-            Command::new(env!("CARGO_BIN_EXE_wtn"))
-                .arg(dir)
-                .args(args)
-                .env("LINES_CACHE", dir.join("cache"))
-                .env("LINES_KEYS", dir.join("keys"))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        )
-    }
-    fn finish(mut self) -> bool {
-        drop(self.0.stdin.take());
-        let deadline = Instant::now() + WAIT;
-        loop {
-            if let Some(status) = self.0.try_wait().unwrap() {
-                return status.success();
-            }
-            assert!(Instant::now() < deadline, "process {} timed out", self.0.id());
-            thread::sleep(Duration::from_millis(2));
-        }
-    }
-}
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-struct Agent {
-    process: Process,
-    lines: mpsc::Receiver<String>,
-}
-impl Agent {
-    fn open(dir: &Path) -> Self {
-        let mut child = Process::start(dir, &["mcp", "--as", "m"]);
-        let stdout = child.0.stdout.take().unwrap();
-        let (send, receive) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                if send.send(line.unwrap()).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut agent = Self { process: child, lines: receive };
-        agent.request("initialize", json!({}));
-        agent
-    }
-    fn request(&mut self, method: &str, params: Value) -> Value {
-        let msg = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
-        writeln!(self.process.0.stdin.as_mut().unwrap(), "{msg}").unwrap();
-        let line = self.lines.recv_timeout(WAIT).unwrap_or_else(|e| panic!("{msg} {e}"));
-        let mut reply: Value = serde_json::from_str(&line).unwrap();
-        assert!(reply["result"].is_object(), "{msg} {reply}");
-        reply["result"].take()
-    }
-    fn call(&mut self, name: &str, args: Value) -> Value {
-        let mut r = self.request("tools/call", json!({"name":name,"arguments":args}));
-        assert!(r["structuredContent"].is_object(), "{name} {r}");
-        r["structuredContent"].take()
-    }
-    fn commit(&mut self, barrier: &Barrier, plan: &Value) -> bool {
-        let params = json!({"name":"commit_exact","arguments":{"ticket":plan["ticket"]}});
-        barrier.wait();
-        let result = self.request("tools/call", params);
-        if result["isError"] == true {
-            assert!(result["content"][0]["text"].as_str().unwrap().starts_with("ledger_changed"), "{result}");
-            return false;
-        }
-        assert_eq!(result["structuredContent"]["status"], "paid", "{result}");
-        true
-    }
-    fn state(&mut self, ids: &Value) -> [Value; 4] {
-        [
-            self.call("ledger_head", json!({})),
-            self.call("audit", json!({})),
-            self.call("balances", json!({"people":["m","p"]})),
-            self.call("phases", json!({"ids":ids,"revision":"latest"})),
-        ]
-    }
+    assert_eq!(result["structuredContent"]["status"], "paid", "{result}");
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -168,8 +77,8 @@ fn race(n: usize, extra: usize, overlap: bool, cancel: Cancel) {
     }
     let gate = Barrier::new(2 + usize::from(third.is_some()));
     let (a, b, c) = thread::scope(|scope| {
-        let one = scope.spawn(|| left.commit(&gate, &x));
-        let two = scope.spawn(|| right.commit(&gate, &y));
+        let one = scope.spawn(|| commit(&mut left, &gate, &x));
+        let two = scope.spawn(|| commit(&mut right, &gate, &y));
         let cancelled = cancel == Cancel::First
             || third.is_some_and(|child| {
                 gate.wait();

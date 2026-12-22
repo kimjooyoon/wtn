@@ -1,6 +1,6 @@
 mod market;
 mod mcp;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 #[global_allocator]
 static MEMORY: wtn::pages::Pages<{ 512 << 10 }> = wtn::pages::Pages;
 #[cfg(test)]
@@ -9,6 +9,9 @@ mod wait;
 
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
+
+#[allow(unused_imports)] // cargo formal weaken asks crate::formal_mistake, which it adds to the library.
+use wtn::*;
 
 use market::{Market, START, TRADE};
 

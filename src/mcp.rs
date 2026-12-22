@@ -4,6 +4,7 @@ mod navigation;
 mod rescan;
 mod simulate;
 mod subscribe;
+mod watching;
 use crate::market::{self, Market};
 use catalog::{Catalog, Response};
 use lines::Document as _;
@@ -13,6 +14,13 @@ use std::io::{self, Write};
 use std::rc::Rc;
 use wtn::job_ids::{JobNumbers, compact_ids, job_range, push_job_number};
 use wtn::{MAX_BATCH_COST, id_word as name, ordered_range, profitable_prefix};
+
+macro_rules! mark {
+    ($at:literal) => {
+        #[cfg(test)]
+        settlement::mark($at);
+    };
+}
 
 const VERSION: &str = "2025-11-25";
 pub(super) const LIMIT: usize = 1024 * 1024;
@@ -3760,6 +3768,7 @@ impl GroupTicket {
 }
 
 fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Value) -> Result<Value, String> {
+    mark!("start");
     let order = GroupTicket::resolve(sessions, &args["tickets"])?;
     let mut slots = Vec::with_capacity(order.len());
     let mut events = Vec::with_capacity(order.len());
@@ -3790,14 +3799,23 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Valu
     }
     let revision = revision.unwrap().clone();
     let parts: Vec<&str> = events.iter().map(|text| text.as_ref()).collect();
+    // A write refused halfway would cost every slot its watches. A group ticket was checked when it was prepared.
+    if args["tickets"].is_array() && group_overlaps(parts.iter().copied(), count) {
+        return Err("Overlapping jobs in group".into());
+    }
     let mut receipts = Vec::with_capacity(parts.len());
     let maker = deals::Place::Person(who.into());
     let reviewed = slots.iter().any(|&(slot, _, _)| sessions[slot].pending.as_ref().unwrap().settlement.is_some());
+    mark!("built");
     let write = m.deals.add_parts_observed(
         &parts,
         &revision,
-        |ledger| reviewed.then(|| (ledger.purse(&maker), ledger.fees.sum())),
+        |ledger| {
+            mark!("locked");
+            reviewed.then(|| (ledger.purse(&maker), ledger.fees.sum()))
+        },
         |ledger, balances| {
+            mark!("applied");
             let mut read = ledger.claim_views();
             for (i, (&(slot, _, jobs), text)) in slots.iter().zip(&parts).enumerate() {
                 if let Some(review) = &sessions[slot].pending.as_ref().unwrap().settlement
@@ -3818,9 +3836,13 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Valu
                 }
                 receipts.push((amounts, counts));
             }
+            mark!("receipted");
             ledger.day
         },
     );
+    mark!("published");
+    #[cfg(test)]
+    let write = settlement::faulted(write);
     let (next, day) = match write {
         Ok(pair) => pair,
         Err(error) => {
@@ -3996,8 +4018,34 @@ fn observe_uncertain(m: &mut Market, result: &Value) -> Result<Value, String> {
     } else {
         earnings(ledger, who, Jobs::Input(ids), result["cost"].as_i64().unwrap(), true)?
     };
+    if let Some(recheck) = unproven(result, &observed) {
+        observed["recheck"] = recheck;
+    }
     observed["revision"] = revision.into();
     Ok(observed)
+}
+
+fn unproven(result: &Value, observed: &Value) -> Option<Value> {
+    let (who, ids) = (&result["who"], &result["verify_ids"]);
+    let Some(costs) = result["verify_costs"].as_array() else {
+        return (observed["counts"]["paid"] != observed["count"])
+            .then(|| json!({"who":who,"ids":ids,"cost":result["cost"]}));
+    };
+    let open: Vec<bool> = observed["rows"].as_array()?.iter().map(|row| row[8]["paid"] != row[7]).collect();
+    if !open.contains(&true) {
+        return None;
+    }
+    fn kept<T>((one, open): (T, &bool)) -> Option<T> {
+        open.then_some(one)
+    }
+    let ids = if let Some(ranges) = ids["ranges"].as_array() {
+        json!({"ranges":ranges.iter().zip(&open).filter_map(kept).collect::<Vec<_>>()})
+    } else {
+        let owners = costs.iter().zip(&open).flat_map(|(c, open)| (0..c["count"].as_u64().unwrap()).map(move |_| open));
+        joined_ids(ids.as_str()?.split(' ').zip(owners).filter_map(kept))
+    };
+    let cost: Vec<_> = costs.iter().zip(&open).filter_map(kept).collect();
+    Some(json!({"who":who,"ids":ids,"cost":cost}))
 }
 
 fn verification_ids(parts: &[&str], range_ids: bool) -> Value {
@@ -7643,10 +7691,12 @@ impl Arrivals {
         let full_key = |net: u32, gross: u32, i: u16| ((!net).to_be_bytes(), (!gross).to_be_bytes(), i);
         let marker = ledger.exact_marker(who);
         if self.revision != revision && self.marker.as_ref() != Some(&marker) && !self.outside_only(ledger) {
+            watching::searched(watching::Search::Watched);
             let mut small = Vec::<u32>::new();
             let mut wide = Vec::new();
             let mut sources = ledger.paid_sources(who);
             let mut consider = |i: usize, id: &str| {
+                watching::searched(watching::Search::Job);
                 let Some(c) = available_offer(ledger, id, who) else { return };
                 let earned = c.reward.split_fee().1.earned;
                 if earned == 0 || !c.proof.starts_with("sha256-") {
@@ -7942,6 +7992,7 @@ impl BatchEvents {
     ) -> Option<Self> {
         use std::fmt::Write;
         let cap = (limit + limit.min(256)).min(32768);
+        watching::searched(watching::Search::Market);
         let (scanned, orders) = ledger.exact_matches(who, unit, cap);
         if orders.len() <= limit || scanned > orders.len() * 4 {
             return None;
@@ -8945,6 +8996,7 @@ fn exact_plan(
             rank_arrivals(ranking, ledger, who, terms, ("", true), indexed, move |at| ids[at].as_str().unwrap());
         (ids.len(), Box::new(ranked.map(ExactOrder::candidate)))
     } else {
+        watching::searched(watching::Search::Market);
         let (scanned, orders) = ledger.exact_matches(who, floor, rank_limit);
         if compare {
             market_prefix = Some(PolicyPrefix::market(&orders, who, budget, target));
@@ -12514,6 +12566,9 @@ fn dispatch(
     response["result"] = result;
     Some(Response::Json(response))
 }
+
+#[cfg(test)]
+mod settlement;
 
 #[cfg(test)]
 fn reply(
