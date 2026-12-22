@@ -220,12 +220,14 @@ fn race(n: usize, extra: usize, overlap: bool, cancel: Cancel) {
 
 #[test]
 fn concurrent_tickets_and_cancellation_match_serial_replay() {
-    for n in [1024, 8192] {
-        for extra in [0, 1] {
-            race(n, extra, false, Cancel::None);
+    thread::scope(|scope| {
+        for n in [1024, 8192] {
+            for extra in [0, 1] {
+                scope.spawn(move || race(n, extra, false, Cancel::None));
+            }
+            for cancel in [Cancel::None, Cancel::Race, Cancel::First] {
+                scope.spawn(move || race(n, 1, true, cancel));
+            }
         }
-        for cancel in [Cancel::None, Cancel::Race, Cancel::First] {
-            race(n, 1, true, cancel);
-        }
-    }
+    });
 }
