@@ -38,3 +38,9 @@ test = true
 
 [profile.agent]
 inherits = "release"
+
+[profile.ship]
+inherits = "release"
+incremental = false
+lto = "thin"
+codegen-units = 1
