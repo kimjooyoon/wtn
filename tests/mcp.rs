@@ -1687,6 +1687,40 @@ fn ledger_head_detects_same_day_changes_and_matches_fresh_phases() {
 }
 
 #[test]
+fn guarded_phase_poll_defers_without_consuming_changes() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-guarded-poll-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    fs::write(&path, "deposit p 100\noffer a p 10\n").unwrap();
+    let start = ("watch_phases", json!({"ids":["a","new","a"]}));
+    let first = session(&dir.0, &[], vec![start.clone()]);
+    let baseline = &first[0]["result"]["structuredContent"];
+    let append = "cancel a p\noffer new p 10\n";
+    let poll = |rev: Value| json!({"watch":baseline["watch"],"if_revision":rev});
+    let stale = poll(baseline["revision"].clone());
+    let mut calls = vec![start, ("phase_changes", stale.clone()), ("phase_changes", poll(json!("latest")))];
+    for flag in ["counts_only", "by_id", "compact", "distinct"] {
+        let mut args = stale.clone();
+        args[flag] = true.into();
+        calls.push(("phase_changes", args));
+    }
+    calls.push(("phase_changes", json!({"watch":baseline["watch"]})));
+    let replies = session_after(&dir.0, &[], calls, |i| {
+        if i == 1 {
+            fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(append.as_bytes()).unwrap();
+        }
+    });
+    assert_eq!(replies[1]["result"]["structuredContent"]["changes"], json!({}));
+    assert_eq!(replies[2]["error"]["code"], -32602);
+    let delta = &replies[7]["result"]["structuredContent"];
+    assert_eq!(delta["changes"], json!({"cancelled":[0,2],"offered":[1]}));
+    assert_ne!(delta["revision"], baseline["revision"]);
+    for reply in &replies[3..7] {
+        assert_eq!(reply["result"]["structuredContent"], json!({"status":"deferred","revision":delta["revision"]}));
+    }
+}
+
+#[test]
 fn watch_reports_net_phases_and_rejects_lost_or_replaced_cursors() {
     let dir = Sandbox(std::env::temp_dir().join(format!("wtn-watch-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();

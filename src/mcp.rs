@@ -624,9 +624,10 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "phase_changes",
-        "Poll with the last watch token. Apply changes by zero-based position or changed_ids by job ID, then save the returned watch. On watch_expired restart watch_phases.",
+        "Poll with the last watch token. Apply changes by zero-based position or changed_ids by job ID, then save the returned watch. On watch_expired restart watch_phases. With if_revision, drift returns status=deferred and the live revision without consuming changes. Keep the original watch and discard stale pages.",
         &[
             ("watch", Name),
+            ("if_revision", IfRevision),
             COUNTS_ONLY,
             WITH_COUNTS,
             (
@@ -1241,7 +1242,7 @@ impl Tool {
                     json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Check a live revision. Only unchanged:true permits reuse. On change or error discard dependent results and refresh original queries."})
                 }
                 IfRevision => {
-                    json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Require this exact revision for preview or preparation. Never publishes."})
+                    json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Require this exact live revision. Never publishes."})
                 }
                 CommitRevision => {
                     json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Omit to preview. Supply a current ledger revision to commit this batch. Never retry with a fresh revision until reconciled."})
@@ -9293,6 +9294,9 @@ fn phase_runs(mut positions: &[usize]) -> impl Iterator<Item = [usize; 3]> + '_ 
 fn phase_changes(m: &mut Market, args: &Value, session: &mut Session) -> Result<Payload, String> {
     let first = args["watch"].as_str().unwrap();
     let (ledger, current) = session.watch_view(m)?;
+    if args["if_revision"].as_str().is_some_and(|expected| expected != current) {
+        return Ok(Payload::Plain(json!({"status":"deferred","revision":current})));
+    }
     let expired = "watch_expired: restart watch_phases with the original IDs";
     if args["counts_only"] == true {
         let (watch, counts) = ledger.phase_counts(first, &current).ok_or(expired)?;
