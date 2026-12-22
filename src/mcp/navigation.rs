@@ -183,10 +183,18 @@ pub(super) fn draft_forms(slot: Option<usize>, page: &Value, structured: bool, c
 pub(super) fn delivery(slot: Option<usize>, page: &Value, args: &Value, structured: bool) -> Option<Value> {
     let revision = page["revision"].as_str().filter(|r| super::watch_token(r))?;
     let index = page["index"].as_u64();
-    let (page, args) = if let Some(i) = index {
-        (&page["item"], args["plans"].as_array()?.get(usize::try_from(i).ok()?)?)
+    let columns = args["plans"].is_object();
+    let (page, args, text) = if let Some(i) = index {
+        let i = usize::try_from(i).ok()?;
+        let plans = &args["plans"];
+        if columns {
+            (&page["item"], &plans["policy"], plans["texts"].get(i)?)
+        } else {
+            let plan = plans.get(i)?;
+            (&page["item"], plan, &plan["text"])
+        }
     } else {
-        (page, args)
+        (page, args, &args["text"])
     };
     let floor = page["assigned_without_largest"].as_u64()?;
     if args["ids"]["scope"] != "assigned"
@@ -196,10 +204,15 @@ pub(super) fn delivery(slot: Option<usize>, page: &Value, args: &Value, structur
         return None;
     }
     let mut terms = json!({"ids":page["ids"],"min_total_earned":page["earned"],"min_assigned_without_largest":floor});
-    terms["review_id"] = super::delivery_review(revision, page["who"].as_str()?, &terms, &args["text"]).into();
+    terms["review_id"] = super::delivery_review(revision, page["who"].as_str()?, &terms, text).into();
     let mut link = text_form(slot, "give_many", terms, structured);
     if let Some(i) = index {
-        link["fields"][0]["from_request"] = format!("/params/arguments/plans/{i}/text").into();
+        link["fields"][0]["from_request"] = if columns {
+            format!("/params/arguments/plans/texts/{i}")
+        } else {
+            format!("/params/arguments/plans/{i}/text")
+        }
+        .into();
     }
     link["requires_review"] = true.into();
     Some(link)

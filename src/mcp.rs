@@ -143,8 +143,8 @@ const DRAFT_PLAN: Tool = Tool(
     &[
         ("who", Name),
         ("text", Text),
-        ("ids", CompactIds(32768)),
         ("cost", COST),
+        ("ids", CompactIds(32768)),
         (
             "payer_summary",
             Flag(
@@ -180,6 +180,20 @@ const GROUP_PLAN: Tool = Tool(
 );
 
 const MAX_PLANS: usize = 128;
+
+fn proof_ids() -> Value {
+    json!({
+        "type":"object","required":["proof","scope"],"additionalProperties":false,
+        "properties":{"proof":{"type":"string","pattern":"^check-[0-9a-f]{64}$"},
+            "scope":{"enum":["assigned","open","both"]}},
+        "description":"Use a demand proof ID. Select all matching offers at this read, including new arrivals."
+    })
+}
+
+fn draft_policy() -> Tool {
+    let [("text", _), ("cost", _), policy @ ..] = draft_item().2 else { unreachable!() };
+    Tool("draft_plan", "", policy, false)
+}
 
 fn draft_item() -> Tool {
     let [("who", _), fields @ .., ("revision", _)] = DRAFT_PLAN.2 else { unreachable!() };
@@ -1127,8 +1141,16 @@ impl Tool {
                     "items":{"oneOf":[PUBLISH_NEED.schema(None)["inputSchema"],PUBLISH_PRODUCT.schema(None)["inputSchema"],
                     {"type":"string","description":"ID wants OUTPUT BUDGET [INPUT] or ID gives OUTPUT COST [INPUT]. Single spaces, public item IDs, integer points 0..1000000000.",
                     "pattern":"^[a-zA-Z0-9가-힣.-]+ (wants|gives) [a-zA-Z0-9가-힣.-]+ (0|[1-9][0-9]{0,8}|1000000000)( [a-zA-Z0-9가-힣.-]+)?$"}]}}),
-                Drafts => json!({"type":"array","minItems":1,"maxItems":MAX_PLANS,
-                    "items":draft_item().schema(None)["inputSchema"]}),
+                Drafts => {
+                    let mut policy = draft_policy().schema(None)["inputSchema"].take();
+                    policy["properties"]["ids"] = proof_ids();
+                    json!({"oneOf":[{"type":"array","minItems":1,"maxItems":MAX_PLANS,
+                    "items":draft_item().schema(None)["inputSchema"]},
+                    {"type":"object","description":"best_only=true. One proof policy, equal length texts and costs in input order.",
+                    "additionalProperties":false,"required":["policy","texts","costs"],"properties":{"policy":policy,
+                    "texts":{"type":"array","minItems":1,"maxItems":MAX_PLANS,"items":{"type":"string","minLength":1}},
+                    "costs":{"type":"array","minItems":1,"maxItems":MAX_PLANS,"items":{"type":"integer","minimum":0,"maximum":MAX_COST}}}}]})
+                }
                 Name | OptionalName => {
                     json!({"type":"string","minLength":1,"description":"ID without whitespace, quotes or #"})
                 }
@@ -1285,12 +1307,7 @@ impl Tool {
             props["max_per_payer"]["description"] = json!(
                 "At most this many selected jobs per paying account across all scopes. Eligible counts precede both limits. Accounts can share owners."
             );
-            props["ids"]["oneOf"].as_array_mut().unwrap().push(json!({
-                "type":"object","required":["proof","scope"],"additionalProperties":false,
-                "properties":{"proof":{"type":"string","pattern":"^check-[0-9a-f]{64}$"},
-                    "scope":{"enum":["assigned","open","both"]}},
-                "description":"Use a demand proof ID. Select all matching offers at this read, including new arrivals."
-            }));
+            props["ids"]["oneOf"].as_array_mut().unwrap().push(proof_ids());
         }
         if self.0 == "demand" {
             let scalar = props["limit"].take();
@@ -1414,6 +1431,11 @@ impl Tool {
             input["if"] = json!({"required":["curve_only"],"properties":{"curve_only":{"const":true}}});
             input["then"] = json!({"required":["screened","costs"],"properties":{"screened":{"const":true}},"if":{"required":["include_ids"],"properties":{"include_ids":{"const":true}}},"then":{"required":["winner_only"],"properties":{"winner_only":{"const":true}}},"else":{"properties":{"packed":{"const":false}}}});
             input["else"] = json!({"properties":{"limit":{"type":"integer"},"winner_only":{"const":false}}});
+        }
+        if self.0 == "draft_plans" {
+            let input = &mut schema["inputSchema"];
+            input["if"] = json!({"properties":{"plans":{"type":"object"}}});
+            input["then"] = json!({"required":["best_only"],"properties":{"best_only":{"const":true}}});
         }
         if self.0 == "reuse_costs" {
             let input = &mut schema["inputSchema"];
@@ -1638,6 +1660,18 @@ impl Tool {
                                 }
                             })
                     }),
+                    Drafts if v.is_object() => {
+                        args["best_only"] == true
+                            && v.as_object().unwrap().len() == 3
+                            && v["policy"]["ids"].get("proof").is_some()
+                            && draft_policy().valid_fields(&v["policy"])
+                            && v["texts"].as_array().zip(v["costs"].as_array()).is_some_and(|(texts, costs)| {
+                                (1..=MAX_PLANS).contains(&texts.len())
+                                    && texts.len() == costs.len()
+                                    && texts.iter().all(|t| t.as_str().is_some_and(|s| !s.is_empty()))
+                                    && costs.iter().all(|c| c.as_u64().is_some_and(|n| n <= MAX_COST))
+                            })
+                    }
                     Drafts => v.as_array().is_some_and(|plans| {
                         let item = draft_item();
                         (1..=MAX_PLANS).contains(&plans.len()) && plans.iter().all(|p| item.valid_fields(p))
@@ -2466,6 +2500,10 @@ impl Tool {
                 args["min_earned"].as_u64().unwrap_or(0),
             ),
             "draft_plan" => draft_plan(snapshot(m, arg("revision"), &mut revision)?, first, args, session, cache),
+            "draft_plans" if args["plans"].is_object() => {
+                let ledger = snapshot(m, arg("revision"), &mut revision)?;
+                draft_columns(ledger, first, &args["plans"], session, cache)
+            }
             "draft_plans" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let plans = args["plans"].as_array().unwrap();
@@ -6419,6 +6457,48 @@ impl<'a> DraftSet<'a> {
     }
 }
 
+fn draft_order<'a>(
+    ledger: &deals::Ledger,
+    range: std::ops::Range<usize>,
+    row: impl Fn(usize) -> (&'a Value, &'a Value),
+) -> Result<Vec<(u64, usize)>, String> {
+    let mut ranked = Vec::with_capacity(range.len());
+    for i in range {
+        let (text, cost) = row(i);
+        let _ = ledger.draft(text.as_str().unwrap()).map_err(|e| format!("plans[{i}]: {e}"))?;
+        ranked.push((cost.as_u64().unwrap(), i));
+    }
+    ranked.sort_unstable();
+    Ok(ranked)
+}
+
+fn draft_columns(
+    ledger: &deals::Ledger,
+    who: &str,
+    plans: &Value,
+    session: &mut Session,
+    cache: &RouterCache,
+) -> Result<Value, String> {
+    let texts = plans["texts"].as_array().unwrap();
+    let costs = plans["costs"].as_array().unwrap();
+    let policy = &plans["policy"];
+    let proof = policy["ids"]["proof"].as_str().unwrap();
+    for (_, i) in draft_order(ledger, 0..texts.len(), |i| (&texts[i], &costs[i]))? {
+        if ledger.draft(texts[i].as_str().unwrap())?(proof) == Some(true) {
+            let mut plan = policy.clone();
+            plan["text"] = texts[i].clone();
+            plan["cost"] = costs[i].clone();
+            if let Some(item) = draft_above(ledger, who, &plan, (session, cache), 0, &mut None, None)? {
+                let mut result = json!({"index":i});
+                result["item"] = item;
+                return Ok(result);
+            }
+            break;
+        }
+    }
+    Ok(json!({"index":null,"item":null}))
+}
+
 fn draft_candidates(ledger: &deals::Ledger, plans: &[Value], next: &mut usize) -> Result<u128, String> {
     const { assert!(MAX_PLANS <= u128::BITS as usize) }
     let start = *next;
@@ -6432,13 +6512,7 @@ fn draft_candidates(ledger: &deals::Ledger, plans: &[Value], next: &mut usize) -
     if *next == start + 1 {
         return Ok(1 << start);
     }
-    let mut ranked = Vec::with_capacity(*next - start);
-    for (offset, plan) in plans[start..*next].iter().enumerate() {
-        let i = start + offset;
-        let _ = ledger.draft(plan["text"].as_str().unwrap()).map_err(|e| format!("plans[{i}]: {e}"))?;
-        ranked.push((plan["cost"].as_u64().unwrap(), i));
-    }
-    ranked.sort_unstable();
+    let ranked = draft_order(ledger, start..*next, |i| (&plans[i]["text"], &plans[i]["cost"]))?;
     let mut groups = std::collections::BTreeSet::new();
     let mut candidates = 0;
     for (_, i) in ranked {
@@ -17068,6 +17142,41 @@ fn assigned_demand_reviews_bind_publication_and_revision() {
 }
 
 #[test]
+fn shared_proof_columns_enforce_shape_and_budget() {
+    let tool = TOOLS.iter().find(|t| t.0 == "draft_plans").unwrap();
+    let policy = json!({"ids":{"scope":"assigned","proof":format!("check-{}", "0".repeat(64))}});
+    let args = json!({"who":"m","best_only":true,"plans":{"policy":policy,"texts":["a","b"],"costs":[0,MAX_COST]}});
+    assert!(tool.accepts(&mut args.clone()));
+    let schema = tool.schema(None);
+    let columns = &schema["inputSchema"]["properties"]["plans"]["oneOf"][1]["properties"];
+    assert_eq!(columns["policy"]["required"], json!(["ids"]));
+    assert_eq!(columns["texts"]["maxItems"], MAX_PLANS);
+    for (field, value) in [
+        ("/best_only", json!(false)),
+        ("/plans/costs", json!([1])),
+        ("/plans/costs/1", json!(MAX_COST + 1)),
+        ("/plans/costs/0", json!(-1)),
+        ("/plans/texts/1", json!("")),
+        ("/plans/texts", json!(null)),
+        ("/plans/policy/ids", json!(["one"])),
+        ("/plans/policy/ids/scope", json!("any")),
+    ] {
+        let mut bad = args.clone();
+        *bad.pointer_mut(field).unwrap() = value;
+        assert!(!tool.accepts(&mut bad), "{field}");
+    }
+    for n in [0, MAX_PLANS, MAX_PLANS + 1] {
+        let mut batch = args.clone();
+        batch["plans"]["texts"] = json!(vec!["x"; n]);
+        batch["plans"]["costs"] = json!(vec![0; n]);
+        assert_eq!(tool.accepts(&mut batch), n == MAX_PLANS);
+    }
+    let mut extra = args.clone();
+    extra["plans"]["policy"]["text"] = json!("override");
+    assert!(!tool.accepts(&mut extra));
+}
+
+#[test]
 fn linked_draft_comparison_binds_only_the_winning_text() {
     let dir = std::env::temp_dir().join(format!("wtn-compare-review-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
@@ -17127,6 +17236,24 @@ fn linked_draft_comparison_binds_only_the_winning_text() {
     let mut single = forms["draft"][1].clone();
     single["params"]["arguments"]["text"] = "private xy draft".into();
     assert_eq!(review["params"], links(run(&single, maker, false))["review"]["params"]);
+    let mut compact = batch.clone();
+    let mut policy = batch["params"]["arguments"]["plans"][1].clone();
+    let cost = policy.as_object_mut().unwrap().remove("cost").unwrap();
+    policy.as_object_mut().unwrap().remove("text");
+    compact["params"]["arguments"]["plans"] =
+        json!({"policy":policy,"texts":["invalid","private xy draft","other y"],"costs":[0,cost,cost]});
+    let chosen = run(&compact, maker, false);
+    assert_eq!(chosen["structuredContent"]["index"], 1, "{chosen}");
+    assert!(!chosen.to_string().contains("private xy draft"));
+    let column_review = links(chosen)["review"].clone();
+    assert_eq!(column_review["params"], review["params"]);
+    assert_eq!(column_review["fields"][0]["from_request"], "/params/arguments/plans/texts/1");
+    let mut bad = compact.clone();
+    bad["params"]["arguments"]["plans"]["texts"][2] = json!("y".repeat(4097));
+    let error = run(&bad, maker, false);
+    assert_eq!(error["isError"], true);
+    assert!(error["content"][0]["text"].as_str().unwrap().contains("plans[2]"));
+    assert!(links(error)["review"].is_null());
     let mut latest = batch.clone();
     latest["params"]["arguments"].as_object_mut().unwrap().remove("revision");
     assert_eq!(links(run(&latest, maker, false))["review"], review);
@@ -17135,11 +17262,12 @@ fn linked_draft_comparison_binds_only_the_winning_text() {
         other["params"]["arguments"][key] = value;
         assert!(links(run(&other, maker, false))["review"].is_null());
     }
+    review = column_review;
     review["params"]["arguments"]["text"] = "another xy draft".into();
     assert_eq!(run(&review, maker, false)["isError"], true);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), data);
     let source = review["fields"][0]["from_request"].as_str().unwrap();
-    review["params"]["arguments"]["text"] = batch.pointer(source).unwrap().clone();
+    review["params"]["arguments"]["text"] = compact.pointer(source).unwrap().clone();
     let paid = run(&review, maker, false);
     assert_eq!(paid["structuredContent"]["ids"], json!(["ay", "by"]), "{paid}");
     assert_eq!(paid["structuredContent"]["earned"], 38);
