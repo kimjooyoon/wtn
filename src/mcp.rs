@@ -272,6 +272,13 @@ const TOOLS: &[Tool] = &[
             ("revision", Revision),
             ("since", DemandSince),
             (
+                "save_policy",
+                Flag(
+                    "Use winner_only with since=start and who up to 500 bytes. Replace this session's saved demand options on success. Follow poll with who, cost, policy and since only.",
+                ),
+            ),
+            ("policy", Policy),
+            (
                 "delta",
                 Flag(
                     "Requires since. Reuse unchanged demand across unrelated ledger edits. On unchanged:true keep the page and apply any returned revision and poll together.",
@@ -1132,6 +1139,9 @@ impl Tool {
                     json!({"enum":[false,true,"runs"],"default":false,"description":"Retained windows only. true permits patch [index,row] entries. runs also permits runs [start,end,row] replacing rows start..end (exclusive). Zero-based. Require matching base for patch/runs or restart originals. Keep rows on unchanged. Full replies replace columns and rows. Always save revision and poll(s)."})
                 }
                 Flag(description) => json!({"type":"boolean","default":false,"description":description}),
+                Policy if self.0 == "demand" => {
+                    json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Saved demand options in this session. Send only who, cost, policy and since. On expiry save again."})
+                }
                 Policy => {
                     json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Saved terms from this session. Requires prepare=true. Omit unit_cost, min_margin and costs."})
                 }
@@ -1379,6 +1389,10 @@ impl Tool {
         }
         if self.0 == "demand" {
             let input = &mut schema["inputSchema"];
+            input["allOf"] = json!([
+                {"if":{"required":["save_policy"],"properties":{"save_policy":{"const":true}}},"then":{"required":["winner_only","since"],"properties":{"winner_only":{"const":true},"since":{"const":"start"}}}},
+                {"if":{"required":["policy"]},"then":{"required":["since"],"maxProperties":4}}
+            ]);
             input["if"] = json!({"required":["curve_only"],"properties":{"curve_only":{"const":true}}});
             input["then"] = json!({"required":["screened","costs"],"properties":{"screened":{"const":true},"include_ids":{"const":false},"packed":{"const":false}}});
             input["else"] = json!({"properties":{"limit":{"type":"integer"},"winner_only":{"const":false}}});
@@ -1454,6 +1468,12 @@ impl Tool {
         }
         if self.0 == "demand"
             && ((args["packed"] == true && args["include_ids"] != true)
+                || (args["save_policy"] == true
+                    && (args["winner_only"] != true
+                        || args["since"] != "start"
+                        || args["who"].as_str().is_some_and(|s| s.len() > lines::events::LONG_NAME)))
+                || (args.get("policy").is_some()
+                    && (args.get("since").is_none() || args.as_object().is_none_or(|a| a.len() != 4)))
                 || (args["winner_only"] == true && args["curve_only"] != true)
                 || args["limit"].as_array().is_some_and(|a| {
                     args["curve_only"] != true || args["costs"].as_array().map(Vec::len) != Some(a.len())
@@ -2265,14 +2285,32 @@ impl Tool {
             }
             "demand" => {
                 let since = args["since"].as_str();
-                let winner = args["winner_only"] == true;
+                let save = args["save_policy"] == true;
+                let policy = if save {
+                    Some(Rc::new(DemandPolicy::compile(session.slot, args)))
+                } else if let Some(id) = args["policy"].as_str() {
+                    Some(
+                        session
+                            .demand_policy
+                            .as_ref()
+                            .filter(|p| p.token == id && p.who == first && args["cost"] == p.cost)
+                            .ok_or("demand_policy_expired: repeat save_policy with since=start")?
+                            .clone(),
+                    )
+                } else {
+                    None
+                };
+                let winner = policy.is_some() || args["winner_only"] == true;
                 let live = since.is_some() || (winner && args.get("revision").is_none());
                 let ledger = snapshot(m, if live { "latest" } else { arg("revision") }, &mut revision)?;
-                let screened = args["screened"] == true;
-                let assigned_only = args["assigned_only"] == true;
+                let screened = policy.is_some() || args["screened"] == true;
+                let assigned_only = policy.as_ref().map_or(args["assigned_only"] == true, |p| p.assigned);
                 let limit = args["limit"].as_u64().unwrap_or(10) as usize;
                 let delta = args["delta"] == true;
                 let token = |version: &str| {
+                    if let Some(p) = &policy {
+                        return deals::hash(format!("demand-poll-v1:{}:{version}", p.token).as_bytes());
+                    }
                     let default_limit = Value::from(limit);
                     let key = (
                         match (args["curve_only"] == true, delta) {
@@ -2306,13 +2344,22 @@ impl Tool {
                         .prior
                         .as_ref()
                         .is_some_and(|(version, day)| *day == ledger.day && since.is_some_and(|s| s == token(version)));
-                let mut page =
-                    if reuse { json!({"unchanged":true}) } else { demand.page(ledger, first, args, limit)? };
+                let mut page = if reuse {
+                    json!({"unchanged":true})
+                } else if let Some(p) = &policy {
+                    demand.rank.curve(ledger, first, args, limit, Some(p))?
+                } else {
+                    demand.page(ledger, first, args, limit)?
+                };
                 if delta {
                     demand.prior = revision.clone().map(|version| (version, ledger.day));
                 }
                 if let Some(poll) = poll {
                     page["poll"] = poll.into();
+                }
+                if save {
+                    page["policy"] = policy.as_ref().unwrap().token.clone().into();
+                    session.demand_policy = policy;
                 }
                 Ok(page)
             }
@@ -4284,6 +4331,47 @@ struct Group {
     assigned_earned: i64,
 }
 
+struct DemandPolicy {
+    token: String,
+    who: String,
+    cost: u64,
+    assigned: bool,
+    choices: Box<[(usize, i64, usize)]>,
+}
+
+impl DemandPolicy {
+    fn compile(slot: Option<u8>, args: &Value) -> Self {
+        let mut cheapest = [None; DEMAND_LIMIT];
+        for (i, price, limit) in demand_choices(args) {
+            let current = &mut cheapest[limit - 1];
+            if current.is_none_or(|(_, old, _)| price < old) {
+                *current = Some((i, price, limit));
+            }
+        }
+        let mut choices: Box<[_]> = cheapest.into_iter().flatten().collect();
+        choices.sort_unstable_by_key(|c| c.0);
+        let token = deals::hash(&serde_json::to_vec(&("demand-policy-v1", slot, args)).unwrap());
+        Self {
+            token,
+            who: args["who"].as_str().unwrap().to_owned(),
+            cost: args["cost"].as_u64().unwrap(),
+            assigned: args["assigned_only"] == true,
+            choices,
+        }
+    }
+}
+
+fn demand_choices(args: &Value) -> impl Iterator<Item = (usize, i64, usize)> + '_ {
+    let limits = args["limit"].as_array();
+    let top = args["limit"].as_u64().unwrap_or(10) as usize;
+    args["costs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(move |(i, p)| (i, p.as_i64().unwrap(), limits.map_or(top, |a| a[i].as_u64().unwrap() as usize)))
+}
+
 struct Demand {
     marker: deals::DemandMarker,
     prior: Option<(String, u64)>,
@@ -4778,6 +4866,70 @@ impl Ranking {
         self.page_with_alternate(ledger, who, args, top, None)
     }
 
+    fn curve(
+        &self,
+        ledger: &deals::Ledger,
+        who: &str,
+        args: &Value,
+        top: usize,
+        policy: Option<&DemandPolicy>,
+    ) -> Result<Value, String> {
+        let cost = args["cost"].as_i64().unwrap();
+        let count = |price: i64| self.thresholds.partition_point(|&v| v > price);
+        let matched = count(cost);
+        let limits = args["limit"].as_array();
+        let only = policy.is_some() || args["winner_only"] == true;
+        let mut sums = [0i128; DEMAND_LIMIT + 1];
+        let cap = if policy.is_some() || limits.is_some() { DEMAND_LIMIT } else { top };
+        for (i, &threshold) in self.thresholds.iter().take(cap).enumerate() {
+            sums[i + 1] = sums[i] + i128::from(threshold);
+        }
+        let size = if only { 0 } else { args["costs"].as_array().unwrap().len() };
+        let mut counts = Vec::with_capacity(size);
+        let mut margins = Vec::with_capacity(size);
+        let mut best = 0;
+        let mut winner = None;
+        let saved = policy.into_iter().flat_map(|p| p.choices.iter().copied());
+        let supplied = policy.is_none().then(|| demand_choices(args)).into_iter().flatten();
+        for (i, price, limit) in saved.chain(supplied) {
+            let hits = if only {
+                let prefix = &self.thresholds[..limit.min(self.thresholds.len())];
+                if prefix.last().is_some_and(|&v| v > price) {
+                    prefix.len()
+                } else {
+                    prefix.partition_point(|&v| v > price)
+                }
+            } else {
+                count(price)
+            };
+            let n = hits.min(limit);
+            let margin = u64::try_from(sums[n] - n as i128 * i128::from(price)).map_err(|_| "Margin overflow")?;
+            if !only {
+                counts.push(hits);
+                margins.push(margin);
+            } else if margin > best {
+                best = margin;
+                winner = Some((i, price, limit, n));
+            }
+        }
+        let mut page = json!({"day":ledger.day,"who":who,"cost":cost,"matched":matched,"groups":self.total,
+                "assigned_only":self.assigned_only});
+        if only {
+            page["winner"] = winner.map_or(
+                Value::Null,
+                |(i, price, limit, n)| json!({"index":i,"cost":price,"limit":limit,"count":n,"margin":best}),
+            );
+        } else {
+            page["limit"] = limits.map_or_else(|| top.into(), |_| args["limit"].clone());
+            page["matched_by_cost"] = counts.into();
+            page["margin_by_cost"] = margins.into();
+        }
+        if json_bytes(&page) > LIMIT / 2 {
+            return Err("Demand curve too large.".into());
+        }
+        Ok(page)
+    }
+
     fn page_with_alternate(
         &mut self,
         ledger: &deals::Ledger,
@@ -4786,65 +4938,14 @@ impl Ranking {
         top: usize,
         alternate: Option<&mut Ranking>,
     ) -> Result<Value, String> {
+        if args["curve_only"] == true {
+            return self.curve(ledger, who, args, top, None);
+        }
         let cost = args["cost"].as_i64().unwrap();
         let include_ids = args["include_ids"] == true;
         let packed = args["packed"] == true;
         let count = |price: i64| self.thresholds.partition_point(|&v| v > price);
         let matched = if self.screened { count(cost) } else { self.total };
-        if args["curve_only"] == true {
-            let costs = args["costs"].as_array().ok_or("Missing costs")?;
-            let limits = args["limit"].as_array();
-            let only = args["winner_only"] == true;
-            let mut sums = [0i128; DEMAND_LIMIT + 1];
-            let cap = if limits.is_some() { DEMAND_LIMIT } else { top };
-            for (i, &threshold) in self.thresholds.iter().take(cap).enumerate() {
-                sums[i + 1] = sums[i] + i128::from(threshold);
-            }
-            let size = if only { 0 } else { costs.len() };
-            let mut counts = Vec::with_capacity(size);
-            let mut margins = Vec::with_capacity(size);
-            let mut best = 0;
-            let mut winner = None;
-            for (i, price) in costs.iter().enumerate() {
-                let price = price.as_i64().unwrap();
-                let limit = limits.map_or(top, |a| a[i].as_u64().unwrap() as usize);
-                let hits = if only {
-                    let prefix = &self.thresholds[..limit.min(self.thresholds.len())];
-                    if prefix.last().is_some_and(|&v| v > price) {
-                        prefix.len()
-                    } else {
-                        prefix.partition_point(|&v| v > price)
-                    }
-                } else {
-                    count(price)
-                };
-                let n = hits.min(limit);
-                let margin = u64::try_from(sums[n] - n as i128 * i128::from(price)).map_err(|_| "Margin overflow")?;
-                if !only {
-                    counts.push(hits);
-                    margins.push(margin);
-                } else if margin > best {
-                    best = margin;
-                    winner = Some((i, price, limit, n));
-                }
-            }
-            let mut page = json!({"day":ledger.day,"who":who,"cost":cost,"matched":matched,"groups":self.total,
-                "assigned_only":self.assigned_only});
-            if only {
-                page["winner"] = winner.map_or(
-                    Value::Null,
-                    |(i, price, limit, n)| json!({"index":i,"cost":price,"limit":limit,"count":n,"margin":best}),
-                );
-            } else {
-                page["limit"] = limits.map_or_else(|| top.into(), |_| args["limit"].clone());
-                page["matched_by_cost"] = counts.into();
-                page["margin_by_cost"] = margins.into();
-            }
-            if json_bytes(&page) > LIMIT / 2 {
-                return Err("Demand curve too large.".into());
-            }
-            return Ok(page);
-        }
         let n = if top == 0 { matched } else { matched.min(top) };
         let mut missing = std::collections::BTreeMap::new();
         let mut room = DEMAND_ID_BYTES;
@@ -10686,6 +10787,7 @@ struct Session {
     window_poll: Option<Box<WindowPoll>>,
     receipt_ids: Option<Box<ReceiptIds>>,
     demand: Option<Box<Demand>>,
+    demand_policy: Option<Rc<DemandPolicy>>,
     draft: DraftCache,
 }
 
@@ -16124,5 +16226,67 @@ fn demand_winner_binds_capacity_and_links_only_profitable_revisions() {
     let none = run(&next);
     assert_eq!(none["structuredContent"].get("winner"), Some(&Value::Null));
     assert!(none["_meta"][navigation::KEY]["_links"].get("details").is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn saved_demand_polls_are_bounded_isolated_and_replaced_only_on_success() {
+    let dir = std::env::temp_dir().join(format!("wtn-demand-watch-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let proof = deals::hash(b"has x");
+    std::fs::write(&path,format!("deposit a 1000\ndeposit b 1000\ncheck 6861732078\noffer a1 a 20 m check-{proof}\noffer b1 b 20 m check-{proof}\n")).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions: [Session; 2] =
+        std::array::from_fn(|i| Session { ready: true, slot: Some(i as u8), ..Session::default() });
+    let mut cache = RouterCache::default();
+    let mut run = |slot, args: Value| {
+        let params = navigation::read_link(Some(slot), "demand", args, true)["params"].take();
+        reply(
+            &mut market,
+            None,
+            false,
+            &mut sessions,
+            &mut cache,
+            json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":params}),
+        )
+        .unwrap()
+    };
+    let mut args = json!({"who":"m","cost":0,"costs":[5,2,2,2],"limit":[1,2,1,2],"winner_only":true,"curve_only":true,"screened":true,"assigned_only":true,"since":"start","save_policy":true});
+    let first = run(0, args.clone());
+    let result = &first["result"];
+    let page = &result["structuredContent"];
+    assert_eq!(page["winner"]["index"], 1, "{first}");
+    let poll = &result["_meta"][navigation::KEY]["_links"]["poll"]["params"]["arguments"];
+    assert_eq!(*poll, json!({"who":"m","cost":0,"policy":page["policy"],"since":page["poll"]}));
+    assert_eq!(run(0, poll.clone())["result"]["structuredContent"]["unchanged"], true);
+    let other = run(1, args.clone());
+    assert_ne!(other["result"]["structuredContent"]["policy"], page["policy"]);
+    assert_eq!(run(1, poll.clone())["result"]["isError"], true);
+    for (key, v) in [("who", json!("other")), ("cost", json!(1))] {
+        let mut bad = poll.clone();
+        bad[key] = v;
+        assert_eq!(run(0, bad)["result"]["isError"], true);
+    }
+    let mut bad = poll.clone();
+    bad["limit"] = 1.into();
+    assert_eq!(run(0, bad)["error"]["code"], -32602);
+    for (k, v) in [("since", page["poll"].clone()), ("who", json!("x".repeat(501))), ("winner_only", json!(false))] {
+        let mut bad = args.clone();
+        bad[k] = v;
+        assert_eq!(run(0, bad)["error"]["code"], -32602);
+    }
+    writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "cancel b1 b").unwrap();
+    let changed = run(0, poll.clone());
+    let page = &changed["result"]["structuredContent"];
+    assert_eq!(page.get("winner"), Some(&Value::Null));
+    let next = &changed["result"]["_meta"][navigation::KEY]["_links"]["poll"]["params"]["arguments"];
+    assert_eq!(next["policy"], poll["policy"]);
+    assert_eq!(run(0, next.clone())["result"]["structuredContent"]["unchanged"], true);
+    args["costs"] = json!(vec![1; 256]);
+    args["limit"] = json!((0..256).map(|i| i % 50 + 1).collect::<Vec<_>>());
+    assert!(run(0, args)["result"]["structuredContent"]["policy"].is_string());
+    assert_eq!(run(0, poll.clone())["result"]["isError"], true);
+    assert_eq!(sessions[0].demand_policy.as_ref().unwrap().choices.len(), 50);
     std::fs::remove_dir_all(dir).unwrap();
 }

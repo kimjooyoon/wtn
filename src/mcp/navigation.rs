@@ -88,7 +88,11 @@ pub(super) fn poll(slot: Option<usize>, name: &str, args: &Value, page: &Value, 
         "watch_activity" | "activity_changes" => ("activity_changes", json!({})),
         "earnings" | "earnings_changes" => ("earnings_changes", json!({})),
         "demand" if args.get("since").is_some() => {
-            let mut options = args.clone();
+            let mut options = if let Some(policy) = page["policy"].as_str() {
+                json!({"who":args["who"],"cost":args["cost"],"policy":policy})
+            } else {
+                args.clone()
+            };
             if let Some(token) = page["poll"].as_str() {
                 options["since"] = token.into();
             } else if page["unchanged"] != true {
