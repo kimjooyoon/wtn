@@ -601,3 +601,21 @@ fn earnings_target_packed_crosses_the_old_patch_cutoff_without_losing_rows() {
         assert_eq!(actual, target);
     }
 }
+
+pub fn json_digest(value: impl Serialize) -> serde_json::Result<(String, usize)> {
+    use sha2::{Digest, Sha256};
+    struct Binding(Sha256, usize);
+    impl std::io::Write for Binding {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.update(data);
+            self.1 += data.len();
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut binding = Binding(Sha256::new(), 0);
+    serde_json::to_writer(&mut binding, &value)?;
+    Ok((lines::to_hex(&binding.0.finalize()), binding.1))
+}

@@ -88,8 +88,17 @@ fn validators_replay_two_blocks_and_refuse_conflicting_history() {
     }
     assert!(market(&["replica", "balance", "ann"]).contains("has 108"));
     assert!(reject(&["d", "propose", "market"], "").contains("empty"));
+    market(&["market", "add", "need next by ann wants y"]);
+    let three = chain(&["a", "propose", "market"], "");
+    let signed = nodes[..3].iter().fold(three, |block, node| chain(&[node, "vote"], &block));
+    chain(&["d", "commit"], &signed);
+    let summary: lines::Value = chain(&["d", "supply", "ann"], "").parse().unwrap();
+    assert_eq!(summary["height"], 3);
+    assert_eq!(summary["first_block_available"]["earned"], 100);
+    assert_eq!(summary["available"]["earned"], 108);
     fs::write(dir.0.join("d/1.block"), certified.replace("deposit ann 100", "deposit ann 110")).unwrap();
     reject(&["d", "status"], "");
+    reject(&["d", "supply", "ann"], "");
     reject(&["d", "restore", "corrupt"], "");
     assert!(!dir.0.join("corrupt").exists());
 }

@@ -3050,28 +3050,13 @@ impl ReceiptIds {
     const BLOCK: usize = 128;
 
     fn new(slot: Option<u8>, revision: &str, mut ids: Value) -> Self {
-        use sha2::{Digest, Sha256};
-        struct Binding(Sha256, usize);
-        impl Write for Binding {
-            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-                self.0.update(data);
-                self.1 += data.len();
-                Ok(data.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
         if let Some(names) = ids.as_array() {
             ids = joined_ids(names.iter().map(|v| v.as_str().unwrap()));
             if let Value::String(text) = &mut ids {
                 text.shrink_to_fit();
             }
         }
-        let mut binding = Binding(Sha256::new(), 0);
-        serde_json::to_writer(&mut binding, &("receipts", slot, revision, &ids)).unwrap();
-        let token = lines::to_hex(&binding.0.finalize());
-        let mut bytes = binding.1;
+        let (token, mut bytes) = wtn::json_digest(("receipts", slot, revision, &ids)).unwrap();
         let mut offsets = Vec::new();
         let mut count = 0;
         if let Some((prefix, text)) = compact_ids(&ids) {
