@@ -297,7 +297,7 @@ const TOOLS: &[Tool] = &[
             (
                 "include_groups",
                 Flag(
-                    "Winner only. Return proof groups without order IDs for draft_plan. Excludes include_ids, packed and policy_size.",
+                    "Winner only. Return proof groups without order IDs for draft_plan. Excludes include_ids, packed and policy_size. Linked assigned winners accept params._meta.io.github.kimjooyoon/compareDrafts=true for one draft_plans form.",
                 ),
             ),
             (
@@ -11453,6 +11453,7 @@ fn dispatch(
                 return Some(error(id, -32602, "Tool unavailable in this session. Use tools/list"));
             };
             let structured_only = params["_meta"][navigation::STRUCTURED] == true;
+            let compare_drafts = tool.0 == "demand" && params["_meta"][navigation::COMPARE] == true;
             let mut empty = json!({});
             let args = params.get_mut("arguments").unwrap_or(&mut empty);
             if !tool.accepts(args) {
@@ -11461,6 +11462,9 @@ fn dispatch(
                     -32602,
                     &format!("Invalid arguments for {}. Expected {}", tool.0, tool.schema(actor)["inputSchema"]),
                 ));
+            }
+            if linked && tool.0 == "draft_plans" && args["best_only"] == true && args.get("revision").is_none() {
+                args["revision"] = "latest".into();
             }
             let response = if matches!(tool.0, "quote" | "quotes") {
                 cache.quotes.payload(
@@ -11567,16 +11571,19 @@ fn dispatch(
                                 structured_only,
                             );
                         }
-                        if tool.0 == "demand"
-                            && fields["assigned_only"] == true
-                            && let Some(forms) = navigation::draft_forms(route, fields, structured_only)
-                        {
-                            meta[navigation::KEY]["_links"]["draft"] = forms;
+                        if tool.0 == "demand" && fields["assigned_only"] == true {
+                            navigation::draft_forms(
+                                route,
+                                fields,
+                                structured_only,
+                                compare_drafts,
+                                &mut meta[navigation::KEY]["_links"],
+                            );
                         }
-                        if tool.0 == "draft_plan"
+                        if matches!(tool.0, "draft_plan" | "draft_plans")
                             && !sponsor
                             && actor.is_some()
-                            && fields["who"].as_str() == actor
+                            && args["who"].as_str() == actor
                             && let Some(review) = navigation::delivery(route, fields, args, structured_only)
                         {
                             meta[navigation::KEY]["_links"]["review"] = review;
@@ -11593,7 +11600,10 @@ fn dispatch(
                         }
                         if let Some(next) = navigation::next(route, tool.0, args, fields, structured_only) {
                             meta[navigation::KEY]["_links"]["next"] = next;
-                        } else if let Some(poll) = navigation::poll(route, tool.0, args, fields, structured_only) {
+                        } else if let Some(mut poll) = navigation::poll(route, tool.0, args, fields, structured_only) {
+                            if compare_drafts {
+                                poll["params"]["_meta"][navigation::COMPARE] = true.into();
+                            }
                             meta[navigation::KEY]["_links"]["poll"] = poll;
                         }
                         meta
@@ -17039,5 +17049,86 @@ fn assigned_demand_reviews_bind_publication_and_revision() {
     let settled = std::fs::read_to_string(&path).unwrap();
     assert_eq!(run(&paid, maker, false)["isError"], true);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), settled);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn linked_draft_comparison_binds_only_the_winning_text() {
+    let dir = std::env::temp_dir().join(format!("wtn-compare-review-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let mut data = String::from("deposit a 500\ndeposit b 500\n");
+    for (c, amount) in [("x", 40), ("y", 20)] {
+        let rule = format!("has {c}");
+        let proof = deals::hash(rule.as_bytes());
+        data += &format!(
+            "check {}\noffer a{c} a {amount} m check-{proof}\noffer b{c} b {amount} m check-{proof}\n",
+            lines::to_hex(rule.as_bytes())
+        );
+    }
+    std::fs::write(&path, &data).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut sessions = [Session::default(), Session { ready: true, ..Session::default() }];
+    let mut cache = RouterCache::default();
+    let mut run = |link: &Value, actor: Option<&str>, sponsor: bool| {
+        let req = json!({"jsonrpc":"2.0","method":link["method"],"id":1,"params":link["params"]});
+        let res = reply(&mut market, actor, sponsor, &mut sessions, &mut cache, req).unwrap();
+        assert!(res.get("error").is_none(), "{res}");
+        res["result"].clone()
+    };
+    let maker = Some("m");
+    let links = |v: Value| v["_meta"][navigation::KEY]["_links"].clone();
+    let mut demand = navigation::read_link(
+        Some(1),
+        "demand",
+        json!({"who":"m","cost":10,"costs":[10],"limit":2,"screened":true,"assigned_only":true,"winner_only":true,"curve_only":true,"include_groups":true,"since":"start","save_policy":true}),
+        true,
+    );
+    let forms = links(run(&demand, maker, false));
+    assert!(forms.get("compare").is_none());
+    demand["params"]["_meta"][navigation::COMPARE] = true.into();
+    let compact = links(run(&demand, maker, false));
+    assert!(compact.get("draft").is_none());
+    assert_eq!(compact["poll"]["params"]["_meta"][navigation::COMPARE], true);
+    let mut batch = compact["compare"].clone();
+    assert_eq!(batch["fields"].as_array().unwrap().len(), 2);
+    assert_eq!(batch["params"]["arguments"]["revision"], forms["draft"][1]["params"]["arguments"]["revision"]);
+    for i in 0..2 {
+        let field = batch["fields"][i]["path"].as_str().unwrap();
+        assert_eq!(field, format!("/params/arguments/plans/{i}/text"));
+        batch["params"]["arguments"]["plans"][i]["text"] = "invalid".into();
+    }
+    assert!(links(run(&batch, maker, false))["review"].is_null());
+    batch["params"]["arguments"]["plans"][1]["text"] = "private xy draft".into();
+    for (actor, sponsor) in [(None, false), (Some("other"), false), (maker, true)] {
+        assert!(links(run(&batch, actor, sponsor))["review"].is_null());
+    }
+    let preview = run(&batch, maker, false);
+    assert_eq!(preview["structuredContent"]["index"], 1, "{preview}");
+    assert!(!preview.to_string().contains("private xy draft"));
+    let mut review = links(preview)["review"].clone();
+    assert_eq!(review["requires_review"], true, "{review}");
+    assert_eq!(review["params"]["_meta"][navigation::STRUCTURED], true);
+    let mut single = forms["draft"][1].clone();
+    single["params"]["arguments"]["text"] = "private xy draft".into();
+    assert_eq!(review["params"], links(run(&single, maker, false))["review"]["params"]);
+    let mut latest = batch.clone();
+    latest["params"]["arguments"].as_object_mut().unwrap().remove("revision");
+    assert_eq!(links(run(&latest, maker, false))["review"], review);
+    for (key, value) in [("revision", json!("snapshot")), ("best_only", json!(false))] {
+        let mut other = batch.clone();
+        other["params"]["arguments"][key] = value;
+        assert!(links(run(&other, maker, false))["review"].is_null());
+    }
+    review["params"]["arguments"]["text"] = "another xy draft".into();
+    assert_eq!(run(&review, maker, false)["isError"], true);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), data);
+    let source = review["fields"][0]["from_request"].as_str().unwrap();
+    review["params"]["arguments"]["text"] = batch.pointer(source).unwrap().clone();
+    let paid = run(&review, maker, false);
+    assert_eq!(paid["structuredContent"]["ids"], json!(["ay", "by"]), "{paid}");
+    assert_eq!(paid["structuredContent"]["earned"], 38);
+    assert_eq!(run(&review, maker, false)["isError"], true);
+    assert_eq!(run(&batch, maker, false)["isError"], true);
     std::fs::remove_dir_all(dir).unwrap();
 }

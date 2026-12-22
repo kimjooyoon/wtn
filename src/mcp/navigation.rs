@@ -1,5 +1,6 @@
 use super::{Session, Value, json};
 
+pub(super) const COMPARE: &str = "io.github.kimjooyoon/compareDrafts";
 pub(super) const KEY: &str = "io.github.kimjooyoon/links";
 pub(super) const STRUCTURED: &str = "io.github.kimjooyoon/structuredOnly";
 const SLOT: &str = "io.github.kimjooyoon/session";
@@ -139,32 +140,54 @@ fn text_form(slot: Option<usize>, name: &str, args: Value, structured: bool) -> 
     form
 }
 
-pub(super) fn draft_forms(slot: Option<usize>, page: &Value, structured: bool) -> Option<Value> {
+pub(super) fn draft_forms(slot: Option<usize>, page: &Value, structured: bool, compare: bool, links: &mut Value) {
     let winner = &page["winner"];
-    let cost = winner["cost"].as_u64()?;
-    let revision = page["revision"].as_str().filter(|r| super::watch_token(r))?;
-    let items = winner["items"].as_array()?;
-    if cost >= 64_000_000_000 || items.is_empty() || page["who"].as_str()?.len() > lines::events::LONG_NAME {
-        return None;
+    let (Some(cost), Some(revision), Some(items), Some(who)) = (
+        winner["cost"].as_u64(),
+        page["revision"].as_str().filter(|r| super::watch_token(r)),
+        winner["items"].as_array(),
+        page["who"].as_str(),
+    ) else {
+        return;
+    };
+    if cost >= 64_000_000_000 || items.is_empty() || who.len() > lines::events::LONG_NAME {
+        return;
     }
-    Some(Value::Array(
-        items
-            .iter()
-            .map(|item| {
-                text_form(
-                    slot,
-                    "draft_plan",
-                    json!({"who":page["who"],"ids":{"proof":item["proof"],"scope":"assigned"},"revision":revision,
-        "limit":64,"cost":cost,"min_assigned_without_largest":cost+1}),
-                    structured,
-                )
-            })
-            .collect(),
-    ))
+    let plans: Vec<_> = items
+        .iter()
+        .map(|item| {
+            json!({"ids":{"proof":item["proof"],"scope":"assigned"},
+        "limit":64,"cost":cost,"min_assigned_without_largest":cost+1})
+        })
+        .collect();
+    if compare {
+        let mut form =
+            read_link(slot, "draft_plans", json!({"who":who,"revision":revision,"best_only":true}), structured);
+        form["fields"] = (0..plans.len())
+            .map(|i| json!({"path":format!("/params/arguments/plans/{i}/text"),"type":"string","minLength":1}))
+            .collect();
+        form["params"]["arguments"]["plans"] = Value::Array(plans);
+        links["compare"] = form;
+        return;
+    }
+    links["draft"] = plans
+        .into_iter()
+        .map(|mut args| {
+            args["who"] = who.into();
+            args["revision"] = revision.into();
+            text_form(slot, "draft_plan", args, structured)
+        })
+        .collect();
 }
 
 pub(super) fn delivery(slot: Option<usize>, page: &Value, args: &Value, structured: bool) -> Option<Value> {
     let revision = page["revision"].as_str().filter(|r| super::watch_token(r))?;
+    let index = page["index"].as_u64();
+    let (page, args) = if let Some(i) = index {
+        (&page["item"], args["plans"].as_array()?.get(usize::try_from(i).ok()?)?)
+    } else {
+        (page, args)
+    };
     let floor = page["assigned_without_largest"].as_u64()?;
     if args["ids"]["scope"] != "assigned"
         || floor <= page["cost"].as_u64()?
@@ -175,6 +198,9 @@ pub(super) fn delivery(slot: Option<usize>, page: &Value, args: &Value, structur
     let mut terms = json!({"ids":page["ids"],"min_total_earned":page["earned"],"min_assigned_without_largest":floor});
     terms["review_id"] = super::delivery_review(revision, page["who"].as_str()?, &terms, &args["text"]).into();
     let mut link = text_form(slot, "give_many", terms, structured);
+    if let Some(i) = index {
+        link["fields"][0]["from_request"] = format!("/params/arguments/plans/{i}/text").into();
+    }
     link["requires_review"] = true.into();
     Some(link)
 }
@@ -251,7 +277,7 @@ pub(super) fn transitions(
             }
             "reuse_costs" if write => links["inspect"] = catalog(slot, &["reuse_exact"]),
             "work" => links["inspect"] = catalog(slot, &["preview", "draft_plan", "match_work"]),
-            "demand" => links["inspect"] = catalog(slot, &["plan_work", "draft_plan"]),
+            "demand" => links["inspect"] = catalog(slot, &["plan_work", "draft_plan", "draft_plans"]),
             "buy" | "commit_exact" | "commit_group" | "give" | "give_many" | "reward_demand" => {
                 links["reconcile"] = catalog(slot, &["activity", "earnings", "phases", "receipts"])
             }
