@@ -2486,7 +2486,9 @@ impl Tool {
                     let mut best = Value::Null;
                     let mut index = Value::Null;
                     let mut margin = 0;
-                    for i in 0..plans.len() {
+                    let mut next = 0;
+                    while next < plans.len() {
+                        let Some(i) = draft_candidate(ledger, plans, &mut next)? else { continue };
                         if let Some(item) = evaluate(i, margin)? {
                             margin = item["margin"].as_i64().unwrap();
                             index = json!(i);
@@ -6411,6 +6413,37 @@ impl<'a> DraftSet<'a> {
             .collect();
         Some(Self { scanned, groups, complete, ordinals })
     }
+}
+
+fn draft_candidate(ledger: &deals::Ledger, plans: &[Value], next: &mut usize) -> Result<Option<usize>, String> {
+    let start = *next;
+    let first = &plans[start];
+    *next += 1;
+    let Some(proof) = first["ids"]["proof"].as_str() else { return Ok(Some(start)) };
+    while let Some(plan) = plans.get(*next) {
+        if !["ids", "limit", "max_per_payer", "min_total_earned", "min_assigned_without_largest", "compare_payers"]
+            .iter()
+            .all(|&key| plan[key] == first[key])
+        {
+            break;
+        }
+        *next += 1;
+    }
+    if *next == start + 1 {
+        return Ok(Some(start));
+    }
+    let mut best = None;
+    let mut cost = u64::MAX;
+    for (offset, plan) in plans[start..*next].iter().enumerate() {
+        let i = start + offset;
+        let mut accepts = ledger.draft(plan["text"].as_str().unwrap()).map_err(|e| format!("plans[{i}]: {e}"))?;
+        let price = plan["cost"].as_u64().unwrap();
+        if accepts(proof) == Some(true) && price < cost {
+            cost = price;
+            best = Some(i);
+        }
+    }
+    Ok(best)
 }
 
 fn draft_plan(

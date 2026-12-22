@@ -7488,3 +7488,61 @@ fn demand_limits_reject_unpaired_and_out_of_range_options() {
         assert_eq!(r["error"]["code"], -32602);
     }
 }
+
+#[test]
+fn best_proof_runs_match_independent_drafts_and_reject_late_errors() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-proof-run-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let proof = format!("check-{}", deals::hash(b"has x"));
+    let data = format!(
+        "deposit a 500\ndeposit b 500\ncheck 6861732078\noffer one a 40 m {proof}\noffer two b 20 m {proof}\noffer open b 100 {proof}\n"
+    );
+    let path = dir.0.join("market.deals");
+    fs::write(&path, &data).unwrap();
+    let plan = json!({"ids":{"proof":proof,"scope":"assigned"},"cost":12,"text":"x","limit":64,"min_assigned_without_largest":19});
+    let mut plans = vec![plan.clone(); 128];
+    for (i, p) in plans.iter_mut().enumerate() {
+        p["cost"] = json!(127 - i);
+        p["text"] = json!(format!("x {i}"));
+    }
+    plans[127]["text"] = json!("no");
+    plans[125]["cost"] = json!(1);
+    plans[125]["payer_summary"] = true.into();
+    let request = |p: &[Value], best| ("draft_plans", json!({"who":"m","plans":p,"best_only":best}));
+    let mut calls = vec![request(&plans, false), request(&plans, true)];
+    for (field, value) in [
+        ("limit", json!(1)),
+        ("min_total_earned", json!(58)),
+        ("min_assigned_without_largest", json!(20)),
+        ("max_per_payer", json!(1)),
+        ("ids", json!({"proof":proof,"scope":"both"})),
+        ("ids", json!(["one", "two"])),
+    ] {
+        let mut group = vec![plan.clone(); 5];
+        group[1]["cost"] = json!(1);
+        group[1][field] = value;
+        group[2]["text"] = json!("no");
+        group[3]["cost"] = json!(4);
+        calls.extend([request(&group, false), request(&group, true)]);
+    }
+    plans[0]["cost"] = json!(0);
+    plans[127]["text"] = json!("x".repeat(4097));
+    calls.push(request(&plans, true));
+    let replies = session(&dir.0, &[], calls);
+    let page = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(page(1)["index"], 125);
+    for i in (0..replies.len() - 1).step_by(2) {
+        let items = page(i)["items"].as_array().unwrap();
+        let (index, item) = items
+            .iter()
+            .enumerate()
+            .max_by_key(|(j, p)| (p["margin"].as_i64().unwrap(), std::cmp::Reverse(*j)))
+            .unwrap();
+        assert_eq!(page(i + 1)["index"], index);
+        assert_eq!(&page(i + 1)["item"], item);
+    }
+    let failure = &replies.last().unwrap()["result"];
+    assert_eq!(failure["isError"], true);
+    assert!(failure["content"][0]["text"].as_str().unwrap().contains("plans[127]"));
+    assert_eq!(fs::read_to_string(path).unwrap(), data);
+}
