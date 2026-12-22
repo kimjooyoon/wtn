@@ -1,0 +1,20 @@
+1; Group 0 0 0 | 1000109 | prepare_group: let compact = args["compact"] == true; -> let compact = args["compact"] == false;
+1; Group 0 0 0; Group 0 154 0 | 1000344 | prepare_group: if args["if_revision"].as_str().is_some_and(|r| r != revision) { -> if args["if_revision"].as_str().is_some_and(|r| r == revision) {
+1; Group 0 0 0; Pay 0 0 0 | 1000062 | commit_group: receipts.push((amounts, counts)); -> 
+1; Group 0 0 0; Pay 0 0 47 | 1000072 | commit_group: reply["columns"] = json!(columns); -> 
+1; Group 0 0 0; Pay 0 0 117 | 1000250 | commit_group: results.push(amounts.row(cost, [count.into(), slot.into()])); -> 
+1; Group 0 0 0; Pay 0 0 173 | 1000073 | commit_group: reply["day"] = day.into(); -> 
+1; Group 0 0 2 | 1000751 | group_overlaps: return false; -> return true;
+1; Group 0 0 15 | 1000120 | prepare_group: reply["group_ticket"] = json!(group.key); -> 
+1; Group 0 0 78; Pay 0 0 0 | 1000301 | resolve: .find(|g| g.key == key) -> .find(|g| g.key != key)
+1; Group 0 0 119 | 1000917 | prepare_group: let check_overlaps = previous.is_none() && !(range_ids && disjoint_candidates(&plans)); -> let check_overlaps = previous.is_none() && !(range_ids || disjoint_candidates(&plans));
+1; Group 0 70 0 | 1000467 | prepare_group: reply["who"] = who.into(); -> 
+1; Group 0 79 0 | 1000124 | prepare_group: reply["columns"] = columns().map(Value::from).collect(); -> 
+1; Group 0 126 0 | 1000050 | prepare_group: reply["eligible"] = true.into(); -> reply["eligible"] = false.into();
+1; Exact 0 0 76; Exact 1 0 79 | 1000479 | exact_ticket: write!(binding, " session {router} {slot} {}", session.epoch).unwrap(); -> 
+1; Watch 0 0 0; Group 0 43 0; Exact 0 220 190; Pay 0 233 0; Poll 0 0 0 | 1001333 | disjoint_ranges: common = Some(1); -> 
+256; Group 0 0 0; Pay 0 0 0 | 1000132 | commit_group: receipts.push((amounts, counts)); -> 
+256; Group 0 0 72; Group 0 5 201 | 1001875 | reviewed_ranges: && origin.is_none_or(|prior| Rc::ptr_eq(prior, &checked.maker)) -> || origin.is_none_or(|prior| Rc::ptr_eq(prior, &checked.maker))
+256; Group 0 0 120 | 1000439 | group_overlaps: ids.sort_unstable(); -> 
+256; Group 0 10 72; Group 0 10 72; Pay 0 0 0 | 1001361 | prepare_group: groupable: true, -> groupable: false,
+256; Group 0 27 72; Group 0 27 75 | 1000616 | prepare_group: plan["source"] = range.source.clone().into(); -> 
