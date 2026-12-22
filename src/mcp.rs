@@ -37,6 +37,7 @@ enum Kind {
     DeliveryReview,
     Name,
     Text,
+    WorkText,
     Amount,
     Cost(u64),
     Costs,
@@ -397,10 +398,10 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "match_work",
-        "Find jobs accepting this draft without publication. Checks up to 256 candidates, skips programs. Filter by earned units after fees per job. Follow next_cursor even on empty pages.",
+        "Find jobs accepting any supplied draft without publication. Up to 256 jobs and 256 distinct rule/text pairs per page. Skip programs. Filter earned units per job. Follow next_cursor even on empty pages.",
         &[
             ("who", Name),
-            ("text", Text),
+            ("text", WorkText),
             ("limit", Limit(50)),
             ("min_earned", MinEarned(1_000_000_000)),
             ("cursor", Cursor),
@@ -1167,6 +1168,9 @@ impl Tool {
                 Name | OptionalName => {
                     json!({"type":"string","minLength":1,"description":"ID without whitespace, quotes or #"})
                 }
+                WorkText => {
+                    json!({"oneOf":[{"type":"string","minLength":1},{"type":"array","minItems":1,"maxItems":MAX_PLANS,"items":{"type":"string","minLength":1}}],"description":"Up to 4096 bytes per text. Arrays return each job once with text_index of the first match (zero-based). Keep order and revision across pages."})
+                }
                 Text | Cursor => json!({"type":"string","minLength":1}),
                 Costs | CompareCosts => json!({"type":"array","minItems":1,"maxItems":256,
                     "items":{"type":"integer","minimum":0,"maximum":MAX_COST}}),
@@ -1714,7 +1718,11 @@ impl Tool {
                     OptionalName => args.get(field).is_none() || v.as_str().is_some_and(name),
                     Name => v.as_str().is_some_and(name),
                     Cursor => args.get(field).is_none() || v.as_str().is_some_and(|s| !s.is_empty()),
-                    Text => v.as_str().is_some_and(|s| !s.is_empty()),
+                    WorkText if v.is_array() => v.as_array().is_some_and(|a| {
+                        (1..=MAX_PLANS).contains(&a.len())
+                            && a.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                    }),
+                    Text | WorkText => v.as_str().is_some_and(|s| !s.is_empty()),
                     Costs if v == "curve" || v == "ceiling" => true,
                     CompareCosts if args.get(field).is_none() => true,
                     Costs | CompareCosts => v.as_array().is_some_and(|a| {
@@ -2606,7 +2614,16 @@ impl Tool {
             "match_work" | "match_paid" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 if self.0 == "match_work" {
-                    match_work(ledger, first, args, ledger.draft(arg("text"))?)
+                    if let Some(texts) = args["text"].as_array() {
+                        match_texts(ledger, first, args, texts)
+                    } else {
+                        let mut accepts = ledger.draft(arg("text"))?;
+                        match_work(ledger, first, args, |proof| match accepts(proof) {
+                            Some(true) => WorkMatch::Hit(0),
+                            Some(false) => WorkMatch::Miss,
+                            None => WorkMatch::Program,
+                        })
+                    }
                 } else {
                     let source = ledger.find(arg("source")).ok_or("Unknown source")?;
                     if source.phase != deals::Phase::Paid
@@ -2616,7 +2633,9 @@ impl Tool {
                     {
                         return Err("Source requires a paid proof by this maker".into());
                     }
-                    match_work(ledger, first, args, |proof| Some(proof == source.proof))
+                    match_work(ledger, first, args, |proof| {
+                        if proof == source.proof { WorkMatch::Hit(0) } else { WorkMatch::Miss }
+                    })
                 }
             }
             "work" => work(m.deals.read()?, first, args["limit"].as_u64().unwrap_or(10) as usize),
@@ -7109,11 +7128,63 @@ impl<'a> AssignedPayout<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum WorkMatch {
+    Hit(usize),
+    Miss,
+    Program,
+    Pause,
+}
+
+fn match_texts(ledger: &deals::Ledger, who: &str, args: &Value, texts: &[Value]) -> Result<Value, String> {
+    let mut seen = std::collections::HashSet::with_capacity(texts.len());
+    let (original, texts): (Vec<_>, Vec<_>) = texts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            let text = t.as_str().unwrap();
+            seen.insert(text).then_some((i, text))
+        })
+        .unzip();
+    drop(seen);
+    let first = ledger.draft_texts(&texts).map_err(|(i, e)| format!("text[{}]: {e}", original[i]))?;
+    let hashes = std::cell::OnceCell::new();
+    let mut remaining = 256;
+    let mut checks = std::collections::HashMap::new();
+    match_work(ledger, who, args, |proof| {
+        if let Some(hash) = proof.strip_prefix("sha256-") {
+            let ids = hashes.get_or_init(|| {
+                let mut ids = std::collections::HashMap::with_capacity(texts.len());
+                for (i, text) in texts.iter().enumerate() {
+                    ids.entry(deals::hash(text.as_bytes())).or_insert(original[i]);
+                }
+                ids
+            });
+            return ids.get(hash).copied().map_or(WorkMatch::Miss, WorkMatch::Hit);
+        }
+        if let Some(&hit) = checks.get(proof) {
+            return hit;
+        }
+        if texts.len() > remaining {
+            return WorkMatch::Pause;
+        }
+        let index = first(proof);
+        remaining -= index.map_or(texts.len(), |i| i + 1);
+        let hit = match index {
+            Some(i) => WorkMatch::Hit(original[i]),
+            None if ledger.rules(proof).is_some() => WorkMatch::Miss,
+            None => WorkMatch::Program,
+        };
+        checks.insert(proof.to_owned(), hit);
+        hit
+    })
+}
+
 fn match_work(
     ledger: &deals::Ledger,
     who: &str,
     args: &Value,
-    mut accepts: impl FnMut(&str) -> Option<bool>,
+    mut accepts: impl FnMut(&str) -> WorkMatch,
 ) -> Result<Value, String> {
     let from = args["cursor"].as_str().unwrap_or_default();
     let limit = args["limit"].as_u64().unwrap_or(10) as usize;
@@ -7123,7 +7194,8 @@ fn match_work(
     let mut items = Vec::new();
     let (mut scanned, mut programs) = (0, 0);
     let (mut gross, mut fees, mut earned) = (0u64, 0u64, 0u64);
-    for (_, id, c) in jobs.by_ref().take(256) {
+    let mut paused = None;
+    for (place, id, c) in jobs.by_ref().take(256) {
         scanned += 1;
         if c.payer == who {
             continue;
@@ -7133,27 +7205,36 @@ fn match_work(
         if net_earned < min_earned {
             continue;
         }
-        match accepts(c.proof) {
-            None => {
+        let index = match accepts(c.proof) {
+            WorkMatch::Pause => {
+                paused = Some(place);
+                scanned -= 1;
+                break;
+            }
+            WorkMatch::Program => {
                 programs += 1;
                 continue;
             }
-            Some(false) => continue,
-            Some(true) => {}
-        }
+            WorkMatch::Miss => continue,
+            WorkMatch::Hit(i) => i,
+        };
         gross += c.amount;
         fees += fee;
         earned += net_earned;
         if ids_only {
             items.push(Value::String(id.to_string()));
         } else {
-            items.push(json!({"id":&*id,"payer":c.payer,"assigned":!c.by.is_empty(),"gross":c.amount,"fee":fee,"net":net,"earned":net_earned}));
+            let mut item = json!({"id":&*id,"payer":c.payer,"assigned":!c.by.is_empty(),"gross":c.amount,"fee":fee,"net":net,"earned":net_earned});
+            if args["text"].is_array() {
+                item["text_index"] = index.into();
+            }
+            items.push(item);
         }
         if items.len() == limit {
             break;
         }
     }
-    let next = jobs.next().map(|(place, ..)| place);
+    let next = paused.or_else(|| jobs.next().map(|(place, ..)| place));
     let mut result = json!({"day":ledger.day,"who":who,"scanned":scanned,"skipped_programs":programs,"next_cursor":next,
         "gross":gross,"fee":fees,"net":gross-fees,"earned":earned});
     result[if ids_only { "ids" } else { "items" }] = Value::Array(items);
@@ -11739,7 +11820,11 @@ fn dispatch(
                     &format!("Invalid arguments for {}. Expected {}", tool.0, tool.schema(actor)["inputSchema"]),
                 ));
             }
-            if linked && tool.0 == "draft_plans" && args["best_only"] == true && args.get("revision").is_none() {
+            if linked
+                && args.get("revision").is_none()
+                && ((tool.0 == "draft_plans" && args["best_only"] == true)
+                    || (tool.0 == "match_work" && args["text"].is_array()))
+            {
                 args["revision"] = "latest".into();
             }
             let response = if matches!(tool.0, "quote" | "quotes") {

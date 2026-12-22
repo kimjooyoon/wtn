@@ -576,6 +576,69 @@ fn draft_market_scan_pages_past_misses_and_estimates_real_settlement() {
 }
 
 #[test]
+fn match_variants_keep_first_text_once_and_resume_before_unchecked_rules() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-variants-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("market.deals");
+    let mut data = String::from("deposit p 1000\n");
+    for (id, price, rule) in [("a", 80, "has miss"), ("b", 70, "has skip"), ("c", 60, "has 한"), ("d", 50, "has 한")]
+    {
+        if id != "d" {
+            data += &format!("check {}\n", lines::to_hex(rule.as_bytes()));
+        }
+        data += &format!("offer {id} p {price} maker check-{}\n", deals::hash(rule.as_bytes()));
+    }
+    data += &format!("offer e p 40 sha256-{}\n", deals::hash(b"same"));
+    fs::write(&path, &data).unwrap();
+    let mut texts: Vec<_> = (0..128).map(|i| format!("no{i}")).collect();
+    texts[3] = "same".into();
+    texts[127] = "same".into();
+    texts[5] = "한글".into();
+    texts[6] = "한".into();
+    let request = |text: Value| ("match_work", json!({"who":"maker","text":text,"revision":"latest"}));
+    let run = |calls| session(&dir.0, &[], calls);
+    let mut bad = json!(texts);
+    bad[127] = json!("한".repeat(1366));
+    let first = run(vec![
+        request(json!(texts)),
+        request(json!([])),
+        request(json!(vec!["x"; 129])),
+        request(json!(["x", ""])),
+        request(json!(["x", null])),
+        request(bad),
+    ]);
+    let page = &first[0]["result"]["structuredContent"];
+    assert_eq!(page["scanned"], 2);
+    assert_eq!(page["items"], json!([]));
+    assert!(page["next_cursor"].is_string());
+    assert!(first[1..5].iter().all(|r| r["error"]["code"] == -32602));
+    assert!(first[5]["result"]["content"][0]["text"].as_str().unwrap().contains("text[127]"));
+    let mut duplicates = json!(vec!["no"; 128]);
+    duplicates[101] = json!("한");
+    duplicates[127] = json!("한");
+    let dup = run(vec![request(duplicates)]);
+    let all = &dup[0]["result"]["structuredContent"];
+    assert_eq!(all["scanned"], 5);
+    assert_eq!(all["items"][0]["text_index"], 101);
+    assert!(all["next_cursor"].is_null());
+    let mut next = request(json!(texts));
+    next.1["cursor"] = page["next_cursor"].clone();
+    next.1["revision"] = page["revision"].clone();
+    let rows = run(vec![next, request(json!("한글")), request(json!("same"))]);
+    let page = |i: usize| &rows[i]["result"]["structuredContent"];
+    assert_eq!(page(0)["scanned"], 3);
+    assert!(page(0)["next_cursor"].is_null());
+    assert_eq!(page(0)["gross"], 150);
+    assert_eq!(page(0)["items"].as_array().unwrap().len(), 3);
+    for (j, (r, k, index)) in [(1, 0, 5), (1, 1, 5), (2, 0, 3)].into_iter().enumerate() {
+        let mut expected = page(r)["items"][k].clone();
+        expected["text_index"] = json!(index);
+        assert_eq!(page(0)["items"][j], expected);
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), data);
+}
+
+#[test]
 fn plan_separates_contested_orders_and_aggregates_each_payer_before_costs() {
     let dir = Sandbox(std::env::temp_dir().join(format!("wtn-plan-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();

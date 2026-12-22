@@ -51,6 +51,18 @@ pub(super) fn next(slot: Option<usize>, name: &str, args: &Value, page: &Value, 
         return Some(read_link(slot, "read", json!({"id":args["id"].as_str()?,"zlib":true}), structured));
     }
     let cursor = page["next_cursor"].as_str().filter(|s| !s.is_empty())?;
+    if name == "match_work" && args["text"].is_array() {
+        let mut next = json!({"who":args["who"],"cursor":cursor,"revision":page["revision"].as_str()?});
+        for key in ["limit", "min_earned"] {
+            if let Some(v) = args.get(key) {
+                next[key] = v.clone();
+            }
+        }
+        let mut link = read_link(slot, name, next, structured);
+        link["fields"] =
+            json!([{"path":"/params/arguments/text","from_request":"/params/arguments/text","type":"array"}]);
+        return Some(link);
+    }
     if name == "receipts"
         && let Some(token) = page["resume"].as_str()
     {
@@ -640,6 +652,14 @@ mod tests {
     #[test]
     fn next_links_keep_filters_without_exposing_drafts_or_replaying_writes() {
         let page = json!({"next_cursor":"page2","revision":"r","items":[]});
+        let request = json!({"who":"maker","text":["private","other"],"limit":3,"min_earned":1});
+        let link = next(Some(1), "match_work", &request, &page, true).unwrap();
+        assert_eq!(
+            link["params"]["arguments"],
+            json!({"who":"maker","cursor":"page2","revision":"r","limit":3,"min_earned":1})
+        );
+        assert_eq!(link["fields"][0]["from_request"], "/params/arguments/text");
+        assert!(!link.to_string().contains("private"));
         for name in ["match_work", "give", "commit_exact", "offer_changes"] {
             assert!(next(None, name, &json!({"text":"private"}), &page, false).is_none());
         }
