@@ -1,6 +1,7 @@
 // Many real `wtn` processes on one ledger, measured from outside.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+mod idle;
 mod watch;
 
 use serde_json::{Value, json};
