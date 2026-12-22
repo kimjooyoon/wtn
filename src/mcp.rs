@@ -7376,6 +7376,7 @@ fn proof_job<'a>(ledger: &'a deals::Ledger, id: &str, who: &str) -> Result<deals
     Ok(c)
 }
 
+#[derive(PartialEq)]
 enum RetainedIds {
     Names(Vec<lines::Name>),
     Range { first: u32, step: u32, count: usize, width: usize },
@@ -7435,10 +7436,10 @@ struct Arrivals {
     curve: Option<Box<RewardCurve>>,
     token: String,
     prefix: String,
-    ids: RetainedIds,
+    ids: Rc<RetainedIds>,
     revision: String,
     marker: Option<deals::ExactMarker>,
-    ranked: Vec<u16>,
+    ranked: Rc<[u16]>,
     paid: usize,
     sequential: Option<bool>,
 }
@@ -7483,7 +7484,27 @@ impl Arrivals {
                 (prefix, RetainedIds::numbers(&first, step, ranks))
             }
         };
-        Self { token, prefix, ids, ..Self::default() }
+        Self { token, prefix, ids: Rc::new(ids), ..Self::default() }
+    }
+
+    fn share_rank(&mut self, peers: (&[Session], &[Session]), revision: &str, marker: &deals::ExactMarker) {
+        if self.revision == revision || self.marker.as_ref() == Some(marker) {
+            return;
+        }
+        if let Some(other) = peers.0.iter().chain(peers.1).filter_map(|s| s.retained.as_deref()).find(|r| {
+            r.paid == 0
+                && r.token == self.token
+                && r.revision == revision
+                && r.marker.as_ref() == Some(marker)
+                && r.prefix == self.prefix
+                && r.ids == self.ids
+        }) {
+            self.ids = other.ids.clone();
+            self.ranked = other.ranked.clone();
+            self.sequential = other.sequential;
+            self.paid = 0;
+            self.marker = Some(marker.clone());
+        }
     }
 
     fn rank(&mut self, ledger: &deals::Ledger, revision: &str, who: &str) -> impl Iterator<Item = RetainedId<'_>> {
@@ -7523,10 +7544,9 @@ impl Arrivals {
                 }
             }
             if self.sequential.is_some() {
-                self.ranked = Vec::new();
+                self.ranked = Rc::default();
             } else {
-                self.ranked.clear();
-                self.ranked.extend(keys.into_iter().map(|(_, _, i)| i));
+                self.ranked = keys.into_iter().map(|(_, _, i)| i).collect();
             }
             self.paid = 0;
         }
@@ -8643,7 +8663,11 @@ fn exact_plan(
             resume = Some(token.clone());
             Some(keep_arrivals(
                 &mut session.retained,
-                Arrivals { token, ids: RetainedIds::Names(added.into_iter().collect()), ..Arrivals::default() },
+                Arrivals {
+                    token,
+                    ids: Rc::new(RetainedIds::Names(added.into_iter().collect())),
+                    ..Arrivals::default()
+                },
             ))
         } else {
             local = Some(added);
@@ -8680,7 +8704,7 @@ fn exact_plan(
         resume = Some(token.clone());
         Some(keep_arrivals(
             &mut session.retained,
-            Arrivals { token, prefix, ids: RetainedIds::Names(ids), ..Arrivals::default() },
+            Arrivals { token, prefix, ids: Rc::new(RetainedIds::Names(ids)), ..Arrivals::default() },
         ))
     } else {
         None
@@ -8713,6 +8737,9 @@ fn exact_plan(
     });
     let mut market_prefix = None;
     let (scanned, orders): (_, Box<dyn Iterator<Item = ExactOrder>>) = if let Some(set) = retained {
+        if session.slot.is_some() && set.revision != revision {
+            set.share_rank(peers, &revision, &ledger.exact_marker(who));
+        }
         (set.ids.len(), Box::new(set.rank(ledger, &revision, who).take(rank_limit).map(ExactOrder::Retained)))
     } else if let Some(added) = &local {
         let ranked = rank_changes(&mut arrivals, ledger, who, floor, rank_limit, added, true);
@@ -12668,6 +12695,47 @@ fn arrival_scratch_drops_unread_rows_and_reuses_only_capacity() {
 }
 
 #[test]
+fn retained_rank_shares_only_current_unpaid_orders_and_never_tickets() {
+    let dir = std::env::temp_dir().join(format!("wtn-shared-retained-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("market.deals");
+    let h = format!("sha256-{}", deals::hash(b"x"));
+    let text = format!(
+        "deposit p 5000\noffer src p 10 {h}\nprove src m 78\noffer a p 30 {h}\noffer b p 60 {h}\noffer c p 40 {h}\n"
+    );
+    std::fs::write(&path, &text).unwrap();
+    let mut market = Market::connect(dir.to_str().unwrap());
+    let mut slots = [0, 1, 2].map(|i| Session { ready: true, slot: Some(i), ..Session::default() });
+    let mut cache = RouterCache::default();
+    let mut ask = |slots: &mut [Session], i: usize, name: &str, args: Value| {
+        let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":name,"arguments":args,"_meta":{"io.github.kimjooyoon/session":i}}});
+        reply(&mut market, Some("m"), false, slots, &mut cache, request).unwrap()["result"].take()
+    };
+    let plan = |limit| json!({"candidates":["a","b","c"],"prepare":true,"retain":true,"unit_cost":1,"min_margin":1,"limit":limit});
+    let first = ask(&mut slots, 0, "reuse_exact", plan(1))["structuredContent"].take();
+    let second = ask(&mut slots, 1, "reuse_exact", plan(3))["structuredContent"].take();
+    assert_eq!(second["ids"], json!(["b", "c", "a"]));
+    let original = slots[0].retained.as_ref().unwrap();
+    let peer = slots[1].retained.as_ref().unwrap();
+    assert!(Rc::ptr_eq(&original.ids, &peer.ids));
+    assert!(Rc::ptr_eq(&original.ranked, &peer.ranked));
+    let old = original.ranked.clone();
+    let pay = json!({"ticket":first["ticket"]});
+    assert_eq!(ask(&mut slots, 1, "commit_exact", pay.clone())["isError"], true);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    assert_eq!(ask(&mut slots, 0, "commit_exact", pay)["structuredContent"]["status"], "paid");
+    assert_eq!(slots[0].retained.as_ref().unwrap().paid, 1);
+    assert_eq!(slots[1].retained.as_ref().unwrap().paid, 0);
+    let resume = json!({"resume":second["resume"],"prepare":true,"unit_cost":1,"min_margin":1});
+    let next = ask(&mut slots, 1, "reuse_exact", resume.clone())["structuredContent"].take();
+    assert_eq!(next["ids"], json!(["c", "a"]));
+    assert!(!Rc::ptr_eq(&old, &slots[1].retained.as_ref().unwrap().ranked));
+    assert_eq!(ask(&mut slots, 0, "reuse_exact", resume)["structuredContent"]["ids"], next["ids"]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{text}reuse b m src\n"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn retained_rank_keeps_the_last_position_and_rebuilds_after_cancellation() {
     let mut ledger = deals::Ledger::default();
     let proof = format!("sha256-{}", deals::hash(b"x"));
@@ -12679,7 +12747,7 @@ fn retained_rank_keeps_the_last_position_and_rebuilds_after_cancellation() {
         let id = format!("j{i:04}");
         let amount = if i == 1023 { 999_000_000 } else { 20 };
         ledger.add(0, &format!("offer {id} p {amount} {proof}")).unwrap();
-        let RetainedIds::Names(ids) = &mut arrivals.ids else { unreachable!() };
+        let RetainedIds::Names(ids) = Rc::get_mut(&mut arrivals.ids).unwrap() else { unreachable!() };
         ids.push(id.into());
     }
     let names = arrivals
@@ -12688,7 +12756,7 @@ fn retained_rank_keeps_the_last_position_and_rebuilds_after_cancellation() {
         .collect::<Vec<_>>();
     assert_eq!(names.len(), 1024);
     assert_eq!(&names[..3], &["j1023", "j0000", "j0001"]);
-    assert_eq!(std::mem::size_of_val(arrivals.ranked.as_slice()), 2048);
+    assert_eq!(std::mem::size_of_val(&*arrivals.ranked), 2048);
     arrivals.paid = 1023;
     assert_eq!(
         arrivals.rank(&ledger, "one", "m").next().unwrap().resolve(&mut lines::Name::default()).as_str(),
@@ -12876,7 +12944,7 @@ fn retained_prefix_stays_shared_across_repricing_and_rebuilds() {
     }
     let mut set = Arrivals {
         prefix: prefix.clone(),
-        ids: RetainedIds::Names(vec!["1".into(), "1가".into(), "2".into()]),
+        ids: Rc::new(RetainedIds::Names(vec!["1".into(), "1가".into(), "2".into()])),
         ..Default::default()
     };
     for suffix in ["1가", "2"] {
@@ -12891,8 +12959,8 @@ fn retained_prefix_stays_shared_across_repricing_and_rebuilds() {
     ledger.add(0, &format!("cancel {prefix}1가 p")).unwrap();
     ledger.add(0, &format!("offer {prefix}1 p 40 {proof}")).unwrap();
     assert_eq!(rank(&mut set, &ledger, "two"), [format!("{prefix}1"), format!("{prefix}2")]);
-    let RetainedIds::Names(ids) = set.ids else { panic!() };
-    assert_eq!(ids, ["1", "1가", "2"]);
+    let RetainedIds::Names(ids) = &*set.ids else { panic!() };
+    assert_eq!(ids.as_slice(), ["1", "1가", "2"]);
 }
 
 #[test]
@@ -14241,18 +14309,18 @@ fn retained_rank_matches_full_sort_and_preserves_deep_pages() {
     expected.sort_unstable();
     let mut expected: Vec<_> = expected.into_iter().map(|x| x.2).collect();
     assert_eq!(set.rank(&ledger, "a", "m").count(), expected.len());
-    assert_eq!(set.ranked, expected);
+    assert_eq!(&*set.ranked, expected);
     ledger.add(0, "cancel j4096 p").unwrap();
     expected.remove(0);
     assert_eq!(set.rank(&ledger, "b", "m").count(), expected.len());
-    assert_eq!(set.ranked, expected);
+    assert_eq!(&*set.ranked, expected);
     for &i in &expected[..10] {
         ledger.add(0, &format!("reuse j{i:04} m src")).unwrap();
     }
     set.paid = 10;
     set.revision = "c".into();
     assert_eq!(set.rank(&ledger, "c", "m").count(), expected.len() - 10);
-    assert_eq!(set.ranked, expected);
+    assert_eq!(&*set.ranked, expected);
     assert_eq!(set.paid, 10);
 }
 
