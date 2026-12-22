@@ -621,6 +621,12 @@ const TOOLS: &[Tool] = &[
             ("needs", Names(64)),
             ("since", OptionalName),
             (
+                "factor",
+                Flag(
+                    "Requires compact. For offer_source=i copy offers from earlier items[i], replacing only the need prefix after 'offer ' before the dot. Verify each quote_id. Expanded size limit still applies.",
+                ),
+            ),
+            (
                 "shared",
                 Flag(
                     "Group pages by snapshot. Check once via needs.check for all matching pages. Reuse each only for its original inputs on valid:true. Otherwise refresh.",
@@ -1247,6 +1253,7 @@ impl Tool {
             input["properties"]["needs"] = json!({"oneOf":[ids,{"type":"object","required":["check"],"additionalProperties":false,"properties":{"check":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}]});
             input["if"] = json!({"properties":{"needs":{"type":"object"}}});
             input["then"] = json!({"maxProperties":1});
+            input["else"] = json!({"if":{"required":["factor"],"properties":{"factor":{"const":true}}},"then":{"required":["compact"],"properties":{"compact":{"const":true}}}});
         }
         if self.0 == "receipts" {
             let input = &mut schema["inputSchema"];
@@ -1292,6 +1299,9 @@ impl Tool {
     }
 
     fn accepts(&self, args: &mut Value) -> bool {
+        if self.0 == "quotes" && args["factor"] == true && args["compact"] != true {
+            return false;
+        }
         if self.0 == "quotes"
             && let Some(check) = args["needs"].as_object()
         {
@@ -9806,6 +9816,45 @@ impl serde::Serialize for QuoteRow {
         map.end()
     }
 }
+fn factor_offers(rows: &mut [QuoteRow]) {
+    let mut plans = std::collections::HashMap::new();
+    let mut links = Vec::new();
+    let mut last = None;
+    for (i, QuoteRow(row, shared)) in rows.iter().enumerate() {
+        let Some(need) = row["need"].as_str() else { continue };
+        if let (Some(offers), Some((previous, index))) = (shared, last)
+            && Rc::ptr_eq(previous, offers)
+        {
+            links.push((i, index));
+            continue;
+        }
+        fn suffix<'a>(line: &'a str, need: &str) -> Option<&'a str> {
+            line.strip_prefix("offer ")?.strip_prefix(need)?.strip_prefix('.')
+        }
+        let parts: Option<Vec<&str>> = if let Some(offers) = shared {
+            offers.iter().map(|line| line.strip_prefix("offer .")).collect()
+        } else if let Some(lines) = row["offers"].as_str() {
+            lines.split('\n').map(|s| suffix(s, need)).collect()
+        } else {
+            row["offers"].as_array().and_then(|lines| lines.iter().map(|s| suffix(s.as_str()?, need)).collect())
+        };
+        let Some(parts) = parts.filter(|p| !p.is_empty()) else { continue };
+        let index = *plans.entry(parts).or_insert(i);
+        if let Some(offers) = shared {
+            last = Some((offers, index));
+        }
+        if index != i {
+            links.push((i, index));
+        }
+    }
+    for (i, index) in links {
+        let QuoteRow(row, shared) = &mut rows[i];
+        *shared = None;
+        row.as_object_mut().unwrap().remove("offers");
+        row["offer_source"] = index.into();
+    }
+}
+
 struct OrderedQuotes(Vec<QuoteRow>, Vec<u8>);
 
 impl serde::Serialize for OrderedQuotes {
@@ -9919,7 +9968,8 @@ impl Quotes {
             fields["snapshot"] = snapshot.into();
         }
         if let Some(since) = args["since"].as_str() {
-            let key = ("quotes-v1", &self.needs, &self.deals, buyer, &args["needs"], args["compact"] == true);
+            let version = if args["factor"] == true { "factored-quotes-v1" } else { "quotes-v1" };
+            let key = (version, &self.needs, &self.deals, buyer, &args["needs"], args["compact"] == true);
             let revision = deals::hash(&serde_json::to_vec(&key).unwrap());
             let same = since == revision;
             fields["revision"] = revision.into();
@@ -10035,7 +10085,13 @@ impl Quotes {
         if let Some(id) = args["need"].as_str() {
             quote(id).map(|row| Payload::Plain(row.0))
         } else {
-            quote_rows(args["needs"].as_array().unwrap(), args["compact"] == true, fields, quote)
+            let mut page = quote_rows(args["needs"].as_array().unwrap(), args["compact"] == true, fields, quote)?;
+            if args["factor"] == true
+                && let Payload::CompactQuotes { items, .. } = &mut page
+            {
+                factor_offers(items);
+            }
+            Ok(page)
         }
     }
 }
@@ -15041,4 +15097,43 @@ fn shared_quote_bytes_match_json_escapes_duplicates_and_limit() {
     assert_eq!(json_bytes(&serde_json::to_value(page).unwrap()["items"]), LIMIT + 1);
     assert!(quote_rows(&ids, false, Value::Null, |_| Ok(row(exact + 1))).is_err());
     assert!(quote_rows(&ids, true, Value::Null, |_| Ok(row(exact + 1))).is_ok());
+}
+
+#[test]
+fn factored_quotes_expand_to_original_pages_and_bind_revision() {
+    let dir = std::env::temp_dir().join(format!("wtn-factor-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("market.needs"),"product p by bob gives x cost=3\nproduct q by cy gives y cost=2\nneed n by ann wants x y\nneed m by ann wants y\nneed 가.나 by ann wants x y\nneed b by ann wants y\nneed c by ann wants x y\n").unwrap();
+    std::fs::write(dir.join("market.deals"), "deposit ann 100\ndeposit bob 100\ndeposit cy 100\n").unwrap();
+    let mut m = Market::connect(dir.to_str().unwrap());
+    let mut cache = Quotes::default();
+    let tool = TOOLS.iter().find(|t| t.0 == "quotes").unwrap();
+    let mut args =
+        json!({"needs":["n","m","missing","가.나","n","b","c"],"compact":true,"since":"start","factor":true});
+    assert!(tool.accepts(&mut args));
+    assert!(!tool.accepts(&mut json!({"needs":["n"],"factor":true})));
+    let mut page = cache.answer(&mut m, &args, 1).unwrap();
+    assert_eq!(cache.answer(&mut m, &args, 1).unwrap(), page);
+    args["since"] = page["revision"].clone();
+    assert_eq!(cache.answer(&mut m, &args, 1).unwrap()["unchanged"], true);
+    args["factor"] = false.into();
+    let full = cache.answer(&mut m, &args, 1).unwrap();
+    assert_ne!(full["revision"], page["revision"]);
+    assert_eq!(page["positions"], full["positions"]);
+    for (i, source) in [(3, 0), (4, 1), (5, 0)] {
+        assert_eq!(page["items"][i]["offer_source"], source);
+        assert!(page["items"][i].get("offers").is_none());
+        let from = page["items"][source]["need"].as_str().unwrap();
+        let to = page["items"][i]["need"].as_str().unwrap();
+        let offers = page["items"][source]["offers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().replacen(&format!("offer {from}."), &format!("offer {to}."), 1))
+            .collect::<Vec<_>>();
+        page["items"][i].as_object_mut().unwrap().remove("offer_source");
+        page["items"][i]["offers"] = offers.into();
+    }
+    assert_eq!(page["items"], full["items"]);
+    std::fs::remove_dir_all(dir).unwrap();
 }
