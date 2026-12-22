@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const FILES: [&str; 2] = ["market.needs", "market.deals"];
 const LIMIT: u64 = 4 * 1024 * 1024;
-const HELP: &str = "wtn-chain NODE key | init MARKET PUBLIC_KEY... | init-fixed MARKET PUBLIC_KEY... | init-agents MARKET RESERVE KEY REWARDS KEY VALIDATOR_KEYS... | supply WHO [EXPECTED_HEAD] | supply-many EXPECTED_HEAD WHO... | propose MARKET | vote | commit | status [EXPECTED_HEAD] | restore NEW_FOLDER [EXPECTED_HEAD] | export HEIGHT";
+const HELP: &str = "wtn-chain NODE key | init MARKET PUBLIC_KEY... | init-fixed MARKET PUBLIC_KEY... | init-agents MARKET RESERVE KEY REWARDS KEY VALIDATOR_KEYS... | supply WHO [EXPECTED_HEAD] | supply-many [--compact] EXPECTED_HEAD WHO... | propose MARKET | vote | commit | status [EXPECTED_HEAD] | restore NEW_FOLDER [EXPECTED_HEAD] | export HEIGHT";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -228,6 +228,61 @@ fn agent_split(ledger: &deals::Ledger, events: &str, wallets: &[String]) -> Resu
 }
 
 #[derive(Serialize)]
+struct Balance {
+    earned: u64,
+    free: u64,
+}
+
+#[derive(Serialize)]
+struct Usage<'a> {
+    day: u64,
+    gross_rewards: u64,
+    last_paid_day: Option<u64>,
+    paid_jobs: u64,
+    payer: &'a str,
+}
+
+#[derive(Serialize)]
+struct Wallet<'a> {
+    available: Balance,
+    first_block_available: Balance,
+    usage: Usage<'a>,
+    who: &'a str,
+}
+
+impl<'a> Wallet<'a> {
+    fn read(ledger: &deals::Ledger, who: &'a str, first: Option<&deals::Purse>) -> Self {
+        let (paid_jobs, gross_rewards, last_paid_day, free, earned) = ledger.activity(who);
+        let initial = first.copied().unwrap_or(deals::Purse { free, earned });
+        Self {
+            who,
+            available: Balance { free, earned },
+            first_block_available: Balance { free: initial.free, earned: initial.earned },
+            usage: Usage { day: ledger.day, payer: who, paid_jobs, gross_rewards, last_paid_day },
+        }
+    }
+
+    fn compact(self) -> impl Serialize + 'a {
+        (
+            self.who,
+            self.first_block_available.free,
+            self.first_block_available.earned,
+            self.available.free,
+            self.available.earned,
+            self.usage.paid_jobs,
+            self.usage.gross_rewards,
+            self.usage.last_paid_day,
+        )
+    }
+}
+
+fn page(summary: lines::Value, items: impl Iterator<Item = impl Serialize> + Clone, capacity: usize) -> Result<String> {
+    let mut bytes = Vec::with_capacity(capacity);
+    serde_json::to_writer(&mut bytes, &SupplyPage { summary, items })?;
+    Ok(String::from_utf8(bytes)?)
+}
+
+#[derive(Serialize)]
 struct SupplyPage<I: Iterator + Clone>
 where
     I::Item: Serialize,
@@ -301,9 +356,11 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
         publish(node, "genesis", &serde_json::to_vec(&genesis)?)?;
         return digest(&genesis);
     }
-    let wallets = match (command, &args[1..]) {
-        ("supply", [who] | [who, _]) => std::slice::from_ref(who),
-        ("supply-many", [_, names @ ..]) if (1..=256).contains(&names.len()) => {
+    let compact = command == "supply-many" && args.get(1).is_some_and(|arg| arg == "--compact");
+    let inputs = &args[1 + usize::from(compact)..];
+    let (wallets, expected) = match (command, inputs) {
+        ("supply", [who] | [who, _]) => (std::slice::from_ref(who), inputs.get(1)),
+        ("supply-many", [head, names @ ..]) if (1..=256).contains(&names.len()) => {
             let mut seen = BTreeSet::new();
             for name in names {
                 lines::events::name(name, lines::events::NAME)?;
@@ -311,10 +368,10 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
                     return Err("expected distinct nonempty wallets".into());
                 }
             }
-            names
+            (names, Some(head))
         }
         ("supply-many", _) => return Err("supply-many requires a checkpoint and 1..256 wallets".into()),
-        _ => &[][..],
+        _ => (&[][..], None),
     };
     let balance = |ledger: &deals::Ledger, who: &str| ledger.purse(&deals::Place::Person(who.into()));
     let input = matches!(command, "vote" | "commit").then(|| bounded(io::stdin().lock())).transpose()?;
@@ -346,7 +403,7 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
     match (command, &args[1..]) {
         ("supply" | "supply-many", _) if !wallets.is_empty() => {
             let batch = command == "supply-many";
-            if args.get(if batch { 1 } else { 2 }).is_some_and(|id| id != &parent) {
+            if expected.is_some_and(|id| id != &parent) {
                 return Err("head does not match the trusted checkpoint".into());
             }
             if count == 0 {
@@ -357,15 +414,25 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
             let mut summary = lines::json!({"height":count,"head":parent,"fixed":genesis.fixed.is_some(),
                 "reserve_rewards":genesis.fixed.as_ref().and_then(|f| f.agents.as_ref()),
                 "issued":ledger.issued,"expired":ledger.expired,"withdrawn":ledger.withdrawn,"fees":ledger.fees});
-            let row = |(i, who): (usize, &String)| {
-                let available = balance(ledger, who);
-                lines::json!({"who":who,"first_block_available":initial.get(i).copied().unwrap_or(available),
-                    "available":available,"usage":wtn::usage(ledger,who)})
-            };
-            if batch {
-                return Ok(serde_json::to_string(&SupplyPage { summary, items: wallets.iter().enumerate().map(row) })?);
+            let mut rows = wallets.iter().enumerate().map(|(i, who)| Wallet::read(ledger, who, initial.get(i)));
+            if compact {
+                summary["day"] = ledger.day.into();
+                summary["columns"] = lines::json!([
+                    "who",
+                    "first_free",
+                    "first_earned",
+                    "free",
+                    "earned",
+                    "paid_jobs",
+                    "gross_rewards",
+                    "last_paid_day"
+                ]);
+                return page(summary, rows.map(Wallet::compact), 512 + wallets.len() * 40);
             }
-            if let lines::Value::Object(fields) = row((0, &wallets[0])) {
+            if batch {
+                return page(summary, rows, 384 + wallets.len() * 200);
+            }
+            if let lines::Value::Object(fields) = serde_json::to_value(rows.next().unwrap())? {
                 summary.as_object_mut().unwrap().extend(fields);
             }
             Ok(summary.to_string())

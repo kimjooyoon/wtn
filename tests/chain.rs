@@ -132,6 +132,49 @@ fn streamed_and_logged_batches_have_identical_output() {
     assert_eq!(fs::read_to_string(log).unwrap(), format!("> batch {input}{streamed}"));
 }
 
+fn compact_supply_matches(dir: &Sandbox, page: &lines::Value) {
+    let mut args = vec!["b", "supply-many", "--compact", page["head"].as_str().unwrap()];
+    let rows = page["items"].as_array().unwrap();
+    args.extend(rows.iter().map(|v| v["who"].as_str().unwrap()));
+    let mut compact: lines::Value = run(dir, CHAIN, &args, "", true).parse().unwrap();
+    let obj = compact.as_object_mut().unwrap();
+    assert_eq!(
+        obj.remove("columns").unwrap(),
+        lines::json!([
+            "who",
+            "first_free",
+            "first_earned",
+            "free",
+            "earned",
+            "paid_jobs",
+            "gross_rewards",
+            "last_paid_day"
+        ])
+    );
+    let day = obj.remove("day").unwrap();
+    let values = obj.remove("items").unwrap();
+    assert_eq!(values.as_array().unwrap().len(), rows.len());
+    for (row, v) in rows.iter().zip(values.as_array().unwrap()) {
+        assert_eq!(row["usage"]["day"], day);
+        assert_eq!(row["usage"]["payer"], row["who"]);
+        assert_eq!(
+            *v,
+            lines::json!([
+                row["who"],
+                row["first_block_available"]["free"],
+                row["first_block_available"]["earned"],
+                row["available"]["free"],
+                row["available"]["earned"],
+                row["usage"]["paid_jobs"],
+                row["usage"]["gross_rewards"],
+                row["usage"]["last_paid_day"]
+            ])
+        );
+    }
+    compact["items"] = page["items"].clone();
+    assert_eq!(&compact, page);
+}
+
 #[test]
 fn fixed_allocation_pins_owners_and_rejects_reissuance_after_expiry() {
     let dir = Sandbox(std::env::temp_dir().join(format!("wtn-fixed-{}", std::process::id())));
@@ -161,6 +204,7 @@ fn fixed_allocation_pins_owners_and_rejects_reissuance_after_expiry() {
     };
     let head = finalize(first);
     let page: lines::Value = chain(&["b", "supply-many", &head, "bob", "ann"], "").parse().unwrap();
+    compact_supply_matches(&dir, &page);
     assert_eq!(page["items"][0]["first_block_available"]["free"], 50);
     assert_eq!(page["items"][1]["available"]["earned"], 100);
     assert_eq!(page["items"][0]["available"], page["items"][0]["first_block_available"]);
@@ -184,6 +228,8 @@ fn fixed_allocation_pins_owners_and_rejects_reissuance_after_expiry() {
     assert_eq!(summary["expired"]["free"], 50);
     assert_eq!(summary["withdrawn"]["earned"], 5);
     let page: lines::Value = chain(&["b", "supply-many", &latest, "ann", "bob"], "").parse().unwrap();
+    compact_supply_matches(&dir, &page);
+    assert!(reject(&["b", "supply-many", "--compact", &head, "ann"], "").contains("checkpoint"));
     assert_eq!(page["items"][0]["usage"], summary["usage"]);
     assert_eq!(page["expired"], summary["expired"]);
     assert_eq!(page["withdrawn"], summary["withdrawn"]);
@@ -250,6 +296,7 @@ fn agent_genesis_binds_equal_wallets_and_pays_for_verified_work() {
     let mut args = vec!["c", "supply-many", head.as_str()];
     args.extend(ids);
     let mut page: lines::Value = chain(&args, "").parse().unwrap();
+    compact_supply_matches(&dir, &page);
     let rows = page.as_object_mut().unwrap().remove("items").unwrap();
     for (i, who) in ids.iter().enumerate() {
         let mut restored = page.clone();
@@ -260,6 +307,8 @@ fn agent_genesis_binds_equal_wallets_and_pays_for_verified_work() {
         let mut args = vec!["c", "supply-many", &head];
         args.extend(bad);
         run(&dir, CHAIN, &args, "", false);
+        args.insert(2, "--compact");
+        run(&dir, CHAIN, &args, "", false);
     }
     let names: Vec<_> = (0..257).map(|i| format!("wallet{i}")).collect();
     let mut args = vec!["c", "supply-many", &head];
@@ -268,6 +317,7 @@ fn agent_genesis_binds_equal_wallets_and_pays_for_verified_work() {
     args.pop();
     let all: lines::Value = chain(&args, "").parse().unwrap();
     assert_eq!(all["items"].as_array().unwrap().len(), 256);
+    compact_supply_matches(&dir, &all);
     assert_eq!(all["items"][255]["who"], "wallet255");
     fs::remove_file(dir.0.join("c/1.block")).unwrap();
     run(&dir, CHAIN, &args, "", false);
