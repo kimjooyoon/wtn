@@ -127,7 +127,7 @@ impl Market {
     }
 
     pub fn ask(&mut self, tool: &str, argument: &str) -> Result<String, String> {
-        let one = || argument.split('#').next().unwrap_or_default().trim();
+        let one = || query_argument(argument);
         match tool {
             "next" => {
                 let answer = self.next(one(), SHOWN)?;
@@ -271,9 +271,8 @@ impl Market {
                 tool => self.ask(tool, argument),
             };
             succeeded = result.is_ok();
-            let answer = lines::line(result);
-            is_refused |= answer.starts_with("error: ");
-            Some(answer)
+            is_refused |= !succeeded;
+            Some(lines::line(result))
         }))
     }
 
@@ -659,6 +658,10 @@ fn let_in<D: lines::Document>(store: &mut lines::Store<D>, about: &str) -> Resul
     store.add(&statement).map(|_| ()).map_err(why)
 }
 
+pub(crate) fn query_argument(argument: &str) -> &str {
+    argument.split_once('#').map_or(argument, |(args, _)| args).trim()
+}
+
 fn command(line: &str) -> (&str, &str) {
     let line = line.trim_start();
     line.split_once(' ').unwrap_or((line, ""))
@@ -812,6 +815,7 @@ pub(crate) struct QuoteTemplate {
 impl QuoteTemplate {
     pub(crate) fn accepts(&self, doc: &Document, ledger: &Ledger, old: &str, next: &Statement) -> bool {
         self.quote.refused.is_none()
+            && round_prefix(next.name).is_none()
             && lines::events::name(next.name, lines::events::LONG_NAME.saturating_sub(self.suffix)).is_ok()
             && self.quote.matches(doc, ledger, old, next)
     }
@@ -881,6 +885,9 @@ impl Quote {
     }
 
     pub(crate) fn renamed(old: &str, need: &str, packed: &str) -> Option<Self> {
+        if round_prefix(need).is_some() {
+            return None;
+        }
         let mut quote: Self = serde_json::from_str(packed).ok()?;
         for line in &mut quote.offers {
             let (product, _) = line.strip_prefix("offer ")?.strip_prefix(old)?.strip_prefix('.')?.split_once(' ')?;
@@ -980,12 +987,14 @@ fn has(deals: &Ledger, who: &str) -> u64 {
     deals.purse(&deals::Place::Person(who.into())).sum()
 }
 
+fn round_prefix(name: &str) -> Option<&str> {
+    let (prefix, round) = name.rsplit_once('.')?;
+    round.parse::<u64>().ok().map(|_| prefix)
+}
+
 fn parts(id: &str) -> (&str, &str) {
     let (need, product) = id.rsplit_once('.').unwrap_or((id, ""));
-    match need.rsplit_once('.') {
-        Some((need, round)) if round.parse::<usize>().is_ok() => (need, product),
-        _ => (need, product),
-    }
+    (round_prefix(need).unwrap_or(need), product)
 }
 
 fn owned(things: &[&str]) -> Vec<String> {
@@ -1150,14 +1159,24 @@ fn sources(needs: &Document, id: &str) -> String {
     if names.is_empty() { names } else { format!(" from{names}") }
 }
 
-fn held(document: &Document, deals: &Ledger, need: &str) -> (Held, HashSet<String>) {
+fn held(document: &Document, deals: &Ledger, need: &str) -> Result<(Held, HashSet<String>), String> {
     let (mut held, mut last) = (Held::default(), HashMap::new());
     let Some((payer, every)) = document.get(need, |need, _| (need.by.to_string(), need.every)) else {
-        return Default::default();
+        return Ok(Default::default());
     };
     for (id, claim) in deals.called(need) {
+        if claim.payer != payer {
+            continue;
+        }
         let (wanted, product) = parts(&id);
-        if claim.payer != payer || wanted != need {
+        if let Some((stem, _)) = id.rsplit_once('.')
+            && stem != wanted
+            && (stem == need
+                || (wanted == need && document.get(stem, |s, _| s.kind == "need" && s.by == payer) == Some(true)))
+        {
+            return Err(format!("ambiguous legacy order {id} for {stem} or {wanted}"));
+        }
+        if wanted != need {
             continue;
         }
         let is_new = every.is_none_or(|days| deals.day < claim.offered + days);
@@ -1181,7 +1200,7 @@ fn held(document: &Document, deals: &Ledger, need: &str) -> (Held, HashSet<Strin
         });
     }
     last.retain(|_, phase| *phase == Phase::Cancelled);
-    (held, last.into_keys().collect())
+    Ok((held, last.into_keys().collect()))
 }
 
 fn proof<'a>(deals: &Ledger, product: &Statement<'a>) -> Option<&'a str> {
@@ -1291,14 +1310,20 @@ fn open_offers_at(
         line.push_str(need);
         line.push('.');
         let prefix = line.len();
-        line.push_str(product.name);
-        let mut round = 0usize;
-        while deals.has(&line["offer ".len()..]) {
+        let explicit = round_prefix(need).is_some();
+        for round in 0u64.. {
             line.truncate(prefix);
-            round += 1;
-            line.push_str(itoa::Buffer::new().format(round));
-            line.push('.');
+            if explicit || round != 0 {
+                line.push_str(itoa::Buffer::new().format(round));
+                if document.get(&line["offer ".len()..], |s, _| s.kind == "need") == Some(true) {
+                    continue;
+                }
+                line.push('.');
+            }
             line.push_str(product.name);
+            if !deals.has(&line["offer ".len()..]) {
+                break;
+            }
         }
         for word in [buyer.as_str(), cost, product.by, proof] {
             if !word.is_empty() {
@@ -1359,7 +1384,7 @@ fn open_offers_at(
             .map_err(|error| [error].into_iter().chain(failed.clone()).chain(poor).collect::<Vec<_>>().join(" "))?;
         Ok::<_, String>((order.lines, failed, order.stable_from, raw_cost))
     };
-    let (held, gone) = held(document, deals, need);
+    let (held, gone) = held(document, deals, need)?;
     let plan = |held: &Held| {
         plan(held, &gone).or_else(|error| if gone.is_empty() { Err(error) } else { plan(held, &HashSet::new()) })
     };

@@ -2803,3 +2803,106 @@ fn rendered_orders_skip_taken_ids_and_keep_proofs_and_price_floor() {
     assert_eq!(quote["cost"], cost);
     assert!(quote["quote_id"].is_string());
 }
+
+#[test]
+fn numeric_need_suffixes_survive_reopening_and_legacy_collisions() {
+    for reverse in [false, true] {
+        let folder = Folder::new("rounds");
+        let mut names = ["n", "n.1", "n.b", "n.01", "n.2026"];
+        if reverse {
+            names.reverse();
+        }
+        let mut needs = "product p by bob gives a cost=5\n".to_owned();
+        for name in names {
+            needs += &format!("need {name} by ann wants a cost<=5\n");
+        }
+        let mut market = folder.market(&needs, DEALS);
+        for (index, name) in names.iter().enumerate() {
+            let quote: lines::Value = market.ask("quote", name).unwrap().parse().unwrap();
+            let buy = quote["buy"].as_str().unwrap().strip_prefix("buy ").unwrap();
+            market.ask("buy", buy).unwrap();
+            market = folder.with_keys("keys");
+            assert!(market.ask("buy", name).is_err());
+            assert!(market.ask("buy", buy).is_err());
+            assert!(!market.ask("next", "ann").unwrap().contains(&format!("buy {name} #")));
+            assert_eq!(market.ledger().purse(&Place::Person("ann".into())).sum(), 100 - 5 * (index as u64 + 1));
+        }
+        assert!(market.ledger().has("n.1.0.p"));
+        market.ask("add", "cancel n.1.0.p ann").unwrap();
+        assert_eq!(market.ask("buy", "n.1").unwrap(), "offered n.1.1.p ann 5 bob");
+    }
+    let folder = Folder::new("legacy");
+    let mut market = folder.market(
+        "product p by bob gives a cost=5\nneed n by ann wants a\nneed n.1 by ann wants a",
+        &format!("{DEALS}offer n.1.p ann 5 bob\n"),
+    );
+    let path = folder.0.join("market.deals");
+    let before = std::fs::read(&path).unwrap();
+    for tool in ["quote", "buy"] {
+        for name in ["n", "n.1"] {
+            assert!(market.ask(tool, name).unwrap_err().contains("ambiguous legacy"));
+        }
+    }
+    for tool in ["next", "poll", "wait"] {
+        let arg = if tool == "wait" { "ann 0" } else { "ann" };
+        assert!(!market.ask(tool, arg).unwrap().contains("buy n.1 "));
+    }
+    assert_eq!(before, std::fs::read(path).unwrap());
+}
+
+#[test]
+fn successful_error_text_does_not_block_wait() {
+    for text in ["error: ok", "error:ok", "ERROR: ok", "error: ok\ntext", "normal"] {
+        let folder = Folder::new("wait-result");
+        let mut market = folder.market("", "deposit ann 100");
+        let calls = format!(
+            "want msg ann 10 has ok\nthen give msg bob {text:?}\nread msg\nthen balance bob\nbalance bob\nwait bob 0"
+        );
+        let replies = market.ask("batch", &calls).unwrap();
+        if text == "normal" {
+            assert!(replies.contains("didn't wait"), "{replies}");
+        } else {
+            assert_eq!(replies.matches("is paid to bob").count(), 1, "{replies}");
+            assert!(replies.ends_with("# nothing new for bob"), "{replies}");
+            assert_eq!(market.ledger().purse(&Place::Person("bob".into())).sum(), 9);
+        }
+    }
+}
+
+#[test]
+fn snapshot_comments_preserve_every_cursor() {
+    for n in [49, 50, 51, 100, 101, 301] {
+        for mixed in [false, true] {
+            let folder = Folder::new("cursors");
+            let mut events = "deposit 한글 10000\n".to_string();
+            for i in 0..n {
+                let price = if mixed { 5 + i % 3 } else { 5 };
+                events += &format!("offer o{i:03} 한글 {price} bob\n");
+            }
+            let mut market = folder.market("", &events);
+            let ledger = market.ledger();
+            for first in ["balance 한글", "offers"] {
+                let mut cursor = first.to_string();
+                let mut seen = BTreeSet::new();
+                loop {
+                    let mut output = vec![];
+                    let input = format!("# skip\r\n\r\n{cursor}\n{cursor} # next\r\n");
+                    crate::stream(ledger, None, input.as_bytes(), &mut output).unwrap();
+                    let lines = std::str::from_utf8(&output).unwrap().lines().collect::<Vec<_>>();
+                    assert_eq!(lines.len(), 2);
+                    assert_eq!(lines[0], lines[1]);
+                    let answer: lines::Value = lines[0].parse().unwrap();
+                    let mut rows = answer.get("held").unwrap_or(&answer).as_array().unwrap().clone();
+                    let more = rows.pop_if(|last| last.get("more").is_some());
+                    for row in rows {
+                        assert!(seen.insert(row["claim"].as_str().unwrap().to_string()));
+                    }
+                    let Some(next) = more else { break };
+                    cursor = next["more"].as_str().unwrap().into();
+                }
+                assert_eq!(seen, (0..n).map(|i| format!("o{i:03}")).collect());
+            }
+            assert_eq!(std::fs::read_to_string(folder.0.join("market.deals")).unwrap(), format!("{events}\n"));
+        }
+    }
+}

@@ -146,6 +146,11 @@ fn stream(
             }
         };
         for (name, argument) in lines::calls(text).filter(|(name, _)| !name.starts_with('#')) {
+            let argument = if quotes.is_none() && matches!(name, "balance" | "offers") {
+                market::query_argument(argument)
+            } else {
+                argument
+            };
             let answer = if let Some(document) = quotes {
                 if !argument.is_empty() && !argument.trim_start().starts_with('#') {
                     Err("quote - needs one name per line".to_string())
