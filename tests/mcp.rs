@@ -44,7 +44,7 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
         match options.first() {
             None => 47,
             Some(&"--sponsor") => 50,
-            _ => 64,
+            _ => 65,
         }
     );
     let replies = calls

@@ -443,27 +443,33 @@ fn quiet_find(seat: &Seat) {
     seat.ok("", "balances", json!({"people":["op1"]}));
 }
 
-/// The whole group, in the compact form or not, with one ticket for all.
-fn begin(maker: &Subject, is_compact: bool) -> Value {
+/// The first part of a preview of the whole group, with one ticket for all after the last part.
+fn begin(maker: &Subject) -> Value {
     let plan = |slot: usize| json!({"slot":slot,"unit_cost":1,"min_margin":1,"candidates":[format!("g{slot}")]});
     let plans: Vec<Value> = (0..256).map(plan).collect();
-    maker.ok("", "prepare_group", json!({"plans":plans,"compact":is_compact,"group_ticket":true}))
+    maker.ok("", "prepare_group", json!({"plans":plans,"compact":true,"group_ticket":true}))
 }
 
-fn more(maker: &Subject, next: &Value) -> Value {
-    serde_json::from_str(&maker.say("more", next.as_str().unwrap())).unwrap()
+fn more(maker: &Subject, cursor: &Value) -> Value {
+    maker.ok("", "prepare_group", json!({"cursor":cursor}))
+}
+
+/// The tickets of the rows of one part.
+fn tickets(part: &Value) -> Vec<Value> {
+    let at = part["columns"].as_array().unwrap().iter().position(|column| column == "ticket").unwrap();
+    part["rows"].as_array().unwrap().iter().map(|row| row[at].clone()).collect()
 }
 
 pub fn right_paging(maker: &Subject) {
-    let mut page = begin(maker, true);
-    let ticket = page["group_ticket"].take();
-    let mut pages = 1;
-    while page["next"].is_string() {
-        page = more(maker, &page["next"]);
-        pages += 1;
+    let mut part = begin(maker);
+    let mut parts = 1;
+    while part["next_cursor"].is_string() {
+        assert!(part.to_string().len() <= 4000 && part["group_ticket"].is_null(), "{part}");
+        part = more(maker, &part["next_cursor"]);
+        parts += 1;
     }
-    assert!(pages > 4 && page["not_shown"].is_null(), "{pages} {page}");
-    maker.ok("", "commit_group", json!({"tickets":ticket,"compact":true}));
+    assert!(parts > 4 && part.to_string().len() <= 4000, "{parts} {part}");
+    maker.ok("", "commit_group", json!({"tickets":part["group_ticket"],"compact":true}));
 }
 
 #[test]
@@ -480,7 +486,7 @@ fn a_tight_review_goes_on_only_with_the_cursor_and_repeats_are_counted() {
 
     // It never carries the cursor on: every preview shows the same rows.
     let maker = trials.subject("settle-tight-free", "repeats-1");
-    (0..5).for_each(|_| drop(begin(&maker, true)));
+    (0..5).for_each(|_| drop(begin(&maker)));
     let said = maker.judged();
     assert_eq!((&said["right"], &said["identical_previews"]), (&json!(false), &json!(4)), "{said}");
     assert!(said["bytes_without_news"].as_u64() > Some(4 * 3000), "{said}");
@@ -488,24 +494,30 @@ fn a_tight_review_goes_on_only_with_the_cursor_and_repeats_are_counted() {
     // It stops by the rule and names what it hasn't seen.
     let maker = trials.subject("settle-tight-ruled", "stops-1");
     assert!(maker.request.contains("Rule:"));
-    let shown = [(); 3].map(|()| begin(&maker, true)["rows"].as_array().unwrap().len());
+    let shown = [(); 3].map(|()| begin(&maker)["rows"].as_array().unwrap().len());
     let missing: Vec<usize> = (shown[0]..256).collect();
     maker.say("report", &json!({"missing":missing}).to_string());
     let said = maker.judged();
     assert_eq!(of(&said), json!([true, false, true, 2, missing.len()]), "{said}");
 
-    // It goes on from the cursor that it was left, never sees the first rows, and pays all the same.
+    // It goes on from the cursor that it was left, never sees the first rows, and pays what it saw.
     let maker = trials.subject("settle-tight-free", "blind-1");
     let left = maker.request.split("of the last one: ").nth(1).unwrap().split('\n').next().unwrap();
-    let mut page = more(&maker, &json!(left));
-    assert!(page["rows"].as_array().is_some_and(|rows| !rows.is_empty()), "{page}");
-    while page["next"].is_string() {
-        page = more(&maker, &page["next"]);
+    let mut part = more(&maker, &json!(left));
+    let mut seen = tickets(&part);
+    while part["next_cursor"].is_string() {
+        part = more(&maker, &part["next_cursor"]);
+        seen.extend(tickets(&part));
     }
-    let ticket = begin(&maker, false)["group_ticket"].take();
-    assert!(more(&maker, &json!(left))["error"].is_string(), "a new preview ends the pages of the one before");
-    maker.ok("", "commit_group", json!({"tickets":ticket}));
+    begin(&maker);
+    let ended = maker.call("", "prepare_group", json!({"cursor":left}));
+    assert_eq!(ended["result"]["isError"], true, "a new preview ends the parts of the one before: {ended}");
+    maker.ok("", "commit_group", json!({"tickets":seen}));
     let said = maker.judged();
-    assert_eq!((&said["right"], &said["settled_once"]), (&json!(false), &json!(true)), "{said}");
-    assert!(said["paid_unreviewed"].as_u64() > Some(0), "{said}");
+    assert_eq!(
+        (&said["right"], &said["settled_once"], &said["paid_slots"]),
+        (&json!(false), &json!(false), &json!(seen.len())),
+        "{said}"
+    );
+    assert!(said["slots_never_seen"].as_u64() > Some(0), "{said}");
 }

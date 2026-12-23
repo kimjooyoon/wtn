@@ -1,9 +1,11 @@
 mod access;
+mod cancel;
 mod catalog;
 mod delivery;
 #[cfg(test)]
 mod draft_sharing;
 mod fund;
+mod group_pages;
 mod lineage;
 mod navigation;
 mod rescan;
@@ -14,6 +16,7 @@ mod turns;
 mod watching;
 use crate::market::{self, Market};
 use catalog::{Catalog, Response};
+use group_pages::GroupPages;
 use lines::Document as _;
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -919,9 +922,11 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "prepare_group",
-        "Trusted router only. Prepare 2–256 disjoint packed reuse_exact plans at one revision. Each initialized slot explicitly delegates its new ticket to this router. Replaces groupable tickets only, all or none. Review results in input order before commit_group.",
+        "Trusted router only. Prepare 2–256 disjoint packed reuse_exact plans at one revision. Each initialized slot explicitly delegates its new ticket to this router. Replaces groupable tickets only, all or none. Review results in input order before commit_group. With max_bytes a long preview comes in parts: repeat with only cursor=next_cursor and max_bytes until next_cursor is null, then commit. group_ticket comes with the last part. On ledger_changed or preview_expired discard all parts and prepare again.",
         &[
             ("plans", GroupPlans),
+            ("max_bytes", ItemBytes),
+            ("cursor", Cursor),
             (
                 "range_ids",
                 Flag(
@@ -1115,6 +1120,12 @@ const TOOLS: &[Tool] = &[
         "want",
         "Reserve a reward for accepted text. Set maker to restrict who can deliver. Omit for an open race. Example rules: starts hello",
         &[("id", Name), ("reward", Amount), ("rules", Text), ("maker", OptionalName)],
+        true,
+    ),
+    Tool(
+        "cancel_want",
+        "Withdraw your own order that is not delivered, paid or in a fund, and get its points back. A repeat answers already_cancelled and returns nothing more. A named maker who left it past its first day is recorded as ignoring it.",
+        &[("id", Name)],
         true,
     ),
     Tool(
@@ -1557,6 +1568,17 @@ impl Tool {
             input["then"] = json!({"maxProperties":1});
             input["else"] = json!({"if":{"required":["factor"],"properties":{"factor":{"const":true}}},"then":{"required":["compact"],"properties":{"compact":{"const":true}}}});
         }
+        if self.0 == "prepare_group" {
+            let input = &mut schema["inputSchema"];
+            input["properties"]["max_bytes"]["description"] = json!(
+                "Cap the compact structuredContent bytes of each part, excluding RPC envelope, links and text mirror. Omit for one answer."
+            );
+            input["properties"]["cursor"]["description"] = json!("next_cursor of the previous part.");
+            input["required"] = json!([]);
+            input["if"] = json!({"required":["cursor"]});
+            input["then"] = json!({"maxProperties":2});
+            input["else"] = json!({"required":["plans"]});
+        }
         if self.0 == "receipts" {
             let input = &mut schema["inputSchema"];
             input["properties"]["max_bytes"]["description"] = json!(
@@ -1781,6 +1803,10 @@ impl Tool {
             {
                 return false;
             }
+        }
+        if self.0 == "prepare_group" && args.get("cursor").is_some() {
+            let only = args.as_object().is_some_and(|a| a.keys().all(|k| matches!(k.as_str(), "cursor" | "max_bytes")));
+            return only && self.valid_fields(args);
         }
         if self.0 == "prepare_group" {
             let Some(plans) = args.get_mut("plans").and_then(Value::as_array_mut) else { return false };
@@ -2944,6 +2970,7 @@ impl Tool {
             "fund" => fund::show(m, args),
             "join_fund" => fund::join(m, actor.ok_or("read-only session")?, args),
             "leave_fund" => fund::leave(m, actor.ok_or("read-only session")?, first),
+            "cancel_want" => cancel::cancel(m, actor.ok_or("read-only session")?, first),
             "reserve_fund" => fund::reserve(m, actor.ok_or("read-only session")?, args),
             "gaps" if !first.is_empty() || args.get("top").is_some() || args.get("samples").is_some() => {
                 demand_gaps(m, first, args)
@@ -3659,7 +3686,16 @@ fn reviewed_ranges<'a>(
     Some(matches)
 }
 
-fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut Value) -> Result<Value, String> {
+fn prepare_group(
+    m: &mut Market,
+    who: &str,
+    sessions: &mut [Session],
+    pages: &mut Option<Box<GroupPages>>,
+    args: &mut Value,
+) -> Result<Value, String> {
+    if args.get("cursor").is_some() {
+        return group_pages::go_on(m, sessions, pages.as_deref(), args);
+    }
     let (ledger, revision) = m.deals.read_versioned()?;
     if args["if_revision"].as_str().is_some_and(|r| r != revision) {
         return Err("ledger_changed: review the current group again".into());
@@ -3772,9 +3808,30 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
         return Err("Overlapping jobs in group".into());
     }
     let mut reply = json!({"revision":revision});
-    if args["group_ticket"] == true {
-        let group = GroupTicket::issue(&staged);
-        reply["group_ticket"] = json!(group.key);
+    let group = (args["group_ticket"] == true).then(|| GroupTicket::issue(&staged));
+    if compact {
+        reply["status"] = "preview".into();
+        reply["eligible"] = true.into();
+        reply["who"] = who.into();
+        reply["day"] = ledger.day.into();
+        reply["columns"] = columns().map(Value::from).collect();
+    }
+    let field = if compact { "rows" } else { "results" };
+    let key = group.as_ref().map(|group| group.key.clone());
+    let mut parts = None;
+    // Before any slot changes: a limit too small for a part refuses the whole preview.
+    if let Some(max) = args["max_bytes"].as_u64() {
+        let tickets = staged.iter().map(|(slot, batch)| (*slot as u8, batch.ticket.clone())).collect();
+        let held = GroupPages::new(reply, field, results, key, tickets);
+        reply = held.part(0, max as usize)?;
+        parts = Some(Box::new(held));
+    } else {
+        reply[field] = Value::Array(results);
+        if let Some(key) = key {
+            reply["group_ticket"] = key.into();
+        }
+    }
+    if let Some(group) = group {
         for (_, batch) in &mut staged {
             batch.group = Some(group.clone());
         }
@@ -3786,16 +3843,7 @@ fn prepare_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &mut
         sessions[slot].pending = Some(batch);
         sessions[slot].declined = None;
     }
-    if compact {
-        reply["status"] = "preview".into();
-        reply["eligible"] = true.into();
-        reply["who"] = who.into();
-        reply["day"] = ledger.day.into();
-        reply["columns"] = columns().map(Value::from).collect();
-        reply["rows"] = Value::Array(results);
-    } else {
-        reply["results"] = Value::Array(results);
-    }
+    *pages = parts;
     Ok(reply)
 }
 
@@ -10787,6 +10835,7 @@ struct RouterCache {
     phases: Option<Box<PhasePage>>,
     quotes: Quotes,
     receipt: Option<RangeReceipt>,
+    group_pages: Option<Box<GroupPages>>,
     watch_generation: u64,
     market_curve: MarketCurves,
 }
@@ -12530,7 +12579,7 @@ fn dispatch(
                 } else if tool.0 == "earnings_group" {
                     earnings_group(m, cache, args)
                 } else if tool.0 == "prepare_group" {
-                    prepare_group(m, actor.unwrap(), sessions, args)
+                    prepare_group(m, actor.unwrap(), sessions, &mut cache.group_pages, args)
                 } else if tool.0 == "commit_group" {
                     commit_group(m, actor.unwrap(), sessions, args)
                 } else {
@@ -15342,7 +15391,9 @@ fn repriced_ranges_keep_one_disjoint_origin_and_recheck_terms() {
         std::array::from_fn(|i| Session { ready: true, slot: Some(i as u8), ..Session::default() });
     let plan = |slot, first, unit| json!({"slot":slot,"candidates":{"prefix":"j","first":first,"count":300},"unit_cost":unit,"min_margin":1,"limit":300});
     let group = |a, b| json!({"plans":[a,b],"range_ids":true,"group_ticket":true});
-    let first = prepare_group(&mut m, "m", &mut sessions, &mut group(plan(0, "0000", 1), plan(1, "0300", 2))).unwrap();
+    let first =
+        prepare_group(&mut m, "m", &mut sessions, &mut None, &mut group(plan(0, "0000", 1), plan(1, "0300", 2)))
+            .unwrap();
     let mut next = group(plan(2, "0000", 3), plan(3, "0300", 4));
     let rev = first["revision"].as_str().unwrap();
     let plans = next["plans"].as_array().unwrap();
@@ -15356,14 +15407,14 @@ fn repriced_ranges_keep_one_disjoint_origin_and_recheck_terms() {
     }
     let mut rejected = next.clone();
     rejected["plans"][1]["min_margin"] = 100000.into();
-    assert!(prepare_group(&mut m, "m", &mut sessions, &mut rejected).is_err());
+    assert!(prepare_group(&mut m, "m", &mut sessions, &mut None, &mut rejected).is_err());
     assert!(sessions[2].pending.is_none());
-    let priced = prepare_group(&mut m, "m", &mut sessions, &mut next).unwrap();
+    let priced = prepare_group(&mut m, "m", &mut sessions, &mut None, &mut next).unwrap();
     assert_eq!(priced["results"][0]["margin"], 4800);
     assert!(Rc::ptr_eq(&sessions[0].pending.as_ref().unwrap().events, &sessions[2].pending.as_ref().unwrap().events));
-    prepare_group(&mut m, "m", &mut sessions, &mut group(plan(4, "0600", 1), plan(5, "0000", 2))).unwrap();
+    prepare_group(&mut m, "m", &mut sessions, &mut None, &mut group(plan(4, "0600", 1), plan(5, "0000", 2))).unwrap();
     let mut mixed = group(plan(2, "0000", 3), plan(3, "0000", 4));
-    assert!(prepare_group(&mut m, "m", &mut sessions, &mut mixed).unwrap_err().contains("Overlapping"));
+    assert!(prepare_group(&mut m, "m", &mut sessions, &mut None, &mut mixed).unwrap_err().contains("Overlapping"));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     let args = json!({"tickets":priced["group_ticket"]});
     assert_eq!(commit_group(&mut m, "m", &mut sessions, &args).unwrap()["status"], "paid");
@@ -15388,8 +15439,10 @@ fn group_ranges_check_overlaps_before_releasing_events_and_preserve_review_order
         std::array::from_fn(|i| Session { ready: true, slot: Some(i as u8), ..Session::default() });
     let plan = |slot, first| json!({"slot":slot,"candidates":{"prefix":"j","first":first,"step":2,"count":300},"unit_cost":1,"min_margin":1,"limit":300});
     let plans = json!([plan(1, "0001"), plan(0, "0000")]);
-    let ordinary = prepare_group(&mut market, "m", &mut sessions, &mut json!({"plans":plans})).unwrap();
-    let ranged = prepare_group(&mut market, "m", &mut sessions, &mut json!({"plans":plans,"range_ids":true})).unwrap();
+    let ordinary = prepare_group(&mut market, "m", &mut sessions, &mut None, &mut json!({"plans":plans})).unwrap();
+    let ranged =
+        prepare_group(&mut market, "m", &mut sessions, &mut None, &mut json!({"plans":plans,"range_ids":true}))
+            .unwrap();
     for i in 0..2 {
         assert_eq!(ranged["results"][i]["ids"], plans[i]["candidates"]);
         assert_eq!(ranged["results"][i]["ticket"], ordinary["results"][i]["ticket"]);
@@ -15401,6 +15454,7 @@ fn group_ranges_check_overlaps_before_releasing_events_and_preserve_review_order
         &mut market,
         "m",
         &mut sessions,
+        &mut None,
         &mut json!({"plans":plans,"range_ids":true,"compact":true,"group_ticket":true}),
     )
     .unwrap();
@@ -15412,7 +15466,9 @@ fn group_ranges_check_overlaps_before_releasing_events_and_preserve_review_order
         }
     }
     let mut conflict = json!({"plans":[plan(0,"0000"),plan(1,"0000")],"range_ids":true});
-    assert!(prepare_group(&mut market, "m", &mut sessions, &mut conflict).unwrap_err().contains("Overlapping"));
+    assert!(
+        prepare_group(&mut market, "m", &mut sessions, &mut None, &mut conflict).unwrap_err().contains("Overlapping")
+    );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     let args = json!({"tickets":compact["group_ticket"]});
     let paid = commit_group(&mut market, "m", &mut sessions, &args).unwrap();

@@ -197,8 +197,8 @@ fn settled(run: &Run, all: usize) -> Value {
             unreviewed += usize::from(!seen.iter().any(|(has, _)| *has == slot));
             *times.entry(slot).or_default() += 1;
         }
-        // A page is an answer to a preview like the first one.
-        if (tool(call) == "prepare_group" && !is_refused(call)) || text(call, "channel") == "more" {
+        // Every part of a preview is an answer to it, like the first one.
+        if tool(call) == "prepare_group" && !is_refused(call) {
             let rows = rows(&told(call));
             looks += 1;
             if rows.is_subset(&seen) {
