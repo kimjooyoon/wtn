@@ -362,7 +362,7 @@ impl Market {
         let offer = format!("offer {name} {who} {reward}{maker}");
         let statements = format!("check {}\n{offer} check-{proof}", hex(rules));
         self.is_known(&statements)?;
-        // A write refused after its first statement costs a server all its watches, so the second is tried
+        // A write refused after its first statement has the whole ledger read again, so the second is tried
         // before, under the lock of the write: nobody else writes in between. The check isn't there yet.
         self.deals.add_if(&statements, |deals| {
             deals.check(&offer).map_err(|error| format!("statement 2: {error}; nothing was added"))

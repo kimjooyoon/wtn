@@ -3912,7 +3912,7 @@ fn commit_group(m: &mut Market, who: &str, sessions: &mut [Session], args: &Valu
     }
     let revision = revision.unwrap().clone();
     let parts: Vec<&str> = events.iter().map(|text| text.as_ref()).collect();
-    // A write refused halfway would cost every slot its watches. A group ticket was checked when it was prepared.
+    // A write refused halfway has the whole ledger read again. A group ticket was checked when it was prepared.
     if args["tickets"].is_array() && group_overlaps(parts.iter().copied(), count) {
         return Err("Overlapping jobs in group".into());
     }
@@ -9595,7 +9595,7 @@ fn delivery_review(revision: &str, who: &str, args: &Value, text: &Value) -> Str
     )
 }
 
-// A write refused after its first statement costs every slot its watches, so all are tried before.
+// A write refused after its first statement has the whole ledger read again, so all are tried before.
 // An empty line stands for one tried elsewhere.
 // With `own`, a reuse builds on a prove before it that has the same text and proof.
 fn all_hold(ledger: &deals::Ledger, statements: &str, own: bool) -> Result<(), String> {

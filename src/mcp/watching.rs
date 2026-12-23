@@ -486,6 +486,77 @@ mod tests {
         seen
     }
 
+    // Tools try every statement before they write, so only here does the ledger itself refuse a later one.
+    #[test]
+    fn a_batch_refused_by_the_ledger_ends_watches_only_if_another_process_wrote_before_it_was_read_again() {
+        // Not moved away, the ledger is read again at once. Otherwise only after what others wrote.
+        for (moved, others) in [(false, ""), (true, ""), (true, "deposit p 1\n")] {
+            let ids = json!({"prefix":"j","first":"000","count":256});
+            let mut ledger = base(1);
+            (0..256).for_each(|i| writeln!(ledger, "offer j{i:03} p 30 {}", proof(0)).unwrap());
+            let mut desk = Desk::new(&format!("refused-{moved}-{}", others.len()), 6, &ledger);
+            let phases = desk.call(0, "watch_phases", json!({"ids":ids})).unwrap()["watch"].take();
+            let offers = desk.call(1, "offer_changes", json!({})).unwrap()["revision"].take();
+            let activity = desk.call(2, "watch_activity", json!({"payers":["p"]})).unwrap()["watch"].take();
+            let earnings = json!({"who":"m","ids":ids,"cost":[{"count":256,"cost":1}],"summary":true,
+                "revision":"latest","watch":true});
+            let earnings = desk.call(3, "earnings", earnings).unwrap()["watch"].take();
+            let news = |since: &Value| json!({"who":"m","cost":0,"since":since});
+            let poll = desk.call(4, "subscribe", news(&json!("start"))).unwrap()["poll"].take();
+            let exact = json!({"candidates":["j000"],"unit_cost":1,"min_margin":1,"prepare":true});
+            let ticket = desk.call(5, "reuse_exact", exact).unwrap()["ticket"].take();
+            let revision = desk.market.deals.read_versioned().unwrap().1;
+            let (path, aside) = (desk.dir.join("market.deals"), desk.dir.join("aside"));
+            let sample = |_: &deals::Ledger| {
+                if moved {
+                    _ = std::fs::rename(&path, &aside);
+                }
+            };
+            let parts = ["reuse j001 m src0\noffer j900 p 5\ncancel j002 p", "nonsense"];
+            let refused = desk.market.deals.add_parts_observed(&parts, &revision, sample, |_, _| ());
+            assert!(refused.unwrap_err().starts_with("statement 4: "));
+            if moved {
+                assert!(desk.market.deals.read().is_err());
+                std::fs::rename(&aside, &path).unwrap();
+            }
+            assert_eq!(desk.ledger(), ledger);
+            desk.append(others);
+            let news = desk.call(4, "subscribe", news(&poll)).unwrap();
+            assert_eq!(news["unchanged"], true, "{news}");
+            let paid = desk.call(5, "commit_exact", json!({"ticket":ticket}));
+            assert_eq!(paid.is_ok(), others.is_empty(), "the ticket is for one revision");
+            if paid.is_err() {
+                desk.append("reuse j000 m src0\n");
+            }
+            for (slot, tool, args, field, told, code) in [
+                (0, "phase_changes", json!({"watch":phases}), "changes", None, "watch_expired: "),
+                (
+                    1,
+                    "offer_changes",
+                    json!({"since":offers}),
+                    "removed",
+                    Some(json!(["j000"])),
+                    "offer_watch_expired: ",
+                ),
+                (2, "activity_changes", json!({"watch":activity}), "changes", None, "activity_watch_expired: "),
+                (3, "earnings_changes", json!({"watch":earnings}), "changes", None, "earnings_watch_expired: "),
+            ] {
+                let answer = desk.call(slot, tool, args);
+                if !others.is_empty() {
+                    assert!(answer.as_ref().is_err_and(|error| error.starts_with(code)), "{tool} {answer:?}");
+                    continue;
+                }
+                let answer = answer.unwrap();
+                let is_empty = |news: &Value| *news == json!([]) || *news == json!({});
+                assert!(told.map_or(!is_empty(&answer[field]), |told| answer[field] == told), "{tool} {answer}");
+                let next =
+                    if slot == 1 { json!({"since":answer["revision"]}) } else { json!({"watch":answer["watch"]}) };
+                let again = desk.call(slot, tool, next).unwrap();
+                assert!(is_empty(&again[field]), "{tool} told twice: {again}");
+            }
+        }
+    }
+
     #[test]
     fn a_watch_is_searched_once_for_all_its_pages() {
         for count in [600, 5000] {

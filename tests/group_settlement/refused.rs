@@ -36,6 +36,11 @@ fn news(since: &Value) -> Value {
     json!({"who":"m","cost":0,"since":since})
 }
 
+fn earnings(watch: bool) -> Value {
+    json!({"who":"m","ids":jobs(0, 256),"cost":[{"count":256,"cost":1}],"summary":true,"revision":"latest",
+        "watch":watch})
+}
+
 impl Held {
     fn new(name: &str) -> Self {
         Self::with_room(name, None)
@@ -84,9 +89,7 @@ impl Held {
         let retain = json!({"candidates":["j008", "j009"],"unit_cost":1,"min_margin":1,"prepare":true,"retain":true});
         let resume = agent.data(2, "reuse_exact", retain)["resume"].take();
         let activity = agent.data(3, "watch_activity", json!({"payers":["p"]}))["watch"].take();
-        let earnings = json!({"who":"m","ids":jobs(0, 256),"cost":[{"count":256,"cost":1}],"summary":true,
-            "revision":"latest","watch":true});
-        let earnings = agent.data(4, "earnings", earnings)["watch"].take();
+        let earnings = agent.data(4, "earnings", earnings(true))["watch"].take();
         let news = agent.data(5, "subscribe", news(&json!("start")))["poll"].take();
         let overlapping = [(3, 6), (4, 7)]
             .map(|(slot, first)| agent.data(slot, "reuse_exact", exact(first, 2, true))["ticket"].take());
@@ -164,13 +167,22 @@ impl Held {
             if *found != wanted && !(wanted == "any" && found.is_string()) {
                 lost.push(what);
             }
+            answer["structuredContent"].clone()
+        };
+        // Each watch tells its news once: the next poll has none.
+        let once = |agent: &mut Agent, slot, name, args: Value, none: &[(&str, Value)]| {
+            if args.as_object().unwrap().values().any(Value::is_null) {
+                return;
+            }
+            let answer = agent.data(slot, name, args);
+            none.iter().for_each(|(field, none)| assert_eq!(answer[field], *none, "{name} {answer}"));
         };
         assert_eq!(fs::read_to_string(self.path()).unwrap(), self.ledger, "a refused request wrote");
         let agent = &mut self.agent;
         let unchanged = json!("prepare_next requires a retained preview. Ticket unchanged.");
         keeps(agent, "ticket", 0, "commit_exact", json!({"ticket":self.ticket,"prepare_next":true}), "text", unchanged);
         keeps(agent, "group", 7, "commit_group", json!({"tickets":self.group}), "status", json!("paid"));
-        keeps(
+        let told = keeps(
             agent,
             "phases",
             1,
@@ -179,9 +191,21 @@ impl Held {
             "changed_ids",
             json!({phase:["j004", "j005"]}),
         );
-        keeps(agent, "offers", 2, "offer_changes", json!({"since":self.offers}), "removed", json!(gone));
-        keeps(agent, "activity", 3, "activity_changes", json!({"watch":self.activity}), "watch", json!("any"));
-        keeps(agent, "earnings", 4, "earnings_changes", json!({"watch":self.earnings}), "watch", json!("any"));
+        let next = json!({"watch":told["watch"],"by_id":true});
+        once(agent, 1, "phase_changes", next, &[("changed_ids", json!({}))]);
+        let told = keeps(agent, "offers", 2, "offer_changes", json!({"since":self.offers}), "removed", json!(gone));
+        let none = [("added", json!([])), ("removed", json!([]))];
+        once(agent, 2, "offer_changes", json!({"since":told["revision"]}), &none);
+        let poll = json!({"watch":self.activity});
+        let told = keeps(agent, "activity", 3, "activity_changes", poll, "watch", json!("any"));
+        once(agent, 3, "activity_changes", json!({"watch":told["watch"]}), &[("changes", json!([]))]);
+        let poll = json!({"watch":self.earnings});
+        let told = keeps(agent, "earnings", 4, "earnings_changes", poll, "watch", json!("any"));
+        once(agent, 4, "earnings_changes", json!({"watch":told["watch"]}), &[("changes", json!([]))]);
+        if told["watch"].is_string() {
+            let fresh = agent.data(7, "earnings", earnings(false));
+            assert_eq!(told["changes"], json!([[0, fresh["rows"][0]]]), "{told} {fresh}");
+        }
         keeps(agent, "news", 5, "subscribe", news(&self.news), "unchanged", json!(true));
         let policy = json!({"candidates":jobs(8, 4),"policy":self.policy,"prepare":true,"limit":1});
         keeps(agent, "policy", 1, "reuse_exact", policy, "ticket", json!("any"));
@@ -401,27 +425,42 @@ fn an_order_delivered_by_another_process_before_the_withdrawal_stays_and_keeps_a
     assert_eq!(held.lost_after("cancelled", &["j004", "j005", "mine"]), ["group"]);
 }
 
-// By then the document that holds the watches has the lines that failed. `lines` drops it with them and
-// takes no other, so the watches can't be put back here: what counts is that each says so.
+// By then the document that holds the watches has the lines that failed. It is read again without them,
+// and takes the watches over.
 #[test]
-fn a_write_that_fails_halfway_adds_nothing_and_ends_every_watch_openly() {
-    let mut held = Held::with_room("halfway", Some(64 << 10));
-    let ids: Vec<_> = (0..16).map(|i| format!("long{i:02}")).collect();
-    let answer = held.agent.ask(0, "give_many", json!({"ids":ids,"text":long()})).unwrap();
-    let text = answer["content"][0]["text"].as_str().unwrap();
-    assert!(answer["isError"] == true && text.contains("File too large"), "{text}");
-    for (slot, tool, args, code) in [
-        (1, "phase_changes", json!({"watch":held.phases,"by_id":true}), "watch_expired: "),
-        (2, "offer_changes", json!({"since":held.offers}), "offer_watch_expired: "),
-        (3, "activity_changes", json!({"watch":held.activity}), "activity_watch_expired: "),
-        (4, "earnings_changes", json!({"watch":held.earnings}), "earnings_watch_expired: "),
-    ] {
-        let answer = held.agent.ask(slot, tool, args).unwrap();
-        let text = answer["content"][0]["text"].as_str().unwrap();
-        assert!(answer["isError"] == true && text.starts_with(code), "{tool} {text}");
+fn a_write_that_fails_halfway_adds_nothing_and_ends_no_watch() {
+    // Polled in between, a watch says that nothing changed. Not polled, it tells later what did.
+    for polls in [false, true] {
+        let mut held = Held::with_room(&format!("halfway-{polls}"), Some(64 << 10));
+        let ids: Vec<_> = (0..16).map(|i| format!("long{i:02}")).collect();
+        for _ in 0..3 {
+            let answer = held.agent.ask(0, "give_many", json!({"ids":ids,"text":long()})).unwrap();
+            let text = answer["content"][0]["text"].as_str().unwrap();
+            assert!(answer["isError"] == true && text.contains("File too large"), "{text}");
+            let head = held.agent.data(7, "ledger_head", json!({}));
+            assert_eq!(head["revision"], held.revision);
+            for (slot, tool, args, field, none) in [
+                (1, "phase_changes", json!({"watch":held.phases,"by_id":true}), "changed_ids", json!({})),
+                (2, "offer_changes", json!({"since":held.offers}), "removed", json!([])),
+                (3, "activity_changes", json!({"watch":held.activity}), "changes", json!([])),
+                (4, "earnings_changes", json!({"watch":held.earnings}), "changes", json!([])),
+            ] {
+                if polls {
+                    let answer = held.agent.data(slot, tool, args.clone());
+                    assert_eq!(answer[field], none, "{tool} {answer}");
+                    if slot == 4 {
+                        // This token is new with every poll.
+                        held.earnings = answer["watch"].clone();
+                        continue;
+                    }
+                    let token = if slot == 2 { &answer["revision"] } else { &answer["watch"] };
+                    assert_eq!(*token, args[if slot == 2 { "since" } else { "watch" }], "{tool}");
+                }
+            }
+        }
+        // So do the tickets, the policy, the retained set and the news, and the group is paid.
+        assert_eq!(held.lost(), [""; 0], "polls: {polls}");
     }
-    // The tickets, the policy, the retained set and the news outlive it, and the group is paid.
-    assert_eq!(held.lost(), ["phases", "offers", "activity", "earnings"]);
 }
 
 // A ledger that can't be opened, here as a folder has its place, refuses every write before it begins.
