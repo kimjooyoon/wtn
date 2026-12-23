@@ -1,5 +1,6 @@
 mod catalog;
 mod delivery;
+mod fund;
 mod navigation;
 mod rescan;
 mod simulate;
@@ -809,6 +810,12 @@ const TOOLS: &[Tool] = &[
         false,
     ),
     Tool(
+        "fund",
+        "Orders of several payers with one proof that wait for a shared target. Omit fund to list the open and reserved ones, soonest end first. counted is what a maker earns for sure: earned points less the fee per order, free points never count. A maker may reserve_fund an open one when counted reaches target and for is null or that maker. closes and due are the first days on which it is over. Closed or ended means that all is paid or returned.",
+        &[("fund", OptionalName), ("cursor", Cursor)],
+        false,
+    ),
+    Tool(
         "offers",
         "Outstanding offers, highest rewards first. Pass next_cursor as cursor to continue.",
         &[
@@ -1095,6 +1102,31 @@ const TOOLS: &[Tool] = &[
         "want",
         "Reserve a reward for accepted text. Set maker to restrict who can deliver. Omit for an open race. Example rules: starts hello",
         &[("id", Name), ("reward", Amount), ("rules", Text), ("maker", OptionalName)],
+        true,
+    ),
+    Tool(
+        "join_fund",
+        "Let your outstanding want order wait in a fund with orders of other payers for the same rules and maker. Nothing more is charged. Nobody can deliver it until a maker reserves the fund, which needs target points counted by day closes. Then only that maker can, before day due. Otherwise the order ends and its points return. The first order sets the terms. Review the preview, then repeat with commit_revision to agree.",
+        &[
+            ("id", Name),
+            ("fund", Name),
+            ("target", Amount),
+            ("closes", Cost(1_000_000_000)),
+            ("due", Cost(1_000_000_000)),
+            ("commit_revision", CommitRevision),
+        ],
+        true,
+    ),
+    Tool(
+        "leave_fund",
+        "Withdraw your order from a fund that nobody has reserved. This cancels the order and returns its points.",
+        &[("id", Name)],
+        true,
+    ),
+    Tool(
+        "reserve_fund",
+        "Take the sole right to deliver every order in a fund that reached its target, before day due. Nobody can withdraw then. Deliver with give, give_many or reuse tools. Orders not delivered in time are recorded as ignored by you. Repeat the same request ID after a lost answer. It never reserves twice.",
+        &[("fund", Name), ("request", Name)],
         true,
     ),
 ];
@@ -2864,6 +2896,10 @@ impl Tool {
                 let call = format!("{first} {who} {} {}", args["reward"], arg("rules"));
                 m.want(&call, args["maker"].as_str()).map(|s| json!({"receipt":s}))
             }
+            "fund" => fund::show(m, args),
+            "join_fund" => fund::join(m, actor.ok_or("read-only session")?, args),
+            "leave_fund" => fund::leave(m, actor.ok_or("read-only session")?, first),
+            "reserve_fund" => fund::reserve(m, actor.ok_or("read-only session")?, args),
             "gaps" if !first.is_empty() || args.get("top").is_some() || args.get("samples").is_some() => {
                 demand_gaps(m, first, args)
             }
@@ -4378,6 +4414,7 @@ enum ClaimLabel {
     Cancelled,
     Ignored,
     Transfer,
+    Funding,
     ZeroNet,
 }
 
@@ -4394,6 +4431,7 @@ impl ClaimLabel {
         "cancelled",
         "ignored",
         "transfer",
+        "funding",
         "zero_net",
     ];
 
@@ -4433,6 +4471,7 @@ fn claim_label(phase: deals::Phase, by: &str, who: &str) -> ClaimLabel {
         Phase::Lapsed => ClaimLabel::Lapsed,
         Phase::Cancelled => ClaimLabel::Cancelled,
         Phase::Ignored => ClaimLabel::Ignored,
+        Phase::Funding => ClaimLabel::Funding,
     }
 }
 
@@ -12438,6 +12477,9 @@ fn dispatch(
                     let mut result = json!({"isError":true,"content":[{"type":"text","text":text}]});
                     result["structuredContent"] = value;
                     result
+                }
+                Ok(Payload::Plain(value)) if value.get("refusal").is_some() => {
+                    json!({"isError":true,"content":[{"type":"text","text":value.to_string()}],"structuredContent":value})
                 }
                 Ok(value) => {
                     let fields = match &value {

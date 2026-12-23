@@ -82,19 +82,23 @@ pub struct Agent {
 }
 impl Agent {
     pub fn open(dir: &Path) -> Self {
-        let mut agent = Self::start(Command::new(env!("CARGO_BIN_EXE_wtn")), dir, 1);
+        Self::open_as(dir, "m")
+    }
+    pub fn open_as(dir: &Path, who: &str) -> Self {
+        let mut agent = Self::start(Command::new(env!("CARGO_BIN_EXE_wtn")), dir, 1, who);
         agent.request("initialize", json!({}));
         agent
     }
     pub fn router(program: Command, dir: &Path, slots: usize) -> Self {
-        let mut agent = Self::start(program, dir, slots);
+        let mut agent = Self::start(program, dir, slots, "m");
         agent.send(0, "initialize", json!({"_meta":{"io.github.kimjooyoon/initializeSlots":slots}})).unwrap();
         agent
     }
-    fn start(program: Command, dir: &Path, slots: usize) -> Self {
+    fn start(program: Command, dir: &Path, slots: usize, who: &str) -> Self {
         let count = slots.to_string();
-        let shared = ["mcp", "--sessions", &count, "--as", "m"];
-        let mut child = Process::of(program, dir, if slots > 1 { &shared } else { &["mcp", "--as", "m"] });
+        let shared = ["mcp", "--sessions", &count, "--as", who];
+        let single = ["mcp", "--as", who];
+        let mut child = Process::of(program, dir, if slots > 1 { &shared } else { &single });
         let stdout = child.0.stdout.take().unwrap();
         let (send, receive) = mpsc::channel();
         thread::spawn(move || {

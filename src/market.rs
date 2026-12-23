@@ -1193,7 +1193,7 @@ fn held(document: &Document, deals: &Ledger, need: &str) -> Result<(Held, HashSe
         }
         let is_new = every.is_none_or(|days| deals.day < claim.offered + days);
         let counts = match claim.phase {
-            Phase::Offered | Phase::Disputed => true,
+            Phase::Offered | Phase::Funding | Phase::Disputed => true,
             Phase::Open | Phase::Paid => is_new,
             _ => false,
         };
