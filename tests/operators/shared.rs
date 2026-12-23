@@ -442,6 +442,33 @@ fn seats_write_at_the_same_time_and_what_goes_past_their_commands_is_seen() {
     assert!(!trials.run(&["new", "resale", "mock", "a-1", "b-1"]).status.success());
 }
 
+/// #63: two commands started at once on macOS, where the one that waits for the day also gets the pipes of the other.
+#[test]
+fn a_seat_that_waits_for_the_day_holds_no_pipe_of_another_seat() {
+    let trials = Trials::new("pipes");
+    let room = trials.table("pooled", &["waits-1", "tells-1", "other-1"]);
+    let (input, mut text) = std::io::pipe().unwrap();
+    let (mut said, output) = std::io::pipe().unwrap();
+    // The shell gives them on as 3 and 4: the end that writes to the input of `tells-1`, and its output.
+    let day = Command::new("sh")
+        .args(["-c", "exec \"$0\" day 3>&0 4>&2 0</dev/null 2>/dev/null"])
+        .arg(&room.seats[0].ask)
+        .stdin(text.try_clone().unwrap())
+        .stderr(output.try_clone().unwrap())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut tells = Command::new(&room.seats[1].ask).arg("report").stdin(input).stdout(output).spawn().unwrap();
+    text.write_all(b"has more to do today").unwrap();
+    drop(text);
+    // Both end only when nobody else holds the pipes. Until then `tells-1` acts, and the day waits for it.
+    assert_eq!(std::io::read_to_string(&mut said).unwrap(), "kept\n");
+    assert!(tells.wait().unwrap().success());
+    room.seats[1..].iter().for_each(|seat| drop(seat.say("done", "")));
+    let day: Value = serde_json::from_slice(&day.wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(day, json!({"day":1}), "the day went on without need");
+}
+
 fn quiet_find(seat: &Seat) {
     seat.ok("", "find", json!({"words":"table"}));
     seat.ok("", "balances", json!({"people":["op1"]}));

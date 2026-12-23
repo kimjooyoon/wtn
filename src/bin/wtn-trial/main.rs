@@ -653,7 +653,21 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+/// Closes what this process was given besides its input, output and errors. Where pipes aren't closed on exec from the
+/// start, as on macOS, an operator that starts two commands at once leaves the pipe of one open in the other: `ask day`
+/// would then hold the input of a seat, which can't end its turn, and the day would wait for that seat.
+fn let_go() {
+    // The folder that is listed has a number too. It is closed when all are collected.
+    let given = fs::read_dir("/dev/fd").into_iter().flatten().flatten();
+    let given: Vec<i32> = given.filter_map(|file| file.file_name().to_str()?.parse().ok()).collect();
+    for number in given.into_iter().filter(|number| *number > 2) {
+        // SAFETY: called first in `main`, when nothing here has opened a file yet.
+        unsafe { libc::close(number) };
+    }
+}
+
 fn main() -> ExitCode {
+    let_go();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
