@@ -1,3 +1,4 @@
+mod cancel;
 mod catalog;
 mod delivery;
 #[cfg(test)]
@@ -1114,6 +1115,12 @@ const TOOLS: &[Tool] = &[
         "want",
         "Reserve a reward for accepted text. Set maker to restrict who can deliver. Omit for an open race. Example rules: starts hello",
         &[("id", Name), ("reward", Amount), ("rules", Text), ("maker", OptionalName)],
+        true,
+    ),
+    Tool(
+        "cancel_want",
+        "Withdraw your own order that is not delivered, paid or in a fund, and get its points back. A repeat answers already_cancelled and returns nothing more. A named maker who left it past its first day is recorded as ignoring it.",
+        &[("id", Name)],
         true,
     ),
     Tool(
@@ -2924,6 +2931,7 @@ impl Tool {
             "fund" => fund::show(m, args),
             "join_fund" => fund::join(m, actor.ok_or("read-only session")?, args),
             "leave_fund" => fund::leave(m, actor.ok_or("read-only session")?, first),
+            "cancel_want" => cancel::cancel(m, actor.ok_or("read-only session")?, first),
             "reserve_fund" => fund::reserve(m, actor.ok_or("read-only session")?, args),
             "gaps" if !first.is_empty() || args.get("top").is_some() || args.get("samples").is_some() => {
                 demand_gaps(m, first, args)

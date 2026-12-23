@@ -187,6 +187,35 @@ fn a_ticket_sent_again_after_a_lost_reply_pays_nothing_more() {
     adds_up(&dir);
 }
 
+// A router that is killed before any reply of a withdrawal was read, before or after the write.
+#[test]
+fn a_withdrawal_sent_again_after_a_lost_reply_returns_the_points_once() {
+    for written in [false, true] {
+        let dir = Dir::new(&format!("lost-cancel-{written}"));
+        dir.write("deposit p 100\noffer o p 40\n");
+        let payer = || Mcp::open(&dir.0, &["--as", "p"]);
+        let (mut mcp, held) = (payer(), fs::File::open(dir.ledger()).unwrap());
+        // Held, the ledger takes no write before the server is gone.
+        if !written {
+            held.lock().unwrap();
+        }
+        (0..3).for_each(|_| mcp.send_call(None, "cancel_want", json!({"id":"o"})));
+        if written {
+            (0..3).for_each(|_| assert!(mcp.receive(WAIT).is_some()));
+        }
+        drop(mcp);
+        drop(held);
+        let mut mcp = payer();
+        let status = if written { "already_cancelled" } else { "cancelled" };
+        assert_eq!(mcp.call(None, "cancel_want", json!({"id":"o"}))["status"], status);
+        assert_eq!(mcp.call(None, "cancel_want", json!({"id":"o"}))["status"], "already_cancelled");
+        assert_eq!(mcp.call(None, "balances", json!({"people":["p"]}))["accounts"]["p"]["earned"], 100);
+        mcp.close();
+        assert_eq!(dir.read().matches("cancel o p\n").count(), 1);
+        adds_up(&dir);
+    }
+}
+
 #[test]
 #[ignore = "a measurement"]
 fn crowd_lost_replies() {

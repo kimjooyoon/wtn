@@ -332,6 +332,9 @@ const CASES: &[Case] = &[
     ("leave-unknown", 0, "leave_fund", |_| json!({"id":"a"}), "not_joined"),
     ("leave-other", 0, "leave_fund", |_| json!({"id":"fs"}), "not_payer"),
     ("leave-reserved", 0, "leave_fund", |_| json!({"id":"own"}), "order_reserved"),
+    ("cancel-unknown", 0, "cancel_want", |_| json!({"id":"none"}), "order_unknown"),
+    ("cancel-other", 0, "cancel_want", |_| json!({"id":"a"}), "not_payer"),
+    ("cancel-reserved", 0, "cancel_want", |_| json!({"id":"own"}), "order_reserved"),
     ("reserve-unknown", 0, "reserve_fund", |_| json!({"fund":"none","request":"r"}), "fund_unknown"),
     ("reserve-short", 0, "reserve_fund", |_| json!({"fund":"short","request":"r"}), "below_target"),
     ("reserve-taken", 0, "reserve_fund", |_| json!({"fund":"taken","request":"r"}), "fund_reserved"),
@@ -389,6 +392,15 @@ fn a_write_refused_for_what_another_process_just_wrote_keeps_all_watches() {
     }
 }
 
+#[test]
+fn an_order_delivered_by_another_process_before_the_withdrawal_stays_and_keeps_all_watches() {
+    let mut held = Held::new("raced-cancel");
+    let lines = "prove mine p 79\ncancel j004 p\ncancel j005 p\n";
+    let answer = held.raced(0, "cancel_want", json!({"id":"mine"}), lines);
+    assert_eq!(answer["structuredContent"]["refusal"], "order_paid", "{answer}");
+    assert_eq!(held.lost_after("cancelled", &["j004", "j005", "mine"]), ["group"]);
+}
+
 // By then the document that holds the watches has the lines that failed. `lines` drops it with them and
 // takes no other, so the watches can't be put back here: what counts is that each says so.
 #[test]
@@ -422,6 +434,7 @@ fn a_ledger_out_of_reach_costs_no_ticket_and_no_watch() {
         ("give_many", 0, |_| json!({"ids":["a"],"text":"x"})),
         ("want", 0, |_| json!({"id":"w","reward":10,"rules":"starts x"})),
         ("leave_fund", 0, |_| json!({"id":"own"})),
+        ("cancel_want", 0, |_| json!({"id":"mine"})),
         ("reserve_fund", 0, |_| json!({"fund":"short","request":"r"})),
     ];
     for (tool, slot, args) in WRITES {
