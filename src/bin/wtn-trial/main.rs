@@ -3,6 +3,8 @@
 mod cases;
 mod guard;
 mod judge;
+mod outside;
+mod private;
 #[allow(dead_code)]
 #[path = "../../../tests/contributions/sdk.rs"]
 mod sdk;
@@ -27,9 +29,12 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const USAGE: &str = "wtn-trial new CASE mock|agent|outside MODEL-N: prints the request for a new subject
 wtn-trial new hidden|pooled mock|agent|outside MODEL-N MODEL-N..: one market with a seat for each; a line with the request for each seat, then one with the command that judges
 wtn-trial judge CASE/OPERATOR/SUBJECT[+SUBJECT..]..: ends each run and prints one line for it, or one for each seat and one for the market
-wtn-trial sum CASE: what was judged, by operator and model
+wtn-trial sum CASE: what was judged, by operator and model; of outside runs only the accepted files
+wtn-trial pack CASE/outside/NAME-N[+NAME-N..] ANSWERS: writes one file of a judged run for its publication; without ANSWERS it says which are asked
+wtn-trial accept FILE..: judges packed runs again and keeps them in the repository
+wtn-trial check [FILE..]: the same and keeps nothing; without FILE all that the repository has
 cases: resale reorder format-0 format-1 format-3 format-unrelated settle-free settle-ruled settle-tight-free settle-tight-ruled; with seats: hidden (1-8, from 3 on the first makes the tables) pooled (3-8)
-WTN_TRIALS=FOLDER: where the runs are";
+WTN_TRIALS=FOLDER: where the runs are; WTN_OUTSIDE=FOLDER: where accepted files are, else trials/outside of the repository";
 const OPERATORS: [&str; 3] = ["mock", "agent", "outside"];
 const ASK: &str = "ask";
 const SOCKET: &str = "socket";
@@ -449,7 +454,23 @@ fn folders(case: &Case, run: &Path) -> Vec<PathBuf> {
     if case.is_shared() { name.split('+').map(|seat| run.join(seat)).collect() } else { vec![run.into()] }
 }
 
-fn keep(run: PathBuf) -> Result<()> {
+/// The `wtn` that was built with this program.
+fn server() -> Result<PathBuf> {
+    let server = std::env::current_exe()?.with_file_name("wtn");
+    if server.is_file() { Ok(server) } else { Err("no wtn beside this program: cargo build --locked --bins".into()) }
+}
+
+/// Makes the folders of a run and says which are those of its subjects.
+fn lay(run: &Path, kind: &Case, case: &str) -> Result<Vec<PathBuf>> {
+    fs::create_dir_all(run.join("market"))?;
+    fs::write(run.join("case"), case)?;
+    let folders = folders(kind, run);
+    folders.iter().try_for_each(fs::create_dir_all)?;
+    Ok(folders)
+}
+
+/// Fills the market of a run and says what its subjects are told.
+fn open(run: PathBuf) -> Result<(Keeper, Vec<String>)> {
     let case: Case = fs::read_to_string(run.join("case"))?.parse()?;
     let folders = folders(&case, &run);
     let mut seats = vec![];
@@ -462,6 +483,12 @@ fn keep(run: PathBuf) -> Result<()> {
     let mut keeper = Keeper { case, run, servers, stage: 0, day: 0, ledger, seats, kept: 0, sees_reads };
     let texts = keeper.case.clone().prepare(&mut keeper)?;
     keeper.ledger = keeper.ledger()?;
+    Ok((keeper, texts))
+}
+
+fn keep(run: PathBuf) -> Result<()> {
+    let (mut keeper, texts) = open(run)?;
+    let sees_reads = keeper.sees_reads;
     let mut listeners = vec![];
     for (seat, text) in keeper.seats.iter_mut().zip(texts) {
         let start = json!({"at":now(),"channel":"start","as":seat.who,"sees_reads":sees_reads,
@@ -502,19 +529,17 @@ fn new(case: &str, operator: &str, subjects: &[&str]) -> Result<String> {
         return Err(USAGE.into());
     }
     let subject = subjects.join("+");
+    if operator == outside::OUTSIDE {
+        outside::seats_of(&format!("{case}/{operator}/{subject}"))?;
+    }
     let run = root()?.join(case).join(operator).join(&subject);
     if run.exists() {
         return Err(format!("{case}/{operator}/{subject} is there already: name another subject").into());
     }
     let here = std::env::current_exe()?;
-    let server = here.with_file_name("wtn");
-    if !server.is_file() {
-        return Err("no wtn beside this program: cargo build --locked --bins".into());
-    }
-    fs::create_dir_all(run.join("market"))?;
+    let server = server()?;
+    let folders = lay(&run, &kind, case)?;
     fs::copy(server, run.join("wtn"))?;
-    fs::write(run.join("case"), case)?;
-    let folders = folders(&kind, &run);
     for folder in &folders {
         fs::create_dir_all(folder.join(OWN))?;
         fs::copy(&here, folder.join(ASK))?;
@@ -614,6 +639,15 @@ fn run() -> Result<()> {
             }
         }
         ["sum", case] => print!("{}", judge::sum(&root()?, case)?),
+        ["pack", run] => println!("{}", outside::pack(&root()?, run, "")?),
+        ["pack", run, answers] => println!("{}", outside::pack(&root()?, run, answers)?),
+        [word @ ("accept" | "check"), ref files @ ..] if word == "check" || !files.is_empty() => {
+            let (lines, refused) = outside::take(files, word == "accept")?;
+            print!("{lines}");
+            if refused > 0 {
+                return Err(format!("{refused} refused").into());
+            }
+        }
         _ => return Err(USAGE.into()),
     }
     Ok(())

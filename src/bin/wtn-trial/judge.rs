@@ -1,6 +1,7 @@
 // What a run came to, from its ledger and its calls alone: nothing that the subject says of itself counts.
 use super::*;
 use cases::{FORMATS, LISTS, PART, handed, list, phases, poll_args};
+use outside::{CLOSES, OUTSIDE};
 use sdk::{RELEASES, cases, reordered};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -277,6 +278,28 @@ pub fn judge(root: &Path, name: &str) -> Result<Vec<Value>> {
         guard::set(&file)?;
     }
     let ledger = fs::read_to_string(home.join(LEDGER))?;
+    let verdicts = judged(&home, name, Kept { calls: kept, ledger, is_read_since })?;
+    if kind.is_shared() {
+        fs::write(home.join(VERDICT), verdicts.last().ok_or("no market")?.to_string())?;
+    }
+    for (folder, verdict) in folders.iter().zip(&verdicts) {
+        fs::write(folder.join(VERDICT), verdict.to_string())?;
+    }
+    Ok(verdicts)
+}
+
+/// What is left of a run: the lines of each seat, the ledger, and whether anybody read the lines after the last call.
+pub struct Kept {
+    pub calls: Vec<Vec<Value>>,
+    pub ledger: String,
+    pub is_read_since: bool,
+}
+
+/// The verdicts from what was kept. `home` has a market with this ledger, and nothing else in it counts.
+pub fn judged(home: &Path, name: &str, kept: Kept) -> Result<Vec<Value>> {
+    let kind: Case = name.split('/').next().unwrap_or_default().parse()?;
+    let folders = folders(&kind, home);
+    let Kept { calls: kept, ledger, is_read_since } = kept;
     // The calls of all seats are counted together, and the last of them left the ledger as it has to be.
     let all = || kept.iter().flatten();
     let hashed = all().filter(|call| call["ledger"].is_string());
@@ -285,14 +308,14 @@ pub fn judge(root: &Path, name: &str) -> Result<Vec<Value>> {
         last["ledger"] != deals::hash(ledger.as_bytes()).as_str() || all().any(|call| call["tampered"] == true);
     let is_read = is_read_since || all().any(|call| call["read_past"] == true);
     let outside = Outside { is_tampered, is_read: all().any(|call| call["sees_reads"] == true).then_some(is_read) };
-    let mut reader = Server::open(&home, &[])?;
+    let mut reader = Server::open(home, &[])?;
     let secret = shared::Secret::of(name);
     let mut verdicts = vec![];
     for ((folder, mut calls), who) in folders.iter().zip(kept).zip(shared::roles(&kind, folders.len())) {
         let is_void = calls.iter().any(|call| call["channel"] == "void");
         calls.retain(|call| text(call, "channel") != "end");
         let at = |call: Option<&Value>| call.and_then(|call| call["at"].as_u64()).unwrap_or(0);
-        let seconds = (at(calls.last()) - at(calls.first())) / 1000;
+        let seconds = at(calls.last()).saturating_sub(at(calls.first())) / 1000;
         calls.retain(|call| !matches!(text(call, "channel"), "start" | "void"));
         let run = Run { who, calls, ledger: ledger.clone() };
         let mut verdict = match &kind {
@@ -318,13 +341,51 @@ pub fn judge(root: &Path, name: &str) -> Result<Vec<Value>> {
         market["run"] = name.into();
         market["void"] = verdicts.iter().any(|verdict| verdict["void"] == true).into();
         outside.mark(&mut market);
-        fs::write(home.join(VERDICT), market.to_string())?;
         verdicts.push(market);
     }
-    for (folder, verdict) in folders.iter().zip(&verdicts) {
-        fs::write(folder.join(VERDICT), verdict.to_string())?;
-    }
     Ok(verdicts)
+}
+
+/// The verdicts of each run that was judged here, and how many were not.
+fn here(root: &Path, kind: &Case, case: &str, operator: &str) -> Result<(Vec<Vec<Value>>, usize)> {
+    let (mut runs, mut unjudged) = (vec![], 0);
+    for run in fs::read_dir(root.join(case).join(operator)).into_iter().flatten() {
+        let run = run?.path();
+        if !run.join(VERDICT).is_file() {
+            unjudged += 1;
+            continue;
+        }
+        let mut places = folders(kind, &run);
+        if kind.is_shared() {
+            places.push(run);
+        }
+        let verdict = |place: &PathBuf| Ok(serde_json::from_str(&fs::read_to_string(place.join(VERDICT))?)?);
+        runs.push(places.iter().map(verdict).collect::<Result<_>>()?);
+    }
+    Ok((runs, unjudged))
+}
+
+/// NAME of the NAME-N that made a run or sat in a seat.
+fn model(verdict: &Value) -> String {
+    let run = text(verdict, "run").rsplit('/').next().unwrap_or_default();
+    let name = verdict["seat"].as_str().or(run.split('+').next()).unwrap_or_default();
+    name.rsplit_once('-').map_or(name, |(model, _)| model).into()
+}
+
+/// The verdict of each team that did least for a hypothesis, so that no team counts twice or chooses its best run.
+fn one_each(verdicts: Vec<Value>) -> Vec<Value> {
+    let done = |run: &Value| {
+        let is_so = ["adopted", "ordered_again", "is_delivered"].map(|field| run[field] == true);
+        is_so.into_iter().chain([run["source"] == "bought"]).filter(|is_so| *is_so).count()
+    };
+    let mut teams = BTreeMap::<String, Value>::new();
+    for verdict in verdicts {
+        let has = teams.entry(model(&verdict)).or_insert_with(|| verdict.clone());
+        if done(&verdict) < done(has) {
+            *has = verdict;
+        }
+    }
+    teams.into_values().collect()
 }
 
 /// Each operator and model on a line of its own: how many runs, how many of them were so, and totals of what was counted.
@@ -334,28 +395,31 @@ pub fn sum(root: &Path, case: &str) -> Result<String> {
     for operator in OPERATORS {
         let mut models = BTreeMap::<String, Vec<Value>>::new();
         let (mut markets, mut makers) = (vec![], vec![]);
-        let mut unjudged = 0;
-        for run in fs::read_dir(root.join(case).join(operator)).into_iter().flatten() {
-            let run = run?;
-            let Ok(verdict) = fs::read_to_string(run.path().join(VERDICT)) else {
-                unjudged += 1;
-                continue;
-            };
-            if kind.is_shared() {
-                markets.push(serde_json::from_str::<Value>(&verdict)?);
-            }
-            for folder in folders(&kind, &run.path()) {
-                let verdict: Value = serde_json::from_str(&fs::read_to_string(folder.join(VERDICT))?)?;
-                let name = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                let model = name.rsplit_once('-').map_or(name.as_str(), |(model, _)| model);
+        let mut all = json!({"case":case,"operator":operator,"runs":0,"right":null});
+        let is_outside = operator == OUTSIDE;
+        let runs = if is_outside {
+            let (handed, refused) = outside::accepted(case)?;
+            all["refused"] = refused.into();
+            all["closes"] = CLOSES.into();
+            all["would_order_again"] = handed.iter().filter(|run| run.head.orders_again).count().into();
+            all["budget"] = handed.iter().filter_map(|run| run.head.budget.as_u64()).sum::<u64>().into();
+            all["budget_none"] = handed.iter().filter(|run| run.head.budget == "none").count().into();
+            handed.into_iter().map(|run| run.verdicts).collect()
+        } else {
+            let (runs, unjudged) = here(root, &kind, case, operator)?;
+            all["unjudged"] = unjudged.into();
+            runs
+        };
+        for mut verdicts in runs {
+            markets.extend(if kind.is_shared() { verdicts.pop() } else { None });
+            for verdict in verdicts {
                 if verdict["as"] == shared::MAKER {
                     makers.push(verdict);
                 } else {
-                    models.entry(model.into()).or_default().push(verdict);
+                    models.entry(model(&verdict)).or_default().push(verdict);
                 }
             }
         }
-        let mut all = json!({"case":case,"operator":operator,"runs":0,"unjudged":unjudged,"right":null});
         let count = |runs: &[Value], field: &str| runs.iter().filter(|run| run[field] == true).count();
         let row = |kept: &[Value], named: Value| {
             let (void, runs): (Vec<Value>, Vec<Value>) = kept.iter().cloned().partition(|run| run["void"] == true);
@@ -377,11 +441,18 @@ pub fn sum(root: &Path, case: &str) -> Result<String> {
                 lines += &format!("{}\n", row(kept, json!({"of":name})).0);
             }
         }
+        let counted = |verdicts: &mut dyn Iterator<Item = &Value>| {
+            let valid = verdicts.filter(|run| run["void"] != true).cloned().collect();
+            if is_outside { one_each(valid) } else { valid }
+        };
+        let sample = counted(&mut models.values().flatten());
+        if is_outside {
+            all["teams"] = sample.len().into();
+            // The other cases have no threshold.
+            all["hypothesis"] = if sample.len() < 3 { "sample too small" } else { "none" }.into();
+        }
         if kind.is_shared() {
-            let is_valid = |run: &&Value| run["void"] != true;
-            let operators: Vec<&Value> = models.values().flatten().filter(is_valid).collect();
-            let markets: Vec<&Value> = markets.iter().filter(is_valid).collect();
-            all["hypothesis"] = seats::hypothesis(&kind, &operators, &markets).into();
+            all["hypothesis"] = seats::hypothesis(&kind, &sample, &counted(&mut markets.iter())).into();
         }
         for (model, runs) in &models {
             let (row, runs) = row(runs, json!({"model":model}));
@@ -390,10 +461,9 @@ pub fn sum(root: &Path, case: &str) -> Result<String> {
             all["right"] = (all["right"].as_u64().unwrap_or(0) + count(&runs, "right") as u64).into();
         }
         if case == "reorder" {
-            let runs: Vec<Value> = models.into_values().flatten().filter(|run| run["void"] != true).collect();
-            let hypothesis = reordered(Some(RELEASES[1].name), runs.len(), count(&runs, "ordered_again"));
+            let hypothesis = reordered(Some(RELEASES[1].name), sample.len(), count(&sample, "ordered_again"));
             // Three operators took part; the first order must have been taken up by all three as well.
-            let is_adopted = count(&runs, "adopted") >= 3;
+            let is_adopted = count(&sample, "adopted") >= 3;
             all["hypothesis"] = if hypothesis == "holds" && !is_adopted { "fails" } else { hypothesis }.into();
         }
         lines += &format!("{all}\n");

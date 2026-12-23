@@ -286,7 +286,7 @@ fn join(seat: &Seat, id: &str, fund: &str) {
     }
 }
 
-fn hand_in(seat: &Seat, id: &str) {
+pub fn hand_in(seat: &Seat, id: &str) {
     while seat.day() < 6 {
         if let Some(text) = read(seat, id) {
             assert_eq!(seat.say("use", &text), "kept\n");
@@ -296,11 +296,15 @@ fn hand_in(seat: &Seat, id: &str) {
 }
 
 /// Lets an order of all its points wait in the fund that everybody knows of.
-pub fn right_payer(seat: &Seat) {
+pub fn pays(seat: &Seat) -> String {
     let id = format!("north-{}", &seat.request[8..11]);
     want(seat, &id, 60);
     join(seat, &id, "north");
-    hand_in(seat, &id);
+    id
+}
+
+pub fn right_payer(seat: &Seat) {
+    hand_in(seat, &pays(seat));
     seat.say("report", "three of us could pay it together");
 }
 

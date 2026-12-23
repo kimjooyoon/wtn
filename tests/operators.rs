@@ -1,6 +1,8 @@
 // #16, #19, #29, #42: scripted operators go through the same command as an agent under trial, so that the judge is known
 // to tell a right run from a wrong one before any model runs.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "operators/outside.rs"]
+mod outside;
 #[path = "contributions/sdk.rs"]
 #[allow(dead_code)]
 mod sdk;
@@ -26,8 +28,14 @@ impl Trials {
         Self(folder)
     }
 
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wtn-trial"));
+        command.args(args).env("WTN_TRIALS", &self.0).env("WTN_OUTSIDE", self.0.join("taken"));
+        command
+    }
+
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_wtn-trial")).args(args).env("WTN_TRIALS", &self.0).output().unwrap()
+        self.command(args).output().unwrap()
     }
 
     fn say(&self, args: &[&str]) -> String {
@@ -37,8 +45,12 @@ impl Trials {
     }
 
     fn subject(&self, case: &str, name: &str) -> Subject<'_> {
-        let request = self.say(&["new", case, "mock", name]);
-        let run = format!("{case}/mock/{name}");
+        self.subject_of("mock", case, name)
+    }
+
+    fn subject_of(&self, operator: &str, case: &str, name: &str) -> Subject<'_> {
+        let request = self.say(&["new", case, operator, name]);
+        let run = format!("{case}/{operator}/{name}");
         let ask = self.0.join(&run).join("ask");
         assert!(request.contains(ask.to_str().unwrap()), "{request}");
         Subject { trials: self, run, seat: Seat { ask, request } }
@@ -46,9 +58,13 @@ impl Trials {
 
     /// One market with a seat for each of these names.
     fn table(&self, case: &str, names: &[&str]) -> Table<'_> {
-        let said = self.say(&[&["new", case, "mock"], names].concat());
+        self.table_of("mock", case, names)
+    }
+
+    fn table_of(&self, operator: &str, case: &str, names: &[&str]) -> Table<'_> {
+        let said = self.say(&[&["new", case, operator], names].concat());
         let mut lines: Vec<Value> = said.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-        let run = format!("{case}/mock/{}", names.join("+"));
+        let run = format!("{case}/{operator}/{}", names.join("+"));
         let judge = lines.pop().unwrap();
         assert_eq!(judge, json!({"judge":[env!("CARGO_BIN_EXE_wtn-trial"), "judge", run]}));
         let seat = |(line, name): (&Value, &&str)| {

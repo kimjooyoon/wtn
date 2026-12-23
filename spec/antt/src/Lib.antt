@@ -5,6 +5,7 @@ pub mod Claim
 pub mod Ledger
 pub mod Upgrade
 pub mod Numbers
+pub mod Outside
 pub mod Upstream
 
 --@doc plan.needs 10

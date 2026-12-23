@@ -189,7 +189,7 @@ pub fn market(kind: &Case, ledger: &str, verdicts: &[Value], reader: &mut Server
 }
 
 /// Undecided without three operators; else more than half have to do it: buy, or see their fund delivered.
-pub fn hypothesis(kind: &Case, operators: &[&Value], markets: &[&Value]) -> &'static str {
+pub fn hypothesis(kind: &Case, operators: &[Value], markets: &[Value]) -> &'static str {
     let (all, is_so) = match kind {
         Case::Hidden => (operators.len(), operators.iter().filter(|verdict| verdict["source"] == "bought").count()),
         _ => (markets.len(), markets.iter().filter(|verdict| verdict["is_delivered"] == true).count()),

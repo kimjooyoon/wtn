@@ -18,3 +18,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: kimjooyoon/formal@main
+      # The first answer to a run of another team, also where something else has failed: accepted, or refused with a reason.
+      - if: ${{ !cancelled() }}
+        env:
+          CARGO_INCREMENTAL: 0
+        run: |
+          cargo build --locked --quiet --config profile.dev.debug=false --bins
+          target/debug/wtn-trial check
