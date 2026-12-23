@@ -477,6 +477,16 @@ fn scripted_operators_as_the_judge_sees_them() {
             println!("answered operators.{case}.sum = {line}");
         }
     }
+    // Preview and settlement of 256 slots, as a subject with a small context does it.
+    for run in 0..3 {
+        let subject = trials.subject("settle-tight-free", &format!("measured-{run}"));
+        shared::right_paging(&subject);
+        let said = subject.judged();
+        assert_eq!(said["right"], true, "{said}");
+        for (name, unit) in [("calls", "calls"), ("bytes", "bytes")] {
+            println!("measured operators.settle-tight-256.run{run}.{name} {} {unit}", said[name]);
+        }
+    }
     for (case, act) in [("hidden", &shared::right_buyer as &(dyn Fn(&Seat) + Sync)), ("pooled", &shared::right_payer)] {
         let names = ["right-1", "right-2", "right-3", "right-4"];
         // With fewer than three seats the maker of the tables is scripted.

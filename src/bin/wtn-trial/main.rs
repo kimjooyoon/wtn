@@ -164,7 +164,6 @@ struct Keeper {
     servers: BTreeMap<(usize, String), Server>,
     /// How many releases of the SDK had a green CI.
     stage: usize,
-    pages: cases::Pages,
     day: u64,
     /// The ledger as the last call left it.
     ledger: String,
@@ -281,11 +280,12 @@ impl Keeper {
         if let Some(said) = self.case.clone().hear(self, seat, channel, asked)? {
             return Ok(serde_json::to_string(&said)?);
         }
-        let answer = self.server(seat, channel)?.ask(asked);
+        let asked = self.case.bounded(asked);
+        let answer = self.server(seat, channel)?.ask(&asked);
         if answer.is_err() {
             self.servers.remove(&(seat, channel.to_string()));
         }
-        self.case.shown(&mut self.pages, answer?)
+        self.case.shown(answer?)
     }
 
     /// One request with its answer, what it wrote, and then what the others in the market do about it.
@@ -440,8 +440,8 @@ fn keep(run: PathBuf) -> Result<()> {
         seats.push(Seat { who, folder: folder.clone(), calls, turn: 0, today: Today::Acting, knows: 0, last: 0 });
     }
     let sees_reads = guard::works(&run.join("market"))?;
-    let (servers, pages, ledger) = (BTreeMap::new(), cases::Pages::default(), String::new());
-    let mut keeper = Keeper { case, run, servers, stage: 0, pages, day: 0, ledger, seats, kept: 0, sees_reads };
+    let (servers, ledger) = (BTreeMap::new(), String::new());
+    let mut keeper = Keeper { case, run, servers, stage: 0, day: 0, ledger, seats, kept: 0, sees_reads };
     let texts = keeper.case.clone().prepare(&mut keeper)?;
     keeper.ledger = keeper.ledger()?;
     let mut listeners = vec![];

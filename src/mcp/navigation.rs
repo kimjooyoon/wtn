@@ -62,6 +62,13 @@ pub(super) fn next(slot: Option<usize>, name: &str, args: &Value, page: &Value, 
         link["fields"] = json!([{"path":"/params/arguments/text","from_request":"/params/arguments/text","type":if args["text"].is_object(){"object"}else{"array"}}]);
         return Some(link);
     }
+    if name == "prepare_group" {
+        let mut next = json!({"cursor":cursor});
+        if let Some(limit) = args.get("max_bytes") {
+            next["max_bytes"] = limit.clone();
+        }
+        return Some(read_link(slot, name, next, structured));
+    }
     if name == "receipts"
         && let Some(token) = page["resume"].as_str()
     {
