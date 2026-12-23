@@ -88,8 +88,8 @@ pub struct Market {
     pub needs: Store<Document>,
     pub deals: Store<Ledger>,
     pub(crate) idle: crate::wait::Idle,
-    /// Where the ledger is.
-    pub(crate) file: String,
+    /// What the state of `deals` forgets of its file.
+    pub(crate) named: grants::Named,
     /// The ledger as it is now, while `deals` stays at a revision that a session reads page by page.
     pub(crate) latest: Option<Store<Ledger>>,
 }
@@ -109,7 +109,7 @@ impl Market {
             idle: crate::wait::Idle::at(folder),
             needs: Store::new(&format!("{folder}/market.needs")),
             deals: Store::new(&format!("{folder}/market.deals")),
-            file: format!("{folder}/market.deals"),
+            named: grants::Named::new(&format!("{folder}/market.deals")),
             latest: None,
         }
     }
@@ -398,7 +398,7 @@ impl Market {
         let deals = self.deals.read()?;
         let document = self.needs.ready(["gaps"])?;
         let mut lines = Vec::new();
-        let guard = is_guarded.then_some(self.file.as_str());
+        let guard = is_guarded.then_some(&self.named);
         let _ = Actions { guard, ..Actions::new(deals, document) }.for_agent(who, shown, None, |line| {
             lines.push(line);
             ControlFlow::Continue(())
@@ -421,8 +421,8 @@ pub(crate) struct Actions<'a> {
     deals: &'a Ledger,
     needs: &'a Document,
     hints: HashMap<lines::Name, Option<String>>,
-    /// The file of the ledger, if a text is shown only to those who may read it.
-    guard: Option<&'a str>,
+    /// Set if a text is shown only to those who may read it.
+    guard: Option<&'a grants::Named>,
 }
 
 impl<'a> Actions<'a> {
@@ -548,7 +548,7 @@ impl<'a> Actions<'a> {
         let todo = deals::todo(deals, who);
         let told = notifications.unwrap_or_default();
         let mut prior = Inputs::default();
-        let mut granted = self.guard.map(|file| grants::Granted::new(who, deals, needs, file));
+        let mut granted = self.guard.map(|named| grants::Granted::new(who, deals, needs, named));
         let line = |(event, why): (String, String)| -> Vec<String> {
             let id = event.split(' ').nth(1).unwrap_or_default();
             let need = parts(id).0;
@@ -656,13 +656,13 @@ impl<'a> Actions<'a> {
         }
         let mut ranked = 0;
         let mut assigned = 0;
+        let mut parts_shown = self.guard.map(|named| grants::Granted::new(who, deals, needs, named));
         for (id, claim) in deals.ranked_proof_offers(who).take(shown) {
             ranked += 1;
             assigned += usize::from(claim.by == who);
-            if let Some(file) = self.guard
+            if let Some(granted) = &mut parts_shown
                 && id.contains('.')
             {
-                let mut granted = grants::Granted::new(who, deals, needs, file);
                 let taken = Claim { by: who.into(), ..deals.find(&id).unwrap_or_default() };
                 for (thing, input) in Inputs::default().resolve(needs, deals, &id, &taken) {
                     let Some((from, input)) = input else { continue };

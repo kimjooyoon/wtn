@@ -24,24 +24,25 @@ pub(super) fn granted<'a>(
     ids: impl IntoIterator<Item = &'a str>,
 ) -> Result<Granted, String> {
     let Some(who) = actor else { return Ok(Granted::new()) };
-    let Market { deals, needs, file, latest, .. } = m;
+    let Market { deals, needs, named, latest, .. } = m;
     let Some(key) = revision.strip_prefix("snapshot-") else {
-        return granted_in(deals.read()?, needs, file, who, ids);
+        return granted_in(deals.read()?, needs, named, who, ids);
     };
     // Whoever reads it next says that it has expired.
     let Some(pinned) = deals.retained(key)? else { return Ok(Granted::new()) };
-    let before = granted_in(pinned, needs, file, who, ids)?;
+    let before = granted_in(pinned, needs, named, who, ids)?;
     if before.is_empty() {
         return Ok(before);
     }
-    let now = latest.get_or_insert_with(|| lines::Store::new(file)).read()?;
-    granted_in(now, needs, file, who, before.iter().map(String::as_str))
+    // Loaded once, then it follows the file.
+    let now = latest.get_or_insert_with(|| lines::Store::new(named.file())).read()?;
+    granted_in(now, needs, named, who, before.iter().map(String::as_str))
 }
 
 fn granted_in<'a>(
     deals: &deals::Ledger,
     needs: &mut lines::Store<needs::Document>,
-    file: &str,
+    named: &market::grants::Named,
     who: &str,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> Result<Granted, String> {
@@ -51,7 +52,7 @@ fn granted_in<'a>(
     if locked.is_empty() {
         return Ok(Granted::new());
     }
-    let mut parts = market::grants::Granted::new(who, deals, needs.read()?, file);
+    let mut parts = market::grants::Granted::new(who, deals, needs.read()?, named);
     let mut granted = Granted::new();
     for id in locked {
         if parts.has(id)? {

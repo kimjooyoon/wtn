@@ -3078,7 +3078,7 @@ fn strings(list: &Value) -> impl Iterator<Item = &str> {
 }
 
 fn commit_listings(m: &mut Market, who: &str, lines: &str, count: usize, revision: &str) -> Result<Value, String> {
-    market::grants::check_products(&m.file, who, lines)?;
+    m.named.check_products(who, lines)?;
     let next = m.needs.add_at(lines, revision)?;
     Ok(
         json!({"author":who,"count":count,"status":"published","commit_revision":next,"next":{"name":"gaps","arguments":{"top":10}}}),
@@ -3182,7 +3182,7 @@ fn publish_listings(
     }
     if batch.is_none() {
         let gaps = json!({"name":"gaps","arguments":{"top":10}});
-        market::grants::check_products(&m.file, who, &lines)?;
+        m.named.check_products(who, &lines)?;
         m.needs.add(&lines)?;
         let next =
             if args.get("wants").is_some() { json!({"name":"quote","arguments":{"need":args["id"]}}) } else { gaps };
