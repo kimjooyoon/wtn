@@ -404,22 +404,68 @@ fn the_costs_of_build_profiles() {
     }
 }
 
+/// Sellers of x, each dearer than the one before. The first `failing` of them have nothing for a bond.
+fn market_of_failing_sellers(name: &str, sellers: usize, failing: usize) -> Folder {
+    let mut needs = "need n by ann wants x\n".to_string();
+    (0..sellers).for_each(|i| writeln!(needs, "product p{i} by m{i:03}x gives x cost={}", 2 + i).unwrap());
+    let mut deals = "deposit ann 100000\n".to_string();
+    (failing..sellers).for_each(|i| writeln!(deals, "deposit m{i:03}x 1000").unwrap());
+    Folder::new(name, &needs, &deals)
+}
+
+/// The offer a quote of that market has to make.
+fn offer_after(failing: usize) -> String {
+    format!("offer n.p{failing} ann {} m{failing:03}x", 2 + failing)
+}
+
+/// The longest search queue of needs for that market. No quote tells it, so needs is asked here, and refuses
+/// the same sellers as a quote does.
+fn longest_queue(folder: &Folder, failing: usize) -> usize {
+    let file = folder.0.join("market.needs");
+    let mut store = lines::Store::<needs::Document>::with_keys(file.to_str().unwrap(), "none".into());
+    let broke: BTreeSet<String> = (0..failing).map(|i| format!("m{i:03}x")).collect();
+    let plan = needs::priced_offers(
+        store.read().unwrap(),
+        "n",
+        &needs::Held::default(),
+        &needs::Known::default(),
+        |product| !broke.contains(product.by),
+        |_, _| None,
+        0,
+    )
+    .unwrap();
+    assert_eq!(plan.lines[1..], [offer_after(failing)]);
+    plan.queued
+}
+
+#[test]
+fn the_search_queue_of_a_quote_holds_at_most_one_entry_for_each_seller() {
+    for sellers in [3, 100] {
+        for failing in [0, 1, 2] {
+            let folder = market_of_failing_sellers("queue", sellers, failing);
+            let quote = run(Path::new(env!("CARGO_BIN_EXE_wtn")), &folder.0, &["quote", "n"], b"");
+            let quote: Value = serde_json::from_slice(&quote.said).unwrap();
+            assert_eq!(quote["offers"], json!([offer_after(failing)]));
+            // When the first seller passes there is no search. Otherwise all who take nothing wait at once.
+            assert_eq!(longest_queue(&folder, failing), if failing == 0 { 0 } else { sellers });
+        }
+    }
+}
+
 #[test]
 #[ignore = "a measurement"]
 fn the_cost_of_quotes_whose_first_sellers_fail() {
     for sellers in [3, 100] {
         for failing in [0, 1, 2] {
-            let mut needs = "need n by ann wants x\n".to_string();
-            (0..sellers).for_each(|i| writeln!(needs, "product p{i} by m{i:03}x gives x cost={}", 2 + i).unwrap());
-            let mut deals = "deposit ann 100000\n".to_string();
-            (failing..sellers).for_each(|i| writeln!(deals, "deposit m{i:03}x 1000").unwrap());
-            let folder = Folder::new("failing", &needs, &deals);
+            let folder = market_of_failing_sellers("failing", sellers, failing);
             let input = "n\n".repeat(10_000);
             let path = Path::new(env!("CARGO_BIN_EXE_wtn"));
             let runs: Vec<Run> = (0..ROUNDS).map(|_| run(path, &folder.0, &["quote", "-"], input.as_bytes())).collect();
             let first: Value = serde_json::from_slice(runs[0].said.split(|b| *b == b'\n').next().unwrap()).unwrap();
-            assert_eq!(first["offers"], json!([format!("offer n.p{failing} ann {} m{failing:03}x", 2 + failing)]));
+            assert_eq!(first["offers"], json!([offer_after(failing)]));
             costs(&format!("quote.of{sellers}.failing{failing}"), &runs);
+            let queued = longest_queue(&folder, failing) as f64;
+            measured(&format!("quote.of{sellers}.failing{failing}.queue"), queued, "entries");
         }
     }
 }
