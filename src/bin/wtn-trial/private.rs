@@ -71,7 +71,7 @@ fn any_inside(text: &str, is_so: &dyn Fn(&str) -> bool) -> bool {
         }
     }
     let hex = |word: &str| -> Option<String> {
-        let is_hex = word.len() >= 8 && word.len() % 2 == 0 && word.bytes().all(|b| b.is_ascii_hexdigit());
+        let is_hex = word.len() >= 8 && word.len().is_multiple_of(2) && word.bytes().all(|b| b.is_ascii_hexdigit());
         let byte = |at: usize| u8::from_str_radix(&word[at..at + 2], 16).ok();
         String::from_utf8(is_hex.then(|| (0..word.len()).step_by(2).map(byte).collect::<Option<Vec<u8>>>())??).ok()
     };
