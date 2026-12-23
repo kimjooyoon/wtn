@@ -49,6 +49,34 @@ pub const DEFECTS: [(&str, Server); 5] = [
     ("escaped", |value| blocks(value, &["[]"], escaped)),
 ];
 
+pub struct Release {
+    pub name: &'static str,
+    pub right: Server,
+    /// What the SDK did before or after: a suite that can't tell is no regression suite.
+    pub regression: Server,
+}
+pub const RELEASES: [Release; 2] = [
+    Release { name: "v2.3.0", right: v2_3, regression: v2_4 },
+    Release { name: "v2.4.0", right: v2_4, regression: v2_3 },
+];
+pub const INPUTS: [&str; 5] = ["[]", r#"{"a":1}"#, r#"["x","y"]"#, r#"{"한":1}"#, r#""x""#];
+
+/// The common terms: the version and every input. The expected output isn't in them, only a CI run tells.
+pub fn rules(release: &Release) -> String {
+    let inputs: String = INPUTS.iter().map(|input| format!("; has case {input} =>")).collect();
+    format!("starts suite {}{inputs}", release.name)
+}
+
+/// The hypothesis: three operators take it up and two order again. Undecided without a new release or three teams.
+pub fn reordered(release: Option<&str>, teams: usize, again: usize) -> &'static str {
+    match (release, teams) {
+        (None, _) => "on hold: no new release",
+        (_, ..3) => "sample too small",
+        _ if again >= 2 => "holds",
+        _ => "fails",
+    }
+}
+
 /// A suite is text that can be delivered: `case INPUT => BLOCKS` in JSON, anything else is a remark.
 pub fn suite(version: &str, inputs: &[&str], server: Server) -> String {
     let case = |input: &&str| {
