@@ -60,6 +60,7 @@ fn root() -> Result<PathBuf> {
 
 /// A real `wtn mcp` on the market of a run.
 struct Server {
+    run: PathBuf,
     child: Child,
     input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
@@ -81,7 +82,7 @@ impl Server {
         let output = BufReader::new(child.stdout.take().ok_or("no output")?);
         let input = child.stdin.take();
         let is_shared = options.first() == Some(&"--sessions");
-        let mut server = Self { child, input, output, is_shared };
+        let mut server = Self { run: run.into(), child, input, output, is_shared };
         let mut hello = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}});
         if is_shared {
             let slots: u64 = options[1].parse()?;
@@ -116,6 +117,23 @@ impl Server {
             return Err(format!("{tool}: {said}").into());
         }
         Ok(serde_json::from_str::<Value>(&said)?["result"]["structuredContent"].take())
+    }
+
+    /// What was delivered for an order. MCP shows it to its payer and maker alone, and the kit has the ledger itself.
+    fn delivery(&self, id: &str) -> Result<String> {
+        let market = self.run.join("market");
+        let mut child = Command::new(self.run.join("wtn"))
+            .arg(&market)
+            .args(["snapshot", "-"])
+            .env("LINES_CACHE", market.join("cache"))
+            .env("LINES_KEYS", market.join("keys"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        writeln!(child.stdin.take().ok_or("no input")?, "read {id}")?;
+        let said = child.wait_with_output()?;
+        let text: Value = serde_json::from_slice(&said.stdout)?;
+        Ok(text.as_str().ok_or_else(|| format!("read {id}: {text}"))?.to_string())
     }
 }
 

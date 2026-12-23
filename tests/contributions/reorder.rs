@@ -62,7 +62,9 @@ impl Pilot {
         assert_eq!(self.ask(Some("maker"), "give_many", give)["earned"], floor);
         let mut runs = 0;
         for who in teams.iter().chain([&REVIEWER]) {
-            let read = self.ask(None, "read", json!({"id":ids[runs % ids.len()]}));
+            // The reviewer orders nothing, so the first team reads for it.
+            let at = runs % ids.len();
+            let read = self.ask(Some(teams[at]), "read", json!({"id":ids[at]}));
             let kept = if *who == REVIEWER { &mut self.reproduced } else { &mut self.adopted };
             ci(kept, who, release, read["value"].as_str().unwrap());
             runs += 1;

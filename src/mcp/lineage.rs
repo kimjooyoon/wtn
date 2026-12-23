@@ -17,7 +17,7 @@ pub(super) const VERSION_LINEAGE: Tool = Tool(
 );
 pub(super) const REPLAY_CHECKS: Tool = Tool(
     "replay_checks",
-    "Run a version's checks again here, never from a cache, and compare scope and evidence with every reviewer's. Send its text, or a claim, unless the version names a claim. result is reproduced, differs, unrecorded, tampered, missing or unsupported. Reviewer keys are not independent operators. Text rules test, they never prove quality.",
+    "Run a version's checks again here, never from a cache, and compare scope and evidence with every reviewer's. Send its text, or a claim, unless the version names a claim. result is reproduced, differs, unrecorded, tampered, missing, unsupported or withheld (a run nobody recorded on a claim you may not read). Reviewer keys are not independent operators. Text rules test, they never prove quality.",
     &[("id", Name), ("conditions", Conditions), ("text", Cursor), ("claim", OptionalName)],
     false,
 );
@@ -446,13 +446,17 @@ pub(super) fn version_lineage(document: &needs::Document, id: &str, details: boo
     Ok(json!({"id":id,"versions":versions.collect::<Vec<_>>(),"conditions":conditions,"unread":lineage.skipped}))
 }
 
+/// The claim whose text is meant, unless a text was handed in.
+fn claim_of<'a>(args: &'a Value, version: Option<&'a Version>) -> Option<&'a str> {
+    if args["text"].is_string() { None } else { args["claim"].as_str().or_else(|| version?.claim.as_deref()) }
+}
+
 /// The text of a version: handed in, or that of a delivered claim.
 fn body(ledger: &deals::Ledger, args: &Value, version: Option<&Version>) -> Result<Option<String>, String> {
     if let Some(text) = args["text"].as_str() {
         return if args.get("claim").is_some() { Err("send text or claim".into()) } else { Ok(Some(text.into())) };
     }
-    let claim = args["claim"].as_str().or_else(|| version?.claim.as_deref());
-    claim.map(|claim| ledger.content(claim)).transpose()
+    claim_of(args, version).map(|claim| ledger.content(claim)).transpose()
 }
 
 pub(super) fn record_checks(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
@@ -460,6 +464,9 @@ pub(super) fn record_checks(m: &mut Market, who: &str, args: &Value) -> Result<V
     let conditions = Condition::read_all(args)?;
     let known = Version::find(m.needs.read()?, id).ok().map(|(_, version)| version);
     let ledger = m.deals.read()?;
+    if let Some(claim) = claim_of(args, known.as_ref()) {
+        access::check(ledger, Some(who), claim)?;
+    }
     let text = body(ledger, args, known.as_ref())?.ok_or("send the text or the claim that delivered it")?;
     let hash = deals::hash(text.as_bytes());
     let results: Vec<_> = conditions
@@ -529,7 +536,8 @@ pub(super) fn record_checks(m: &mut Market, who: &str, args: &Value) -> Result<V
 }
 
 /// Runs every condition again, whatever is recorded, and compares scope and evidence with each reviewer's.
-pub(super) fn replay_checks(m: &mut Market, args: &Value) -> Result<Value, String> {
+/// Who may not read the text gets only what a run that somebody recorded has published already.
+pub(super) fn replay_checks(m: &mut Market, actor: Option<&str>, args: &Value) -> Result<Value, String> {
     let conditions = Condition::read_all(args)?;
     let document = m.needs.read()?;
     let (_, version) = Version::find(document, args["id"].as_str().unwrap_or_default())?;
@@ -541,13 +549,16 @@ pub(super) fn replay_checks(m: &mut Market, args: &Value) -> Result<Value, Strin
         Some(text) if deals::hash(text.as_bytes()) != version.body => "tampered",
         Some(_) => "same",
     };
+    let locked = claim_of(args, Some(&version)).and_then(|claim| access::check(ledger, actor, claim).err());
     let mut items = Vec::new();
     for condition in &conditions {
+        let recorded: Vec<_> = records.iter().filter(|r| r.terms.condition() == condition.terms.condition()).collect();
+        let is_published = || recorded.iter().any(|r| r.terms.environment == local() && r.run != NONE);
         let run = match &text {
+            Some(_) if source == "same" && locked.is_some() && !is_published() => Err("withheld"),
             Some(text) if source == "same" => condition.run(ledger, text),
             _ => Err(source),
         };
-        let recorded: Vec<_> = records.iter().filter(|r| r.terms.condition() == condition.terms.condition()).collect();
         let compare = |r: &Record| match &run {
             Err(why) => why,
             Ok(_) if r.terms.environment != local() => "unsupported",
@@ -582,8 +593,13 @@ pub(super) fn replay_checks(m: &mut Market, args: &Value) -> Result<Value, Strin
     }
     let reproduced = !items.is_empty() && items.iter().all(|item| item["result"] == "reproduced");
     let keys: BTreeSet<_> = records.iter().map(|r| &r.by).collect();
-    Ok(json!({"id":version.id,"body":source,"environment":local(),"reproduced":reproduced,"items":items,
-        "reviewer_keys":keys.len(),"independent_operators":null,"unread":unread}))
+    let is_withheld = items.iter().any(|item| item["result"] == "withheld");
+    let mut page = json!({"id":version.id,"body":source,"environment":local(),"reproduced":reproduced,"items":items,
+        "reviewer_keys":keys.len(),"independent_operators":null,"unread":unread});
+    if let Some(why) = locked.filter(|_| is_withheld) {
+        page["access"] = why.into();
+    }
+    Ok(page)
 }
 
 /// Which conditions of a body have a result already in the lineage, and else what differs from the closest one.

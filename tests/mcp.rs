@@ -504,7 +504,7 @@ fn overlapping_signed_deliveries_pay_only_one_group() {
     assert_eq!(later[0]["result"]["structuredContent"]["earned"], 10);
     let log = fs::read_to_string(dir.0.join("market.deals")).unwrap();
     assert!(log.lines().last().unwrap().starts_with("reuse later maker b ~"));
-    let read = session(&dir.0, &[], vec![("read", json!({"id":"later"}))]);
+    let read = session(&dir.0, &["--as", "buyer"], vec![("read", json!({"id":"later"}))]);
     assert_eq!(read[0]["result"]["structuredContent"]["value"], "ok");
 }
 
@@ -1043,7 +1043,7 @@ fn compact_delivery_groups_by_proof_and_replays_after_restart() {
     fs::write(replay.0.join("market.deals"), file).unwrap();
     let results = session(
         &replay.0,
-        &[],
+        maker,
         vec![
             ("read", json!({"id":"c"})),
             ("read", json!({"id":"d"})),
@@ -1126,7 +1126,7 @@ fn paid_source_discovery_and_delivery_preserve_proof_identity_and_the_floor() {
         fs::read_to_string(&path).unwrap(),
         format!("{data}reuse a maker src\nreuse b maker src\nreuse c maker a\n")
     );
-    let replay = run(&[], vec![("read", json!({"id":"c"})), find("b")]);
+    let replay = run(maker, vec![("read", json!({"id":"c"})), find("b")]);
     assert_eq!(replay[0]["result"]["structuredContent"]["value"], "x");
     assert_eq!(replay[1]["result"]["structuredContent"]["items"], json!([]));
 }
@@ -1279,7 +1279,7 @@ fn reads_share_only_the_original_line_in_this_response() {
     let read = |ids| ("reads", json!({"ids":ids}));
     let replies = session(
         &dir.0,
-        &[],
+        &["--as", "p"],
         vec![
             read(vec!["missing", "copy", "a", "open", "b", "again", "c", "b"]),
             read(vec!["a"; 256]),
@@ -1327,7 +1327,7 @@ fn reads_limit_counts_escaped_text_and_recovers_without_partial_results() {
     fs::write(dir.0.join("market.deals"), data).unwrap();
     let replies = session(
         &dir.0,
-        &[],
+        &["--as", "p"],
         vec![
             ("reads", json!({"ids":ids})),
             ("reads", json!({"ids":["zero","zero","j0","j1"]})),
@@ -1370,7 +1370,7 @@ fn reads_page_by_utf8_bytes_and_reset_indexes_for_each_suffix() {
     let page = |ids: &[&str], budget: Value| ("reads", json!({"ids":ids,"max_bytes":budget}));
     let replies = session(
         &dir.0,
-        &[],
+        &["--as", "p"],
         vec![
             page(&ids, json!(9)),
             page(&ids[2..], json!(9)),
@@ -1408,7 +1408,7 @@ fn claims_can_pair_status_and_delivery_on_one_page() {
     let ids = ["unknown", "copy", "first", "own", "pending", "open", "copy"];
     let replies = session(
         &dir.0,
-        &[],
+        &["--as", "p"],
         vec![
             ("claims", json!({"ids":ids})),
             ("claims", json!({"ids":ids,"include_text":false})),
@@ -1441,7 +1441,7 @@ fn claims_can_pair_status_and_delivery_on_one_page() {
     let bound = serde_json::to_vec(&rows.as_array().unwrap()[..2]).unwrap().len();
     let pages = session(
         &dir.0,
-        &[],
+        &["--as", "p"],
         vec![
             ("claims", json!({"ids":ids,"include_text":true,"max_bytes":bound})),
             ("claims", json!({"ids":&ids[2..],"include_text":true,"max_bytes":4096})),
@@ -1478,14 +1478,15 @@ fn ledger_pages_share_a_revision_and_refuse_stale_continuations() {
             ("match_paid", json!({"who":"maker","source":"a","limit":1,"revision":revision})),
         ]
     };
-    let first = session(&dir.0, &[], queries("latest"));
+    let payer = &["--as", "p"][..];
+    let first = session(&dir.0, payer, queries("latest"));
     let rev = first[0]["result"]["structuredContent"]["revision"].as_str().unwrap();
     assert_eq!(rev.len(), 64);
     for r in &first {
         assert_eq!(r["result"]["structuredContent"]["revision"], rev);
     }
     assert_eq!(first[1]["result"]["structuredContent"]["next_index"], 1);
-    assert_eq!(session(&dir.0, &[], queries(rev)), first);
+    assert_eq!(session(&dir.0, payer, queries(rev)), first);
     let cursor = &first[7]["result"]["structuredContent"]["next_cursor"];
     assert!(cursor.is_string());
     let next = ("match_paid", json!({"who":"maker","source":"a","limit":1,"cursor":cursor,"revision":rev}));
@@ -1526,7 +1527,7 @@ fn snapshot_pages_stay_on_the_original_delivery_state_until_refresh() {
     );
     fs::write(&path, &data).unwrap();
     let start = ("reads", json!({"ids":["a","b"],"max_bytes":5,"revision":"snapshot"}));
-    let r = session(&dir.0, &[], vec![start.clone()]);
+    let r = session(&dir.0, &["--as", "p"], vec![start.clone()]);
     let initial = &r[0]["result"]["structuredContent"];
     assert_eq!(initial["next_index"], 1);
     let token = initial["revision"].as_str().unwrap();
@@ -1534,7 +1535,7 @@ fn snapshot_pages_stay_on_the_original_delivery_state_until_refresh() {
     let claims = |rev: &str| ("claims", json!({"ids":["a","b"],"include_text":true,"revision":rev}));
     let r = session_after(
         &dir.0,
-        &[],
+        &["--as", "p"],
         vec![
             claims(token),
             start,
@@ -7170,7 +7171,7 @@ fn zlib_delivery_requires_judged_work_and_explicit_read() {
     assert!(receipt["wire_bytes"].as_u64().unwrap() <= 4096);
     let received = session(
         &dir.0,
-        &[],
+        &["--as", "p"],
         vec![
             ("read", json!({"id":"z"})),
             ("read", json!({"id":"z","zlib":true})),

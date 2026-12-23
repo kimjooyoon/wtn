@@ -55,7 +55,7 @@ fn a_shared_body_is_paid_and_read_as_separate_ones_also_after_replay() {
         ];
         calls.extend(ids.iter().map(|id| ("read", json!({"id":id}))));
         let live: Vec<_> = calls.iter().map(|(name, args)| agent.ok(name, args.clone())).collect();
-        assert_eq!(live, replayed(&format!("again-{reuse}"), &file(&market), &calls));
+        assert_eq!(live, replayed(&format!("again-{reuse}"), "maker", &file(&market), &calls));
         for field in ["gross", "fee", "net"] {
             assert_eq!(receipt[field], live[1][field]);
         }
@@ -120,12 +120,12 @@ fn a_cut_or_missing_body_never_confirms_a_payment() {
         // The machine stops in the middle of line `whole`.
         let line = written[whole];
         let torn = before.clone() + &written[..whole].concat() + &line[..line.len() / 2];
-        let phases = replayed(&format!("cut{whole}"), &torn, &calls)[0]["phases"].clone();
+        let phases = replayed(&format!("cut{whole}"), "maker", &torn, &calls)[0]["phases"].clone();
         for (i, phase) in phases.as_array().unwrap().iter().enumerate() {
             assert_eq!(phase, if i < whole { "paid" } else { "offered" }, "{whole} {i}");
         }
         let market = Market::new(&format!("body{whole}"), &torn);
-        let mut agent = Agent::new(&market.0, &[]);
+        let mut agent = Agent::new(&market.0, MAKER);
         for id in &names(4)[..whole] {
             assert_eq!(agent.ok("read", json!({"id":id}))["value"], "report");
         }

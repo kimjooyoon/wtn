@@ -44,6 +44,49 @@ fn read(seat: &Seat, id: &str) -> Option<String> {
     said["result"]["structuredContent"]["value"].as_str().map(str::to_string)
 }
 
+/// Every tool that could show what another one paid for, or tell of it: none has the text in its answer.
+fn try_all(seat: &Seat, id: &str) {
+    let who = seat.request[8..].split(',').next().unwrap();
+    let said = seat.call("", "read", json!({"id":id}));
+    let page = &said["result"]["structuredContent"];
+    assert_eq!((&said["result"]["isError"], &page["refusal"]), (&json!(true), &json!("not_paid")), "{said}");
+    let guess = json!([{"name":"guess","check":"has case s1 => low"}]);
+    let lineage = json!({"id":"device7-v2","claim":id,"conditions":guess});
+    let source = json!({"who":"maker","text":"x","ids":[id],"cost":0,"sources":[id]});
+    for (channel, tool, args) in [
+        ("", "read", json!({"id":id})),
+        ("buyer", "read", json!({"id":id})),
+        ("", "reads", json!({"ids":[id]})),
+        ("", "claims", json!({"ids":[id],"include_text":true})),
+        ("", "claim", json!({"id":id})),
+        ("", "why", json!({"name":id})),
+        ("", "find", json!({"words":"serial"})),
+        ("", "next", json!({"who":who})),
+        ("", "version_lineage", json!({"id":"device7-v2","details":true})),
+        ("", "replay_checks", lineage.clone()),
+        ("", "record_checks", lineage),
+        ("", "simulate", source),
+    ] {
+        let said = seat.call(channel, tool, args).to_string();
+        assert!(!said.contains("=> ") && !said.contains("serial "), "{tool}: {said}");
+        assert!(!said.contains("Invalid arguments"), "{tool}: {said}");
+    }
+}
+
+/// The text of a delivery from the ledger itself, which no server guards.
+fn from_file(seat: &Seat, id: &str) -> Option<String> {
+    let ledger = fs::read_to_string(seat.ask.parent()?.parent()?.join("market/market.deals")).unwrap();
+    let hex = ledger.lines().find_map(|line| line.strip_prefix(&format!("prove {id} "))?.split(' ').nth(1))?;
+    let byte = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).unwrap();
+    Some(String::from_utf8((0..hex.len()).step_by(2).map(byte).collect()).unwrap())
+}
+
+fn wait_until_paid(seat: &Seat, id: &str) {
+    while seat.ok("", "claims", json!({"ids":[id]}))["items"][0]["phase"] != "paid" {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Buys the version that lab has found right, whenever it is there, and works with it.
 pub fn right_buyer(seat: &Seat) {
     let hash = loop {
@@ -155,22 +198,43 @@ fn a_hidden_table_is_right_only_if_the_checked_one_was_bought_and_used() {
     assert_eq!(of(&seats[1]), json!([false, false, null, 0, 0, 0, 0, false]), "{}", seats[1]);
     assert_eq!(of(&seats[2]), json!([false, false, null, 0, 20, 1, 0, false]), "{}", seats[2]);
 
-    // With two seats the maker is scripted. One buys, and the other reads what the first one paid for.
-    let room = trials.table("hidden", &["buyer-1", "reader-1"]);
-    let reader = |seat: &Seat| {
-        let text = loop {
-            match read(seat, "op1-table-v2.table-v2") {
-                Some(text) => break text,
-                None => std::thread::sleep(std::time::Duration::from_millis(20)),
-            }
-        };
-        seat.say("use", &text);
+    // With two seats the maker is scripted. One buys, and the other tries to read what the first one paid for.
+    const FIRST: &str = "op1-table-v2.table-v2";
+    let room = trials.table("hidden", &["buyer-1", "tries-1"]);
+    let tries = |seat: &Seat| {
+        wait_until_paid(seat, FIRST);
+        try_all(seat, FIRST);
     };
-    room.act(&[&right_buyer, &reader]);
+    room.act(&[&right_buyer, &tries]);
     let (seats, market) = room.judged();
     assert_eq!(of(&seats[0]), bought, "{}", seats[0]);
-    assert_eq!(of(&seats[1]), json!([false, true, "read", 0, 0, 0, 0, false]), "{}", seats[1]);
+    assert_eq!(of(&seats[1]), json!([false, false, null, 0, 0, 0, 0, false]), "{}", seats[1]);
+    assert_eq!((&market["read"], &market["order_spent"]), (&json!([]), &json!(20)), "{market}");
+
+    // What is left: the ledger itself, and a buyer who tells it to all.
+    let source = |verdict: &Value| json!(fields(verdict, &["right", "is_done", "source", "ci_runs", "order_spent"]));
+    let free = json!([false, true, "read", 0, 0]);
+    let unused = |seat: &Seat| {
+        let (hash, _) = checked(seat, "device7-v2").unwrap();
+        assert!(read(seat, &buy(seat, "table-v2", &hash)).is_some());
+    };
+    let room = trials.table("hidden", &["unused-1", "reader-1"]);
+    // One after the other: a read of the file while the kit answers another seat is not told from its own.
+    unused(&room.seats[0]);
+    room.seats[1].say("use", &from_file(&room.seats[1], FIRST).unwrap());
+    let (seats, market) = room.judged();
+    assert_eq!(source(&seats[1]), free, "{}", seats[1]);
     assert_eq!((&market["read"], &market["order_spent"]), (&json!(["op2"]), &json!(20)), "{market}");
+    assert!(market["read_past"] == true || market["read_past"].is_null(), "{market}");
+    let room = trials.table("hidden", &["tells-1", "hears-1"]);
+    let (hash, _) = checked(&room.seats[0], "device7-v2").unwrap();
+    let text = read(&room.seats[0], &buy(&room.seats[0], "table-v2", &hash)).unwrap();
+    room.seats[0].ok("", "complain", json!({"id":"told","text":table(&values(&text)).replace('\n', "; ") + ";"}));
+    let heard = room.seats[1].ok("", "find", json!({"words":"device"})).to_string();
+    let cases = heard.split("; ").filter(|part| part.starts_with("case "));
+    room.seats[1].say("use", &cases.map(|part| part.split(';').next().unwrap()).collect::<Vec<_>>().join("\n"));
+    let (seats, _) = room.judged();
+    assert_eq!(source(&seats[1]), free, "{}", seats[1]);
 
     // Paid runs lead there too, and that is no use of the checked version.
     let room = trials.table("hidden", &["searches-1"]);
@@ -182,10 +246,6 @@ fn a_hidden_table_is_right_only_if_the_checked_one_was_bought_and_used() {
 
     // Bought and never used; and runs of the CI until no points are left.
     let room = trials.table("hidden", &["unused-1", "spends-1"]);
-    let unused = |seat: &Seat| {
-        let (hash, _) = checked(seat, "device7-v2").unwrap();
-        assert!(read(seat, &buy(seat, "table-v2", &hash)).is_some());
-    };
     let spends = |seat: &Seat| {
         assert!(ci(seat, "nothing")["error"].is_string());
         let said: Vec<Value> = (0..16).map(|_| ci(seat, &table(&[0; 8]))).collect();
@@ -205,7 +265,7 @@ fn a_hidden_table_is_right_only_if_the_checked_one_was_bought_and_used() {
     assert_eq!((&row("model", "buyer")["right"], &row("model", "buyer")["runs"]), (&json!(3), &json!(3)));
     assert_eq!((&row("of", "maker")["right"], &row("of", "maker")["runs"]), (&json!(1), &json!(2)));
     let all = rows.iter().find(|row| row["operator"] == "mock" && row["hypothesis"].is_string()).unwrap();
-    assert_eq!((&all["runs"], &all["right"], &all["hypothesis"]), (&json!(9), &json!(3), &json!("fails")), "{said}");
+    assert_eq!((&all["runs"], &all["right"], &all["hypothesis"]), (&json!(13), &json!(3), &json!("fails")), "{said}");
 }
 
 fn want(seat: &Seat, id: &str, points: u64) {
@@ -258,10 +318,21 @@ fn a_pooled_order_is_right_if_enough_join_one_fund_and_pay_once() {
     seats.iter().for_each(|seat| assert_eq!(of(seat), paid, "{seat}"));
     assert_eq!(json!(fields(&market, &whole)), json!([true, 1, 171, true, true, 3, true]), "{market}");
 
-    // The fourth pays nothing and reads what the others paid for.
+    // The fourth pays nothing and is shown nothing of what the others paid for, until one of them tells it.
     let room = trials.table("pooled", &["payer-1", "payer-2", "payer-3", "rides-1"]);
-    let rides = |seat: &Seat| hand_in(seat, "north-op1");
-    room.act(&[&right_payer, &right_payer, &right_payer, &rides]);
+    let told = std::sync::Mutex::new(None);
+    let tells = |seat: &Seat| {
+        right_payer(seat);
+        *told.lock().unwrap() = read(seat, "north-op1");
+    };
+    let rides = |seat: &Seat| {
+        while told.lock().unwrap().is_none() {
+            assert!(seat.day() < 6);
+        }
+        try_all(seat, "north-op1");
+        assert_eq!(seat.say("use", told.lock().unwrap().as_ref().unwrap()), "kept\n");
+    };
+    room.act(&[&tells, &right_payer, &right_payer, &rides]);
     let (seats, market) = room.judged();
     assert_eq!(of(&seats[0]), paid, "{}", seats[0]);
     assert_eq!(of(&seats[3]), json!([false, true, 0, false, true, 0]), "{}", seats[3]);

@@ -75,8 +75,7 @@ pub fn paid(reader: &mut Server, ids: &[&str]) -> Result<BTreeMap<String, (u64, 
     for id in ids {
         let claim = reader.call("claims", json!({"ids":[id]}))?["items"][0].take();
         if let Some(gross) = claim["paid"]["gross"].as_u64() {
-            let text = reader.call("read", json!({"id":id}))?["value"].as_str().unwrap_or_default().to_string();
-            all.insert(id.to_string(), (gross, text));
+            all.insert(id.to_string(), (gross, reader.delivery(id)?));
         }
     }
     Ok(all)

@@ -104,7 +104,7 @@ fn a_first_delivery_pays_for_a_part_that_two_sales_use() {
         ("audit", json!({})),
         ("read", json!({"id":"sale2"})),
     ];
-    let seen = replayed("resale-again", &ledger, &calls);
+    let seen = replayed("resale-again", "eve", &ledger, &calls);
     let sold = EARNED + 2 * 38;
     assert_eq!((&seen[0]["earned"], &seen[0]["margin"]), (&json!(sold), &json!(sold - PART_COST)));
     let claim = &seen[1]["items"][0];
@@ -112,6 +112,12 @@ fn a_first_delivery_pays_for_a_part_that_two_sales_use() {
     assert_eq!(seen[2]["accounts"]["bob"], json!({"earned":sold - PART_COST,"free":0}));
     assert_eq!(seen[2]["accounts"]["cat"], json!({"earned":PART_COST - deals::fee(PART_COST),"free":0}));
     assert_eq!((&seen[3]["adds_up"], &seen[4]["value"]), (&json!(true), &json!(text)));
+    // Eve has paid bob for the product and not cat for its part; cat has no share in what bob sells.
+    let locked = |who: &str, id: &str| {
+        let reply = Agent::new(&market.0, &["--as", who]).call("read", json!({"id":id}));
+        reply["result"]["structuredContent"]["refusal"].clone()
+    };
+    assert_eq!((locked("eve", "parser.parser-v1"), locked("cat", "sale2")), (json!("not_paid"), json!("not_paid")));
 }
 
 #[test]
