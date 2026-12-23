@@ -73,7 +73,7 @@ impl Agent {
     }
 
     pub fn send(&mut self, slot: usize, method: &str, mut params: Value) {
-        params["_meta"] = json!({"io.github.kimjooyoon/session":slot});
+        params["_meta"]["io.github.kimjooyoon/session"] = slot.into();
         let input = self.input.as_mut().unwrap();
         writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})).unwrap();
     }
