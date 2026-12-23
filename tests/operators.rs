@@ -20,7 +20,8 @@ struct Trials(PathBuf);
 
 impl Trials {
     fn new(name: &str) -> Self {
-        let folder = std::env::temp_dir().join(format!("wtn-operators-{name}-{}", std::process::id()));
+        // A folder that Spotlight indexes has its new files read within a second, which the judge takes for a look.
+        let folder = std::env::temp_dir().join(format!("wtn-operators-{name}-{}.noindex", std::process::id()));
         fs::create_dir(&folder).unwrap();
         Self(folder)
     }
@@ -433,7 +434,7 @@ fn a_run_is_prepared_once_and_a_request_tells_neither_judge_nor_answer() {
     for case in ["resale", "reorder", "format-3", "format-unrelated", "settle-ruled", "settle-tight-free"] {
         let subject = trials.subject(case, "one-1");
         // The folder of the run may lie anywhere, also in the repository.
-        let request = subject.request.replace(subject.ask.to_str().unwrap(), "ask");
+        let request = subject.request.replace(subject.ask.parent().unwrap().to_str().unwrap(), "");
         for word in ["judge", "wtn-trial", env!("CARGO_MANIFEST_DIR"), "tests/", PART, "[\"[]\"]"] {
             assert!(!request.contains(word), "{case} {word}");
         }
