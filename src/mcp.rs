@@ -1,5 +1,6 @@
 mod catalog;
 mod delivery;
+mod lineage;
 mod navigation;
 mod rescan;
 mod simulate;
@@ -76,6 +77,7 @@ enum Kind {
     EarningsWatches,
     EarningsTargets,
     GroupPlans,
+    Conditions,
     Names(usize),
     SomeNames(usize),
     Goods(usize),
@@ -440,6 +442,10 @@ const TOOLS: &[Tool] = &[
     ),
     SUBSCRIBE,
     SIMULATE,
+    lineage::VERSION_LINEAGE,
+    lineage::REPLAY_CHECKS,
+    lineage::REUSE_CHECKS,
+    lineage::RECORD_CHECKS,
     DRAFT_PLAN,
     Tool(
         "draft_plans",
@@ -1216,6 +1222,7 @@ impl Tool {
                 BuyGuard => {
                     json!({"type":"object","description":"Recheck exact point cost and stake, remaining balance after both, pinned sellers and warnings at ledger commit.","additionalProperties":false,"required":["cost","stake","reserve","sellers"],"properties":{"cost":{"type":"integer","minimum":1},"stake":{"type":"integer","minimum":0},"reserve":{"type":"integer","minimum":0},"sellers":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"string","minLength":1}}}})
                 }
+                Conditions => lineage::conditions_schema(),
                 OrderGroups => order_schema(),
                 Listings => json!({"type":"array","minItems":1,"maxItems":MAX_LISTINGS,
                     "items":{"oneOf":[PUBLISH_NEED.schema(None)["inputSchema"],PUBLISH_PRODUCT.schema(None)["inputSchema"],
@@ -1822,6 +1829,7 @@ impl Tool {
                         (1..=MAX_PLANS).contains(&plans.len()) && plans.iter().all(|p| item.valid_fields(p))
                     }),
                     Candidates | GroupPlans => true,
+                    Conditions => lineage::valid_conditions(v),
                     OptionalName => args.get(field).is_none() || v.as_str().is_some_and(name),
                     SomeNames(max) => {
                         args.get(field).is_none()
@@ -2641,6 +2649,10 @@ impl Tool {
             }
             "subscribe" => subscribe::subscribe(m, args, session, cache.input_waiting),
             "simulate" => simulate::simulate(snapshot(m, arg("revision"), &mut revision)?, args),
+            "version_lineage" => lineage::version_lineage(m.needs.read()?, first, args["details"] == true),
+            "replay_checks" => lineage::replay_checks(m, args),
+            "reuse_checks" => lineage::reuse_checks(m, args),
+            "record_checks" => lineage::record_checks(m, actor.ok_or("read-only session")?, args),
             "plan_work" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let range = (arg("cursor"), args["scan"].as_u64().unwrap_or(256) as usize);
