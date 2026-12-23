@@ -446,6 +446,8 @@ const TOOLS: &[Tool] = &[
     lineage::REPLAY_CHECKS,
     lineage::REUSE_CHECKS,
     lineage::RECORD_CHECKS,
+    lineage::follow_ups::FOLLOW_UPS,
+    lineage::follow_ups::APPROVE_FOLLOW_UP,
     DRAFT_PLAN,
     Tool(
         "draft_plans",
@@ -2653,6 +2655,8 @@ impl Tool {
             "replay_checks" => lineage::replay_checks(m, args),
             "reuse_checks" => lineage::reuse_checks(m, args),
             "record_checks" => lineage::record_checks(m, actor.ok_or("read-only session")?, args),
+            "follow_ups" => lineage::follow_ups::follow_ups(m, args),
+            "approve_follow_up" => lineage::follow_ups::approve_follow_up(m, actor.ok_or("sponsor required")?, args),
             "plan_work" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let range = (arg("cursor"), args["scan"].as_u64().unwrap_or(256) as usize);
@@ -10603,6 +10607,12 @@ fn indexed(
     Ok(result)
 }
 
+/// The ledger takes this ID once, so a text is rewarded once.
+fn demand_receipt(text: &str) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    format!("demand-{}", deals::hash(normalized.as_bytes()))
+}
+
 fn reward(m: &mut Market, sponsor: &str, id: &str, amount: u64, review: Option<&str>) -> Result<Value, String> {
     let (author, text) = m
         .needs
@@ -10619,8 +10629,7 @@ fn reward(m: &mut Market, sponsor: &str, id: &str, amount: u64, review: Option<&
     if sponsor == author {
         return Err("self reward refused".into());
     }
-    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    let receipt = format!("demand-{}", deals::hash(normalized.as_bytes()));
+    let receipt = demand_receipt(&text);
     let pay = format!("pay {sponsor} {author} {amount} {receipt}");
     let fee = deals::fee(amount);
     let funding = |ledger: &deals::Ledger| ledger.purse(&deals::Place::Person(sponsor.into())).free.min(amount);
@@ -12268,7 +12277,7 @@ fn dispatch(
         ),
         "phase_alerts" | "window_group" | "earnings_group" | "earnings_fork" => multiplex,
         "prepare_group" | "commit_group" => multiplex && actor.is_some() && !sponsor,
-        "review_reward" | "reward_demand" => sponsor,
+        "review_reward" | "reward_demand" | "approve_follow_up" => sponsor,
         _ => !t.3 || (actor.is_some() && !sponsor),
     });
     let linked = params["_meta"][navigation::KEY] == true;

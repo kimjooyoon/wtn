@@ -2,6 +2,7 @@
 //! `provenance VERSION by WHO from PARENTS` holds the hash of a body and `evidence RUN by WHO about VERSION` one
 //! result. A parent has to be defined above its child, so a missing parent or a cycle can't be written. Only hashes
 //! are published, never a body, an input or a log.
+pub(super) mod follow_ups;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
