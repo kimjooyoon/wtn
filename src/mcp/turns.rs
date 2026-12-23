@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 const EACH: usize = 32;
 const BYTES: usize = LIMIT;
 const LONGEST: Duration = Duration::from_secs(60);
+// How far apart refused requests are told to come: a slow first request must not idle a slot for long.
+const SPREAD: Duration = Duration::from_secs(1);
 
 struct Turns<T> {
     slots: Vec<(usize, VecDeque<(usize, T)>)>,
@@ -153,8 +155,9 @@ impl Inbox {
         // Once the others have nothing left, every request that runs is a turn.
         let others =
             state.turns.slots.iter().map(|(_, own)| own.len()).sum::<usize>() - state.turns.slots[slot].1.len();
-        let turn = last + each * state.turns.ring.len() as u32;
-        let free = turn.min(last.max(now + each * others as u32) + each).min(now + LONGEST);
+        let round = each * state.turns.ring.len() as u32;
+        let free = (last + round).min(last.max(now + each * others as u32) + each);
+        let free = free.min(now + round.clamp(SPREAD, LONGEST));
         state.free[slot] = free;
         drop(state);
         let mut refusal = error(&id, -32000, "saturated");
