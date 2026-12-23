@@ -4,6 +4,7 @@
 mod confirm;
 mod idle;
 mod load;
+mod lost;
 mod orders;
 mod queue;
 mod watch;

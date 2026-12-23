@@ -7,8 +7,11 @@ use std::time::{Duration, Instant};
 const EACH: usize = 32;
 const BYTES: usize = LIMIT;
 const LONGEST: Duration = Duration::from_secs(60);
-// How far apart refused requests are told to come: a slow first request must not idle a slot for long.
-const SPREAD: Duration = Duration::from_secs(1);
+// What a refused request is told while nobody knows how long requests take.
+const FIRST: Duration = Duration::from_millis(100);
+// How many of the last requests say how long the next take, and how many promises a slot keeps.
+const RECENT: usize = 16;
+const PROMISES: usize = 1024;
 
 struct Turns<T> {
     slots: Vec<(usize, VecDeque<(usize, T)>)>,
@@ -45,6 +48,26 @@ impl<T> Turns<T> {
             self.ring.push_back(slot);
         }
         Some(job)
+    }
+
+    // How many turns of the slot make room for a request of this size.
+    fn until(&self, slot: usize, bytes: usize) -> usize {
+        let (held, own) = &self.slots[slot];
+        let (mut left, mut held) = (own.len(), *held);
+        for (turns, (size, _)) in own.iter().enumerate() {
+            if left < EACH && held + bytes <= BYTES {
+                return turns;
+            }
+            left -= 1;
+            held -= size;
+        }
+        own.len()
+    }
+
+    // How many requests run before the slot had this many turns, if nobody asks more.
+    fn before(&self, slot: usize, turns: usize) -> usize {
+        let others = self.slots.iter().enumerate().filter(|(other, _)| *other != slot);
+        turns + others.map(|(_, (_, own))| own.len().min(turns)).sum::<usize>()
     }
 }
 
@@ -89,9 +112,61 @@ struct State {
     // A notification, such as a cancel, came for what runs or waits.
     noticed: bool,
     began: Option<Instant>,
-    each: Duration,
-    // For each slot, when the last request refused was told to come again.
-    free: Vec<Instant>,
+    // How long the last requests ran.
+    took: VecDeque<Duration>,
+    // For each slot, when the refused requests that did not come again yet were told to.
+    told: Vec<Vec<Instant>>,
+}
+
+impl State {
+    fn new(slots: usize) -> Self {
+        Self {
+            turns: Turns::new(slots),
+            end: None,
+            noticed: false,
+            began: None,
+            took: VecDeque::new(),
+            told: vec![Vec::new(); slots],
+        }
+    }
+
+    fn take(&mut self, now: Instant) -> Option<(usize, Value)> {
+        if let Some(began) = self.began.take() {
+            if self.took.len() == RECENT {
+                self.took.pop_front();
+            }
+            self.took.push_back(now.saturating_duration_since(began));
+        }
+        let job = self.turns.take()?;
+        self.began = Some(now);
+        Some(job)
+    }
+
+    // The mean without the longest: the first request reads the whole ledger, those after it only what is new.
+    fn each(&self) -> Option<Duration> {
+        let longest = self.took.iter().max().filter(|_| self.took.len() > 1)?;
+        Some((self.took.iter().sum::<Duration>() - *longest) / (self.took.len() - 1) as u32)
+    }
+
+    // When to ask again what the slot has no room for. Nobody can take back what a client was told, so
+    // the time one request already ran counts once: a client waits at most about as long again.
+    fn after(&mut self, slot: usize, bytes: usize, now: Instant) -> Duration {
+        let ran = self.began.map_or(Duration::ZERO, |began| now.saturating_duration_since(began));
+        self.told[slot].retain(|due| *due > now);
+        let after = match self.each() {
+            None => ran.max(FIRST),
+            Some(each) => {
+                let left = if ran > each { ran } else { each - ran };
+                let turns = self.turns.until(slot, bytes) + self.told[slot].len();
+                left + each * self.turns.before(slot, turns) as u32
+            }
+        };
+        let after = Duration::from_millis(after.min(LONGEST).as_millis() as u64 + 1).min(LONGEST);
+        if self.told[slot].len() < PROMISES {
+            self.told[slot].push(now + after);
+        }
+        after
+    }
 }
 
 /// What the slots of a router asked and nobody began yet. A second thread fills it, so a full
@@ -103,15 +178,7 @@ pub(super) struct Inbox {
 
 impl Inbox {
     pub(super) fn open(slots: usize) -> Arc<Self> {
-        let state = State {
-            turns: Turns::new(slots),
-            end: None,
-            noticed: false,
-            began: None,
-            each: Duration::ZERO,
-            free: vec![Instant::now(); slots],
-        };
-        let inbox = Arc::new(Self { state: Mutex::new(state), changed: Condvar::new() });
+        let inbox = Arc::new(Self { state: Mutex::new(State::new(slots)), changed: Condvar::new() });
         let filled = inbox.clone();
         std::thread::spawn(move || {
             let end = filled.fill(slots);
@@ -148,33 +215,18 @@ impl Inbox {
             return Ok(());
         }
         // A turn of this slot frees one place, so each refused request is told a turn of its own.
-        let now = Instant::now();
-        let each = state.each.max(state.began.map_or(Duration::ZERO, |began| now - began));
-        let each = each.clamp(Duration::from_millis(1), LONGEST);
-        let last = state.free[slot].max(now);
-        // Once the others have nothing left, every request that runs is a turn.
-        let others =
-            state.turns.slots.iter().map(|(_, own)| own.len()).sum::<usize>() - state.turns.slots[slot].1.len();
-        let round = each * state.turns.ring.len() as u32;
-        let free = (last + round).min(last.max(now + each * others as u32) + each);
-        let free = free.min(now + round.clamp(SPREAD, LONGEST));
-        state.free[slot] = free;
+        let after = state.after(slot, bytes, Instant::now());
         drop(state);
         let mut refusal = error(&id, -32000, "saturated");
-        let after = ((free - now).as_millis() as u64).max(1);
-        refusal["error"]["data"] = json!({"retryable":true,"after_ms":after});
+        refusal["error"]["data"] = json!({"retryable":true,"after_ms":after.as_millis() as u64});
         Err(refusal)
     }
 
     pub(super) fn take(&self) -> Result<Option<(usize, Value)>, String> {
         let mut state = self.state.lock().unwrap();
-        if let Some(took) = state.began.take().map(|began| began.elapsed()) {
-            state.each = if state.each.is_zero() { took } else { (state.each * 7 + took) / 8 };
-        }
         state.noticed &= !state.turns.ring.is_empty();
         loop {
-            if let Some(job) = state.turns.take() {
-                state.began = Some(Instant::now());
+            if let Some(job) = state.take(Instant::now()) {
                 return Ok(Some(job));
             }
             if let Some(end) = state.end.take() {
@@ -188,8 +240,74 @@ impl Inbox {
     pub(super) fn comes(&self, pause: Duration) -> bool {
         let state = self.state.lock().unwrap();
         let idle = |s: &mut State| s.turns.ring.is_empty() && s.end.is_none() && !s.noticed;
-        !self.changed.wait_timeout_while(state, pause, idle).unwrap().1.timed_out()
+        let start = Instant::now();
+        let (mut state, waited) = self.changed.wait_timeout_while(state, pause, idle).unwrap();
+        // Any request ends such a wait, so it says nothing of how long the next ones take.
+        state.began = state.began.map(|began| began + start.elapsed());
+        !waited.timed_out()
     }
+}
+
+// Clients that ask again when told, on a clock of the test: `flood` requests of slot 0, then 4 of each of
+// 8 others. The first request that runs takes `first`, all others 3 ms.
+#[cfg(test)]
+fn obey(flood: usize, first: Duration) -> (Duration, usize, Duration) {
+    let (start, step, each) = (Instant::now(), Duration::from_micros(500), Duration::from_millis(3));
+    let mut state = State::new(9);
+    let slots = std::iter::repeat_n(0, flood).chain((0..32).map(|j| 1 + j % 8));
+    let mut later: Vec<_> = slots.map(|slot| (start, slot)).collect();
+    let (mut now, mut ends, mut done, mut refused) = (start, start, 0, 0);
+    let (mut idle, all) = (Duration::ZERO, later.len());
+    while done < all {
+        let due: Vec<_> = later.extract_if(.., |(at, _)| *at <= now).collect();
+        for (_, slot) in due {
+            if !state.turns.offer(slot, 1, Value::Null) {
+                refused += 1;
+                later.push((now + state.after(slot, 1, now), slot));
+            }
+        }
+        if ends <= now {
+            done += usize::from(state.began.is_some());
+            let runs = state.take(now).is_some();
+            ends = now + if !runs { step } else if state.took.is_empty() { first } else { each };
+            idle += if runs || done == all { Duration::ZERO } else { step };
+        }
+        now += step;
+    }
+    (now - start, refused, idle)
+}
+
+#[test]
+fn a_slow_first_request_costs_a_flooding_slot_no_more_than_as_long_again() {
+    for first in [3, 700, 5_000, 20_000].map(Duration::from_millis) {
+        let (wall, refused, idle) = obey(200, first);
+        assert!(idle <= first.max(FIRST), "{first:?}: idle for {idle:?} of {wall:?}");
+        // Twice as long each time, until the slow one ends.
+        let rounds = (first.as_millis() as f64 / 100.0).max(1.0).log2().ceil() as usize;
+        assert!(refused <= 168 * (rounds + 5), "{first:?}: {refused} refused");
+    }
+}
+
+#[test]
+fn a_refused_request_is_told_when_there_is_room_for_its_size() {
+    let now = Instant::now();
+    let each = Duration::from_millis(10);
+    let mut state = State::new(3);
+    assert_eq!(state.after(0, 1, now), FIRST + Duration::from_millis(1));
+    state.told[0].clear();
+    state.took.extend([Duration::from_secs(9), each, each]);
+    for _ in 0..4 {
+        assert!(state.turns.offer(0, BYTES / 4, Value::Null));
+    }
+    assert!(state.turns.offer(1, 1, Value::Null));
+    // One turn, or all four, and the one of the other slot.
+    let told = |turns: u64| Duration::from_millis(10 + 10 * (turns + 1) + 1);
+    assert_eq!(state.after(0, 1, now), told(1));
+    state.told[0].clear();
+    assert_eq!(state.after(0, BYTES, now), told(4));
+    // The next is told a turn after the promise that stands, until that is due.
+    assert_eq!(state.after(0, 1, now), told(2));
+    assert_eq!(state.after(0, 1, now + told(4)), told(1));
 }
 
 #[test]

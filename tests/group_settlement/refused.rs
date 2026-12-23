@@ -2,7 +2,7 @@
 use crate::common::{Agent, Directory};
 use crate::proof;
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, process::Command};
+use std::{fs, io::Write, os::unix::process::CommandExt, path::PathBuf, process::Command, thread, time::Duration};
 
 const SLOTS: usize = 8;
 
@@ -28,12 +28,21 @@ fn jobs(first: usize, count: usize) -> Value {
     json!({"prefix":"j","first":format!("{first:03}"),"count":count})
 }
 
+fn long() -> String {
+    "x".repeat(4000)
+}
+
 fn news(since: &Value) -> Value {
     json!({"who":"m","cost":0,"since":since})
 }
 
 impl Held {
     fn new(name: &str) -> Self {
+        Self::with_room(name, None)
+    }
+
+    // With `room`, the server can't make a file longer than its ledger and that many bytes, as on a full disk.
+    fn with_room(name: &str, room: Option<u64>) -> Self {
         let dir = Directory::new(&format!("refused-{name}"));
         let (x, y) = (proof(), format!("sha256-{}", deals::hash(b"y")));
         let mut ledger =
@@ -47,7 +56,24 @@ impl Held {
         fs::write(dir.0.join("market.deals"), &ledger).unwrap();
         let needs = "product thing by bob gives it cost=5\nneed n by m wants it\n";
         fs::write(dir.0.join("market.needs"), needs).unwrap();
-        let mut agent = Agent::router(Command::new(env!("CARGO_BIN_EXE_wtn")), &dir.0, SLOTS);
+        let mut program = Command::new(env!("CARGO_BIN_EXE_wtn"));
+        if let Some(room) = room {
+            let long = format!("sha256-{}", deals::hash(long().as_bytes()));
+            (0..16).for_each(|i| ledger += &format!("offer long{i:02} p 10 {long}\n"));
+            fs::write(dir.0.join("market.deals"), &ledger).unwrap();
+            let most = ledger.len() as u64 + room;
+            let limit = move || {
+                let limit = libc::rlimit { rlim_cur: most, rlim_max: most };
+                // Ignored, the signal of a file too long leaves the write to fail halfway.
+                let set = unsafe {
+                    libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                    libc::setrlimit(libc::RLIMIT_FSIZE, &limit)
+                };
+                if set == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+            };
+            unsafe { program.pre_exec(limit) };
+        }
+        let mut agent = Agent::router(program, &dir.0, SLOTS);
         let exact = |first: usize, count: usize, groupable: bool| json!({"candidates":jobs(first, count),"unit_cost":1,"min_margin":1,"prepare":true,"groupable":groupable});
         let ticket = agent.data(0, "reuse_exact", exact(0, 2, false))["ticket"].take();
         let policy = json!({"candidates":jobs(0, 12),"unit_cost":[1, 2],"min_margin":[1, 1],"prepare":true,
@@ -105,8 +131,31 @@ impl Held {
         answer
     }
 
+    // The answer to a request while another process writes `lines` after the request read the ledger and
+    // before it may write: readers share the lock that this holds, and a writer waits for it.
+    fn raced(&mut self, slot: usize, tool: &str, args: Value, lines: &str) -> Value {
+        let path = self.path();
+        let held = fs::File::open(&path).unwrap();
+        held.lock_shared().unwrap();
+        self.ledger += lines;
+        let agent = &mut self.agent;
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(300));
+                fs::OpenOptions::new().append(true).open(path).unwrap().write_all(lines.as_bytes()).unwrap();
+                drop(held);
+            });
+            agent.ask(slot, tool, args).unwrap()
+        })
+    }
+
     // What no longer answers, once a group is paid and there is news for each watch.
-    fn lost(mut self) -> Vec<&'static str> {
+    fn lost(self) -> Vec<&'static str> {
+        self.lost_after("paid", &["j004", "j005"])
+    }
+
+    // The same when these offers are gone since j004 and j005 are paid, or cancelled by another process.
+    fn lost_after(mut self, phase: &str, gone: &[&str]) -> Vec<&'static str> {
         let mut lost = Vec::new();
         let mut keeps = |agent: &mut Agent, what, slot, name, args: Value, field: &str, wanted: Value| {
             let answer = agent.ask(slot, name, args).unwrap();
@@ -128,9 +177,9 @@ impl Held {
             "phase_changes",
             json!({"watch":self.phases,"by_id":true}),
             "changed_ids",
-            json!({"paid":["j004", "j005"]}),
+            json!({phase:["j004", "j005"]}),
         );
-        keeps(agent, "offers", 2, "offer_changes", json!({"since":self.offers}), "removed", json!(["j004", "j005"]));
+        keeps(agent, "offers", 2, "offer_changes", json!({"since":self.offers}), "removed", json!(gone));
         keeps(agent, "activity", 3, "activity_changes", json!({"watch":self.activity}), "watch", json!("any"));
         keeps(agent, "earnings", 4, "earnings_changes", json!({"watch":self.earnings}), "watch", json!("any"));
         keeps(agent, "news", 5, "subscribe", news(&self.news), "unchanged", json!(true));
@@ -311,6 +360,56 @@ fn a_refusal_keeps_the_watches_policies_and_tickets_of_all_slots() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[test]
+fn a_write_refused_for_what_another_process_just_wrote_keeps_all_watches() {
+    type Write = (&'static str, usize, &'static str, fn(&Value) -> Value, &'static str);
+    const WRITES: &[Write] = &[
+        ("none", 7, "ledger_head", |_| json!({}), ""),
+        ("want-taken", 0, "want", |_| json!({"id":"w","reward":10,"rules":"starts x"}), "statement 2: there is"),
+        ("want-poor", 0, "want", |_| json!({"id":"v","reward":20,"rules":"starts x"}), "statement 2: m has only"),
+        ("give", 0, "give", |_| json!({"id":"a","text":"x"}), ""),
+        ("give-many", 0, "give_many", |_| json!({"ids":["j000", "a"],"text":"x"}), ""),
+        ("reuse-many", 0, "reuse_many", |_| json!({"ids":["j000", "a"],"source":"src"}), ""),
+        ("buy", 0, "buy", |quote| json!({"need":"n","quote_id":quote}), ""),
+    ];
+    let y = format!("sha256-{}", deals::hash(b"y"));
+    let lines = format!("offer w p 30 {y}\noffer z m 35 {y}\ncancel a p\ncancel j004 p\ncancel j005 p\n");
+    for (case, slot, tool, args, why) in WRITES {
+        let mut held = Held::new(&format!("raced-{case}"));
+        let quote = held.agent.data(0, "quote", json!({"need":"n"}))["quote_id"].take();
+        let answer = held.raced(*slot, tool, args(&quote), &lines);
+        assert_eq!(answer["isError"] == true, *case != "none", "{case} {answer}");
+        let text = answer["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with(why), "{case}: {text}");
+        // The ticket of the group is spent on a ledger that changed, also where nothing was refused.
+        let lost = held.lost_after("cancelled", &["a", "j004", "j005"]);
+        assert_eq!(lost, ["group"], "{case}: {text}");
+    }
+}
+
+// By then the document that holds the watches has the lines that failed. `lines` drops it with them and
+// takes no other, so the watches can't be put back here: what counts is that each says so.
+#[test]
+fn a_write_that_fails_halfway_adds_nothing_and_ends_every_watch_openly() {
+    let mut held = Held::with_room("halfway", Some(64 << 10));
+    let ids: Vec<_> = (0..16).map(|i| format!("long{i:02}")).collect();
+    let answer = held.agent.ask(0, "give_many", json!({"ids":ids,"text":long()})).unwrap();
+    let text = answer["content"][0]["text"].as_str().unwrap();
+    assert!(answer["isError"] == true && text.contains("File too large"), "{text}");
+    for (slot, tool, args, code) in [
+        (1, "phase_changes", json!({"watch":held.phases,"by_id":true}), "watch_expired: "),
+        (2, "offer_changes", json!({"since":held.offers}), "offer_watch_expired: "),
+        (3, "activity_changes", json!({"watch":held.activity}), "activity_watch_expired: "),
+        (4, "earnings_changes", json!({"watch":held.earnings}), "earnings_watch_expired: "),
+    ] {
+        let answer = held.agent.ask(slot, tool, args).unwrap();
+        let text = answer["content"][0]["text"].as_str().unwrap();
+        assert!(answer["isError"] == true && text.starts_with(code), "{tool} {text}");
+    }
+    // The tickets, the policy, the retained set and the news outlive it, and the group is paid.
+    assert_eq!(held.lost(), ["phases", "offers", "activity", "earnings"]);
 }
 
 // A ledger that can't be opened, here as a folder has its place, refuses every write before it begins.

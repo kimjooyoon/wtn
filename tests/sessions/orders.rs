@@ -14,7 +14,7 @@ const RESTARTS: [u64; 2] = [500, 1500];
 const TOKENS: u64 = 100;
 const END: u64 = 200_000;
 
-fn chance(key: &str) -> u64 {
+pub fn chance(key: &str) -> u64 {
     u64::from_str_radix(&deals::hash(key.as_bytes())[..8], 16).unwrap()
 }
 

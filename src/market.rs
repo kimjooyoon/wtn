@@ -278,6 +278,24 @@ impl Market {
         }))
     }
 
+    // Refuses a name nobody used before that is almost one that somebody did.
+    fn is_known(&mut self, statements: &str) -> Result<(), String> {
+        for line in statements.lines().filter(|line| !line.contains('#')) {
+            let (["pay", _, who, ..] | ["deposit" | "grant", who, ..] | ["offer", _, _, _, who, ..]) =
+                line.split_whitespace().collect::<Vec<_>>()[..]
+            else {
+                continue;
+            };
+            let deals = self.deals.read()?;
+            if let Some(other) = deals.like(who).filter(|_| !deals.knows(who)) {
+                return Err(format!(
+                    "{who} is new here, and {other} isn't: nothing was added. If you mean {who}, add `# new` at the end of `{line}`"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn add(&mut self, statements: &str) -> Result<String, String> {
         if let Some((event, why)) = statements.trim().split_once(" \"")
             && let ["dispute", id, who] = event.split_whitespace().collect::<Vec<_>>()[..]
@@ -313,19 +331,7 @@ impl Market {
                 })
             }
             all if all == words.len() => {
-                for line in statements.lines().filter(|line| !line.contains('#')) {
-                    let (["pay", _, who, ..] | ["deposit" | "grant", who, ..] | ["offer", _, _, _, who, ..]) =
-                        line.split_whitespace().collect::<Vec<_>>()[..]
-                    else {
-                        continue;
-                    };
-                    let deals = self.deals.read()?;
-                    if let Some(other) = deals.like(who).filter(|_| !deals.knows(who)) {
-                        return Err(format!(
-                            "{who} is new here, and {other} isn't: nothing was added. If you mean {who}, add `# new` at the end of `{line}`"
-                        ));
-                    }
-                }
+                self.is_known(statements)?;
                 let judged = match statements.split_whitespace().collect::<Vec<_>>()[..] {
                     ["clear" | "refute", id, who] => self.deals.read()?.find(id).map(|claim| (id, who, claim)),
                     _ => None,
@@ -353,7 +359,14 @@ impl Market {
         let [name, who, reward, rules] = words[..] else { return Err("want NAME WHO N RULES".into()) };
         let proof = deals::hash(rules.as_bytes());
         let maker = maker.map(|by| format!(" {by}")).unwrap_or_default();
-        self.add(&format!("check {}\noffer {name} {who} {reward}{maker} check-{proof}", hex(rules)))?;
+        let offer = format!("offer {name} {who} {reward}{maker}");
+        let statements = format!("check {}\n{offer} check-{proof}", hex(rules));
+        self.is_known(&statements)?;
+        // A write refused after its first statement costs a server all its watches, so the second is tried
+        // before, under the lock of the write: nobody else writes in between. The check isn't there yet.
+        self.deals.add_if(&statements, |deals| {
+            deals.check(&offer).map_err(|error| format!("statement 2: {error}; nothing was added"))
+        })?;
         let is_any = self.deals.read()?.attempt(name, &hex("."))?;
         let hint = if is_any { " # a dot would be paid: say what it `has`, or how many words at least" } else { "" };
         Ok(format!("offered {name}: {rules}{hint}"))

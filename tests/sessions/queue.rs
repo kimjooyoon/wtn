@@ -25,6 +25,9 @@ struct Run {
     most: usize,
     over: usize,
     wall_us: u64,
+    // What refusals told to wait, and how long the router had nothing to do while orders waited so.
+    told_ms: Vec<u64>,
+    idle_us: u64,
 }
 
 impl Run {
@@ -81,7 +84,10 @@ fn trade(
         }
         let next = later.iter().map(|(at, ..)| *at).min().filter(|_| release.is_none());
         let limit = next.map_or(WAIT, |at| at.saturating_duration_since(Instant::now()));
-        let Some(reply) = mcp.receive(limit) else {
+        let idle = asked.is_empty().then(Instant::now);
+        let reply = mcp.receive(limit);
+        run.idle_us += idle.map_or(0, micros);
+        let Some(reply) = reply else {
             assert!(next.is_some(), "{} requests without an answer", asked.len());
             continue;
         };
@@ -101,6 +107,7 @@ fn trade(
             let shape = json!({"code":-32000,"message":"saturated","data":{"retryable":true,"after_ms":after}});
             assert_eq!(reply["error"], shape);
             assert!((1..=60_000).contains(&after));
+            run.told_ms.push(after);
             run.refused.push(order.to_string());
             if retry {
                 later.push((Instant::now() + Duration::from_millis(after), slot, order));
@@ -312,6 +319,14 @@ fn flood_run(name: &str, more: impl Fn() -> String) {
             measured(&format!("{name}.{who}.answer.p{percent}"), percentile(&took, percent), "us/order");
         }
     }
+    // Each run by itself: the flooder's worst is what must not depend on luck.
+    for run in &runs {
+        let [flooder, others] = [true, false].map(|own| percentile(&run.took(|a| (a.slot == 0) == own), 95));
+        let (told, idle) = (run.told_ms.iter().max().unwrap_or(&0), run.idle_us / 1000);
+        let refused = run.refused.len();
+        println!("answered {name}.run = flooder_p95_us {flooder} others_p95_us {others} wall_us {} idle_ms {idle} longest_told_ms {told} saturated {refused}", run.wall_us);
+    }
+    measured(&format!("{name}.idle"), runs.iter().map(|r| r.idle_us).sum::<u64>() / REPEATS as u64, "us/run");
     report(name, &runs, paid_once, jobs.len() * REPEATS);
 }
 

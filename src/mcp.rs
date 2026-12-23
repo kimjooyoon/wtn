@@ -2919,8 +2919,6 @@ impl Tool {
             "want" => {
                 let who = actor.ok_or("read-only session")?;
                 let call = format!("{first} {who} {} {}", args["reward"], arg("rules"));
-                let offer = format!("\noffer {first} {who} {} {}", args["reward"], arg("maker"));
-                all_hold(m.deals.read()?, &offer, false)?;
                 m.want(&call, args["maker"].as_str()).map(|s| json!({"receipt":s}))
             }
             "fund" => fund::show(m, args),
