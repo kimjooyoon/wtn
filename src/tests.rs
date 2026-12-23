@@ -38,6 +38,7 @@ impl Folder {
         Market {
             idle: Default::default(),
             file: deals.clone(),
+            latest: None,
             needs: lines::Store::with_keys(&needs, keys.clone()),
             deals: lines::Store::with_keys(&deals, keys),
         }
@@ -755,6 +756,7 @@ fn who_waits_is_woken_once_for_each_thing() {
             idle: crate::wait::Idle::at(folder.0.to_str().unwrap()),
             needs,
             file: deals.clone(),
+            latest: None,
             deals: lines::Store::with_keys(&deals, keys).with_cache(cache.clone()),
         }
     };
@@ -806,6 +808,7 @@ fn who_has_much_to_do_still_hears_of_more() {
             idle: Default::default(),
             needs,
             file: deals.clone(),
+            latest: None,
             deals: lines::Store::with_keys(&deals, keys).with_cache(cache),
         }
     };

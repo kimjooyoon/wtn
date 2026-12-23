@@ -496,13 +496,16 @@ fn the_grant_ends_with_an_order_that_ends_without_a_delivery() {
         let page = bob.ok("reads", json!({"ids":["n.t"],"revision":"snapshot"}));
         assert_eq!(page["items"], json!([TEXT]));
         market.append(&"day\n".repeat(days));
+        // The page of the ledger as it was goes on while the grant holds.
+        let old = json!({"ids":["n.t"],"revision":page["revision"]});
+        assert_eq!(bob.ok("reads", old.clone()), page);
         assert!(is_shown(&market, "bob", "n.t"));
         ann.ok("cancel_want", json!({"id":"n.s"}));
         assert_eq!(market.once("phases", json!({"ids":["n.s"]}))["phases"], json!([phase]));
+        // After that not by that page either, though the page itself is still there.
+        let page = bob.ok("reads", old);
+        assert_eq!(page["items"][0]["withheld"], "not_paid", "{phase} {page}");
         assert!(!has_secret(&bob.call("read", json!({"id":"n.t"}))), "{phase}");
-        // Nor by a page of the ledger as it was.
-        let old = json!({"ids":["n.t"],"revision":page["revision"]});
-        assert!(!has_secret(&bob.call("reads", old)), "{phase}");
         assert!(follow(&mut bob, "bob").1.is_empty());
     }
 }

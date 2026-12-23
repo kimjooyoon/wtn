@@ -90,6 +90,8 @@ pub struct Market {
     pub(crate) idle: crate::wait::Idle,
     /// Where the ledger is.
     pub(crate) file: String,
+    /// The ledger as it is now, while `deals` stays at a revision that a session reads page by page.
+    pub(crate) latest: Option<Store<Ledger>>,
 }
 
 impl Market {
@@ -108,6 +110,7 @@ impl Market {
             needs: Store::new(&format!("{folder}/market.needs")),
             deals: Store::new(&format!("{folder}/market.deals")),
             file: format!("{folder}/market.deals"),
+            latest: None,
         }
     }
 

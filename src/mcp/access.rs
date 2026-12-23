@@ -15,21 +15,43 @@ pub(super) fn may_read(actor: Option<&str>, granted: &Granted, id: &str, payer: 
     is_party(actor, payer, maker) || granted.contains(id)
 }
 
-/// Which of `ids` are granted now, also where the caller reads an older revision.
+/// Which of `ids` are granted now. At an older `revision` they have to be granted there too, and it stays readable:
+/// to read `m.deals` would end it.
 pub(super) fn granted<'a>(
     m: &mut Market,
     actor: Option<&str>,
+    revision: &str,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> Result<Granted, String> {
     let Some(who) = actor else { return Ok(Granted::new()) };
-    let deals = m.deals.read()?;
+    let Market { deals, needs, file, latest, .. } = m;
+    let Some(key) = revision.strip_prefix("snapshot-") else {
+        return granted_in(deals.read()?, needs, file, who, ids);
+    };
+    // Whoever reads it next says that it has expired.
+    let Some(pinned) = deals.retained(key)? else { return Ok(Granted::new()) };
+    let before = granted_in(pinned, needs, file, who, ids)?;
+    if before.is_empty() {
+        return Ok(before);
+    }
+    let now = latest.get_or_insert_with(|| lines::Store::new(file)).read()?;
+    granted_in(now, needs, file, who, before.iter().map(String::as_str))
+}
+
+fn granted_in<'a>(
+    deals: &deals::Ledger,
+    needs: &mut lines::Store<needs::Document>,
+    file: &str,
+    who: &str,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<Granted, String> {
     let mut claim = deals.claim_views();
-    let is_locked = |id: &&str| claim(id).is_some_and(|c| c.content.is_some() && !is_party(actor, c.payer, c.by));
+    let is_locked = |id: &&str| claim(id).is_some_and(|c| c.content.is_some() && !is_party(Some(who), c.payer, c.by));
     let locked: Vec<&str> = ids.into_iter().filter(is_locked).collect();
     if locked.is_empty() {
         return Ok(Granted::new());
     }
-    let mut parts = market::grants::Granted::new(who, deals, m.needs.read()?, &m.file);
+    let mut parts = market::grants::Granted::new(who, deals, needs.read()?, file);
     let mut granted = Granted::new();
     for id in locked {
         if parts.has(id)? {

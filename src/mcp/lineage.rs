@@ -464,7 +464,7 @@ pub(super) fn record_checks(m: &mut Market, who: &str, args: &Value) -> Result<V
     let conditions = Condition::read_all(args)?;
     let known = Version::find(m.needs.read()?, id).ok().map(|(_, version)| version);
     let claim = claim_of(args, known.as_ref());
-    let granted = access::granted(m, Some(who), claim)?;
+    let granted = access::granted(m, Some(who), "", claim)?;
     let ledger = m.deals.read()?;
     if let Some(claim) = claim {
         access::check(ledger, Some(who), &granted, claim)?;
@@ -542,7 +542,7 @@ pub(super) fn record_checks(m: &mut Market, who: &str, args: &Value) -> Result<V
 pub(super) fn replay_checks(m: &mut Market, actor: Option<&str>, args: &Value) -> Result<Value, String> {
     let conditions = Condition::read_all(args)?;
     let (_, version) = Version::find(m.needs.read()?, args["id"].as_str().unwrap_or_default())?;
-    let granted = access::granted(m, actor, claim_of(args, Some(&version)))?;
+    let granted = access::granted(m, actor, "", claim_of(args, Some(&version)))?;
     let (records, _, unread) = records(m.needs.read()?, &version.id);
     let ledger = m.deals.read()?;
     let text = body(ledger, args, Some(&version))?;

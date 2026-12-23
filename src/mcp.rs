@@ -2531,7 +2531,8 @@ impl Tool {
             }
             "reads" | "claims" | "claim" => {
                 let shows_text = self.0 == "reads" || args["include_text"] == true;
-                let granted = access::granted(m, actor, strings(&args["ids"]).filter(|_| shows_text))?;
+                let shown = strings(&args["ids"]).filter(|_| shows_text);
+                let granted = access::granted(m, actor, arg("revision"), shown)?;
                 let may_read = |id: &str, payer: &str, maker: &str| access::may_read(actor, &granted, id, payer, maker);
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let mut originals = std::collections::HashMap::new();
@@ -2730,7 +2731,7 @@ impl Tool {
             }
             "subscribe" => subscribe::subscribe(m, args, session, cache.input_waiting, cache.inbox.as_deref()),
             "simulate" => {
-                let granted = access::granted(m, actor, strings(&args["sources"]))?;
+                let granted = access::granted(m, actor, arg("revision"), strings(&args["sources"]))?;
                 simulate::simulate(snapshot(m, arg("revision"), &mut revision)?, (actor, &granted), args)
             }
             "version_lineage" => lineage::version_lineage(m.needs.read()?, first, args["details"] == true),
@@ -2948,7 +2949,7 @@ impl Tool {
                 }
             }
             "read" => {
-                let granted = access::granted(m, actor, [first])?;
+                let granted = access::granted(m, actor, "", [first])?;
                 let ledger = m.deals.read()?;
                 if let Some(refusal) = access::refusal(ledger, actor, &granted, first)? {
                     return Ok(refusal);
