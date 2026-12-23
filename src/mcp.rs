@@ -1,5 +1,6 @@
 mod catalog;
 mod delivery;
+mod lineage;
 mod navigation;
 mod rescan;
 mod simulate;
@@ -77,6 +78,7 @@ enum Kind {
     EarningsWatches,
     EarningsTargets,
     GroupPlans,
+    Conditions,
     Names(usize),
     SomeNames(usize),
     Goods(usize),
@@ -441,6 +443,12 @@ const TOOLS: &[Tool] = &[
     ),
     SUBSCRIBE,
     SIMULATE,
+    lineage::VERSION_LINEAGE,
+    lineage::REPLAY_CHECKS,
+    lineage::REUSE_CHECKS,
+    lineage::RECORD_CHECKS,
+    lineage::follow_ups::FOLLOW_UPS,
+    lineage::follow_ups::APPROVE_FOLLOW_UP,
     DRAFT_PLAN,
     Tool(
         "draft_plans",
@@ -1217,6 +1225,7 @@ impl Tool {
                 BuyGuard => {
                     json!({"type":"object","description":"Recheck exact point cost and stake, remaining balance after both, pinned sellers and warnings at ledger commit.","additionalProperties":false,"required":["cost","stake","reserve","sellers"],"properties":{"cost":{"type":"integer","minimum":1},"stake":{"type":"integer","minimum":0},"reserve":{"type":"integer","minimum":0},"sellers":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"string","minLength":1}}}})
                 }
+                Conditions => lineage::conditions_schema(),
                 OrderGroups => order_schema(),
                 Listings => json!({"type":"array","minItems":1,"maxItems":MAX_LISTINGS,
                     "items":{"oneOf":[PUBLISH_NEED.schema(None)["inputSchema"],PUBLISH_PRODUCT.schema(None)["inputSchema"],
@@ -1823,6 +1832,7 @@ impl Tool {
                         (1..=MAX_PLANS).contains(&plans.len()) && plans.iter().all(|p| item.valid_fields(p))
                     }),
                     Candidates | GroupPlans => true,
+                    Conditions => lineage::valid_conditions(v),
                     OptionalName => args.get(field).is_none() || v.as_str().is_some_and(name),
                     SomeNames(max) => {
                         args.get(field).is_none()
@@ -2642,6 +2652,12 @@ impl Tool {
             }
             "subscribe" => subscribe::subscribe(m, args, session, cache.input_waiting, cache.inbox.as_deref()),
             "simulate" => simulate::simulate(snapshot(m, arg("revision"), &mut revision)?, args),
+            "version_lineage" => lineage::version_lineage(m.needs.read()?, first, args["details"] == true),
+            "replay_checks" => lineage::replay_checks(m, args),
+            "reuse_checks" => lineage::reuse_checks(m, args),
+            "record_checks" => lineage::record_checks(m, actor.ok_or("read-only session")?, args),
+            "follow_ups" => lineage::follow_ups::follow_ups(m, args),
+            "approve_follow_up" => lineage::follow_ups::approve_follow_up(m, actor.ok_or("sponsor required")?, args),
             "plan_work" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let range = (arg("cursor"), args["scan"].as_u64().unwrap_or(256) as usize);
@@ -10621,6 +10637,12 @@ fn indexed(
     Ok(result)
 }
 
+/// The ledger takes this ID once, so a text is rewarded once.
+fn demand_receipt(text: &str) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    format!("demand-{}", deals::hash(normalized.as_bytes()))
+}
+
 fn reward(m: &mut Market, sponsor: &str, id: &str, amount: u64, review: Option<&str>) -> Result<Value, String> {
     let (author, text) = m
         .needs
@@ -10637,8 +10659,7 @@ fn reward(m: &mut Market, sponsor: &str, id: &str, amount: u64, review: Option<&
     if sponsor == author {
         return Err("self reward refused".into());
     }
-    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    let receipt = format!("demand-{}", deals::hash(normalized.as_bytes()));
+    let receipt = demand_receipt(&text);
     let pay = format!("pay {sponsor} {author} {amount} {receipt}");
     let fee = deals::fee(amount);
     let funding = |ledger: &deals::Ledger| ledger.purse(&deals::Place::Person(sponsor.into())).free.min(amount);
@@ -12291,7 +12312,7 @@ fn dispatch(
         ),
         "phase_alerts" | "window_group" | "earnings_group" | "earnings_fork" => multiplex,
         "prepare_group" | "commit_group" => multiplex && actor.is_some() && !sponsor,
-        "review_reward" | "reward_demand" => sponsor,
+        "review_reward" | "reward_demand" | "approve_follow_up" => sponsor,
         _ => !t.3 || (actor.is_some() && !sponsor),
     });
     let linked = params["_meta"][navigation::KEY] == true;
