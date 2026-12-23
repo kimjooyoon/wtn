@@ -2,32 +2,14 @@
 // for the next version. The teams are mock operators; outside teams are a table of their own, empty until seen.
 // Three separate orders: that none is paid unless all three join is not guaranteed here (#10).
 use super::*;
-use crate::sdk::{self, Server, suite, v2_3, v2_4};
+use crate::sdk::{self, INPUTS, RELEASES, Release, reordered, rules, suite, v2_3, v2_4};
 
 const TEAMS: [&str; 3] = ["team1", "team2", "team3"];
 const REVIEWER: &str = "reviewer";
 const REWARD: u64 = 20;
-const INPUTS: [&str; 5] = ["[]", r#"{"a":1}"#, r#"["x","y"]"#, r#"{"한":1}"#, r#""x""#];
 // Milli-units of the same cost model as tests/simulations/cost.rs (#8): make a suite, run it once in a CI.
 const PRODUCE: u64 = 100_000;
 const APPLY: u64 = 100;
-
-struct Release {
-    name: &'static str,
-    right: Server,
-    /// What the SDK did before or after: a suite that can't tell is no regression suite.
-    regression: Server,
-}
-const RELEASES: [Release; 2] = [
-    Release { name: "v2.3.0", right: v2_3, regression: v2_4 },
-    Release { name: "v2.4.0", right: v2_4, regression: v2_3 },
-];
-
-/// The common terms: the version and every input. The expected output isn't in them, only a CI run tells.
-fn rules(release: &Release) -> String {
-    let inputs: String = INPUTS.iter().map(|input| format!("; has case {input} =>")).collect();
-    format!("starts suite {}{inputs}", release.name)
-}
 
 /// One CI run of a delivered text by one operator. Only a run that tells right from wrong is adoption, once
 /// for an operator and version: a copied file, a payment or a second run adds nothing.
@@ -98,16 +80,6 @@ impl Pilot {
 
 fn right(release: &Release) -> String {
     suite(release.name, &INPUTS, release.right)
-}
-
-/// The hypothesis: three operators take it up and two order again. Undecided without a new release or three teams.
-fn reordered(release: Option<&str>, teams: usize, again: usize) -> &'static str {
-    match (release, teams) {
-        (None, _) => "on hold: no new release",
-        (_, ..3) => "sample too small",
-        _ if again >= 2 => "holds",
-        _ => "fails",
-    }
 }
 
 /// Costs of one adoption and adoptions, shared through a repository and ordered here: 30 % less or 2 more.
