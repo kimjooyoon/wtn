@@ -141,7 +141,7 @@ dependencies = [
 [[package]]
 name = "deals"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/deals#07490e45189b63fd27893b902b0341ba7898eb43"
+source = "git+https://github.com/kimjooyoon/deals#57371330fb5a4d37969a4a4d85919d42508a4600"
 dependencies = [
  "lines",
  "serde",
@@ -215,7 +215,7 @@ checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 [[package]]
 name = "formal"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/formal#a2cc418a9b3e722cc24a2f12eb2d2eaf353db5bb"
+source = "git+https://github.com/kimjooyoon/formal#ff27f07e99e62f0eb49a0b11aabdfe066fad5adb"
 dependencies = [
  "serde",
  "serde_json",
