@@ -5,6 +5,7 @@ mod confirm;
 mod idle;
 mod load;
 mod orders;
+mod queue;
 mod watch;
 mod watch_choice;
 mod watch_drift;
