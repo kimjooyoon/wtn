@@ -159,7 +159,12 @@ fn every_order_is_in_one_set_or_excluded_for_a_reason() {
     let market = Market::new("sets", &data);
     let ids = ["fits", "again", "newer", "prog", "free", "mine", "rival", "opinion", "held", "done", "none", "fits"];
     let mut args = json!({"who":"m","text":"hello","ids":ids,"cost":10,"sources":["src"],"reuse_cost":3,"past_cost":500,"unit_cost":1});
-    let mut agent = Agent::new(&market.0, &[]);
+    // Which rules a source keeps tells of its text, so only those who may read it ask that.
+    for other in [&[][..], &["--as", "n"]] {
+        let said = Agent::new(&market.0, other).call("simulate", args.clone());
+        assert!(said["result"]["content"][0]["text"].as_str().unwrap().starts_with("not_paid: src: "), "{said}");
+    }
+    let mut agent = Agent::new(&market.0, &["--as", "m"]);
     let page = agent.ok("simulate", args.clone());
     assert_eq!(
         json!([page["covered"], page["new"], page["unmet"], page["held"]]),

@@ -37,6 +37,8 @@ impl Folder {
         let ((needs, keys), (deals, _)) = (store("market.needs"), store("market.deals"));
         Market {
             idle: Default::default(),
+            named: crate::market::grants::Named::new(&deals),
+            latest: None,
             needs: lines::Store::with_keys(&needs, keys.clone()),
             deals: lines::Store::with_keys(&deals, keys),
         }
@@ -753,6 +755,8 @@ fn who_waits_is_woken_once_for_each_thing() {
         Market {
             idle: crate::wait::Idle::at(folder.0.to_str().unwrap()),
             needs,
+            named: crate::market::grants::Named::new(&deals),
+            latest: None,
             deals: lines::Store::with_keys(&deals, keys).with_cache(cache.clone()),
         }
     };
@@ -800,7 +804,13 @@ fn who_has_much_to_do_still_hears_of_more() {
         let store = |name: &str| (file(name), folder.0.join("keys"), folder.0.join("cache"));
         let ((needs, keys, cache), (deals, ..)) = (store("market.needs"), store("market.deals"));
         let needs = lines::Store::with_keys(&needs, keys.clone()).with_cache(cache.clone());
-        Market { idle: Default::default(), needs, deals: lines::Store::with_keys(&deals, keys).with_cache(cache) }
+        Market {
+            idle: Default::default(),
+            needs,
+            named: crate::market::grants::Named::new(&deals),
+            latest: None,
+            deals: lines::Store::with_keys(&deals, keys).with_cache(cache),
+        }
     };
     let ask = |tool: &str, argument: &str| open().ask(tool, argument).unwrap();
     let claims = |answer: &str| answer.lines().filter(|line| line.starts_with("# give")).count();

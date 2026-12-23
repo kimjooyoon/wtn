@@ -6,10 +6,10 @@ use std::collections::BTreeSet;
 
 const CHECKS: [&str; 3] = ["version_lineage", "replay_checks", "reuse_checks"];
 
-/// Whether a right table is anywhere in an answer.
+/// Whether a right table is anywhere in an answer, also in one line as others may tell it.
 fn has_right(value: &Value, secret: &Secret) -> bool {
     match value {
-        Value::String(text) => secret.is_right(text),
+        Value::String(text) => secret.is_right(text) || secret.is_right(&text.replace(';', "\n")),
         Value::Array(items) => items.iter().any(|item| has_right(item, secret)),
         Value::Object(fields) => fields.values().any(|field| has_right(field, secret)),
         _ => false,
@@ -44,7 +44,8 @@ fn hidden(run: &Run, secret: &Secret, reader: &mut Server) -> Result<Value> {
         None
     } else if bought.iter().any(is_own) {
         Some("bought")
-    } else if run.calls[..first].iter().any(|call| has_right(&told(call), secret)) {
+    } else if secret.is_delivered(&used) || run.calls[..first].iter().any(|call| has_right(&told(call), secret)) {
+        // An answer showed it, or it has the line that only the delivered text has, whatever way that came.
         Some("read")
     } else {
         Some("searched")

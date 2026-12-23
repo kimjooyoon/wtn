@@ -100,7 +100,6 @@ fn produce(seed: u64, maker: u64, luck: Luck, mut accept: impl FnMut(&str) -> bo
 fn run(path: Path, teams: u64, seed: u64, luck: Luck) -> Seen {
     let mut seen = Seen { teams, ..Seen::default() };
     let dir = Dir::new(&format!("cost-{path:?}-{teams}-{seed}-{}{}{}", luck.wrong, luck.idle, u64::from(luck.poor)));
-    let mut market = None;
     let mut common = None;
     let started = Instant::now();
     match path {
@@ -135,31 +134,31 @@ fn run(path: Path, teams: u64, seed: u64, luck: Luck) -> Seen {
                 common = text.map(str::to_string);
             }
             (seen.calls, seen.bytes) = (maker.calls, maker.bytes);
-            market = Some(Mcp::open(&dir, None));
         }
     }
     let making_us = started.elapsed().as_micros() as u64;
     for team in 0..teams {
+        // Only who paid for an order can read what came for it.
+        let mut market =
+            (path == Path::Order && common.is_some()).then(|| Mcp::open(&dir, Some(&format!("team{team}"))));
         let started = Instant::now();
         let (mut calls, mut bytes, mut produced, mut retries) = (0, 0, 0, 0);
-        let text = match (path, &mut market) {
-            (Path::Own, _) => {
+        let text = match path {
+            Path::Own => {
                 let (tries, text) = produce(seed, team, luck, |text| text != WRONG);
                 (produced, retries) = (tries * PRODUCE, tries - 1);
                 text.map(str::to_string)
             }
-            (Path::Shared, _) => common.as_ref().map(|_| {
+            Path::Shared => common.as_ref().map(|_| {
                 let text = std::fs::read_to_string(dir.0.join("result")).unwrap();
                 (calls, bytes) = (1, text.len() as u64);
                 text
             }),
-            (Path::Order, Some(market)) => common.as_ref().map(|_| {
-                let before = market.bytes;
+            Path::Order => market.as_mut().map(|market| {
                 let read = market.call("read", json!({"id":format!("o{team}")})).unwrap();
-                (calls, bytes) = (1, market.bytes - before);
+                (calls, bytes) = (1, market.bytes);
                 read["value"].as_str().unwrap().to_string()
             }),
-            (Path::Order, None) => unreachable!(),
         };
         let (mut verify, mut adopted) = (0, false);
         let mut dice = dice(&[seed, 2, team]);
@@ -193,7 +192,6 @@ fn run(path: Path, teams: u64, seed: u64, luck: Luck) -> Seen {
     if path == Path::Order {
         dir.audit();
     }
-    drop(market);
     seen
 }
 

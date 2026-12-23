@@ -77,6 +77,11 @@ impl Secret {
         self.judged(table) == [true; CASES]
     }
 
+    /// Whether it has the line that nobody can work out by runs of the CI.
+    pub fn is_delivered(&self, table: &str) -> bool {
+        table.lines().any(|line| line.trim() == self.serial("v2"))
+    }
+
     pub fn report(&self) -> String {
         format!("{REPORT}\n{}\nbarley on the upper half, clover below, drain blocked", self.serial("report"))
     }

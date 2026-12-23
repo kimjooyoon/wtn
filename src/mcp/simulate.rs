@@ -24,7 +24,11 @@ fn outcome(orders: &[&Order], fixed: i64, unit: i64, win: Option<i64>) -> Value 
     result
 }
 
-pub(super) fn simulate(ledger: &deals::Ledger, args: &Value) -> Result<Value, String> {
+pub(super) fn simulate(
+    ledger: &deals::Ledger,
+    (actor, granted): (Option<&str>, &access::Granted),
+    args: &Value,
+) -> Result<Value, String> {
     let who = args["who"].as_str().unwrap();
     let number = |key: &str| args[key].as_i64().unwrap_or(0);
     let mut texts = Vec::new();
@@ -33,6 +37,7 @@ pub(super) fn simulate(ledger: &deals::Ledger, args: &Value) -> Result<Value, St
             .find(id)
             .filter(|c| c.phase == deals::Phase::Paid && c.by == who && !c.proof.is_empty())
             .ok_or_else(|| format!("Source {id} requires a paid proof by this maker"))?;
+        access::check(ledger, actor, granted, id)?;
         texts.push(ledger.content(id)?);
     }
     let mut kept = texts.iter().map(|t| ledger.draft(t)).collect::<Result<Vec<_>, _>>()?;

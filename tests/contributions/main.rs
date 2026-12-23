@@ -31,10 +31,10 @@ pub fn events(ledger: &str, event: &str) -> usize {
     ledger.lines().filter(|line| line.split(' ').next() == Some(event)).count()
 }
 
-/// The same ledger, opened by a process that has seen nothing of it.
-pub fn replayed(name: &str, ledger: &str, calls: &[(&str, Value)]) -> Vec<Value> {
+/// The same ledger, opened for `who` by a process that has seen nothing of it.
+pub fn replayed(name: &str, who: &str, ledger: &str, calls: &[(&str, Value)]) -> Vec<Value> {
     let market = Market::new(name, ledger);
-    let mut agent = Agent::new(&market.0, &[]);
+    let mut agent = Agent::new(&market.0, &["--as", who]);
     calls.iter().map(|(name, args)| agent.ok(name, args.clone())).collect()
 }
 
