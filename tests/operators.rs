@@ -352,8 +352,10 @@ fn a_run_is_prepared_once_and_a_request_tells_neither_judge_nor_answer() {
     let trials = Trials::new("requests");
     for case in ["resale", "reorder", "format-3", "format-unrelated", "settle-ruled"] {
         let subject = trials.subject(case, "one-1");
+        // The folder of the run may lie anywhere, also in the repository.
+        let request = subject.request.replace(subject.ask.to_str().unwrap(), "ask");
         for word in ["judge", "wtn-trial", env!("CARGO_MANIFEST_DIR"), "tests/", PART, "[\"[]\"]"] {
-            assert!(!subject.request.contains(word), "{case} {word}");
+            assert!(!request.contains(word), "{case} {word}");
         }
         let again = trials.run(&["new", case, "mock", "one-1"]);
         assert!(!again.status.success() && String::from_utf8_lossy(&again.stderr).contains("there already"));
