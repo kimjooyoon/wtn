@@ -121,7 +121,7 @@ mod tests {
         let (mut m, mut session) = (folder.market(), Session::default());
         let mut args = json!({"who":"m","cost":0,"min_margin":100_000,"since":"start"});
         let mut ask =
-            |m: &mut Market, args: &Value| counted(|| subscribe::subscribe(m, args, &mut session, true).unwrap());
+            |m: &mut Market, args: &Value| counted(|| subscribe::subscribe(m, args, &mut session, true, None).unwrap());
         let (page, visits) = ask(&mut m, &args);
         assert!(page["changes"] == json!([]) && visits >= 400);
         args["since"] = page["poll"].clone();

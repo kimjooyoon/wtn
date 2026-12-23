@@ -131,7 +131,14 @@ fn news(
     Ok(Some(page))
 }
 
-pub(super) fn subscribe(m: &mut Market, args: &Value, session: &mut Session, typed: bool) -> Result<Value, String> {
+pub(super) fn subscribe(
+    m: &mut Market,
+    args: &Value,
+    session: &mut Session,
+    typed: bool,
+    inbox: Option<&turns::Inbox>,
+) -> Result<Value, String> {
+    let interrupted = |pause| inbox.map_or_else(|| interrupted(pause), |inbox| inbox.comes(pause));
     let least = args["min_margin"].as_i64().unwrap_or(0);
     let proofs = args["proofs"].as_array().map(|p| p.iter().filter_map(Value::as_str).collect());
     let terms = Terms { who: args["who"].as_str().unwrap(), least, cost: args["cost"].as_i64().unwrap(), proofs };

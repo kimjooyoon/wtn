@@ -2,11 +2,13 @@ mod catalog;
 mod delivery;
 #[cfg(test)]
 mod draft_sharing;
+mod lineage;
 mod navigation;
 mod rescan;
 mod shared;
 mod simulate;
 mod subscribe;
+mod turns;
 mod watching;
 use crate::market::{self, Market};
 use catalog::{Catalog, Response};
@@ -79,6 +81,7 @@ enum Kind {
     EarningsWatches,
     EarningsTargets,
     GroupPlans,
+    Conditions,
     Names(usize),
     SomeNames(usize),
     Goods(usize),
@@ -443,6 +446,12 @@ const TOOLS: &[Tool] = &[
     ),
     SUBSCRIBE,
     SIMULATE,
+    lineage::VERSION_LINEAGE,
+    lineage::REPLAY_CHECKS,
+    lineage::REUSE_CHECKS,
+    lineage::RECORD_CHECKS,
+    lineage::follow_ups::FOLLOW_UPS,
+    lineage::follow_ups::APPROVE_FOLLOW_UP,
     DRAFT_PLAN,
     Tool(
         "draft_plans",
@@ -1219,6 +1228,7 @@ impl Tool {
                 BuyGuard => {
                     json!({"type":"object","description":"Recheck exact point cost and stake, remaining balance after both, pinned sellers and warnings at ledger commit.","additionalProperties":false,"required":["cost","stake","reserve","sellers"],"properties":{"cost":{"type":"integer","minimum":1},"stake":{"type":"integer","minimum":0},"reserve":{"type":"integer","minimum":0},"sellers":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"string","minLength":1}}}})
                 }
+                Conditions => lineage::conditions_schema(),
                 OrderGroups => order_schema(),
                 Listings => json!({"type":"array","minItems":1,"maxItems":MAX_LISTINGS,
                     "items":{"oneOf":[PUBLISH_NEED.schema(None)["inputSchema"],PUBLISH_PRODUCT.schema(None)["inputSchema"],
@@ -1825,6 +1835,7 @@ impl Tool {
                         (1..=MAX_PLANS).contains(&plans.len()) && plans.iter().all(|p| item.valid_fields(p))
                     }),
                     Candidates | GroupPlans => true,
+                    Conditions => lineage::valid_conditions(v),
                     OptionalName => args.get(field).is_none() || v.as_str().is_some_and(name),
                     SomeNames(max) => {
                         args.get(field).is_none()
@@ -2642,8 +2653,14 @@ impl Tool {
                 }
                 Ok(page)
             }
-            "subscribe" => subscribe::subscribe(m, args, session, cache.input_waiting),
+            "subscribe" => subscribe::subscribe(m, args, session, cache.input_waiting, cache.inbox.as_deref()),
             "simulate" => simulate::simulate(snapshot(m, arg("revision"), &mut revision)?, args),
+            "version_lineage" => lineage::version_lineage(m.needs.read()?, first, args["details"] == true),
+            "replay_checks" => lineage::replay_checks(m, args),
+            "reuse_checks" => lineage::reuse_checks(m, args),
+            "record_checks" => lineage::record_checks(m, actor.ok_or("read-only session")?, args),
+            "follow_ups" => lineage::follow_ups::follow_ups(m, args),
+            "approve_follow_up" => lineage::follow_ups::approve_follow_up(m, actor.ok_or("sponsor required")?, args),
             "plan_work" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 let range = (arg("cursor"), args["scan"].as_u64().unwrap_or(256) as usize);
@@ -2785,12 +2802,17 @@ impl Tool {
                 if prepare_next && batch.retained.is_none() {
                     return Err("prepare_next requires a retained preview. Ticket unchanged.".into());
                 }
-                let batch = session.pending.take().unwrap();
                 let mut result = json!({"ticket":batch.ticket});
                 let events = batch.events.materialize(batch.end, who)?;
-                let Some(next) =
-                    publish_exact(m, &mut result, &batch.revision, who, &events, (batch.cost, batch.settlement), args)?
-                else {
+                let terms = (batch.cost, batch.settlement.as_deref());
+                let written = publish_exact(m, &mut result, &batch.revision, who, &events, terms, args);
+                drop(events);
+                // A ticket that was not used stays, unless its revision is gone.
+                if written.as_ref().is_err_and(|e| !e.starts_with("ledger_changed")) {
+                    return written.map(|_| result);
+                }
+                let batch = session.pending.take().unwrap();
+                let Some(next) = written? else {
                     return Ok(result);
                 };
                 if let Some(terms) = batch.retained
@@ -2865,6 +2887,8 @@ impl Tool {
             "want" => {
                 let who = actor.ok_or("read-only session")?;
                 let call = format!("{first} {who} {} {}", args["reward"], arg("rules"));
+                let offer = format!("\noffer {first} {who} {} {}", args["reward"], arg("maker"));
+                all_hold(m.deals.read()?, &offer, false)?;
                 m.want(&call, args["maker"].as_str()).map(|s| json!({"receipt":s}))
             }
             "gaps" if !first.is_empty() || args.get("top").is_some() || args.get("samples").is_some() => {
@@ -2983,7 +3007,11 @@ fn publish_listings(
             .listings
             .take_if(|s| s.ticket == ticket && s.author == who && args["commit_revision"] == s.revision)
             .ok_or("missing or mismatched listing ticket; reconcile and preview again")?;
-        return commit_listings(m, who, &saved.lines, saved.count, &saved.revision);
+        let written = commit_listings(m, who, &saved.lines, saved.count, &saved.revision);
+        if written.as_ref().is_err_and(|e| !e.starts_with("ledger_changed")) {
+            session.listings = Some(saved);
+        }
+        return written;
     }
     let retain = args["retain"] == true;
     let check_size = |len: usize| {
@@ -3913,7 +3941,7 @@ fn publish_exact(
     revision: &str,
     who: &str,
     events: &str,
-    (cost, settlement): (i64, Option<Box<Settlement>>),
+    (cost, settlement): (i64, Option<&Settlement>),
     args: &Value,
 ) -> Result<Option<String>, String> {
     let summary = args["summary"] == true;
@@ -8751,16 +8779,20 @@ fn exact_plan(
         && args.get("resume").is_none();
     let reusable = whole && !range;
     let reuse_range = whole && range && saved.is_none();
-    let (previous, declined) =
-        if prepare && watch.is_none() { (session.pending.take(), session.declined.take()) } else { (None, None) };
     let mut single = Vec::new();
     let ((ledger, revision), ranking) = match &mut view {
         ExactView::Single(m) => (session.watch_view(m)?, &mut single),
         ExactView::Shared { ledger, revision, ranking, .. } => ((*ledger, (*revision).to_owned()), &mut **ranking),
     };
+    let replaces = prepare && watch.is_none();
+    if replaces {
+        // Only a ticket of this revision can still pay.
+        session.pending = session.pending.take().filter(|p| p.revision == revision);
+    }
     if commit.or_else(|| args["if_revision"].as_str()).is_some_and(|r| r != revision) {
         return Err("ledger_changed: reconcile before submitting another batch".into());
     }
+    let (previous, declined) = if replaces { (session.pending.take(), session.declined.take()) } else { (None, None) };
     let budget = args["max_event_bytes"].as_u64().map(|v| v as usize);
     let rank_limit = budget.map_or(limit, |bytes| limit.min(bytes / ("reuse   \n".len() + who.len() + 2) + 1));
     let pending = || peers.0.iter().chain(peers.1).filter_map(|s| s.pending.as_ref());
@@ -8878,8 +8910,10 @@ fn exact_plan(
             return Ok(prepare_summary(Rc::new(events), summary, end, (0, unit, minimum)));
         }
     }
-    drop(declined);
-    drop(previous);
+    // Until the new preview stands, a refusal leaves the old one.
+    if replaces {
+        (session.pending, session.declined) = (previous, declined);
+    }
     let day = ledger.day;
     let mut resume = None;
     let mut local = None;
@@ -9258,6 +9292,7 @@ fn exact_plan(
         None
     };
     if prepare {
+        (session.pending, session.declined) = (None, None);
         let compress =
             range && eligible && event_bytes >= 4096 && result["ids"].is_object() && result["source"].is_string();
         let summary = (reusable || (reuse_range && compress)).then(|| {
@@ -9345,7 +9380,7 @@ fn exact_plan(
         }
         debug_assert_eq!(events.len(), event_bytes);
         let ExactView::Single(m) = view else { return Err("Shared previews cannot publish".into()) };
-        publish_exact(m, &mut result, &revision, who, &events, (cost as i64, settlement), args)?;
+        publish_exact(m, &mut result, &revision, who, &events, (cost as i64, settlement.as_deref()), args)?;
     }
     Ok(result)
 }
@@ -9475,6 +9510,17 @@ fn delivery_review(revision: &str, who: &str, args: &Value, text: &Value) -> Str
     )
 }
 
+// A write refused after its first statement costs every slot its watches, so all are tried before.
+// An empty line stands for one tried elsewhere.
+// With `own`, a reuse builds on a prove before it that has the same text and proof.
+fn all_hold(ledger: &deals::Ledger, statements: &str, own: bool) -> Result<(), String> {
+    let tried = |line: &str| !line.is_empty() && !(own && line.starts_with("reuse "));
+    for (index, line) in statements.lines().enumerate().filter(|(_, line)| tried(line)) {
+        ledger.check(line).map_err(|e| format!("statement {}: {e}; nothing was added", index + 1))?;
+    }
+    Ok(())
+}
+
 fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
     use std::fmt::Write;
     let ids = &args["ids"];
@@ -9533,7 +9579,7 @@ fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
         {
             return Err(format!("Batch earns {earned} after fees, below min_total_earned {floor}. Nothing published."));
         }
-        Ok(())
+        all_hold(ledger, &events, reuse)
     };
     if let Some(review) = args["review_id"].as_str() {
         let (ledger, revision) = m.deals.read_versioned()?;
@@ -10612,6 +10658,12 @@ fn indexed(
     Ok(result)
 }
 
+/// The ledger takes this ID once, so a text is rewarded once.
+fn demand_receipt(text: &str) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    format!("demand-{}", deals::hash(normalized.as_bytes()))
+}
+
 fn reward(m: &mut Market, sponsor: &str, id: &str, amount: u64, review: Option<&str>) -> Result<Value, String> {
     let (author, text) = m
         .needs
@@ -10628,8 +10680,7 @@ fn reward(m: &mut Market, sponsor: &str, id: &str, amount: u64, review: Option<&
     if sponsor == author {
         return Err("self reward refused".into());
     }
-    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    let receipt = format!("demand-{}", deals::hash(normalized.as_bytes()));
+    let receipt = demand_receipt(&text);
     let pay = format!("pay {sponsor} {author} {amount} {receipt}");
     let fee = deals::fee(amount);
     let funding = |ledger: &deals::Ledger| ledger.purse(&deals::Place::Person(sponsor.into())).free.min(amount);
@@ -10672,6 +10723,7 @@ struct RouterCache {
     recent_demand: std::collections::VecDeque<(usize, Box<Demand>)>,
     demand_admissions: u8,
     input_waiting: bool,
+    inbox: Option<std::sync::Arc<turns::Inbox>>,
     buyer_remaining: Option<u64>,
     ledger_limit: Option<u64>,
     baseline: Option<Box<PhaseBaseline>>,
@@ -12218,6 +12270,23 @@ fn phase_alerts(m: &mut Market, sessions: &[Session], args: &Value, cache: &mut 
     Ok(result)
 }
 
+// The slot a request is for, or None if it wants no answer.
+fn route(request: &Value, slots: usize) -> Result<Option<usize>, Value> {
+    let id = &request["id"];
+    if request["jsonrpc"] != "2.0"
+        || !request["method"].is_string()
+        || (request.get("id").is_some() && !id.is_string() && !id.is_i64() && !id.is_u64())
+    {
+        return Err(error(&Value::Null, -32600, "Invalid request"));
+    }
+    if request.get("id").is_none() || slots == 1 {
+        return Ok(request.get("id").map(|_| 0));
+    }
+    let slot = request["params"]["_meta"]["io.github.kimjooyoon/session"].as_u64().filter(|&n| n < slots as u64);
+    slot.map(|n| Some(n as usize))
+        .ok_or_else(|| error(id, -32602, "Expected a valid params._meta[io.github.kimjooyoon/session] index"))
+}
+
 fn dispatch(
     m: &mut Market,
     actor: Option<&str>,
@@ -12226,28 +12295,15 @@ fn dispatch(
     cache: &mut RouterCache,
     mut request: Value,
 ) -> Option<Response> {
+    let multiplex = sessions.len() > 1;
+    let slot = match route(&request, sessions.len()) {
+        Ok(slot) => slot?,
+        Err(refusal) => return Some(Response::Json(refusal)),
+    };
     let error = |id: &Value, code, message: &str| Response::Json(error(id, code, message));
     let mut params = request.get_mut("params").map(Value::take).unwrap_or_default();
     let id = &request["id"];
     let method = request["method"].as_str();
-    if request["jsonrpc"] != "2.0"
-        || method.is_none()
-        || (request.get("id").is_some() && !id.is_string() && !id.is_i64() && !id.is_u64())
-    {
-        return Some(error(&Value::Null, -32600, "Invalid request"));
-    }
-    request.get("id")?;
-    let multiplex = sessions.len() > 1;
-    let slot = if !multiplex {
-        0
-    } else {
-        let Some(index) =
-            params["_meta"]["io.github.kimjooyoon/session"].as_u64().filter(|&n| n < sessions.len() as u64)
-        else {
-            return Some(error(id, -32602, "Expected a valid params._meta[io.github.kimjooyoon/session] index"));
-        };
-        index as usize
-    };
     const SLOTS: &str = "io.github.kimjooyoon/initializeSlots";
     const NAMES: &str = "io.github.kimjooyoon/toolNames";
     if let Some(limit) = cache.ledger_limit
@@ -12277,7 +12333,7 @@ fn dispatch(
         ),
         "phase_alerts" | "window_group" | "earnings_group" | "earnings_fork" => multiplex,
         "prepare_group" | "commit_group" => multiplex && actor.is_some() && !sponsor,
-        "review_reward" | "reward_demand" => sponsor,
+        "review_reward" | "reward_demand" | "approve_follow_up" => sponsor,
         _ => !t.3 || (actor.is_some() && !sponsor),
     });
     let linked = params["_meta"][navigation::KEY] == true;
@@ -12654,36 +12710,30 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
     let mut m = if actor.is_some() { Market::open(folder)? } else { Market::connect(folder) };
     m.deals = m.deals.with_sync().with_batched_snapshots();
     m.needs = m.needs.with_sync();
-    let mut input = io::BufReader::new(io::stdin().lock());
-    let mut output = io::stdout().lock();
     let mut sessions: Vec<_> =
         (0..count).map(|i| Session { slot: (count > 1).then_some(i as u8), ..Session::default() }).collect();
-    let mut line = Vec::new();
-    let mut cache = RouterCache { buyer_remaining, ledger_limit, ..RouterCache::default() };
+    let inbox = (count > 1).then(|| turns::Inbox::open(count));
+    let mut frames = if inbox.is_none() { Some(turns::Frames::stdin()) } else { None };
+    let mut cache = RouterCache { inbox: inbox.clone(), buyer_remaining, ledger_limit, ..RouterCache::default() };
     let mut catalog = Catalog::new(actor);
-    let mut previous_large = false;
     loop {
-        let n = crate::read_frame(&mut input, &mut line, LIMIT).map_err(|e| e.to_string())?;
-        if n == 0 {
-            m.deals.finish_snapshot();
-            return Ok(());
-        }
-        if n > LIMIT {
-            write_reply(&mut output, &error(&Value::Null, -32600, "MCP request exceeds 1 MiB"))
-                .map_err(|e| e.to_string())?;
-            line = Vec::new();
-            previous_large = false;
-            continue;
-        }
-        cache.input_waiting = !input.buffer().is_empty();
-        let request = serde_json::from_slice::<Value>(&line);
-        recycle_input(&mut line, &mut previous_large);
-        let response = match request {
-            Ok(request) => dispatch(&mut m, actor, sponsor, &mut sessions, &mut cache, request),
-            Err(_) => Some(Response::Json(error(&Value::Null, -32700, "Parse error"))),
+        let frame = if let Some(frames) = &mut frames {
+            let frame = frames.next()?;
+            cache.input_waiting = frames.is_waiting();
+            frame
+        } else {
+            inbox.as_ref().unwrap().take()?.map(Ok)
+        };
+        let response = match frame {
+            None => {
+                m.deals.finish_snapshot();
+                return Ok(());
+            }
+            Some(Ok((_, request))) => dispatch(&mut m, actor, sponsor, &mut sessions, &mut cache, request),
+            Some(Err(refusal)) => Some(Response::Json(refusal)),
         };
         if let Some(response) = response {
-            catalog.write(&mut output, response).map_err(|e| e.to_string())?;
+            catalog.write(&mut io::stdout().lock(), response).map_err(|e| e.to_string())?;
         }
     }
 }
