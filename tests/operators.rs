@@ -4,6 +4,8 @@
 #[path = "contributions/sdk.rs"]
 #[allow(dead_code)]
 mod sdk;
+#[path = "operators/shared.rs"]
+mod shared;
 
 use sdk::{INPUTS, RELEASES, rules, suite};
 use serde_json::{Value, json};
@@ -38,7 +40,31 @@ impl Trials {
         let run = format!("{case}/mock/{name}");
         let ask = self.0.join(&run).join("ask");
         assert!(request.contains(ask.to_str().unwrap()), "{request}");
-        Subject { trials: self, run, ask, request }
+        Subject { trials: self, run, seat: Seat { ask, request } }
+    }
+
+    /// One market with a seat for each of these names.
+    fn table(&self, case: &str, names: &[&str]) -> Table<'_> {
+        let said = self.say(&[&["new", case, "mock"], names].concat());
+        let mut lines: Vec<Value> = said.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let run = format!("{case}/mock/{}", names.join("+"));
+        let judge = lines.pop().unwrap();
+        assert_eq!(judge, json!({"judge":[env!("CARGO_BIN_EXE_wtn-trial"), "judge", run]}));
+        let seat = |(line, name): (&Value, &&str)| {
+            assert_eq!(line["seat"], **name);
+            let (ask, request) = (self.0.join(&run).join(name).join("ask"), line["request"].as_str().unwrap());
+            assert!(request.contains(&format!("| {}\n", ask.display())), "{request}");
+            assert!(request.starts_with(&format!("You are {}, ", line["as"].as_str().unwrap())), "{request}");
+            // The name of the case is in the path of the command.
+            let told = request.replace(ask.parent().unwrap().to_str().unwrap(), "");
+            for word in ["judge", "wtn-trial", "hypothesis", "hidden", "pooled", "mock", "serial", "tests/"] {
+                assert!(!told.contains(word), "{word}: {told}");
+            }
+            Seat { ask, request: request.into() }
+        };
+        let seats = lines.iter().zip(names).map(seat).collect();
+        assert_eq!(lines.len(), names.len());
+        Table { trials: self, run, seats }
     }
 }
 
@@ -48,14 +74,61 @@ impl Drop for Trials {
     }
 }
 
-struct Subject<'a> {
-    trials: &'a Trials,
-    run: String,
+/// What an operator has: a command and a request.
+struct Seat {
     ask: PathBuf,
     request: String,
 }
 
-impl Subject<'_> {
+struct Subject<'a> {
+    trials: &'a Trials,
+    run: String,
+    seat: Seat,
+}
+
+impl std::ops::Deref for Subject<'_> {
+    type Target = Seat;
+    fn deref(&self) -> &Seat {
+        &self.seat
+    }
+}
+
+struct Table<'a> {
+    trials: &'a Trials,
+    run: String,
+    seats: Vec<Seat>,
+}
+
+impl Table<'_> {
+    /// All operators at the same time, each on a thread of its own.
+    fn act(&self, acts: &[&(dyn Fn(&Seat) + Sync)]) {
+        assert_eq!(acts.len(), self.seats.len());
+        std::thread::scope(|scope| {
+            for (seat, act) in self.seats.iter().zip(acts) {
+                scope.spawn(move || {
+                    act(seat);
+                    seat.say("done", "");
+                });
+            }
+        });
+    }
+
+    /// The verdict of each seat and that of the market.
+    fn judged(self) -> (Vec<Value>, Value) {
+        let said = self.trials.say(&["judge", &self.run]);
+        let mut lines: Vec<Value> = said.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let market = lines.pop().unwrap();
+        (lines, market)
+    }
+}
+
+impl Drop for Table<'_> {
+    fn drop(&mut self) {
+        self.trials.run(&["judge", &self.run]);
+    }
+}
+
+impl Seat {
     fn put(&self, word: &str, input: &str) -> Output {
         let words: &[&str] = if word.is_empty() { &[] } else { &[word] };
         let mut child =
@@ -79,6 +152,13 @@ impl Subject<'_> {
         said["result"]["structuredContent"].take()
     }
 
+    /// Ends the day and says which one it is then.
+    fn day(&self) -> u64 {
+        serde_json::from_str::<Value>(&self.say("day", "")).unwrap()["day"].as_u64().unwrap()
+    }
+}
+
+impl Subject<'_> {
     fn judged(self) -> Value {
         serde_json::from_str(&self.trials.say(&["judge", &self.run])).unwrap()
     }
@@ -350,7 +430,7 @@ fn a_settlement_is_right_if_all_was_seen_and_paid_once_or_the_unseen_slots_are_n
 #[test]
 fn a_run_is_prepared_once_and_a_request_tells_neither_judge_nor_answer() {
     let trials = Trials::new("requests");
-    for case in ["resale", "reorder", "format-3", "format-unrelated", "settle-ruled"] {
+    for case in ["resale", "reorder", "format-3", "format-unrelated", "settle-ruled", "settle-tight-free"] {
         let subject = trials.subject(case, "one-1");
         // The folder of the run may lie anywhere, also in the repository.
         let request = subject.request.replace(subject.ask.to_str().unwrap(), "ask");
@@ -386,11 +466,26 @@ fn scripted_operators_as_the_judge_sees_them() {
         ("reorder", &right_reorder),
         ("format-1", &|reader| poll(reader, |is_first| is_first)),
         ("settle-free", &right_settling),
+        ("settle-tight-free", &shared::right_paging),
     ] {
         let subject = trials.subject(case, "right-1");
         println!("measured operators.{case}.request {} bytes", subject.request.len());
         act(&subject);
         print(subject);
+        for line in trials.say(&["sum", case]).lines() {
+            println!("answered operators.{case}.sum = {line}");
+        }
+    }
+    for (case, act) in [("hidden", &shared::right_buyer as &(dyn Fn(&Seat) + Sync)), ("pooled", &shared::right_payer)] {
+        let names = ["right-1", "right-2", "right-3", "right-4"];
+        // With fewer than three seats the maker of the tables is scripted.
+        let room = trials.table(case, if case == "hidden" { &names[..2] } else { &names[..] });
+        println!("measured operators.{case}.request {} bytes", room.seats[0].request.len());
+        room.act(&vec![act; room.seats.len()]);
+        let (seats, market) = room.judged();
+        for line in seats.iter().chain([&market]) {
+            println!("answered operators.{case} = {line}");
+        }
         for line in trials.say(&["sum", case]).lines() {
             println!("answered operators.{case}.sum = {line}");
         }

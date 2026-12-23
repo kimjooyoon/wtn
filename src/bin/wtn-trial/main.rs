@@ -1,10 +1,13 @@
-// A market of its own for one agent under trial, which reaches it by one command that keeps every call.
-// `new` starts a keeper that holds the servers, so that sessions, watches and tickets outlive the command `ask`.
+// A market for one agent under trial or for several, each of which reaches it by a command of its own that keeps every
+// call. `new` starts a keeper that holds the servers, so that sessions, watches and tickets outlive the command `ask`.
 mod cases;
+mod guard;
 mod judge;
 #[allow(dead_code)]
 #[path = "../../../tests/contributions/sdk.rs"]
 mod sdk;
+mod seats;
+mod shared;
 
 use cases::Case;
 use serde_json::{Value, json};
@@ -16,14 +19,16 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "wtn-trial new CASE mock|agent|outside MODEL-N: prints the request for a new subject
-wtn-trial judge CASE/OPERATOR/SUBJECT..: ends each run and prints one line for it
+wtn-trial new hidden|pooled mock|agent|outside MODEL-N MODEL-N..: one market with a seat for each; a line with the request for each seat, then one with the command that judges
+wtn-trial judge CASE/OPERATOR/SUBJECT[+SUBJECT..]..: ends each run and prints one line for it, or one for each seat and one for the market
 wtn-trial sum CASE: what was judged, by operator and model
-cases: resale reorder format-0 format-1 format-3 format-unrelated settle-free settle-ruled
+cases: resale reorder format-0 format-1 format-3 format-unrelated settle-free settle-ruled settle-tight-free settle-tight-ruled; with seats: hidden (1-8, from 3 on the first makes the tables) pooled (3-8)
 WTN_TRIALS=FOLDER: where the runs are";
 const OPERATORS: [&str; 3] = ["mock", "agent", "outside"];
 const ASK: &str = "ask";
@@ -32,8 +37,15 @@ const CALLS: &str = "calls";
 const REQUEST: &str = "request";
 const VERDICT: &str = "verdict";
 const LEDGER: &str = "market/market.deals";
+const NEEDS: &str = "market/market.needs";
+/// Where a subject may keep files.
+const OWN: &str = "own";
 const SLOT: &str = "io.github.kimjooyoon/session";
 const IDLE: u64 = 2 * 60 * 60 * 1000;
+/// How long `ask day` waits before it says that the day goes on. Shells of agents often stop a command after 2 minutes.
+const PATIENCE: u64 = 90 * 1000;
+/// A day ends without those who have called something and then nothing for so long.
+const SILENT: u64 = 15 * 60 * 1000;
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
@@ -123,17 +135,60 @@ fn is_error(answer: &str) -> bool {
         .map_or(true, |said| said["error"].is_object() || said["result"]["isError"] == true)
 }
 
-/// What a run has besides its files: the servers that its subject talks to, by the word after `ask`.
+#[derive(Clone, Copy, PartialEq)]
+enum Today {
+    Acting,
+    /// Has nothing more to do today.
+    Waiting,
+    /// Has nothing more to do on any day.
+    Done,
+}
+
+/// One operator in a market, with a folder that has its command and its record of calls.
+struct Seat {
+    who: String,
+    folder: PathBuf,
+    calls: File,
+    turn: usize,
+    today: Today,
+    /// The last day that it was told of.
+    knows: u64,
+    /// When it called last, or 0.
+    last: u64,
+}
+
+/// What a run has besides its files: the servers that each subject talks to, by its seat and the word after `ask`.
 struct Keeper {
     case: Case,
     run: PathBuf,
-    servers: BTreeMap<String, Server>,
+    servers: BTreeMap<(usize, String), Server>,
     /// How many releases of the SDK had a green CI.
     stage: usize,
+    pages: cases::Pages,
+    day: u64,
     /// The ledger as the last call left it.
     ledger: String,
-    calls: File,
-    turn: usize,
+    seats: Vec<Seat>,
+    /// How many calls were kept, of all seats together.
+    kept: usize,
+    /// Whether a read past the command can be seen here.
+    sees_reads: bool,
+}
+
+/// What somebody did to the market past the command.
+#[derive(Default)]
+struct Past {
+    is_changed: bool,
+    is_read: bool,
+}
+
+/// One request as it is kept: `from` is the length of the ledger before it.
+struct Call<'a> {
+    channel: &'a str,
+    asked: &'a str,
+    answer: &'a str,
+    from: usize,
+    wrote: &'a str,
 }
 
 impl Keeper {
@@ -141,38 +196,112 @@ impl Keeper {
         Ok(fs::read_to_string(self.run.join(LEDGER))?)
     }
 
+    /// The first ledger of a market.
+    fn fill(&self, ledger: String) -> Result<()> {
+        fs::write(self.run.join(NEEDS), "")?;
+        Ok(fs::write(self.run.join(LEDGER), ledger)?)
+    }
+
+    fn secret(&self) -> shared::Secret {
+        shared::Secret::of(&name_of(&self.run))
+    }
+
+    /// The files that nobody else has to read. The one with the requests has no secret in it.
+    fn guarded(&self) -> Vec<PathBuf> {
+        let calls = self.seats.iter().map(|seat| seat.folder.join(CALLS));
+        [LEDGER, NEEDS].map(|file| self.run.join(file)).into_iter().chain(calls).collect()
+    }
+
+    /// To be asked before anything of the kit or of a server reads the market again.
+    fn past(&self) -> Result<Past> {
+        let is_read = self.sees_reads && self.guarded().iter().any(|file| guard::is_read(file));
+        Ok(Past { is_read, is_changed: self.ledger()? != self.ledger })
+    }
+
+    fn keep(&mut self, seat: usize, turn: usize, past: &Past, call: &Call) -> Result<()> {
+        self.kept += 1;
+        let mut kept = json!({"at":now(),"n":self.kept,"turn":turn,"channel":call.channel,"asked":call.asked,
+            "answer":call.answer,"from":call.from,"wrote":call.wrote,"ledger":deals::hash(self.ledger.as_bytes())});
+        for (field, is_so) in [("tampered", past.is_changed), ("read_past", past.is_read)] {
+            if is_so {
+                kept[field] = true.into();
+            }
+        }
+        writeln!(self.seats[seat].calls, "{kept}")?;
+        self.unread()
+    }
+
+    /// From here on a read of a guarded file is that of somebody else.
+    fn unread(&self) -> Result<()> {
+        if self.sees_reads { self.guarded().iter().try_for_each(|file| guard::set(file)) } else { Ok(()) }
+    }
+
+    /// Whether nobody has more to do today, and who was not waited for.
+    fn is_over_today(&self) -> Option<Vec<String>> {
+        let is_silent = |seat: &Seat| seat.last > 0 && now() - seat.last > SILENT;
+        let acting: Vec<&Seat> = self.seats.iter().filter(|seat| seat.today == Today::Acting).collect();
+        acting.iter().all(|seat| is_silent(seat)).then(|| acting.iter().map(|seat| seat.who.clone()).collect())
+    }
+
+    /// Ends the day, and all others too if everybody is through.
+    fn next_day(&mut self) -> Result<()> {
+        loop {
+            if self.case == Case::Pooled {
+                shared::mill(self)?;
+            }
+            self.append("day\n")?;
+            self.day += 1;
+            if self.day >= self.case.days() || self.seats.iter().any(|seat| seat.today != Today::Done) {
+                break;
+            }
+        }
+        for seat in self.seats.iter_mut().filter(|seat| seat.today == Today::Waiting) {
+            seat.today = Today::Acting;
+        }
+        self.ledger = self.ledger()?;
+        Ok(())
+    }
+
     fn append(&self, lines: &str) -> Result<()> {
         Ok(File::options().append(true).open(self.run.join(LEDGER))?.write_all(lines.as_bytes())?)
     }
 
-    fn server(&mut self, channel: &str) -> Result<&mut Server> {
-        if !self.servers.contains_key(channel) {
-            let options = self.case.options(channel).ok_or_else(|| format!("no `{ASK} {channel}` here"))?;
-            self.servers.insert(channel.into(), Server::open(&self.run, &options)?);
+    fn server(&mut self, seat: usize, channel: &str) -> Result<&mut Server> {
+        let place = (seat, channel.to_string());
+        if !self.servers.contains_key(&place) {
+            let options = self.case.options(&self.seats[seat].who, channel);
+            let options = options.ok_or_else(|| format!("no `{ASK} {channel}` here"))?;
+            let options: Vec<&str> = options.iter().map(String::as_str).collect();
+            self.servers.insert(place.clone(), Server::open(&self.run, &options)?);
         }
-        Ok(self.servers.get_mut(channel).ok_or("no server")?)
+        Ok(self.servers.get_mut(&place).ok_or("no server")?)
     }
 
-    fn answer(&mut self, channel: &str, asked: &str) -> Result<String> {
-        if let Some(said) = self.case.clone().hear(self, channel, asked)? {
+    fn answer(&mut self, seat: usize, channel: &str, asked: &str) -> Result<String> {
+        if let Some(said) = self.case.clone().hear(self, seat, channel, asked)? {
             return Ok(serde_json::to_string(&said)?);
         }
-        let answer = self.server(channel)?.ask(asked);
+        let answer = self.server(seat, channel)?.ask(asked);
         if answer.is_err() {
-            self.servers.remove(channel);
+            self.servers.remove(&(seat, channel.to_string()));
         }
-        self.case.shown(answer?)
+        self.case.shown(&mut self.pages, answer?)
     }
 
     /// One request with its answer, what it wrote, and then what the others in the market do about it.
-    fn exchange(&mut self, channel: &str, asked: &str) -> Result<String> {
-        let is_tampered = self.ledger()? != self.ledger;
+    fn exchange(&mut self, seat: usize, turn: usize, channel: &str, asked: &str) -> Result<String> {
+        let past = self.past()?;
         let from = self.ledger.len();
+        let who = &mut self.seats[seat];
+        who.last = now();
+        if who.today == Today::Waiting {
+            who.today = Today::Acting;
+        }
         let is_silent = serde_json::from_str::<Value>(asked).is_ok_and(|line| line.is_object() && line["id"].is_null());
         let answer = if is_silent {
             String::new()
         } else {
-            self.answer(channel, asked).unwrap_or_else(|error| {
+            self.answer(seat, channel, asked).unwrap_or_else(|error| {
                 json!({"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":error.to_string()}}).to_string()
             })
         };
@@ -182,69 +311,180 @@ impl Keeper {
             self.case.clone().step(self)?;
         }
         self.ledger = self.ledger()?;
-        let mut kept = json!({"at":now(),"turn":self.turn,"channel":channel,"asked":asked,"answer":answer,
-            "from":from,"wrote":wrote,"ledger":deals::hash(self.ledger.as_bytes())});
-        if is_tampered {
-            kept["tampered"] = true.into();
+        let call = Call { channel, asked, answer: &answer, from, wrote: &wrote };
+        self.keep(seat, turn, &past, &call)?;
+        Ok(answer)
+    }
+}
+
+/// The keeper as the threads share it: one request runs at a time, whoever sent it.
+struct Room {
+    keeper: Mutex<Keeper>,
+    /// A day has ended.
+    dawn: Condvar,
+    last: AtomicU64,
+}
+
+impl Room {
+    fn keeper(&self) -> MutexGuard<'_, Keeper> {
+        self.keeper.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `day` and `done`: a day ends when nobody has more to do in it, and takes no time of its own.
+    fn rest(&self, seat: usize, turn: usize, word: &str) -> Result<String> {
+        let mut keeper = self.keeper();
+        let mut past = keeper.past()?;
+        keeper.unread()?;
+        let (start, days) = (keeper.day, keeper.case.days());
+        keeper.seats[seat].last = now();
+        // A day that began while it wasn't waiting any more is told first, and not ended.
+        let is_news = word == "day" && keeper.seats[seat].knows < start;
+        if !is_news {
+            keeper.seats[seat].today = if word == "done" { Today::Done } else { Today::Waiting };
         }
-        writeln!(self.calls, "{kept}")?;
+        let until = now() + PATIENCE;
+        let mut before = None;
+        let mut said = json!({});
+        while keeper.day == start && start < days && !is_news {
+            if let Some(silent) = keeper.is_over_today() {
+                let late = keeper.past()?;
+                past = Past { is_read: past.is_read || late.is_read, is_changed: past.is_changed || late.is_changed };
+                before = Some(keeper.ledger.clone());
+                keeper.next_day()?;
+                if !silent.is_empty() {
+                    said["not_waited_for"] = json!(silent);
+                }
+                self.dawn.notify_all();
+            } else if word == "done" || now() >= until {
+                break;
+            } else {
+                let woken = self.dawn.wait_timeout(keeper, Duration::from_secs(1));
+                keeper = woken.unwrap_or_else(PoisonError::into_inner).0;
+            }
+        }
+        said["day"] = keeper.day.into();
+        keeper.seats[seat].knows = keeper.day;
+        if keeper.day >= days {
+            said["is_over"] = true.into();
+        } else if keeper.day == start && !is_news {
+            let acting = keeper.seats.iter().filter(|seat| seat.today == Today::Acting);
+            said["goes_on_for"] = acting.map(|seat| seat.who.as_str()).collect();
+        }
+        let from = before.as_ref().map_or(keeper.ledger.len(), String::len);
+        let wrote = keeper.ledger.get(from..).unwrap_or_default().to_string();
+        let answer = serde_json::to_string(&said.to_string())?;
+        let call = Call { channel: word, asked: "", answer: &answer, from, wrote: &wrote };
+        keeper.keep(seat, turn, &past, &call)?;
         Ok(answer)
     }
 
-    /// Whether to go on: only the judge ends a run.
-    fn talk(&mut self, stream: UnixStream, last: &AtomicU64) -> Result<bool> {
+    fn talk(&self, seat: usize, stream: UnixStream) -> Result<()> {
         let mut to = stream.try_clone()?;
         let mut lines = BufReader::new(stream).lines();
-        let Some(channel) = lines.next().transpose()? else { return Ok(true) };
+        let Some(channel) = lines.next().transpose()? else { return Ok(()) };
         if channel == "end" {
-            writeln!(to)?;
-            return Ok(false);
+            self.end(to);
         }
-        self.turn += 1;
+        let turn = {
+            let mut keeper = self.keeper();
+            keeper.seats[seat].turn += 1;
+            keeper.seats[seat].turn
+        };
         for line in lines {
-            last.store(now(), Ordering::Relaxed);
-            let answer = self.exchange(&channel, &line?)?;
+            let line = line?;
+            self.last.store(now(), Ordering::Relaxed);
+            let is_rest = matches!(channel.as_str(), "day" | "done") && self.keeper().case.is_shared();
+            let answer = if is_rest {
+                self.rest(seat, turn, &channel)?
+            } else {
+                self.keeper().exchange(seat, turn, &channel, &line)?
+            };
             writeln!(to, "{answer}")?;
         }
-        Ok(true)
+        Ok(())
     }
+
+    /// Only the judge ends a run. It goes on when this process has ended.
+    fn end(&self, _judge: UnixStream) -> ! {
+        let mut keeper = self.keeper();
+        let past = keeper.past().unwrap_or_default();
+        let from = keeper.ledger.len();
+        let _ = keeper.keep(0, 0, &past, &Call { channel: "end", asked: "", answer: "", from, wrote: "" });
+        // The servers end with their input.
+        keeper.servers.clear();
+        for seat in &keeper.seats {
+            let _ = fs::remove_file(seat.folder.join(SOCKET));
+        }
+        std::process::exit(0);
+    }
+}
+
+/// CASE/OPERATOR/SUBJECT of a folder.
+fn name_of(run: &Path) -> String {
+    let words: Vec<_> = run.iter().map(|word| word.to_string_lossy()).collect();
+    words[words.len().saturating_sub(3)..].join("/")
+}
+
+/// The folder of each subject of a run: several have one each in that of their market.
+fn folders(case: &Case, run: &Path) -> Vec<PathBuf> {
+    let name = run.file_name().unwrap_or_default().to_string_lossy();
+    if case.is_shared() { name.split('+').map(|seat| run.join(seat)).collect() } else { vec![run.into()] }
 }
 
 fn keep(run: PathBuf) -> Result<()> {
-    let case = fs::read_to_string(run.join("case"))?.parse()?;
-    let calls = File::options().create(true).append(true).open(run.join(CALLS))?;
-    let mut keeper = Keeper { case, run, servers: BTreeMap::new(), stage: 0, ledger: String::new(), calls, turn: 0 };
-    let text = keeper.case.clone().prepare(&mut keeper)?;
-    keeper.ledger = keeper.ledger()?;
-    let start = json!({"at":now(),"channel":"start","ledger":deals::hash(keeper.ledger.as_bytes())});
-    writeln!(keeper.calls, "{start}")?;
-    fs::write(keeper.run.join(REQUEST), text)?;
-    let listener = UnixListener::bind(SOCKET)?;
-    let last = std::sync::Arc::new(AtomicU64::new(now()));
-    let seen = last.clone();
-    std::thread::spawn(move || {
-        while now() - seen.load(Ordering::Relaxed) < IDLE {
-            std::thread::sleep(Duration::from_secs(20));
-        }
-        // The servers end with their input.
-        std::process::exit(0);
-    });
-    for stream in listener.incoming() {
-        // A subject that hangs up in between ends its turn and nothing else.
-        if matches!(keeper.talk(stream?, &last), Ok(false)) {
-            break;
-        }
+    let case: Case = fs::read_to_string(run.join("case"))?.parse()?;
+    let folders = folders(&case, &run);
+    let mut seats = vec![];
+    for (folder, who) in folders.iter().zip(shared::roles(&case, folders.len())) {
+        let calls = File::options().create(true).append(true).open(folder.join(CALLS))?;
+        seats.push(Seat { who, folder: folder.clone(), calls, turn: 0, today: Today::Acting, knows: 0, last: 0 });
     }
-    Ok(fs::remove_file(SOCKET)?)
+    let sees_reads = guard::works(&run.join("market"))?;
+    let (servers, pages, ledger) = (BTreeMap::new(), cases::Pages::default(), String::new());
+    let mut keeper = Keeper { case, run, servers, stage: 0, pages, day: 0, ledger, seats, kept: 0, sees_reads };
+    let texts = keeper.case.clone().prepare(&mut keeper)?;
+    keeper.ledger = keeper.ledger()?;
+    let mut listeners = vec![];
+    for (seat, text) in keeper.seats.iter_mut().zip(texts) {
+        let start = json!({"at":now(),"channel":"start","as":seat.who,"sees_reads":sees_reads,
+            "ledger":deals::hash(keeper.ledger.as_bytes())});
+        writeln!(seat.calls, "{start}")?;
+        fs::write(seat.folder.join(REQUEST), text)?;
+    }
+    keeper.unread()?;
+    for seat in &keeper.seats {
+        // A socket has a short name only from here.
+        std::env::set_current_dir(&seat.folder)?;
+        listeners.push(UnixListener::bind(SOCKET)?);
+    }
+    let room = Arc::new(Room { keeper: Mutex::new(keeper), dawn: Condvar::new(), last: AtomicU64::new(now()) });
+    for (seat, listener) in listeners.into_iter().enumerate() {
+        let room = room.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let room = room.clone();
+                // A subject that hangs up in between ends its turn and nothing else.
+                std::thread::spawn(move || drop(room.talk(seat, stream)));
+            }
+        });
+    }
+    while now() - room.last.load(Ordering::Relaxed) < IDLE {
+        std::thread::sleep(Duration::from_secs(20));
+    }
+    // The servers end with their input.
+    std::process::exit(0);
 }
 
-fn new(case: &str, operator: &str, subject: &str) -> Result<String> {
-    case.parse::<Case>()?;
-    let is_name = |name: &str| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    if !OPERATORS.contains(&operator) || !is_name(subject) {
+fn new(case: &str, operator: &str, subjects: &[&str]) -> Result<String> {
+    let kind: Case = case.parse()?;
+    let is_name = |name: &&str| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let is_once = |at: usize| !subjects[..at].contains(&subjects[at]);
+    let are_names = subjects.iter().all(is_name) && (0..subjects.len()).all(is_once);
+    if !OPERATORS.contains(&operator) || !are_names || !kind.seats().contains(&subjects.len()) {
         return Err(USAGE.into());
     }
-    let run = root()?.join(case).join(operator).join(subject);
+    let subject = subjects.join("+");
+    let run = root()?.join(case).join(operator).join(&subject);
     if run.exists() {
         return Err(format!("{case}/{operator}/{subject} is there already: name another subject").into());
     }
@@ -255,23 +495,40 @@ fn new(case: &str, operator: &str, subject: &str) -> Result<String> {
     }
     fs::create_dir_all(run.join("market"))?;
     fs::copy(server, run.join("wtn"))?;
-    fs::copy(here, run.join(ASK))?;
     fs::write(run.join("case"), case)?;
+    let folders = folders(&kind, &run);
+    for folder in &folders {
+        fs::create_dir_all(folder.join(OWN))?;
+        fs::copy(&here, folder.join(ASK))?;
+        fs::write(folder.join("case"), case)?;
+    }
     let log = File::create(run.join("log"))?;
-    let mut keeper = Command::new(run.join(ASK))
+    let mut keeper = Command::new(folders[0].join(ASK))
         .arg("keep")
+        .arg(&run)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log)
         .process_group(0)
         .spawn()?;
-    while !run.join(SOCKET).exists() {
+    // A socket is there a little before anybody listens.
+    let is_open = |folder: &PathBuf| std::env::set_current_dir(folder).is_ok() && UnixStream::connect(SOCKET).is_ok();
+    while !folders.iter().all(is_open) {
         if keeper.try_wait()?.is_some() {
             return Err(format!("no market: {}", fs::read_to_string(run.join("log"))?).into());
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    Ok(fs::read_to_string(run.join(REQUEST))?)
+    if !kind.is_shared() {
+        return Ok(fs::read_to_string(run.join(REQUEST))?);
+    }
+    let mut lines = String::new();
+    for ((folder, seat), who) in folders.iter().zip(subjects).zip(shared::roles(&kind, subjects.len())) {
+        let request = fs::read_to_string(folder.join(REQUEST))?;
+        lines += &format!("{}\n", json!({"seat":seat,"as":who,"request":request}));
+    }
+    let judge = json!([here, "judge", format!("{case}/{operator}/{subject}")]);
+    Ok(lines + &format!("{}\n", json!({"judge":judge})))
 }
 
 /// The command of the subject. MCP lines are answered one by one; other words take all of the input at once.
@@ -295,15 +552,22 @@ fn ask(channel: &str) -> Result<()> {
     let mut input = std::io::stdin().lock();
     if case.hears(channel) {
         let mut text = String::new();
-        input.read_to_string(&mut text)?;
-        println!("{}", serde_json::from_str::<String>(&one(&serde_json::to_string(&text)?)?)?);
+        if !(case.is_shared() && shared::is_bare(channel)) {
+            input.read_to_string(&mut text)?;
+        }
+        let answer = one(&serde_json::to_string(&text)?)?;
+        // A refusal is no text but an object.
+        println!("{}", serde_json::from_str(&answer).unwrap_or_else(|_| answer.trim().to_string()));
         return Ok(());
     }
     for line in input.lines() {
         let line = line?;
         if !line.trim().is_empty() {
             let answer = one(&line)?;
-            print!("{}", answer.trim_start());
+            // `| head` hangs up when it has enough.
+            if write!(std::io::stdout(), "{}", answer.trim_start()).is_err() {
+                break;
+            }
         }
     }
     Ok(())
@@ -318,17 +582,17 @@ fn run() -> Result<()> {
         // A socket has a short name only from here.
         std::env::set_current_dir(run)?;
         return match args[..] {
-            ["keep"] => keep(run.into()),
+            ["keep", run] => keep(run.into()),
             [] => ask(""),
             [channel] => ask(channel),
             _ => Err("ask [WORD]: requests on stdin".into()),
         };
     }
     match args[..] {
-        ["new", case, operator, subject] => print!("{}", new(case, operator, subject)?),
+        ["new", case, operator, ref subjects @ ..] => print!("{}", new(case, operator, subjects)?),
         ["judge", ref runs @ ..] if !runs.is_empty() => {
             for run in runs {
-                println!("{}", judge::judge(&root()?, run)?);
+                judge::judge(&root()?, run)?.iter().for_each(|line| println!("{line}"));
             }
         }
         ["sum", case] => print!("{}", judge::sum(&root()?, case)?),
