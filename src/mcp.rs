@@ -11645,7 +11645,7 @@ fn pick_quote(items: &[QuoteRow], positions: &[u8], mut fields: Value, policy: &
         let stake = q["stake"].as_u64().unwrap();
         if q["payer"] != payer
             || !q["quote_id"].is_string()
-            || !q["warnings"].as_array().is_some_and(Vec::is_empty)
+            || q["warnings"].as_array().is_none_or(|all| all.iter().any(market::flags_seller))
             || cost > max_cost
             || stake > max_stake
             || q["balance"]

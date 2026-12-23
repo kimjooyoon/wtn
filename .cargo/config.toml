@@ -1,4 +1,4 @@
 [alias]
 formal = "run --quiet --profile agent --package tools --"
-plan = "run --quiet --release --package wtn -- plan.needs"
-market = "run --quiet --release --package wtn --"
+plan = "run --quiet --profile ship --package wtn -- plan.needs"
+market = "run --quiet --profile ship --package wtn --"
