@@ -298,7 +298,8 @@ fn report(name: &str, runs: &[Run], dirs_once: usize, asked: usize) {
 }
 
 // The load of `crowd_load_flood`, with slots of one router in place of processes behind the test's queue.
-fn flood_run(name: &str, more: impl Fn() -> String) {
+// The first request takes at least `slow`.
+fn flood_run(name: &str, slow: Duration, more: impl Fn() -> String) {
     under("shared", 1, 9, 1, "offer-to-paid");
     let jobs = flood(200, 8, 4);
     let (mut runs, mut paid_once, mut peak) = (Vec::new(), 0, 0);
@@ -307,7 +308,11 @@ fn flood_run(name: &str, more: impl Fn() -> String) {
         dir.write(&(offered(&jobs) + &more()));
         let mut mcp = router(&dir, 9, &["--as", "m"]);
         let held = hold(&dir);
-        runs.push(trade(&mut mcp, &jobs, give, true, |_| drop(held)));
+        let release = move || {
+            thread::sleep(slow);
+            drop(held);
+        };
+        runs.push(trade(&mut mcp, &jobs, give, true, |_| _ = thread::spawn(release)));
         peak = peak.max(mcp.close());
         paid_once += once(&dir);
         adds_up(&dir);
@@ -336,7 +341,14 @@ fn flood_run(name: &str, more: impl Fn() -> String) {
 #[test]
 #[ignore = "a measurement"]
 fn crowd_queue_flood() {
-    flood_run("queue.flood", String::new);
+    flood_run("queue.flood", Duration::ZERO, String::new);
+}
+
+// The same when the first request takes 2 s, as on a large ledger and a busy machine.
+#[test]
+#[ignore = "a measurement"]
+fn crowd_queue_slow() {
+    flood_run("queue.slow", Duration::from_secs(2), String::new);
 }
 
 // The same beside 200000 open orders of others.
@@ -344,7 +356,7 @@ fn crowd_queue_flood() {
 #[ignore = "a measurement"]
 fn crowd_queue_large() {
     let proof = proof("x");
-    flood_run("queue.large", || {
+    flood_run("queue.large", Duration::ZERO, || {
         let mut more = String::from("deposit q 2000000\n");
         (0..200_000).for_each(|i| writeln!(more, "offer x{i} q 10 z {proof}").unwrap());
         more
