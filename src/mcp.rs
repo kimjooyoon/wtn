@@ -2869,7 +2869,7 @@ impl Tool {
                 let who = actor.ok_or("read-only session")?;
                 let call = format!("{first} {who} {} {}", args["reward"], arg("rules"));
                 let offer = format!("\noffer {first} {who} {} {}", args["reward"], arg("maker"));
-                rest_holds(m.deals.read()?, &offer, false)?;
+                all_hold(m.deals.read()?, &offer, false)?;
                 m.want(&call, args["maker"].as_str()).map(|s| json!({"receipt":s}))
             }
             "gaps" if !first.is_empty() || args.get("top").is_some() || args.get("samples").is_some() => {
@@ -9473,11 +9473,12 @@ fn delivery_review(revision: &str, who: &str, args: &Value, text: &Value) -> Str
     )
 }
 
-// A write refused after its first statement costs every slot its watches, so the others are tried before.
+// A write refused after its first statement costs every slot its watches, so all are tried before.
+// An empty line stands for one tried elsewhere.
 // With `own`, a reuse builds on a prove before it that has the same text and proof.
-fn rest_holds(ledger: &deals::Ledger, statements: &str, own: bool) -> Result<(), String> {
-    let tried = statements.lines().enumerate().skip(1).filter(|(_, line)| !own || !line.starts_with("reuse "));
-    for (index, line) in tried {
+fn all_hold(ledger: &deals::Ledger, statements: &str, own: bool) -> Result<(), String> {
+    let tried = |line: &str| !line.is_empty() && !(own && line.starts_with("reuse "));
+    for (index, line) in statements.lines().enumerate().filter(|(_, line)| tried(line)) {
         ledger.check(line).map_err(|e| format!("statement {}: {e}; nothing was added", index + 1))?;
     }
     Ok(())
@@ -9541,7 +9542,7 @@ fn give_many(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
         {
             return Err(format!("Batch earns {earned} after fees, below min_total_earned {floor}. Nothing published."));
         }
-        rest_holds(ledger, &events, reuse)
+        all_hold(ledger, &events, reuse)
     };
     if let Some(review) = args["review_id"].as_str() {
         let (ledger, revision) = m.deals.read_versioned()?;
