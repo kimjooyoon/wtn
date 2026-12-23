@@ -324,7 +324,10 @@ fn flood_run(name: &str, more: impl Fn() -> String) {
         let [flooder, others] = [true, false].map(|own| percentile(&run.took(|a| (a.slot == 0) == own), 95));
         let (told, idle) = (run.told_ms.iter().max().unwrap_or(&0), run.idle_us / 1000);
         let refused = run.refused.len();
-        println!("answered {name}.run = flooder_p95_us {flooder} others_p95_us {others} wall_us {} idle_ms {idle} longest_told_ms {told} saturated {refused}", run.wall_us);
+        println!(
+            "answered {name}.run = flooder_p95_us {flooder} others_p95_us {others} wall_us {} idle_ms {idle} longest_told_ms {told} saturated {refused}",
+            run.wall_us
+        );
     }
     measured(&format!("{name}.idle"), runs.iter().map(|r| r.idle_us).sum::<u64>() / REPEATS as u64, "us/run");
     report(name, &runs, paid_once, jobs.len() * REPEATS);

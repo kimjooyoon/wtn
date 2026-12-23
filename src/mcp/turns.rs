@@ -269,7 +269,14 @@ fn obey(flood: usize, first: Duration) -> (Duration, usize, Duration) {
         if ends <= now {
             done += usize::from(state.began.is_some());
             let runs = state.take(now).is_some();
-            ends = now + if !runs { step } else if state.took.is_empty() { first } else { each };
+            ends = now
+                + if !runs {
+                    step
+                } else if state.took.is_empty() {
+                    first
+                } else {
+                    each
+                };
             idle += if runs || done == all { Duration::ZERO } else { step };
         }
         now += step;
