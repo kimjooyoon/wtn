@@ -51,6 +51,54 @@ fn many_makers_of_one_server_get_the_answers_of_a_server_of_their_own() {
 }
 
 #[test]
+fn a_reserved_fund_paid_by_group_settlement_leaves_the_demand_of_a_new_server() {
+    let exact = format!("sha256-{}", deals::hash(b"x"));
+    let mut data = crowded(4000, 700);
+    data += &format!("offer src p1 10 {exact}\nprove src m 78\n");
+    for (fund, proof) in [("f", &exact), ("g", &exact), ("h", &proof("has g3"))] {
+        for i in 0..60 {
+            data += &format!("offer {fund}{i:03} p{i} 20 {proof}\njoin {fund}{i:03} p{i} {fund} 1140 5 9 20\n");
+        }
+    }
+    let market = Market::new("funds", &data);
+    let ids = |fund: &str| (0..60).map(|i| format!("{fund}{i:03}")).collect::<Vec<_>>();
+    let mut maker = Agent::new(&market.0, &["--sessions", "2", "--as", "m"]);
+    let mut others = Agent::new(&market.0, &[]);
+    let mut agree = |maker: &mut Agent, step: &str| {
+        for who in ["m", "n", "o"] {
+            let mut own = Agent::new(&market.0, &[]);
+            for ask in asks(who) {
+                let wanted = own.ok("demand", ask.clone());
+                assert_eq!(others.ok("demand", ask.clone()), wanted, "{step} {who} {ask}");
+                if who == "m" {
+                    assert_eq!(maker.ok("demand", ask.clone()), wanted, "{step} {ask}");
+                }
+            }
+        }
+    };
+    agree(&mut maker, "waiting");
+    for (slot, fund) in [(0, "f"), (1, "g"), (0, "h")] {
+        let reply = maker.on(slot, "reserve_fund", json!({"fund":fund,"request":fund}));
+        assert_eq!(reply["result"]["structuredContent"]["counted"], 1140, "{reply}");
+    }
+    agree(&mut maker, "reserved");
+    let plan = |(slot, fund)| json!({"slot":slot,"candidates":ids(fund),"unit_cost":1,"min_margin":1,"limit":60});
+    let plans: Vec<_> = ["f", "g"].into_iter().enumerate().map(plan).collect();
+    let plan = maker.ok("prepare_group", json!({"plans":plans,"group_ticket":true}));
+    maker.ok("commit_group", json!({"tickets":plan["group_ticket"],"compact":true}));
+    agree(&mut maker, "group paid");
+    let paid = maker.ok("give_many", json!({"ids":ids("h")[..50],"text":"g3","min_total_earned":950}));
+    assert_eq!(paid["status"], "paid", "{paid}");
+    agree(&mut maker, "rule paid");
+    market.append(&"day\n".repeat(9));
+    agree(&mut maker, "late");
+    let all = [ids("f"), ids("g"), ids("h")[..51].to_vec()].concat();
+    let phases = maker.ok("phases", json!({"ids":all}));
+    let phases = phases["phases"].as_array().unwrap();
+    assert!(phases[..170].iter().all(|phase| phase == "paid") && phases[170] == "ignored", "{phases:?}");
+}
+
+#[test]
 fn too_many_payers_for_one_maker_do_not_refuse_the_others() {
     let mut data = check("has x");
     let payers = (1 << 20) / (16 + 32) + 1;

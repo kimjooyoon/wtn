@@ -40,6 +40,10 @@ impl Held {
             format!("deposit p 100000\ndeposit m 50\ndeposit bob 100\noffer src p 10 {x}\nprove src m 78\n");
         (0..256).for_each(|i| ledger += &format!("offer j{i:03} p {} {x}\n", 40 + i % 12));
         ledger += &format!("offer a p 30 {x}\noffer b p 30 {y}\n");
+        // Funds: one short of its target, one that m reserved, one of m that bob reserved.
+        ledger += &format!("offer fs p 30 {y}\noffer fr p 30 {y}\noffer mine m 10 {y}\noffer own m 10 {y}\n");
+        ledger += "join fs p short 1000 5 9 30\njoin fr p taken 10 5 9 30\njoin own m other 5 5 9 10\n";
+        ledger += "reserve taken m once\nreserve other bob once\n";
         fs::write(dir.0.join("market.deals"), &ledger).unwrap();
         let needs = "product thing by bob gives it cost=5\nneed n by m wants it\n";
         fs::write(dir.0.join("market.needs"), needs).unwrap();
@@ -262,7 +266,34 @@ const CASES: &[Case] = &[
     ),
     ("commit-overlapping", 7, "commit_group", |h| json!({"tickets":h.overlapping}), "Overlapping jobs"),
     ("commit-private", 7, "commit_group", |h| json!({"tickets":[h.overlapping[0], h.ticket]}), "preview_expired"),
+    ("join-unknown", 0, "join_fund", |_| joining("nothing", 1000), "order_unknown"),
+    ("join-other", 0, "join_fund", |_| joining("a", 1000), "not_payer"),
+    ("join-terms", 0, "join_fund", |_| joining("mine", 999), "terms_differ"),
+    (
+        "join-stale",
+        0,
+        "join_fund",
+        |_| {
+            let mut args = joining("mine", 1000);
+            args["commit_revision"] = "0".repeat(64).into();
+            args
+        },
+        "ledger_changed",
+    ),
+    ("leave-unknown", 0, "leave_fund", |_| json!({"id":"a"}), "not_joined"),
+    ("leave-other", 0, "leave_fund", |_| json!({"id":"fs"}), "not_payer"),
+    ("leave-reserved", 0, "leave_fund", |_| json!({"id":"own"}), "order_reserved"),
+    ("reserve-unknown", 0, "reserve_fund", |_| json!({"fund":"none","request":"r"}), "fund_unknown"),
+    ("reserve-short", 0, "reserve_fund", |_| json!({"fund":"short","request":"r"}), "below_target"),
+    ("reserve-taken", 0, "reserve_fund", |_| json!({"fund":"taken","request":"r"}), "fund_reserved"),
+    ("reserve-reused", 0, "reserve_fund", |_| json!({"fund":"short","request":"once"}), "request_reused"),
+    // Not refused, but the ledger is asked and adds nothing.
+    ("reserve-again", 0, "reserve_fund", |_| json!({"fund":"taken","request":"once"}), ""),
 ];
+
+fn joining(id: &str, target: u64) -> Value {
+    json!({"id":id,"fund":"short","target":target,"closes":5,"due":9})
+}
 
 #[test]
 fn a_refusal_keeps_the_watches_policies_and_tickets_of_all_slots() {
@@ -270,9 +301,10 @@ fn a_refusal_keeps_the_watches_policies_and_tickets_of_all_slots() {
     for (case, slot, tool, args, why) in CASES {
         let mut held = Held::new(case);
         let answer = held.agent.ask(*slot, tool, args(&held)).unwrap();
-        assert_eq!(answer["isError"] == true, *case != "none", "{case} {answer}");
+        assert_eq!(answer["isError"] == true, !matches!(*case, "none" | "reserve-again"), "{case} {answer}");
         let text = answer["content"][0]["text"].as_str().unwrap();
-        assert!(text.starts_with(why), "{case}: {text}");
+        let code = answer["structuredContent"]["refusal"].as_str();
+        assert!(code.map_or(text.starts_with(why), |code| code == *why), "{case}: {text}");
         let lost = held.lost();
         if !lost.is_empty() {
             failed.push(format!("{case}: {text}: {lost:?}"));
@@ -290,6 +322,8 @@ fn a_ledger_out_of_reach_costs_no_ticket_and_no_watch() {
         ("commit_group", 7, |h| json!({"tickets":h.group})),
         ("give_many", 0, |_| json!({"ids":["a"],"text":"x"})),
         ("want", 0, |_| json!({"id":"w","reward":10,"rules":"starts x"})),
+        ("leave_fund", 0, |_| json!({"id":"own"})),
+        ("reserve_fund", 0, |_| json!({"fund":"short","request":"r"})),
     ];
     for (tool, slot, args) in WRITES {
         let mut held = Held::new(&format!("away-{tool}"));

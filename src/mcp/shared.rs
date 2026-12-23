@@ -163,6 +163,68 @@ mod tests {
         }
     }
 
+    /// A fund to pay (f), one that ends short (g), one reserved and late (h), and an exact one paid as a group (e).
+    #[test]
+    fn offers_that_join_leave_or_are_reserved_and_end_rank_as_in_a_scan() {
+        let mut ledger = market(3000, 60, 500);
+        let rule = format!("check-{}", deals::hash(b"has g3"));
+        let exact = format!("sha256-{}", deals::hash(b"x"));
+        let funds = [("f", &rule, "5 9"), ("g", &rule, "1 9"), ("h", &rule, "5 6"), ("e", &exact, "5 9")];
+        let each = |make: &dyn Fn(&str, &str, &str, usize) -> String| -> Vec<String> {
+            let lines = funds.iter().map(|&(fund, proof, days)| (0..10).map(move |i| make(fund, proof, days, i)));
+            lines.flatten().collect()
+        };
+        let paid = |fund: &str, text: &str| (1..10).map(|i| format!("prove {fund}{i} m {text}")).collect::<Vec<_>>();
+        let lines = |all: &[&str]| all.iter().map(|line| line.to_string()).collect::<Vec<_>>();
+        let days = |n: usize| vec!["day".to_string(); n];
+        (0..10).for_each(|i| ledger.add(0, &format!("deposit v{i} 1000")).unwrap());
+        let steps = [
+            ("offers", each(&|fund, proof, _, i| format!("offer {fund}{i} v{i} 20 {proof}")), true),
+            ("join", each(&|fund, _, days, i| format!("join {fund}{i} v{i} {fund} 100 {days} 20")), true),
+            ("leave", lines(&["cancel f0 v0", "cancel e0 v0"]), true),
+            ("free", lines(&["grant q 5000", "deposit q 50", &format!("offer free q 5050 {rule}")]), true),
+            ("free joins", lines(&["join free q h 100 5 6 50"]), true),
+            ("reserve", lines(&["reserve f m r1", "reserve e m r2", "reserve h n r3"]), true),
+            ("short", days(1), true),
+            ("season", lines(&["season"]), false),
+            ("group", paid("e", "78"), true),
+            ("paid", paid("f", &market::hex("g3")), true),
+            ("late", days(6), true),
+        ];
+        let mut caches: [RouterCache; 3] = Default::default();
+        let mut orders = Vec::new();
+        for (step, (name, lines, is_kept)) in steps.iter().enumerate() {
+            for line in lines {
+                ledger.add(0, line).unwrap_or_else(|e| panic!("{line}: {e}"));
+            }
+            ledger.settle();
+            let mut visits = 0;
+            for (cache, who) in caches.iter_mut().zip(["m", "n", "nobody"]) {
+                for assigned in [false, true] {
+                    let args = json!({"cost":5,"include_ids":true});
+                    let (shared, n) = rescan::counted(|| {
+                        let demand = cache.demand_rank(&ledger, who, false, assigned, None, 10).unwrap();
+                        demand.page(&ledger, who, &args, 10).unwrap()
+                    });
+                    visits += n;
+                    let whole = |rank: Result<Ranking, String>| rank.unwrap().page(&ledger, who, &args, DEMAND_LIMIT);
+                    let scan = whole(plan_work(&ledger, who, None, false, assigned));
+                    assert_eq!(whole(shared_work(&ledger, who, false, assigned)), scan, "{name} {who} {assigned}");
+                    let mut fresh = plan_work(&ledger, who, None, false, assigned).unwrap();
+                    assert_eq!(shared, fresh.page(&ledger, who, &args, 10).unwrap(), "{name} {who} {assigned}");
+                }
+                let rank = plan_work(&ledger, who, None, false, false).unwrap();
+                orders.push(rank.rows.iter().find(|(proof, _)| **proof == *rule).map_or(0, |(_, g)| g.orders));
+            }
+            assert_eq!(visits == 0, *is_kept && step > 0, "{name}: {visits}");
+        }
+        // What waits is in no list, what is reserved is in the list of its maker, and what ends is gone.
+        let changed = |step: usize| [0, 1, 2].map(|i| orders[3 * step + i] as i64 - orders[3 * step - 3 + i] as i64);
+        assert_eq!([1, 2, 3].map(changed), [[-30; 3], [0; 3], [1; 3]]);
+        assert_eq!([4, 5, 6].map(changed), [[-1; 3], [9, 11, 0], [0; 3]]);
+        assert_eq!([8, 9, 10].map(changed), [[0; 3], [-9, 0, 0], [0, -11, 0]]);
+    }
+
     /// The first reading alone, then 101 makers and 101 changes with 2000 payers.
     #[test]
     #[ignore = "a measurement"]

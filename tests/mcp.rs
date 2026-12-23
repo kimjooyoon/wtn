@@ -42,9 +42,9 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
     assert_eq!(
         tools.len(),
         match options.first() {
-            None => 46,
-            Some(&"--sponsor") => 49,
-            _ => 60,
+            None => 47,
+            Some(&"--sponsor") => 50,
+            _ => 64,
         }
     );
     let replies = calls
