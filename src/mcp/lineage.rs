@@ -463,9 +463,11 @@ pub(super) fn record_checks(m: &mut Market, who: &str, args: &Value) -> Result<V
     let id = args["id"].as_str().unwrap_or_default();
     let conditions = Condition::read_all(args)?;
     let known = Version::find(m.needs.read()?, id).ok().map(|(_, version)| version);
+    let claim = claim_of(args, known.as_ref());
+    let granted = access::granted(m, Some(who), claim)?;
     let ledger = m.deals.read()?;
-    if let Some(claim) = claim_of(args, known.as_ref()) {
-        access::check(ledger, Some(who), claim)?;
+    if let Some(claim) = claim {
+        access::check(ledger, Some(who), &granted, claim)?;
     }
     let text = body(ledger, args, known.as_ref())?.ok_or("send the text or the claim that delivered it")?;
     let hash = deals::hash(text.as_bytes());
@@ -539,9 +541,9 @@ pub(super) fn record_checks(m: &mut Market, who: &str, args: &Value) -> Result<V
 /// Who may not read the text gets only what a run that somebody recorded has published already.
 pub(super) fn replay_checks(m: &mut Market, actor: Option<&str>, args: &Value) -> Result<Value, String> {
     let conditions = Condition::read_all(args)?;
-    let document = m.needs.read()?;
-    let (_, version) = Version::find(document, args["id"].as_str().unwrap_or_default())?;
-    let (records, _, unread) = records(document, &version.id);
+    let (_, version) = Version::find(m.needs.read()?, args["id"].as_str().unwrap_or_default())?;
+    let granted = access::granted(m, actor, claim_of(args, Some(&version)))?;
+    let (records, _, unread) = records(m.needs.read()?, &version.id);
     let ledger = m.deals.read()?;
     let text = body(ledger, args, Some(&version))?;
     let source = match &text {
@@ -549,7 +551,7 @@ pub(super) fn replay_checks(m: &mut Market, actor: Option<&str>, args: &Value) -
         Some(text) if deals::hash(text.as_bytes()) != version.body => "tampered",
         Some(_) => "same",
     };
-    let locked = claim_of(args, Some(&version)).and_then(|claim| access::check(ledger, actor, claim).err());
+    let locked = claim_of(args, Some(&version)).and_then(|claim| access::check(ledger, actor, &granted, claim).err());
     let mut items = Vec::new();
     for condition in &conditions {
         let recorded: Vec<_> = records.iter().filter(|r| r.terms.condition() == condition.terms.condition()).collect();

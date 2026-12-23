@@ -4,6 +4,7 @@ mod agent;
 use agent::{Agent, Market, check, proof, text_of};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::fs;
 
 const RULE: &str = "has barley";
 const TEXT: &str = "barley \"zebra-7431\"\nclover";
@@ -69,9 +70,20 @@ fn arguments(schema: &Value, is_full: bool) -> Value {
 }
 
 /// Every tool that the server lists, each on a market of its own: which had the text in an answer, and how many answered.
-fn sweep(name: &str, options: &[&str]) -> (BTreeSet<String>, usize, usize) {
+/// With `order` the paid delivery is a part for product `s` of `b`, and this is a line that orders the product.
+fn sweep(name: &str, options: &[&str], order: Option<&str>) -> (BTreeSet<String>, usize, usize) {
+    let sold = if order.is_some() { "n.t" } else { "sold" };
+    let open = |name: &str| {
+        let market = Market::new(name, &(ledger().replace("sold", sold) + order.unwrap_or_default()));
+        if order.is_some() {
+            let needs = "need n by p wants summary\nproduct t by m gives table cost=10\n\
+                product s by b takes table gives summary cost=10\nproduct z by y takes table gives summary cost=20\n";
+            fs::write(market.0.join("market.needs"), needs).unwrap();
+        }
+        market
+    };
     let tools = {
-        let market = Market::new(&format!("{name}-list"), &ledger());
+        let market = open(&format!("{name}-list"));
         let mut agent = Agent::new(&market.0, options);
         agent.send(0, "tools/list", json!({}));
         agent.reply()["result"]["tools"].take()
@@ -80,14 +92,15 @@ fn sweep(name: &str, options: &[&str]) -> (BTreeSet<String>, usize, usize) {
     let (mut told, mut answered) = (BTreeSet::new(), 0);
     for (at, tool) in tools.iter().enumerate() {
         let name_of = tool["name"].as_str().unwrap();
-        let market = Market::new(&format!("{name}-{at}"), &ledger());
+        let market = open(&format!("{name}-{at}"));
         // A version by the name of the order, so that the tools for versions have something to tell.
         let known = json!([{"name":"known","check":RULE}]);
-        Agent::new(&market.0, AS_MAKER).ok("record_checks", json!({"id":"sold","claim":"sold","conditions":known}));
+        Agent::new(&market.0, AS_MAKER).ok("record_checks", json!({"id":sold,"claim":sold,"conditions":known}));
         let mut agent = Agent::new(&market.0, options);
         let mut is_answered = false;
         for is_full in [false, true] {
-            let said = agent.call(name_of, arguments(&tool["inputSchema"], is_full));
+            let args = arguments(&tool["inputSchema"], is_full).to_string().replace("\"sold\"", &format!("\"{sold}\""));
+            let said = agent.call(name_of, serde_json::from_str(&args).unwrap());
             is_answered |= said["result"].is_object() && said["result"]["isError"].is_null();
             if has_secret(&said) {
                 told.insert(name_of.to_string());
@@ -105,13 +118,24 @@ fn sweep(name: &str, options: &[&str]) -> (BTreeSet<String>, usize, usize) {
 fn no_tool_tells_the_text_to_a_seat_that_has_not_paid() {
     let direct = BTreeSet::from(["claims", "read", "reads"].map(String::from));
     // That the payer gets it from just these shows that the sweep asks what matters.
-    let (told, answered, tools) = sweep("private-p", AS_PAYER);
+    let (told, answered, tools) = sweep("private-p", AS_PAYER, None);
     assert_eq!(told, direct);
     assert!(answered * 2 > tools, "{answered} of {tools}");
     for (name, options) in [("private-x", AS_OTHER), ("private-none", &[]), ("private-s", &["--sponsor", "x"])] {
-        let (told, answered, tools) = sweep(name, options);
+        let (told, answered, tools) = sweep(name, options, None);
         assert_eq!(told, BTreeSet::new(), "{options:?}");
         assert!(answered * 2 > tools, "{options:?} {answered} of {tools}");
+    }
+    // A part of an order that names `b` as its maker, and the same order without a name.
+    let (named, unnamed) = (Some("offer n.s p 10 b\n"), Some("offer n.s p 10\n"));
+    for (name, who, order, shown) in [
+        ("private-b", "b", named, &direct),
+        ("private-y", "y", named, &BTreeSet::new()),
+        ("private-n", "b", unnamed, &BTreeSet::new()),
+    ] {
+        let (told, answered, tools) = sweep(name, &["--as", who], order);
+        assert_eq!(told, *shown, "{who} {order:?}");
+        assert!(answered * 2 > tools, "{who} {answered} of {tools}");
     }
 }
 
@@ -290,6 +314,235 @@ fn every_paid_member_of_a_fund_reads_its_own_order_and_nobody_else_does() {
         }
     }
     assert_eq!(read(&market, AS_MAKER, "oc")["value"], TEXT);
+}
+
+/// `ann` has bought the table of `cat`; `bob` and `eve` have products that take one. `orders` come after that.
+fn parts(name: &str, orders: &str) -> Market {
+    let market = Market::new(
+        name,
+        &format!(
+            "{}{}\njudge judy\noffer n.t ann 10 cat\nclaim n.t cat {}\n{orders}",
+            check(RULE),
+            ["ann", "bob", "cat", "dan", "eve"].map(|who| format!("deposit {who} 500")).join("\n"),
+            hex(TEXT)
+        ),
+    );
+    let needs = "need n by ann wants summary\nproduct t by cat gives table cost=10\n\
+        product s by bob takes table gives summary cost=10\nproduct z by eve takes table gives summary cost=20\n";
+    fs::write(market.0.join("market.needs"), needs).unwrap();
+    market
+}
+
+fn is_shown(market: &Market, who: &str, id: &str) -> bool {
+    has_secret(&read(market, &["--as", who], id))
+}
+
+fn next(agent: &mut Agent, who: &str) -> Vec<String> {
+    let page = agent.ok("next", json!({"who":who}));
+    page["instructions"].as_array().unwrap().iter().map(|line| line.as_str().unwrap().to_string()).collect()
+}
+
+/// Does a call with links and then all that they lead to without a choice of the caller.
+fn linked(agent: &mut Agent, tool: &str, args: Value) -> Value {
+    const KEY: &str = "io.github.kimjooyoon/links";
+    agent.send(0, "tools/call", json!({"name":tool,"arguments":args,"_meta":{(KEY):true}}));
+    let mut said = agent.reply();
+    assert!(said["error"].is_null() && said["result"]["isError"].is_null(), "{tool} {said}");
+    for (name, link) in said["result"]["_meta"][KEY]["_links"].as_object().into_iter().flatten() {
+        if link["method"].is_string() && link["fields"].is_null() && link["requires_review"].is_null() {
+            agent.send(0, link["method"].as_str().unwrap(), link["params"].clone());
+            let reply = agent.reply();
+            assert!(reply["error"].is_null() && reply["result"]["isError"].is_null(), "{tool} {name} {reply}");
+        }
+    }
+    said["result"]["structuredContent"].take()
+}
+
+/// Follows every line of `next` that has no condition, and says which lines there were and what was read.
+fn follow(agent: &mut Agent, who: &str) -> (Vec<String>, Vec<Value>) {
+    let lines = next(agent, who);
+    let mut read = Vec::new();
+    for line in lines.iter().filter(|line| !line.starts_with('#')) {
+        let words: Vec<&str> = line.split(' ').collect();
+        match words[0] {
+            "read" => read.push(linked(agent, "read", json!({"id":words[1]}))["value"].take()),
+            "why" => drop(linked(agent, "why", json!({"name":words[1]}))),
+            "buy" => {
+                let quote = linked(agent, "quote", json!({"need":words[1]}));
+                linked(agent, "buy", json!({"need":words[1],"quote_id":quote["quote_id"]}));
+            }
+            _ => panic!("{line}"),
+        }
+    }
+    (lines, read)
+}
+
+#[test]
+fn a_part_a_product_and_its_delivery_run_over_mcp_by_following_next() {
+    let market = Market::new("private-flow", "deposit ann 500\ndeposit bob 500\ndeposit cat 500\njudge judy\n");
+    let [mut ann, mut bob, mut cat] = ["ann", "bob", "cat"].map(|who| Agent::new(&market.0, &["--as", who]));
+    linked(&mut cat, "publish_product", json!({"id":"t","gives":["table"],"cost":10}));
+    linked(&mut bob, "publish_product", json!({"id":"s","takes":["table"],"gives":["summary"],"cost":10}));
+    ann.ok("publish_need", json!({"id":"n","wants":["summary"],"budget":50}));
+    let has = |lines: &[String], start: &str| lines.iter().any(|line| line.starts_with(start));
+    assert!(has(&follow(&mut ann, "ann").0, "buy n "));
+    let (lines, read) = follow(&mut bob, "bob");
+    assert!(has(&lines, "# n.s has to wait: cat") && read.is_empty(), "{lines:?}");
+    assert!(has(&follow(&mut cat, "cat").0, "# give n.t cat TEXT"));
+    linked(&mut cat, "give", json!({"id":"n.t","text":TEXT}));
+    let (lines, read) = follow(&mut bob, "bob");
+    assert!(has(&lines, "read n.t ") && has(&lines, "# give n.s bob TEXT"), "{lines:?}");
+    assert_eq!(read, [json!(TEXT)]);
+    // A long text goes compressed, and its links lead to the text again.
+    linked(&mut bob, "give", json!({"id":"n.s","text":"a summary ".repeat(50),"zlib":true}));
+    let (lines, read) = follow(&mut ann, "ann");
+    assert!(has(&lines, "read n.t ") && has(&lines, "read n.s "), "{lines:?}");
+    assert_eq!(read.len(), 2);
+    // A judge is not sent to a text that it is not shown.
+    market.append("dispute n.s ann\n");
+    let mut judge = Agent::new(&market.0, &["--as", "judy"]);
+    let (lines, read) = follow(&mut judge, "judy");
+    assert!(has(&lines, "# only ann and bob are shown what n.s brought") && read.is_empty(), "{lines:?}");
+}
+
+#[test]
+fn the_named_maker_of_a_product_reads_its_part_and_nobody_else_does() {
+    let market = parts("private-named", "");
+    let nobody = |market: &Market| ["bob", "dan", "eve", "judy"].iter().all(|who| !is_shown(market, who, "n.t"));
+    assert!(nobody(&market), "nothing is ordered");
+    let mut ann = Agent::new(&market.0, &["--as", "ann"]);
+    ann.ok("want", json!({"id":"n.s","reward":10,"rules":"has sum","maker":"bob"}));
+    for _ in 0..2 {
+        // The second server starts from the files alone.
+        let mut bob = Agent::new(&market.0, &["--as", "bob"]);
+        assert_eq!(follow(&mut bob, "bob").1, [json!(TEXT)]);
+        assert_eq!(bob.ok("reads", json!({"ids":["n.t"],"revision":"snapshot"}))["items"], json!([TEXT]));
+        assert_eq!(bob.ok("claims", json!({"ids":["n.t"],"include_text":true}))["items"][0]["text"], TEXT);
+        assert!(!is_shown(&market, "eve", "n.t") && !is_shown(&market, "dan", "n.t"));
+    }
+    // It stays after the delivery, which is his. What he made is not shown to the maker of the part.
+    Agent::new(&market.0, &["--as", "bob"]).ok("give", json!({"id":"n.s","text":format!("sum {SECRET}")}));
+    assert!(is_shown(&market, "bob", "n.t") && !is_shown(&market, "cat", "n.s"));
+    market.append(&"day\n".repeat(20));
+    assert_eq!(market.once("phases", json!({"ids":["n.t","n.s"]}))["phases"], json!(["paid", "paid"]));
+    assert!(is_shown(&market, "bob", "n.t") && !is_shown(&market, "eve", "n.t"));
+}
+
+#[test]
+fn an_order_without_a_maker_shows_nothing_and_next_says_how() {
+    let market = parts("private-unnamed", "");
+    let mut ann = Agent::new(&market.0, &["--as", "ann"]);
+    let mut bob = Agent::new(&market.0, &["--as", "bob"]);
+    ann.ok("want", json!({"id":"n.s","reward":10,"rules":"has sum"}));
+    let (lines, read) = follow(&mut bob, "bob");
+    let why = "# n.t, the table from cat, is withheld from bob: n.s names no maker. ann can show it by an order that names bob";
+    assert!(lines.contains(&why.to_string()) && read.is_empty(), "{lines:?}");
+    let refused = bob.call("read", json!({"id":"n.t"}))["result"]["structuredContent"]["message"].take();
+    assert!(refused.as_str().unwrap().contains("Or ann shows it as a part, by an order"), "{refused}");
+    let how = "# n.s names no maker, so bob isn't shown n.t, the table; to show it: cancel_want n.s, then want n.1.s with maker bob";
+    assert!(next(&mut ann, "ann").contains(&how.to_string()));
+    // Exactly that.
+    ann.ok("cancel_want", json!({"id":"n.s"}));
+    ann.ok("want", json!({"id":"n.1.s","reward":10,"rules":"has sum","maker":"bob"}));
+    assert_eq!(follow(&mut bob, "bob").1, [json!(TEXT)]);
+    // Who takes an open order, or reserves one in a fund, was not named by its payer. The ledger still tells.
+    for (name, order, takes) in [
+        ("private-taken", "offer n.s ann 10\n", vec![("give", json!({"id":"n.s","text":"junk"}))]),
+        ("private-reserved", "", vec![("reserve_fund", json!({"fund":"f","request":"r"}))]),
+    ] {
+        let market = parts(name, order);
+        if order.is_empty() {
+            let mut ann = Agent::new(&market.0, &["--as", "ann"]);
+            ann.ok("want", json!({"id":"n.s","reward":60,"rules":"has sum"}));
+            let mut join = json!({"id":"n.s","fund":"f","target":50,"closes":2,"due":4});
+            join["commit_revision"] = ann.ok("join_fund", join.clone())["revision"].take();
+            ann.ok("join_fund", join);
+        }
+        let mut bob = Agent::new(&market.0, &["--as", "bob"]);
+        for (tool, args) in takes {
+            bob.ok(tool, args);
+        }
+        assert_eq!(bob.ok("claim", json!({"id":"n.s"}))["by"], "bob", "{name}");
+        assert!(follow(&mut bob, "bob").1.is_empty() && !is_shown(&market, "bob", "n.t"), "{name}");
+    }
+}
+
+#[test]
+fn a_stranger_gains_nothing_by_an_order_that_names_the_part() {
+    let market = parts("private-stranger", "");
+    let mut dan = Agent::new(&market.0, &["--as", "dan"]);
+    // In the need of ann, in one of his own, and as a buyer of an own part that he can read.
+    dan.ok("want", json!({"id":"n.s","reward":10,"rules":"has sum","maker":"bob"}));
+    dan.ok("publish_need", json!({"id":"d","wants":["summary"],"budget":50}));
+    dan.ok("want", json!({"id":"d.s","reward":10,"rules":"has sum","maker":"bob"}));
+    dan.ok("want", json!({"id":"n.t.s","reward":10,"rules":"has sum","maker":"bob"}));
+    dan.ok("want", json!({"id":"n.2.t","reward":10,"rules":"has own","maker":"cat"}));
+    Agent::new(&market.0, &["--as", "cat"]).ok("give", json!({"id":"n.2.t","text":"own"}));
+    assert!(!is_shown(&market, "dan", "n.t") && !is_shown(&market, "bob", "n.t"));
+    // Bob is shown the part of dan for the order of dan, and that alone.
+    assert_eq!(read(&market, &["--as", "bob"], "n.2.t")["value"], "own");
+    assert_eq!(follow(&mut Agent::new(&market.0, &["--as", "bob"]), "bob").1, [json!("own")]);
+}
+
+#[test]
+fn the_grant_ends_with_an_order_that_ends_without_a_delivery() {
+    let order = json!({"id":"n.s","reward":10,"rules":"has sum","maker":"bob"});
+    // Withdrawn at once, and withdrawn after bob let it pass.
+    for (days, phase) in [(0, "cancelled"), (3, "ignored")] {
+        let market = parts(&format!("private-ends-{days}"), "");
+        let mut ann = Agent::new(&market.0, &["--as", "ann"]);
+        let mut bob = Agent::new(&market.0, &["--as", "bob"]);
+        ann.ok("want", order.clone());
+        let page = bob.ok("reads", json!({"ids":["n.t"],"revision":"snapshot"}));
+        assert_eq!(page["items"], json!([TEXT]));
+        market.append(&"day\n".repeat(days));
+        assert!(is_shown(&market, "bob", "n.t"));
+        ann.ok("cancel_want", json!({"id":"n.s"}));
+        assert_eq!(market.once("phases", json!({"ids":["n.s"]}))["phases"], json!([phase]));
+        assert!(!has_secret(&bob.call("read", json!({"id":"n.t"}))), "{phase}");
+        // Nor by a page of the ledger as it was.
+        let old = json!({"ids":["n.t"],"revision":page["revision"]});
+        assert!(!has_secret(&bob.call("reads", old)), "{phase}");
+        assert!(follow(&mut bob, "bob").1.is_empty());
+    }
+}
+
+#[test]
+fn a_maker_cannot_choose_the_parts_after_it_was_named() {
+    let market = parts("private-after", "");
+    let mut ann = Agent::new(&market.0, &["--as", "ann"]);
+    let mut bob = Agent::new(&market.0, &["--as", "bob"]);
+    ann.ok("want", json!({"id":"n.late","reward":10,"rules":"has sum","maker":"bob"}));
+    let late = json!({"id":"late","takes":["table"],"gives":["summary"],"cost":10});
+    let said = bob.call("publish_product", late.clone());
+    assert!(text_of(&said).starts_with("order n.late names late already"), "{said}");
+    let mut batch = json!({"items":[late]});
+    batch["commit_revision"] = bob.ok("publish_many", batch.clone())["commit_revision"].take();
+    let said = bob.call("publish_many", batch);
+    assert!(text_of(&said).starts_with("order n.late names late already"), "{said}");
+    assert!(!is_shown(&market, "bob", "n.t"));
+    // Without inputs it shows nothing, and under a name that no order has it may take what it likes.
+    bob.ok("publish_product", json!({"id":"late","gives":["summary"],"cost":10}));
+    bob.ok("publish_product", json!({"id":"later","takes":["table"],"gives":["summary"],"cost":10}));
+    assert!(!is_shown(&market, "bob", "n.t"));
+}
+
+#[test]
+fn all_slots_of_a_router_are_one_reader() {
+    let market = parts("private-router", "offer n.s ann 10 bob\n");
+    for (who, is_reader) in [("ann", true), ("bob", true), ("dan", false)] {
+        let mut router = Agent::new(&market.0, &["--sessions", "3", "--as", who]);
+        for slot in 0..3 {
+            // What a slot says of itself changes nothing: no slot is kept from what another one may read.
+            for name in ["ann", "dan"] {
+                let client =
+                    json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":name,"version":"1"}});
+                router.send(slot, "initialize", client);
+                router.reply();
+                assert_eq!(has_secret(&router.on(slot, "read", json!({"id":"n.t"}))), is_reader, "{who} {slot} {name}");
+            }
+        }
+    }
 }
 
 /// Calls and bytes of one client, both ways, of what a server that knows nothing of #58 can be asked too.

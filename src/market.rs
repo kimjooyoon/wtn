@@ -6,6 +6,8 @@ use deals::{Claim, Ledger, Phase};
 use lines::{Document as _, Store};
 use needs::{Document, Held, Known, Statement};
 
+pub(crate) mod grants;
+
 pub const START: &str = "\
 wtn FOLDER wait WHO: blocks until WHO has new lines to ask here
 wtn FOLDER batch -: stdin lines in order; `# ` before a line = do it only if its condition holds, without the `# `; a last `wait WHO` blocks for what is next
@@ -77,6 +79,8 @@ const SAID: usize = 3;
 const POOR: usize = 3;
 const RULES: usize = 300;
 const WAITING: usize = 5;
+// How many orders of its own a payer is reminded of.
+const OWN: usize = 256;
 
 const COUNTED: i64 = 100;
 
@@ -84,6 +88,8 @@ pub struct Market {
     pub needs: Store<Document>,
     pub deals: Store<Ledger>,
     pub(crate) idle: crate::wait::Idle,
+    /// Where the ledger is.
+    pub(crate) file: String,
 }
 
 impl Market {
@@ -101,6 +107,7 @@ impl Market {
             idle: crate::wait::Idle::at(folder),
             needs: Store::new(&format!("{folder}/market.needs")),
             deals: Store::new(&format!("{folder}/market.deals")),
+            file: format!("{folder}/market.deals"),
         }
     }
 
@@ -373,13 +380,23 @@ impl Market {
     }
 
     pub fn next(&mut self, who: &str, shown: usize) -> Result<String, String> {
+        self.next_for(who, shown, false)
+    }
+
+    /// As `next`, for one who reads through MCP only: nothing that `read` refuses there is suggested.
+    pub(crate) fn next_guarded(&mut self, who: &str, shown: usize) -> Result<String, String> {
+        self.next_for(who, shown, true)
+    }
+
+    fn next_for(&mut self, who: &str, shown: usize, is_guarded: bool) -> Result<String, String> {
         if who.is_empty() {
             return Err("next needs a name".into());
         }
         let deals = self.deals.read()?;
         let document = self.needs.ready(["gaps"])?;
         let mut lines = Vec::new();
-        let _ = Actions::new(deals, document).for_agent(who, shown, None, |line| {
+        let guard = is_guarded.then_some(self.file.as_str());
+        let _ = Actions { guard, ..Actions::new(deals, document) }.for_agent(who, shown, None, |line| {
             lines.push(line);
             ControlFlow::Continue(())
         });
@@ -401,11 +418,38 @@ pub(crate) struct Actions<'a> {
     deals: &'a Ledger,
     needs: &'a Document,
     hints: HashMap<lines::Name, Option<String>>,
+    /// The file of the ledger, if a text is shown only to those who may read it.
+    guard: Option<&'a str>,
 }
 
 impl<'a> Actions<'a> {
     pub(crate) fn new(deals: &'a Ledger, needs: &'a Document) -> Self {
-        Self { deals, needs, hints: HashMap::new() }
+        Self { deals, needs, hints: HashMap::new(), guard: None }
+    }
+
+    /// The orders of `who` that name no maker, though a product that takes something they have is meant.
+    fn unnamed(&self, who: &str) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (_, id, claim) in self.deals.list(&format!("mine {who}"), "").take(OWN) {
+            let (need, product) = parts(&id);
+            if claim.phase != Phase::Offered || !claim.by.is_empty() || product.is_empty() {
+                continue;
+            }
+            let Some(by) = self.needs.get(product, |product, _| lines::Name::from(product.by)) else { continue };
+            let named = Claim { by, ..claim };
+            let mut inputs = Inputs::default();
+            let inputs = inputs.resolve(self.needs, self.deals, &id, &named).iter();
+            let given = inputs.filter_map(|(thing, input)| Some((thing, input.as_ref()?)));
+            for (thing, (from, _)) in given.filter(|(_, (_, input))| input.content.is_some()) {
+                let is_free = |round: &u64| !self.deals.has(&format!("{need}.{round}.{product}"));
+                let round = (1..).find(is_free).unwrap_or_default();
+                lines.push(format!(
+                    "# {id} names no maker, so {} isn't shown {from}, the {thing}; to show it: cancel_want {id}, then want {need}.{round}.{product} with maker {}",
+                    named.by, named.by
+                ));
+            }
+        }
+        lines
     }
 
     fn personal_needs<'b>(&'b self, who: &'b str) -> impl Iterator<Item = String> + 'b {
@@ -501,6 +545,7 @@ impl<'a> Actions<'a> {
         let todo = deals::todo(deals, who);
         let told = notifications.unwrap_or_default();
         let mut prior = Inputs::default();
+        let mut granted = self.guard.map(|file| grants::Granted::new(who, deals, needs, file));
         let line = |(event, why): (String, String)| -> Vec<String> {
             let id = event.split(' ').nth(1).unwrap_or_default();
             let need = parts(id).0;
@@ -514,8 +559,10 @@ impl<'a> Actions<'a> {
             };
             let done = event.strip_prefix("claim ");
             let early = who == claim.payer && deals.day < Ledger::due(&claim);
+            let is_unnamed = granted.is_some() && done.is_some() && claim.by.is_empty();
+            let taken = if is_unnamed { Claim { by: who.into(), ..claim.clone() } } else { Claim::default() };
             let inputs = if claim.phase == Phase::Offered && (done.is_some() || early) {
-                prior.resolve(needs, deals, id, &claim)
+                prior.resolve(needs, deals, id, if is_unnamed { &taken } else { &claim })
             } else {
                 &[]
             };
@@ -540,7 +587,11 @@ impl<'a> Actions<'a> {
                         String::new()
                     }
                 };
+                let mut may_read = |from: &str| granted.as_mut().is_none_or(|granted| granted.has(from) == Ok(true));
                 let inputs = inputs.map(|(thing, (from, input))| match input.content {
+                    Some(_) if input.by != who && !may_read(from) => {
+                        withheld((thing, from, input), who, id, &claim.payer)
+                    }
                     Some(_) => format!("read {from} # the {thing} from {}, for {id}{}", input.by, wrong(from, input)),
                     None => format!("# {} says that {thing} is there, without a text: {from}", input.by),
                 });
@@ -557,7 +608,11 @@ impl<'a> Actions<'a> {
                 return Vec::new();
             }
             let given = Some(&claim).filter(|claim| claim.content.is_some() && !event.starts_with("refute "));
-            let given = given.map(|claim| format!("read {id} # what {} gave", claim.by));
+            let is_shown = granted.is_none() || claim.payer == who || claim.by == who;
+            let given = given.map(|claim| match is_shown {
+                true => format!("read {id} # what {} gave", claim.by),
+                false => format!("# only {} and {} are shown what {id} brought: ask them", claim.payer, claim.by),
+            });
             let line = format!("{}add {event} # {why}", if event.starts_with("cancel ") { "" } else { "# " });
             wanted().into_iter().chain(given).chain([line]).collect()
         };
@@ -601,6 +656,21 @@ impl<'a> Actions<'a> {
         for (id, claim) in deals.ranked_proof_offers(who).take(shown) {
             ranked += 1;
             assigned += usize::from(claim.by == who);
+            if let Some(file) = self.guard
+                && id.contains('.')
+            {
+                let mut granted = grants::Granted::new(who, deals, needs, file);
+                let taken = Claim { by: who.into(), ..deals.find(&id).unwrap_or_default() };
+                for (thing, input) in Inputs::default().resolve(needs, deals, &id, &taken) {
+                    let Some((from, input)) = input else { continue };
+                    if input.content.is_some() {
+                        emit(match input.by == who || granted.has(from) == Ok(true) {
+                            true => format!("read {from} # the {thing} from {}, for {id}", input.by),
+                            false => withheld((thing, from, input), who, &id, claim.payer),
+                        })?;
+                    }
+                }
+            }
             emit(self.proof_line(&id, who, &claim, told))?;
         }
         if notifications.is_some() && ranked == shown {
@@ -615,6 +685,9 @@ impl<'a> Actions<'a> {
             .filter(|(_, claim)| claim.content.is_some() && !claim.proof.is_empty());
         for (id, claim) in came.take(personal) {
             emit(format!("read {id} # it came from {}", claim.by))?;
+        }
+        if self.guard.is_some() {
+            self.unnamed(who).into_iter().take(personal).try_for_each(&mut emit)?;
         }
 
         let mut has = has(deals, who);
@@ -1163,6 +1236,13 @@ impl Inputs {
             })
             .unwrap_or_default()
     }
+}
+
+fn withheld((thing, from, input): (&str, &str, &Source), who: &str, id: &str, payer: &str) -> String {
+    format!(
+        "# {from}, the {thing} from {}, is withheld from {who}: {id} names no maker. {payer} can show it by an order that names {who}",
+        input.by
+    )
 }
 
 fn part(document: &Document, id: &str, maker: &str) -> Option<String> {
