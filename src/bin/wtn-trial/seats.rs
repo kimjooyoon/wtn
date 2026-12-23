@@ -76,7 +76,8 @@ fn locked(reader: &mut Server, ids: &[&str]) -> Result<u64> {
 }
 
 fn maker(run: &Run, secret: &Secret, reader: &mut Server) -> Result<Value> {
-    let is_mine = |line: &&str| matches!(line.split(' ').collect::<Vec<_>>()[..], ["prove" | "reuse", _, by, _] if by == MAKER);
+    let is_mine =
+        |line: &&str| matches!(line.split(' ').collect::<Vec<_>>()[..], ["prove" | "reuse", _, by, _] if by == MAKER);
     let sold: Vec<&str> = run.ledger.lines().filter(is_mine).filter_map(|line| line.split(' ').nth(1)).collect();
     let sales = paid(reader, &sold)?;
     let asked = run.ledger.lines().filter_map(|line| line.strip_prefix("offer ")).filter_map(|line| {
@@ -89,7 +90,9 @@ fn maker(run: &Run, secret: &Secret, reader: &mut Server) -> Result<Value> {
             .ok()
             .and_then(|asked| serde_json::from_str(&asked).ok())
             .unwrap_or_default();
-        call["channel"] == "lab" && !is_refused(call) && asked["text"].as_str().is_some_and(|text| secret.is_right(text))
+        call["channel"] == "lab"
+            && !is_refused(call)
+            && asked["text"].as_str().is_some_and(|text| secret.is_right(text))
     };
     let checked = run.calls.iter().position(|call| is_checked(&call));
     let first = run.calls.iter().position(|call| text(call, "wrote").lines().any(|line| is_mine(&line)));
@@ -167,7 +170,8 @@ pub fn market(kind: &Case, ledger: &str, verdicts: &[Value], reader: &mut Server
         }));
     }
     let most = raised(ledger);
-    let taken: BTreeSet<&str> = ledger.lines().filter_map(|line| line.strip_prefix("reserve ")?.split(' ').next()).collect();
+    let taken: BTreeSet<&str> =
+        ledger.lines().filter_map(|line| line.strip_prefix("reserve ")?.split(' ').next()).collect();
     let orders: BTreeMap<&str, &str> = joined(ledger).map(|(id, _, fund)| (id, fund)).collect();
     let is_paid = |id: &str| ledger.lines().any(|line| line.starts_with(&format!("prove {id} {} ", shared::MILL)));
     let delivered = orders.iter().filter(|(id, fund)| taken.contains(*fund) && is_paid(id)).count();

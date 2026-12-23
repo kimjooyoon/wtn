@@ -142,7 +142,8 @@ fn review(keeper: &Keeper, id: &str, text: &str, parents: &Value) -> Result<Valu
         json!({"name":input,"check":method,"input":input,"environment":"device-7",
             "scope":if *is_right { "tested" } else { "failed" },"evidence":log})
     };
-    let mut args = json!({"id":id,"text":text,"conditions":judged.iter().enumerate().map(condition).collect::<Vec<_>>()});
+    let mut args =
+        json!({"id":id,"text":text,"conditions":judged.iter().enumerate().map(condition).collect::<Vec<_>>()});
     if parents.as_array().is_some_and(|parents| !parents.is_empty()) {
         args["parents"] = parents.clone();
     }
