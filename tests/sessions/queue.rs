@@ -142,7 +142,8 @@ fn a_flooding_slot_is_told_at_once_and_the_others_get_their_turns() {
     let held = hold(&dir);
     let run = trade(&mut mcp, &jobs, give, true, |_| drop(held));
     assert!((EACH..=EACH + 1).contains(&run.most) && run.over == 0, "{} {}", run.most, run.over);
-    assert!(run.refused.len() >= 100 - EACH - 1);
+    // Each is told its own time to come again, so they don't all come for the one place that frees.
+    assert!((100 - EACH - 1..1000).contains(&run.refused.len()), "{} refused", run.refused.len());
     assert_eq!((run.answers.len(), run.failed(), once(&dir)), (108, 0, 108));
     // The request that ran, then two rounds of all five slots.
     let last = run.answers.iter().rposition(|a| a.slot != 0).unwrap();
@@ -293,17 +294,18 @@ fn report(name: &str, runs: &[Run], dirs_once: usize, asked: usize) {
 fn flood_run(name: &str, more: impl Fn() -> String) {
     under("shared", 1, 9, 1, "offer-to-paid");
     let jobs = flood(200, 8, 4);
-    let (mut runs, mut paid_once) = (Vec::new(), 0);
+    let (mut runs, mut paid_once, mut peak) = (Vec::new(), 0, 0);
     for at in 0..REPEATS {
         let dir = Dir::new(&format!("{name}-{at}"));
         dir.write(&(offered(&jobs) + &more()));
         let mut mcp = router(&dir, 9, &["--as", "m"]);
         let held = hold(&dir);
         runs.push(trade(&mut mcp, &jobs, give, true, |_| drop(held)));
-        measured(&format!("{name}.peak"), mcp.close(), "KiB/process");
+        peak = peak.max(mcp.close());
         paid_once += once(&dir);
         adds_up(&dir);
     }
+    measured(&format!("{name}.peak"), peak, "KiB/process");
     for (who, flooder) in [("flooder", true), ("others", false)] {
         let took: Vec<_> = runs.iter().flat_map(|r| r.took(|a| (a.slot == 0) == flooder)).collect();
         for percent in [50, 95, 99] {

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 // What one slot may have waiting. One request of any allowed size always fits an empty queue.
 const EACH: usize = 32;
 const BYTES: usize = LIMIT;
+const LONGEST: Duration = Duration::from_secs(60);
 
 struct Turns<T> {
     slots: Vec<(usize, VecDeque<(usize, T)>)>,
@@ -87,6 +88,8 @@ struct State {
     noticed: bool,
     began: Option<Instant>,
     each: Duration,
+    // For each slot, when the last request refused was told to come again.
+    free: Vec<Instant>,
 }
 
 /// What the slots of a router asked and nobody began yet. A second thread fills it, so a full
@@ -98,7 +101,14 @@ pub(super) struct Inbox {
 
 impl Inbox {
     pub(super) fn open(slots: usize) -> Arc<Self> {
-        let state = State { turns: Turns::new(slots), end: None, noticed: false, began: None, each: Duration::ZERO };
+        let state = State {
+            turns: Turns::new(slots),
+            end: None,
+            noticed: false,
+            began: None,
+            each: Duration::ZERO,
+            free: vec![Instant::now(); slots],
+        };
         let inbox = Arc::new(Self { state: Mutex::new(state), changed: Condvar::new() });
         let filled = inbox.clone();
         std::thread::spawn(move || {
@@ -135,12 +145,21 @@ impl Inbox {
             self.changed.notify_one();
             return Ok(());
         }
-        // A place frees at the next turn of this slot.
-        let each = state.each.max(state.began.map_or(Duration::ZERO, |began| began.elapsed()));
-        let turn = each * state.turns.ring.len() as u32;
+        // A turn of this slot frees one place, so each refused request is told a turn of its own.
+        let now = Instant::now();
+        let each = state.each.max(state.began.map_or(Duration::ZERO, |began| now - began));
+        let each = each.clamp(Duration::from_millis(1), LONGEST);
+        let last = state.free[slot].max(now);
+        // Once the others have nothing left, every request that runs is a turn.
+        let others =
+            state.turns.slots.iter().map(|(_, own)| own.len()).sum::<usize>() - state.turns.slots[slot].1.len();
+        let turn = last + each * state.turns.ring.len() as u32;
+        let free = turn.min(last.max(now + each * others as u32) + each).min(now + LONGEST);
+        state.free[slot] = free;
         drop(state);
         let mut refusal = error(&id, -32000, "saturated");
-        refusal["error"]["data"] = json!({"retryable":true,"after_ms":(turn.as_millis() as u64).clamp(1, 60_000)});
+        let after = ((free - now).as_millis() as u64).max(1);
+        refusal["error"]["data"] = json!({"retryable":true,"after_ms":after});
         Err(refusal)
     }
 
