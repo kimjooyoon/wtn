@@ -17,6 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: kimjooyoon/formal@main
       # The first answer to a run of another team, also where something else has failed: accepted, or refused with a reason.
       - if: ${{ !cancelled() }}
@@ -25,3 +26,9 @@ jobs:
         run: |
           cargo build --locked --quiet --config profile.dev.debug=false --bins
           target/debug/wtn-trial check
+      # This runs the code of the request, so it proves nothing to who merges: they run it from a clean build of main.
+      - if: ${{ !cancelled() }}
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        run: |
+          if [ -n "$BASE" ]; then target/debug/wtn-credit check "$BASE" HEAD; else target/debug/wtn-credit replay; fi

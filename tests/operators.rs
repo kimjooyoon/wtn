@@ -1,6 +1,8 @@
 // #16, #19, #29, #42: scripted operators go through the same command as an agent under trial, so that the judge is known
 // to tell a right run from a wrong one before any model runs.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "operators/credit.rs"]
+mod credit;
 #[path = "operators/outside.rs"]
 mod outside;
 #[path = "contributions/sdk.rs"]
