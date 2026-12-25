@@ -51,7 +51,7 @@ fn link(blocks: &str, block: &[u8]) -> String {
 
 impl Checked {
     /// What was checked of exactly the blocks that are here, or nothing.
-    pub fn read(node: &Path, chain: &Chain, genesis: &[u8], count: u64) -> Result<Self> {
+    pub fn read(node: &Path, chain: &Chain, genesis: &[u8]) -> Result<Self> {
         let start = digest(CHECKER, (RULES, deals::hash(genesis)))?;
         let none = Self {
             height: 0,
@@ -64,9 +64,6 @@ impl Checked {
         let Ok((sum, kept)) = serde_json::from_slice::<(String, Self)>(&kept) else { return Ok(none) };
         if kept.start != start || sum != digest(CHECKER, &kept)? {
             return Ok(none);
-        }
-        if kept.height > count {
-            return Err("missing_data".into());
         }
         let mut blocks = start;
         for height in 1..=kept.height {

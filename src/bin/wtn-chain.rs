@@ -628,7 +628,7 @@ fn run(node: &Path, args: &[String], (input, output): Io) -> Result<String> {
             fs::remove_dir_all(path)?;
         }
     }
-    let checked = Checked::read(node, &chain, &genesis, count)?;
+    let checked = Checked::read(node, &chain, &genesis)?;
     if matches!(command, "certificate" | "start" | "next" | "accuse" | "evidence") {
         chain.has_states()?;
     }

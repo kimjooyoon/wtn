@@ -340,17 +340,65 @@ fn a_validator_votes_only_for_the_state_that_it_found_itself() {
     assert_eq!(with(&|b| b.events[1] = b.events[1].replace("grant cy 400", "grant cy 401")), "invalid_signature");
     assert_eq!(with(&|b| b.events[0] += "need x by ann wants y\n"), "other_state");
     assert_eq!(with(&|b| b.events[1] += broken), "invalid_signature");
+    assert_eq!(with(&|b| b.events[1] += &"\n".repeat(LINES)), "split_the_proposal");
     let mut bad = good.clone();
     bad.votes = parsed(&net.collude(good.clone())).votes;
     bad.votes[1].1 = bad.votes[0].1.clone();
     assert_eq!(code(vote(&bad)), "invalid_vote");
     assert!(!net.nodes[0].join("1.vote").exists(), "a vote for what was refused");
+    let outsider = SigningKey::from_bytes(&[7; 32]);
+    let signature = outsider.sign(good.certificate().unwrap().id().unwrap().as_bytes());
+    let who = lines::to_hex(outsider.verifying_key().as_bytes());
+    assert_eq!(
+        with(&|b| b.votes = vec![(who.clone(), lines::to_hex(&signature.to_bytes()))]),
+        "unknown_or_duplicate_voter"
+    );
+    // Left by an ended process that had the number of this one.
+    fs::write(net.nodes[0].join(format!(".pending-{}", std::process::id())), "").unwrap();
     let voted = parsed(&vote(&good).unwrap());
     assert_eq!(voted.votes.len(), 1);
     assert_eq!(fs::read_to_string(net.nodes[0].join("1.vote")).unwrap(), good.certificate().unwrap().id().unwrap());
     // One vote for each height, also after what would be a better block.
     net.deal("pay ann bob 5");
     assert_eq!(code(vote(&parsed(&net.propose().unwrap()))), "voted_for_another_block");
+}
+
+#[test]
+fn what_validators_sign_names_every_part_of_a_block() {
+    let (net, _) = Net::new("signed");
+    let chain = net.chain();
+    let good = parsed(&net.collude(parsed(&net.propose().unwrap()))).certificate().unwrap();
+    good.check(&chain).unwrap();
+    let zeros = "0".repeat(64);
+    let changes: [&dyn Fn(&mut Certificate); 6] = [
+        &|it| it.height += 1,
+        &|it| it.parent = zeros.clone(),
+        &|it| it.events = zeros.clone(),
+        &|it| it.state.as_mut().unwrap().needs.0 += 1,
+        &|it| it.state.as_mut().unwrap().needs.1 = zeros.clone(),
+        &|it| it.state.as_mut().unwrap().deals = zeros.clone(),
+    ];
+    for (i, change) in changes.iter().enumerate() {
+        let mut other = good.clone();
+        change(&mut other);
+        assert_eq!(other.check(&chain).unwrap_err().to_string(), "invalid_vote", "{i}");
+    }
+}
+
+#[test]
+fn a_fault_names_only_who_signed_both() {
+    let net = Net::empty("four", 4);
+    net.open();
+    let pin = net.init(&format!("init {}", net.market().display()));
+    let block = parsed(&net.propose().unwrap());
+    let mut other = block.clone();
+    other.events[0] += "# another\n";
+    let mut certificates = [block, other].map(|block| parsed(&net.collude(block)).certificate().unwrap());
+    certificates[0].votes.remove(0);
+    certificates[1].votes.remove(3);
+    let both: Vec<_> = certificates[0].votes[..2].iter().map(|(who, _)| who.clone()).collect();
+    let evidence = Evidence { genesis: net.chain().genesis, certificates };
+    assert_eq!(evidence.judge(&pin).unwrap()["both"], json!(both));
 }
 
 /// A block whose state is right, whoever may not want its lines.
@@ -515,7 +563,10 @@ fn a_damaged_stale_or_foreign_cache_never_leads_to_another_answer() {
                 Some(wrong) => fs::write(mine.join(name), wrong).unwrap(),
                 None => fs::remove_file(mine.join(name)).unwrap(),
             }
-            check(&format!("{} {:?}", name.display(), wrong.map(|wrong| wrong.len())));
+            check(&format!("{} {:?}", name.display(), wrong.as_ref().map(Vec::len)));
+            if name.extension().is_some_and(|end| end == "lines") && wrong.is_some() {
+                assert_ne!(fs::read(mine.join(name)).ok(), wrong, "a snapshot that nobody checked");
+            }
         }
         for from in [&stale, &other.nodes[1]] {
             copy(node, &mine);
@@ -537,6 +588,26 @@ fn a_damaged_stale_or_foreign_cache_never_leads_to_another_answer() {
     record["head"] = json!("0".repeat(64));
     fs::write(mine.join("work/checked"), json!(["0".repeat(64), record]).to_string()).unwrap();
     check("a changed record");
+    // It is bound to the rules, the genesis and each block.
+    let rules = ["wtn-checked-1", include_str!("../../../Cargo.lock"), deals::Ledger::SOURCE, needs::Document::SOURCE];
+    let start = digest(rules[0], (rules, deals::hash(&fs::read(node.join("genesis")).unwrap()))).unwrap();
+    let blocks = (1..=4).fold(start, |blocks, height| {
+        let block = deals::hash(&fs::read(node.join(format!("{height}.block"))).unwrap());
+        deals::hash(format!("{blocks}{block}").as_bytes())
+    });
+    let kept: Value = serde_json::from_slice(&fs::read(node.join("work/checked")).unwrap()).unwrap();
+    assert_eq!(kept[1]["blocks"], blocks);
+    copy(node, &mine);
+    fs::copy(other.nodes[1].join("genesis"), mine.join("genesis")).unwrap();
+    assert_eq!(code(call(&mine, "status", "")), "other_chain");
+    // Another chain may be longer.
+    for _ in 0..2 {
+        other.deal("day");
+        other.block();
+    }
+    copy(node, &mine);
+    copy(&other.nodes[1].join("work"), &mine.join("work"));
+    check("all of a longer chain");
     // It knows of a block that isn't here.
     copy(&stale, &mine);
     copy(&ahead.join("work"), &mine.join("work"));
@@ -790,6 +861,15 @@ fn a_reader_tells_what_is_missing_from_what_is_wrong() {
     middle["certificate"] = json!(parsed(&net.collude(block)).certificate().unwrap());
     middle["checkpoint"] = json!(BASE64_STANDARD.encode(at.bytes()));
     assert_eq!(code(follow(middle.to_string())), "unfinished");
+    // And nobody who is honest would say such a state.
+    let chain = net.chain();
+    let mut work = Work::beside(&net.nodes[0], &chain).unwrap();
+    work.take(1).unwrap();
+    let mut holder = work.whole().unwrap();
+    for line in text[length..].lines().take(9) {
+        holder.step(&deals::Step::Line(line.into())).unwrap();
+    }
+    assert_eq!(work.state(&holder).err().unwrap().to_string(), "unfinished");
 }
 
 #[test]
@@ -880,6 +960,12 @@ fn only_as_many_steps_are_kept_as_there_is_room_for() {
     fs::remove_dir_all(node.join("work")).unwrap();
     assert_eq!(call(node, "next 1 67", "").unwrap(), next);
     assert_eq!(kept(node), 64);
+    // All the room is for the last one.
+    let last = files(&node.join("work")).into_iter().rfind(|path| path.display().to_string().ends_with("67.steps"));
+    File::options().write(true).open(last.unwrap()).unwrap().set_len(64 << 20).unwrap();
+    net.deal("pay ann bob 5");
+    net.block();
+    assert_eq!(kept(node), 1);
 }
 
 #[test]
@@ -895,6 +981,8 @@ fn the_largest_roster_fits_and_versions_do_not_mix() {
 
     let genesis: Value = serde_json::from_slice(&fs::read(net.nodes[0].join("genesis")).unwrap()).unwrap();
     assert_eq!(genesis["state"], STATE);
+    let parsed: Genesis = serde_json::from_value(genesis.clone()).unwrap();
+    assert_eq!(digest("wtn-chain-v2", parsed).unwrap(), pin, "a digest of its own domain");
     assert!(deals::Checkpoint::default().bytes().starts_with(b"Cdeals 1\n"), "STATE needs another name");
     let (old, new) = (net.dir.join("old"), &net.nodes[0]);
     let block = call(new, "export 1", "").unwrap();

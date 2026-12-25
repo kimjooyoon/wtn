@@ -72,9 +72,9 @@ attack src/bin/wtn-chain.rs: take a block with any number of lines
 - || self.state.is_some() && self.events[1].matches('\n').count() > LINES
 + || false
 
-attack src/bin/wtn-chain.rs: vote for the state that the proposer names
-- if block.state != Some(work.state(&holder)?) {
-+ if false {
+attack src/bin/wtn-chain/work.rs: vote for the state that the proposer names
+- self.state(&holder)? == *state;
++ self.state(&holder).is_ok();
 
 attack src/bin/wtn-chain.rs: sign before the vote is written down
 - if !node.join(&name).try_exists()? {
@@ -134,13 +134,21 @@ attack src/bin/wtn-chain/work.rs: take the work of another genesis or of other r
 - if kept.start != start || sum != digest(CHECKER, &kept)? {
 + if sum != digest(CHECKER, &kept)? {
 
+attack src/bin/wtn-chain/work.rs: keep work for another genesis
+- digest(CHECKER, (RULES, deals::hash(genesis)))?;
++ digest(CHECKER, RULES)?;
+
+attack src/bin/wtn-chain/work.rs: keep work for other rules
+- digest(CHECKER, (RULES, deals::hash(genesis)))?;
++ digest(CHECKER, deals::hash(genesis))?;
+
 attack src/bin/wtn-chain/work.rs: take a damaged record
 - if kept.start != start || sum != digest(CHECKER, &kept)? {
 + if kept.start != start {
 
 attack src/bin/wtn-chain/work.rs: do not say that blocks are gone
-- if kept.height > count {
-+ if false {
+- ErrorKind::NotFound => "missing_data".into(),
++ ErrorKind::NotFound => Error::from(why),
 
 attack src/bin/wtn-chain/work.rs: take other lines than those that were checked
 - if !is_same(name, &text.1) {
@@ -242,12 +250,6 @@ attack src/bin/wtn-chain/light.rs: do not say that a line needs the whole
 attack src/bin/wtn-chain/light.rs: end a block with work left
 - while !self.at.is_finished() {
 + while false {
-
-attack src/bin/wtn-chain/light.rs: take a line that is in no block
-- if self.step("", input)? {
--                 return Err("no_such_step".into());
--             }
-+ self.step("", input)?;
 
 attack src/bin/wtn-chain/light.rs: read lines of any length
 - if line.len() as u64 > limit {

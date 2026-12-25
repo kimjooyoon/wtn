@@ -150,9 +150,7 @@ impl Reader {
             while !self.step(line.trim_end_matches('\n'), input)? {}
         }
         while !self.at.is_finished() {
-            if self.step("", input)? {
-                return Err("no_such_step".into());
-            }
+            self.step("", input)?;
         }
         let length = self.state()?.needs.0.checked_add(block.events[0].len() as u64).ok_or("too_large")?;
         self.needs.update(&block.events[0]);

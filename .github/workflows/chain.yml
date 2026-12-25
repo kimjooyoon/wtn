@@ -44,7 +44,7 @@ jobs:
         with:
           sha256: d52905f5de033990ceabaf813063b927dc9100224d52277a0420eedaa57c2d4d
           run: |
-            # The last commit whose chain has no states.
-            git worktree add -q target/before c072231b8f550103e23bca4ef1d65d9d61a34ebe
+            # The last commit whose chain has no states. The cache may have it.
+            [ -d target/before ] || git worktree add -q target/before c072231b8f550103e23bca4ef1d65d9d61a34ebe
             (cd target/before && cargo build --locked --release --bin wtn-chain)
             WTN_CHAIN_BEFORE=target/before/target/release/wtn-chain cargo test --locked --release --test chain_cost -- --ignored --nocapture
