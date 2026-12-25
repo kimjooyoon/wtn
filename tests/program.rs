@@ -105,8 +105,9 @@ fn nothing_prints_prose() {
         assert!(PRINTS.contains(&(name, line)), "{name} prints {line}");
     }
     assert_eq!(printed.len(), PRINTS.len());
-    let chain = std::fs::read_to_string(source.join("bin/wtn-chain.rs")).unwrap();
-    let chain = chain.split("#[test]").next().unwrap();
+    let chain = ["wtn-chain.rs", "wtn-chain/light.rs", "wtn-chain/work.rs"]
+        .map(|name| std::fs::read_to_string(source.join("bin").join(name)).unwrap())
+        .concat();
     for start in ["Err(\"", "ok_or(\"", "map_err(|_| \""] {
         for code in chain.split(start).skip(1).map(|rest| rest.split('"').next().unwrap()) {
             assert!(code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'), "{code}");

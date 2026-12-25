@@ -2,20 +2,42 @@
 #[global_allocator]
 static MEMORY: wtn::pages::Pages<{ 32 << 10 }> = wtn::pages::Pages;
 
+/// Where a test ends the process, to see what a crash at this point leaves.
+macro_rules! mark {
+    () => {
+        #[cfg(test)]
+        crate::tests::mark();
+    };
+}
+
+#[path = "wtn-chain/light.rs"]
+mod light;
+#[cfg(test)]
+#[path = "wtn-chain/tests.rs"]
+mod tests;
+#[path = "wtn-chain/work.rs"]
+mod work;
+
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use light::{Evidence, Start};
 use serde::{Deserialize, Serialize};
+use work::{Checked, Work, block_bytes};
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Io<'a> = (&'a mut dyn BufRead, &'a mut dyn Write);
+type Error = Box<dyn std::error::Error>;
+type Result<T> = std::result::Result<T, Error>;
 const FILES: [&str; 2] = ["market.needs", "market.deals"];
 const LIMIT: u64 = 4 * 1024 * 1024;
-const CALLS: [&str; 13] = [
+/// Each line of the ledger is a step with a witness, also if it is empty: more than its bytes cost.
+const LINES: usize = 1 << 14;
+const CALLS: [&str; 20] = [
     "key",
     "init MARKET PUBLIC_KEY...",
     "init-fixed MARKET PUBLIC_KEY...",
@@ -29,18 +51,28 @@ const CALLS: [&str; 13] = [
     "status [EXPECTED_HEAD]",
     "restore NEW_FOLDER [EXPECTED_HEAD]",
     "export HEIGHT",
+    "certificate HEIGHT",
+    "start [HEIGHT]",
+    "next HEIGHT [LAST]",
+    "accuse",
+    "evidence HEIGHT",
+    "follow GENESIS",
+    "judge GENESIS",
 ];
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Genesis {
     validators: BTreeSet<String>,
     roots: [String; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fixed: Option<Allocation>,
+    /// What each block says of the state after it. Without it this is a chain of the first version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Allocation {
     ledger_hash: String,
@@ -49,18 +81,68 @@ struct Allocation {
     agents: Option<[String; 2]>,
 }
 
-#[derive(Serialize, Deserialize)]
+/// The state after a block, and whose block it is: validators may have more than one chain.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Block {
+struct State {
+    genesis: String,
+    /// The length of the text and its SHA-256. No part of it can be checked by itself.
+    needs: (u64, String),
+    /// `deals::Checkpoint::hash`.
+    deals: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Block<Events = [String; 2]> {
     height: u64,
     parent: String,
-    events: [String; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state: Option<State>,
+    events: Events,
     votes: Vec<(String, String)>,
 }
 
-const DOMAIN: &str = "wtn-chain-v1";
-fn digest(value: impl Serialize) -> Result<String> {
-    Ok(wtn::json_digest((DOMAIN, value))?.0)
+/// A block with the digest of its events in place of them. That is what validators sign.
+type Certificate = Block<String>;
+
+const V1: &str = "wtn-chain-v1";
+const V2: &str = "wtn-chain-v2";
+/// `deals::Checkpoint` of the form 1, and the length and SHA-256 of the text of needs.
+const STATE: &str = "deals-1 needs-sha256";
+
+fn digest(domain: &str, value: impl Serialize) -> Result<String> {
+    Ok(wtn::json_digest((domain, value))?.0)
+}
+
+struct Chain {
+    genesis: Genesis,
+    id: String,
+}
+
+impl Chain {
+    fn new(genesis: Genesis) -> Result<Self> {
+        let domain = match genesis.state.as_deref() {
+            None => V1,
+            Some(STATE) => V2,
+            Some(_) => return Err("unknown_state_form".into()),
+        };
+        Ok(Self { id: digest(domain, &genesis)?, genesis })
+    }
+
+    /// From somebody else, for who knows its digest.
+    fn pinned(genesis: Genesis, pin: &str) -> Result<Self> {
+        let chain = Self::new(genesis)?;
+        if chain.id != pin {
+            return Err("other_chain".into());
+        }
+        chain.has_states()?;
+        Ok(chain)
+    }
+
+    fn has_states(&self) -> Result<()> {
+        if self.genesis.state.is_some() { Ok(()) } else { Err("only_in_v2".into()) }
+    }
 }
 
 fn bytes<const N: usize>(s: &str) -> Result<[u8; N]> {
@@ -93,12 +175,18 @@ fn bounded(reader: impl Read) -> Result<Vec<u8>> {
 
 fn publish(node: &Path, name: &str, data: &[u8]) -> Result<()> {
     let tmp = node.join(format!(".pending-{}", std::process::id()));
+    // Of an earlier process with this number, which was ended.
+    let _ = fs::remove_file(&tmp);
     let mut file = File::options().write(true).create_new(true).mode(0o600).open(&tmp)?;
     let result = (|| -> Result<()> {
+        mark!();
         file.write_all(data)?;
+        mark!();
         file.sync_all()?;
         fs::hard_link(&tmp, node.join(name))?;
+        mark!();
         File::open(node)?.sync_all()?;
+        mark!();
         Ok(())
     })();
     fs::remove_file(tmp)?;
@@ -110,8 +198,57 @@ fn signing_key(node: &Path) -> Result<SigningKey> {
     Ok(SigningKey::from_bytes(&secret))
 }
 
+impl<Events> Block<Events> {
+    fn check_votes(&self, genesis: &Genesis, id: &str, finalizing: bool) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for (who, signature) in &self.votes {
+            if !genesis.validators.contains(who) || !seen.insert(who) {
+                return Err("unknown_or_duplicate_voter".into());
+            }
+            let signed = public(who)?.verify_strict(id.as_bytes(), &Signature::from_bytes(&bytes(signature)?));
+            signed.map_err(|why| if self.state.is_some() { Error::from("invalid_vote") } else { why.into() })?;
+        }
+        if finalizing && seen.len() * 3 <= genesis.validators.len() * 2 {
+            return Err("two_thirds_missing".into());
+        }
+        Ok(())
+    }
+
+    fn check_chain(&self, chain: &Chain) -> Result<()> {
+        if self.state.is_some() != chain.genesis.state.is_some() {
+            return Err("other_format".into());
+        }
+        if self.state.as_ref().is_some_and(|state| state.genesis != chain.id) {
+            return Err("other_chain".into());
+        }
+        Ok(())
+    }
+}
+
+impl Certificate {
+    fn id(&self) -> Result<String> {
+        digest(V2, (self.height, &self.parent, &self.state, &self.events))
+    }
+
+    /// Whether more than two thirds of the validators signed it, for this chain.
+    fn check(&self, chain: &Chain) -> Result<String> {
+        self.check_chain(chain)?;
+        let id = self.id()?;
+        self.check_votes(&chain.genesis, &id, true)?;
+        Ok(id)
+    }
+}
+
 impl Block {
-    fn check(&self, genesis: &Genesis, height: u64, parent: &str, finalizing: bool) -> Result<String> {
+    fn certificate(&self) -> Result<Certificate> {
+        let events = digest(V2, &self.events)?;
+        let (parent, state, votes) = (self.parent.clone(), self.state.clone(), self.votes.clone());
+        Ok(Block { height: self.height, parent, state, events, votes })
+    }
+
+    fn check(&self, chain: &Chain, height: u64, parent: &str, finalizing: bool) -> Result<String> {
+        self.check_chain(chain)?;
+        let genesis = &chain.genesis;
         if self.height != height || self.parent != parent {
             return Err("other_height_or_parent".into());
         }
@@ -132,22 +269,15 @@ impl Block {
         {
             return Err("other_allocation".into());
         }
-        let body = (height, parent, &self.events);
-        let (id, encoded) = wtn::json_digest((DOMAIN, body))?;
-        let envelope = DOMAIN.len() + br#"["",]"#.len();
-        if encoded > LIMIT as usize - 16384 + envelope {
+        let (id, encoded) = wtn::json_digest((V1, (height, parent, &self.events)))?;
+        let envelope = V1.len() + br#"["",]"#.len();
+        if encoded > LIMIT as usize - 16384 + envelope
+            || self.state.is_some() && self.events[1].matches('\n').count() > LINES
+        {
             return Err("split_the_proposal".into());
         }
-        let mut seen = BTreeSet::new();
-        for (who, signature) in &self.votes {
-            if !genesis.validators.contains(who) || !seen.insert(who) {
-                return Err("unknown_or_duplicate_voter".into());
-            }
-            public(who)?.verify_strict(id.as_bytes(), &Signature::from_bytes(&bytes(signature)?))?;
-        }
-        if finalizing && seen.len() * 3 <= genesis.validators.len() * 2 {
-            return Err("two_thirds_missing".into());
-        }
+        let id = if self.state.is_some() { self.certificate()?.id()? } else { id };
+        self.check_votes(genesis, &id, finalizing)?;
         Ok(id)
     }
 
@@ -160,85 +290,34 @@ impl Block {
     }
 }
 
-struct Scratch {
-    dir: PathBuf,
-    needs: lines::Store<needs::Document>,
-    ledger: lines::Store<deals::Ledger>,
+/// What a market has beyond the finalized blocks.
+fn delta(work: &Work, market: &Path, name: &str) -> Result<String> {
+    let mut source = File::open(market.join(name))?;
+    source.lock_shared()?;
+    let mut old = File::open(work.text(name))?;
+    let (mut a, mut b) = ([0; 8192], [0; 8192]);
+    loop {
+        let n = old.read(&mut a)?;
+        if n == 0 {
+            break;
+        }
+        source.read_exact(&mut b[..n])?;
+        if a[..n] != b[..n] {
+            return Err("market_diverges".into());
+        }
+    }
+    Ok(String::from_utf8(bounded(source)?)?)
 }
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        if !self.dir.as_os_str().is_empty() {
-            let _ = fs::remove_dir_all(&self.dir);
-        }
-    }
-}
 
-impl Scratch {
-    fn new(node: &Path) -> Result<Self> {
-        let tmp = node.join(format!(".replay-{}", std::process::id()));
-        let file = |i: usize| tmp.join(FILES[i]).to_str().map(String::from).ok_or("bad_path");
-        let needs = lines::Store::with_keys(&file(0)?, tmp.clone());
-        let ledger = lines::Store::with_keys(&file(1)?, tmp.clone());
-        fs::DirBuilder::new().mode(0o700).create(&tmp)?;
-        Ok(Self { dir: tmp, needs, ledger })
-    }
-
-    fn append(&self, block: &Block) -> Result<()> {
-        for (name, events) in FILES.iter().zip(&block.events) {
-            File::options().append(true).create(true).open(self.dir.join(name))?.write_all(events.as_bytes())?;
-        }
-        Ok(())
-    }
-
-    fn validate(&mut self, genesis: &Genesis) -> Result<&deals::Ledger> {
-        self.verify(genesis, false)
-    }
-
-    fn verify(&mut self, genesis: &Genesis, release: bool) -> Result<&deals::Ledger> {
-        self.needs.read()?;
-        if release {
-            self.needs.reopen();
-        }
-        let ledger = self.ledger.read()?;
-        if genesis.fixed.as_ref().is_some_and(|fixed| fixed.issued != ledger.issued) {
-            return Err("additional_issuance".into());
-        }
-        if release {
-            fs::remove_dir_all(&self.dir)?;
-            self.dir.clear();
-        }
-        Ok(ledger)
-    }
-
-    fn proposal(&self, market: &Path, height: u64, parent: &str, genesis: &Genesis) -> Result<Block> {
-        let delta = |name| self.delta(market, name);
-        let block =
-            Block { height, parent: parent.into(), events: [delta(FILES[0])?, delta(FILES[1])?], votes: vec![] };
-        block.check(genesis, height, parent, false)?;
-        self.append(&block)?;
-        Ok(block)
-    }
-
-    fn delta(&self, market: &Path, name: &str) -> Result<String> {
-        let mut source = File::open(market.join(name))?;
-        source.lock_shared()?;
-        let previous = self.dir.join(name);
-        if previous.try_exists()? {
-            let mut old = File::open(previous)?;
-            let (mut a, mut b) = ([0; 8192], [0; 8192]);
-            loop {
-                let n = old.read(&mut a)?;
-                if n == 0 {
-                    break;
-                }
-                source.read_exact(&mut b[..n])?;
-                if a[..n] != b[..n] {
-                    return Err("market_diverges".into());
-                }
-            }
-        }
-        Ok(String::from_utf8(bounded(source)?)?)
-    }
+/// The next block, whose lines are in `work` from here on.
+fn proposal(work: &mut Work, chain: &Chain, market: &Path) -> Result<Block> {
+    let state = chain.genesis.state.is_some().then(|| State { genesis: chain.id.clone(), ..State::default() });
+    let (height, parent) = (work.height() + 1, work.head().to_string());
+    let events = [delta(work, market, FILES[0])?, delta(work, market, FILES[1])?];
+    let block = Block { height, parent, state, events, votes: vec![] };
+    block.check(chain, height, &block.parent, false)?;
+    work.append(&block)?;
+    Ok(block)
 }
 
 fn agent_split(ledger: &deals::Ledger, events: &str, wallets: &[String]) -> Result<[String; 2]> {
@@ -277,6 +356,9 @@ struct Usage<'a> {
     payer: &'a str,
 }
 
+/// What people had after the first block.
+type Opening = HashMap<lines::Name, deals::Purse>;
+
 #[derive(Serialize)]
 struct Wallet<'a> {
     available: Balance,
@@ -286,9 +368,9 @@ struct Wallet<'a> {
 }
 
 impl<'a> Wallet<'a> {
-    fn read(ledger: &deals::Ledger, who: &'a str, first: Option<&deals::Purse>) -> Self {
+    fn read(ledger: &deals::Ledger, who: &'a str, opening: &Opening) -> Self {
         let (paid_jobs, gross_rewards, last_paid_day, free, earned) = ledger.activity(who);
-        let initial = first.copied().unwrap_or(deals::Purse { free, earned });
+        let initial = opening.get(who).copied().unwrap_or_default();
         Self {
             who,
             available: Balance { free, earned },
@@ -357,20 +439,13 @@ fn check_names(names: &[impl AsRef<str>]) -> Result<()> {
     Ok(())
 }
 
-fn stream_pages(
-    summary: &lines::Value,
-    ledger: &deals::Ledger,
-    opening: &HashMap<lines::Name, deals::Purse>,
-    multiple: bool,
-) -> Result<()> {
-    let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
+fn stream_pages((input, output): Io, summary: &lines::Value, ledger: &deals::Ledger, opening: &Opening) -> Result<()> {
     let mut line = Vec::new();
     let mut response = Vec::new();
     let mut names = Vec::<lines::Name>::new();
     loop {
         line.clear();
-        if input.by_ref().take(65537).read_until(b'\n', &mut line)? == 0 {
+        if input.take(65537).read_until(b'\n', &mut line)? == 0 {
             return Ok(());
         }
         if line.len() > 65536 {
@@ -381,11 +456,7 @@ fn stream_pages(
             && decoder.end().is_ok()
             && check_names(&names).is_ok()
         {
-            let zero = deals::Purse::default();
-            let items = names.iter().map(|who| {
-                let first = multiple.then(|| opening.get(who.as_str()).unwrap_or(&zero));
-                Wallet::read(ledger, who, first).compact()
-            });
+            let items = names.iter().map(|who| Wallet::read(ledger, who, opening).compact());
             response.clear();
             serde_json::to_writer(&mut response, &SupplyPage { summary, items })?;
             response.push(b'\n');
@@ -398,8 +469,82 @@ fn stream_pages(
     }
 }
 
-fn run(node: &Path, args: &[String]) -> Result<String> {
+fn number(word: &str) -> Result<u64> {
+    word.parse().map_err(|_| "no_height".into())
+}
+
+/// The heights at which this node has seen two finalized heads, and who signed both.
+fn faults(node: &Path, chain: &Chain) -> Result<Vec<lines::Value>> {
+    let mut faults = Vec::new();
+    for file in fs::read_dir(node)? {
+        let path = file?.path();
+        if path.extension().is_some_and(|end| end == "fault") {
+            let evidence: Result<Evidence> =
+                bounded(File::open(path)?).and_then(|text| Ok(serde_json::from_slice(&text)?));
+            faults.push(evidence.and_then(|it| it.judge(&chain.id)).map_err(|_| "damaged_evidence")?);
+        }
+    }
+    faults.sort_by_key(|fault| fault["height"].as_u64());
+    Ok(faults)
+}
+
+fn block_at(node: &Path, height: u64, count: u64) -> Result<Block> {
+    if !(1..=count).contains(&height) {
+        return Err("unknown_block".into());
+    }
+    Ok(serde_json::from_slice(&block_bytes(node, height)?)?)
+}
+
+/// Keeps the first evidence for each height, once it is checked.
+fn accuse(node: &Path, chain: &Chain, evidence: &Evidence) -> Result<lines::Value> {
+    let fault = evidence.judge(&chain.id)?;
+    let name = format!("{}.fault", evidence.certificates[0].height);
+    if !node.join(&name).try_exists()? {
+        publish(node, &name, &serde_json::to_vec(evidence)?)?;
+    }
+    Ok(fault)
+}
+
+/// A replay up to the block before `from`, for what isn't kept, and then the blocks with their steps.
+fn write_next(output: &mut dyn Write, node: &Path, chain: &Chain, work: &Work, from: u64, last: u64) -> Result<()> {
+    let mut write = |block: &Block, steps: &mut dyn Read| -> Result<()> {
+        output.write_all(&block.encode()?)?;
+        output.write_all(b"\n")?;
+        io::copy(steps, output)?;
+        Ok(output.flush()?)
+    };
+    let mut height = from;
+    while height <= last
+        && let Some(steps) = work.steps(height)
+    {
+        write(&block_at(node, height, last)?, &mut steps.as_bytes())?;
+        height += 1;
+    }
+    if height > last {
+        return Ok(());
+    }
+    let mut again = Work::beside(node, chain)?;
+    for at in 1..=last {
+        let block = again.take(at)?;
+        if at >= height {
+            let steps = again.last_steps().ok_or("not_covered")?;
+            write(&block, &mut File::open(steps)?)?;
+        }
+    }
+    Ok(())
+}
+
+fn run(node: &Path, args: &[String], (input, output): Io) -> Result<String> {
     let command = args.first().ok_or("no_command")?.as_str();
+    if node == Path::new("-") {
+        return match args {
+            [_, pin] if command == "follow" => Ok(light::follow(pin, input)?.to_string()),
+            [_, pin] if command == "judge" => {
+                Ok(serde_json::from_slice::<Evidence>(&bounded(input)?)?.judge(pin)?.to_string())
+            }
+            _ => Err("no_command".into()),
+        };
+    }
     if command == "key" && args.len() == 1 {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(node)?;
         if !node.join("validator.private").try_exists()? {
@@ -426,18 +571,19 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
             }
             Ok(line)
         };
-        let mut genesis = Genesis { validators, roots: [root(FILES[0])?, root(FILES[1])?], fixed: None };
+        let roots = [root(FILES[0])?, root(FILES[1])?];
+        let mut chain = Chain::new(Genesis { validators, roots, fixed: None, state: Some(STATE.into()) })?;
         fs::DirBuilder::new().recursive(true).mode(0o700).create(node)?;
         if command != "init" {
-            let mut scratch = Scratch::new(node)?;
-            let block = scratch.proposal(Path::new(&args[1]), 1, &digest(&genesis)?, &genesis)?;
+            let mut work = Work::beside(node, &chain)?;
+            let block = proposal(&mut work, &chain, Path::new(&args[1]))?;
             if !block.events[1]
                 .lines()
                 .all(|line| matches!(line.split_whitespace().next(), Some("key" | "grant" | "deposit")))
             {
                 return Err("only_keys_grants_deposits".into());
             }
-            let ledger = scratch.validate(&genesis)?;
+            let ledger = work.judge()?;
             let issued = ledger.issued;
             if issued.sum() == 0 {
                 return Err("empty_allocation".into());
@@ -445,10 +591,13 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
             let agents = (command == "init-agents")
                 .then(|| agent_split(ledger, &block.events[1], &args[2..first]))
                 .transpose()?;
-            genesis.fixed = Some(Allocation { ledger_hash: deals::hash(block.events[1].as_bytes()), issued, agents });
+            let ledger_hash = deals::hash(block.events[1].as_bytes());
+            drop(work);
+            chain.genesis.fixed = Some(Allocation { ledger_hash, issued, agents });
+            chain = Chain::new(chain.genesis)?;
         }
-        publish(node, "genesis", &serde_json::to_vec(&genesis)?)?;
-        return Ok(lines::json!({"genesis":digest(&genesis)?}).to_string());
+        publish(node, "genesis", &serde_json::to_vec(&chain.genesis)?)?;
+        return Ok(lines::json!({"genesis":chain.id,"format":V2}).to_string());
     }
     let stream = command == "supply-stream";
     let compact = command == "supply-many" && args.get(1).is_some_and(|arg| arg == "--compact");
@@ -464,54 +613,98 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
         ("supply-many", _) => return Err("needs_checkpoint_and_1_to_256_wallets".into()),
         _ => (&[][..], None),
     };
-    let balance = |ledger: &deals::Ledger, who: &str| ledger.purse(&deals::Place::Person(who.into()));
-    let input = matches!(command, "vote" | "commit").then(|| bounded(io::stdin().lock())).transpose()?;
+    let is_given = matches!(command, "vote" | "commit" | "accuse");
+    let given = if is_given { bounded(&mut *input)? } else { vec![] };
     let lock = File::open(node.join("genesis"))?;
     lock.lock()?;
-    let genesis: Genesis = serde_json::from_slice(&bounded(&lock)?)?;
-    let mut parent = digest(&genesis)?;
-    let mut scratch = Scratch::new(node)?;
-    let mut opening = HashMap::new();
-    let mut initial = Vec::new();
-    let mut height = 1;
-    let mut exported = None;
-    let count = fs::read_dir(node)?.try_fold(0u64, |n, file| -> io::Result<u64> {
-        Ok(n + u64::from(file?.path().extension().is_some_and(|e| e == "block")))
-    })?;
-    while height <= count {
-        let block: Block = serde_json::from_slice(&bounded(File::open(node.join(format!("{height}.block")))?)?)?;
-        parent = block.check(&genesis, height, &parent, true)?;
-        scratch.append(&block)?;
-        if height == 1 && count > 1 && (stream || !wallets.is_empty()) {
-            let ledger = scratch.validate(&genesis)?;
-            if stream {
-                for (place, purse) in ledger.places() {
-                    if let deals::Place::Person(name) = place {
-                        opening.insert(name, purse);
-                    }
+    let genesis = bounded(&lock)?;
+    let chain = Chain::new(serde_json::from_slice(&genesis)?)?;
+    let mut count = 0;
+    for file in fs::read_dir(node)? {
+        let path = file?.path();
+        count += u64::from(path.extension().is_some_and(|end| end == "block"));
+        // Left by a process that was ended: who has the lock is alone here.
+        if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(work::OWN)) {
+            fs::remove_dir_all(path)?;
+        }
+    }
+    let checked = Checked::read(node, &chain, &genesis, count)?;
+    if matches!(command, "certificate" | "start" | "next" | "accuse" | "evidence") {
+        chain.has_states()?;
+    }
+    // What says nothing of the market needs no market.
+    let is_light = matches!(command, "status" | "export" | "certificate" | "accuse" | "evidence");
+    let (mut work, head) = if is_light && checked.height == count {
+        (None, checked.head)
+    } else {
+        let work = Work::open(node, &chain, checked, count)?;
+        let head = work.head().to_string();
+        (Some(work), head)
+    };
+    let faults = if chain.genesis.state.is_some() { faults(node, &chain)? } else { vec![] };
+    // More than a third signed both: what the others finalize here says nothing any more, and a vote would help one side.
+    if matches!(command, "propose" | "vote" | "commit") && !faults.is_empty() {
+        return Err("two_finalized_heads".into());
+    }
+    match (command, &args[1..]) {
+        ("status", [] | [_]) | ("restore", [_] | [_, _]) => {
+            let expected = args.get(if command == "restore" { 2 } else { 1 });
+            if expected.is_some_and(|id| id != &head) {
+                return Err("other_head".into());
+            }
+            if command == "restore" {
+                let work = work.filter(|_| count > 0).ok_or("nothing_finalized")?;
+                fs::DirBuilder::new().mode(0o700).create(&args[1])?;
+                for name in FILES {
+                    fs::copy(work.text(name), Path::new(&args[1]).join(name))?;
                 }
             }
-            initial = wallets.iter().map(|who| balance(ledger, who)).collect();
+            let mut status = lines::json!({"height":count,"head":head});
+            if !faults.is_empty() {
+                status["faults"] = faults.into();
+            }
+            return Ok(status.to_string());
         }
-        if command == "export" && args.get(1) == Some(&height.to_string()) {
-            exported = Some(block.encode()?);
+        ("export", [height]) => {
+            let height = height.parse().ok().filter(|n: &u64| n.to_string() == *height).ok_or("unknown_block")?;
+            return Ok(String::from_utf8(block_at(node, height, count)?.encode()?)?);
         }
-        height += 1;
+        ("certificate", [height]) => {
+            return Ok(serde_json::to_string(&block_at(node, number(height)?, count)?.certificate()?)?);
+        }
+        ("evidence", [height]) => {
+            let name = format!("{}.fault", number(height)?);
+            return Ok(String::from_utf8(bounded(File::open(node.join(name)).map_err(|_| "no_evidence")?)?)?);
+        }
+        ("accuse", []) => {
+            let evidence = match serde_json::from_slice(&given) {
+                Ok(evidence) => evidence,
+                Err(_) => {
+                    let other: Certificate = serde_json::from_slice(&given)?;
+                    let own = block_at(node, other.height, count)?.certificate()?;
+                    Evidence { genesis: chain.genesis.clone(), certificates: [own, other] }
+                }
+            };
+            return Ok(accuse(node, &chain, &evidence)?.to_string());
+        }
+        _ => {}
     }
+    let work = work.as_mut().ok_or("no_command")?;
     match (command, &args[1..]) {
         ("supply" | "supply-many" | "supply-stream", _) if stream || !wallets.is_empty() => {
             let batch = command == "supply-many";
-            if expected.is_some_and(|id| id != &parent) {
+            if expected.is_some_and(|id| id != &head) {
                 return Err("other_head".into());
             }
             if count == 0 {
                 return Err("nothing_finalized".into());
             }
-            let ledger = scratch.verify(&genesis, true)?;
-            let mut summary = lines::json!({"height":count,"head":parent,"fixed":genesis.fixed.is_some(),
-                "reserve_rewards":genesis.fixed.as_ref().and_then(|f| f.agents.as_ref()),
+            let opening = work.first()?;
+            let ledger = work.release()?;
+            let mut summary = lines::json!({"height":count,"head":head,"fixed":chain.genesis.fixed.is_some(),
+                "reserve_rewards":chain.genesis.fixed.as_ref().and_then(|f| f.agents.as_ref()),
                 "issued":ledger.issued,"expired":ledger.expired,"withdrawn":ledger.withdrawn,"fees":ledger.fees});
-            let mut rows = wallets.iter().enumerate().map(|(i, who)| Wallet::read(ledger, who, initial.get(i)));
+            let mut rows = wallets.iter().map(|who| Wallet::read(ledger, who, &opening));
             if compact || stream {
                 summary["day"] = ledger.day.into();
                 summary["columns"] = lines::json!([
@@ -526,7 +719,7 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
                 ]);
                 if stream {
                     drop(lock);
-                    stream_pages(&summary, ledger, &opening, count > 1)?;
+                    stream_pages((input, output), &summary, ledger, &opening)?;
                     return Ok(String::new());
                 }
                 return page(&summary, rows.map(Wallet::compact), 512 + wallets.len() * 40);
@@ -539,45 +732,73 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
             }
             Ok(summary.to_string())
         }
-        ("status", [] | [_]) | ("export", [_]) | ("restore", [_] | [_, _]) => {
-            let expected = args.get(if command == "restore" { 2 } else { 1 });
-            if command != "export" && expected.is_some_and(|id| id != &parent) {
-                return Err("other_head".into());
+        ("start", [] | [_]) => {
+            let height = args.get(1).map_or(Ok(count), |height| number(height))?;
+            let certificate = block_at(node, height, count)?.certificate()?;
+            let mut before = (height < count).then(|| Work::beside(node, &chain)).transpose()?;
+            if let Some(before) = &mut before {
+                (1..=height).try_for_each(|at| before.take(at).map(|_| ()))?;
             }
-            if height > 1 {
-                scratch.validate(&genesis)?;
+            let work = before.as_mut().unwrap_or(work);
+            let holder = work.whole()?;
+            Ok(serde_json::to_string(&Start::new(&chain, certificate, holder.checkpoint(), work.needs_text()))?)
+        }
+        ("next", [from] | [from, _]) => {
+            let from = number(from)?;
+            let last = args.get(2).map_or(Ok(from), |last| number(last))?;
+            if from == 0 || from > last || last > count {
+                return Err("unknown_block".into());
             }
-            if command == "export" {
-                return Ok(String::from_utf8(exported.ok_or("unknown_block")?)?);
-            }
-            if command == "restore" {
-                if height == 1 {
-                    return Err("nothing_finalized".into());
-                }
-                fs::DirBuilder::new().mode(0o700).create(&args[1])?;
-                for name in FILES {
-                    fs::copy(scratch.dir.join(name), Path::new(&args[1]).join(name))?;
-                }
-            }
-            Ok(lines::json!({"height":height-1,"head":parent}).to_string())
+            write_next(output, node, &chain, work, from, last)?;
+            Ok(String::new())
         }
         ("propose", [folder]) => {
-            let block = scratch.proposal(Path::new(folder), height, &parent, &genesis)?;
-            scratch.validate(&genesis)?;
+            work.detach()?;
+            let mut block = proposal(work, &chain, Path::new(folder))?;
+            work.judge()?;
+            if block.state.is_some() {
+                let holder = work.whole()?;
+                block.state = Some(work.state(&holder)?);
+            }
             Ok(String::from_utf8(block.encode()?)?)
         }
-        ("vote" | "commit", []) => {
-            let mut block: Block = serde_json::from_slice(&input.ok_or("missing_block")?)?;
-            let id = block.check(&genesis, height, &parent, command == "commit")?;
-            scratch.append(&block)?;
-            scratch.validate(&genesis)?;
-            if command == "commit" {
-                publish(node, &format!("{height}.block"), &block.encode()?)?;
-                return Ok(lines::json!({"height":height,"head":id}).to_string());
+        ("commit", []) => {
+            let block: Block = serde_json::from_slice(&given)?;
+            if chain.genesis.state.is_some() && (1..=count).contains(&block.height) {
+                let certificates = [block_at(node, block.height, count)?.certificate()?, block.certificate()?];
+                let evidence = Evidence { genesis: chain.genesis.clone(), certificates };
+                if evidence.judge(&chain.id).is_ok() {
+                    accuse(node, &chain, &evidence)?;
+                    return Err("two_finalized_heads".into());
+                }
+            }
+            let height = count + 1;
+            let id = block.check(&chain, height, &head, true)?;
+            let bytes = block.encode()?;
+            work.extend(&block, id.clone(), &bytes)?;
+            work.judge()?;
+            publish(node, &format!("{height}.block"), &bytes)?;
+            // The block is finalized, whatever becomes of this: the next command makes it anew.
+            let _ = work.keep();
+            Ok(lines::json!({"height":height,"head":id}).to_string())
+        }
+        ("vote", []) => {
+            let mut block: Block = serde_json::from_slice(&given)?;
+            let height = count + 1;
+            let id = block.check(&chain, height, &head, false)?;
+            work.detach()?;
+            work.extend(&block, id.clone(), &[])?;
+            work.judge()?;
+            if block.state.is_some() {
+                // The steps led to this state, and so does the ledger as a whole.
+                let holder = work.whole()?;
+                if block.state != Some(work.state(&holder)?) {
+                    return Err("other_state".into());
+                }
             }
             let key = signing_key(node)?;
             let who = lines::to_hex(key.verifying_key().as_bytes());
-            if !genesis.validators.contains(&who) {
+            if !chain.genesis.validators.contains(&who) {
                 return Err("not_a_validator".into());
             }
             let name = format!("{height}.vote");
@@ -599,7 +820,7 @@ fn run(node: &Path, args: &[String]) -> Result<String> {
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let node = args.first().ok_or("no_command".into());
-    match node.and_then(|node| run(Path::new(node), &args[1..])) {
+    match node.and_then(|node| run(Path::new(node), &args[1..], (&mut io::stdin().lock(), &mut io::stdout().lock()))) {
         Ok(output) => {
             if !output.is_empty() {
                 println!("{output}");
@@ -628,18 +849,4 @@ fn fault(error: &(dyn std::error::Error + 'static)) -> lines::Value {
     } else {
         lines::fault(&text)
     }
-}
-
-#[test]
-fn v1_body_limit_counts_encoded_bytes() {
-    let genesis = Genesis { validators: BTreeSet::new(), roots: Default::default(), fixed: None };
-    let parent = "a".repeat(64);
-    let mut block =
-        Block { height: 2, parent: parent.clone(), events: ["한글 \"\\\n".into(), String::new()], votes: vec![] };
-    let size = serde_json::to_vec(&(2u64, &parent, &block.events)).unwrap().len();
-    block.events[0].insert_str(0, &"x".repeat(LIMIT as usize - 16384 - size));
-    let bytes = serde_json::to_vec(&("wtn-chain-v1", (2u64, &parent, &block.events))).unwrap();
-    assert_eq!(block.check(&genesis, 2, &parent, false).unwrap(), deals::hash(&bytes));
-    block.events[0].insert(0, 'x');
-    assert!(block.check(&genesis, 2, &parent, false).unwrap_err().to_string().contains("split"));
 }

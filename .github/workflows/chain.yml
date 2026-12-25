@@ -1,0 +1,50 @@
+# Mistakes in the chain, one at a time: some test has to notice each of them. And what it costs.
+name: chain
+on:
+  push:
+    branches: ['work/**']
+    paths: ['src/bin/wtn-chain.rs', 'src/bin/wtn-chain/**', 'spec/chain-attacks.txt', '.github/workflows/chain.yml', 'Cargo.lock']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  mistakes:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: kimjooyoon/formal@501fc2b5580021f95a412cfaa56f6392fd05d1d1
+        env:
+          NTH: ${{ matrix.part }}
+        with:
+          sha256: d52905f5de033990ceabaf813063b927dc9100224d52277a0420eedaa57c2d4d
+          run: |
+            mkdir -p target
+            awk -v part="$NTH" '/^attack / {n++} (n - 1) % 6 == part' spec/chain-attacks.txt > target/part.txt
+            grep '^attack ' target/part.txt
+            cargo formal weaken target/part.txt
+  cost:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: kimjooyoon/formal@501fc2b5580021f95a412cfaa56f6392fd05d1d1
+        with:
+          sha256: d52905f5de033990ceabaf813063b927dc9100224d52277a0420eedaa57c2d4d
+          run: |
+            # The last commit whose chain has no states.
+            git worktree add -q target/before c072231b8f550103e23bca4ef1d65d9d61a34ebe
+            (cd target/before && cargo build --locked --release --bin wtn-chain)
+            WTN_CHAIN_BEFORE=target/before/target/release/wtn-chain cargo test --locked --release --test chain_cost -- --ignored --nocapture

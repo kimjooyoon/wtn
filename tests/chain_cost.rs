@@ -1,0 +1,175 @@
+//! #67: what a command of a long chain costs, and one block that is checked from a commitment alone.
+//! WTN_CHAIN_BEFORE=another wtn-chain, which reads the chain of the first version beside this one.
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+use std::{env, fs};
+
+use lines::{Document, Store, Value, json};
+
+const CHAIN: &str = env!("CARGO_BIN_EXE_wtn-chain");
+const SIZES: [u64; 3] = [10, 100, 1000];
+const RUNS: usize = 5;
+
+struct Sandbox(PathBuf);
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn call(program: &str, dir: &Path, words: &str, input: &str) -> String {
+    let mut child = Command::new(program);
+    child.current_dir(dir).args(words.split(' ')).stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = child.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{words}");
+    String::from_utf8(out.stdout).unwrap().trim_end().into()
+}
+
+fn add<D: Document>(dir: &Path, name: &str, statements: &str) {
+    let mut store = Store::<D>::with_keys(dir.join("market").join(name).to_str().unwrap(), dir.join("keys"));
+    store.add(statements).unwrap();
+}
+
+/// The middle of some runs in ms, and the first and last of them.
+fn time(name: &str, mut run: impl FnMut()) {
+    let mut times: Vec<f64> = (0..RUNS)
+        .map(|_| {
+            let start = Instant::now();
+            run();
+            start.elapsed().as_secs_f64() * 1e3
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    println!("measured {name} {:.2} ms least={:.2} most={:.2} runs={RUNS}", times[RUNS / 2], times[0], times[RUNS - 1]);
+}
+
+fn size(name: &str, bytes: u64) {
+    println!("measured {name} {bytes} bytes");
+}
+
+/// Of the files in a folder whose names end so.
+fn bytes(folder: &Path, end: &str) -> u64 {
+    let Ok(files) = fs::read_dir(folder) else { return 0 };
+    files
+        .map(|file| file.unwrap().path())
+        .map(|path| match path.is_dir() {
+            true => bytes(&path, end),
+            false if path.display().to_string().ends_with(end) => path.metadata().unwrap().len(),
+            false => 0,
+        })
+        .sum()
+}
+
+/// Nine lines of deals and one of needs in each block, two orders of which stay open.
+fn grow(dir: &Path, i: u64) {
+    let mut deals: String =
+        format!("offer a{i} ann 20 bob\nclaim a{i} bob\naccept a{i} ann\noffer b{i} ann 20 bob\noffer c{i} ann 20\n");
+    (0..4).for_each(|n| deals += &format!("pay ann bob 5 p{i}.{n}\n"));
+    add::<deals::Ledger>(dir, "market.deals", &deals);
+    add::<needs::Document>(dir, "market.needs", &format!("need n{i} by ann wants x"));
+}
+
+#[test]
+#[ignore = "a measurement"]
+fn chain_cost() {
+    let before = env::var("WTN_CHAIN_BEFORE").ok();
+    for version in ["v1", "v2"] {
+        let dir = Sandbox(env::temp_dir().join(format!("wtn-chain-cost-{version}-{}", std::process::id())));
+        let dir = &dir.0;
+        fs::create_dir_all(dir.join("market")).unwrap();
+        let chain = |words: &str, input: &str| call(CHAIN, dir, words, input);
+        let mut ledger =
+            Store::<deals::Ledger>::with_keys(dir.join("market/market.deals").to_str().unwrap(), dir.join("keys"));
+        for who in ["ann", "bob"] {
+            let (key, is_there) = ledger.key(who).unwrap();
+            if !is_there {
+                ledger.add(&key).unwrap();
+            }
+        }
+        ledger.add("deposit ann 1000000000\ndeposit bob 1000").unwrap();
+        let needs = dir.join("market/market.needs");
+        Store::<needs::Document>::with_keys(needs.to_str().unwrap(), dir.join("keys")).key("ann").unwrap();
+        let nodes = ["a", "b", "c"];
+        let key = |node: &str| {
+            let said: Value = chain(&format!("{node} key"), "").parse().unwrap();
+            said["key"].as_str().unwrap().to_string()
+        };
+        let keys = nodes.map(key).join(" ");
+        let said: Value = chain(&format!("b init market {keys}"), "").parse().unwrap();
+        let pin = said["genesis"].as_str().unwrap();
+        if version == "v1" {
+            let mut genesis: Value = fs::read_to_string(dir.join("b/genesis")).unwrap().parse().unwrap();
+            genesis.as_object_mut().unwrap().remove("state");
+            fs::write(dir.join("b/genesis"), genesis.to_string()).unwrap();
+        }
+        // One folder has the chain, and each validator signs there in turn: its own at last.
+        let private = |from: &str, to: &str| fs::copy(dir.join(from), dir.join(to)).unwrap();
+        private("b/validator.private", "a/own");
+        let mut height = 0;
+        for count in SIZES {
+            while height < count {
+                grow(dir, height);
+                let mut block = chain("b propose market", "");
+                for key in ["a/validator.private", "c/validator.private", "a/own"] {
+                    let _ = fs::remove_file(dir.join(format!("b/{}.vote", height + 1)));
+                    private(key, "b/validator.private");
+                    block = chain("b vote", &block);
+                }
+                chain("b commit", &block);
+                height += 1;
+            }
+            let of = format!("chain.{version}.{count}");
+            // One more line each time, so that this height is voted for only once and another height is next.
+            grow(dir, 1_000_000 + count);
+            let next = chain("b propose market", "");
+            let vote = |program: &str| {
+                let _ = fs::remove_file(dir.join(format!("b/{}.vote", count + 1)));
+                call(program, dir, "b vote", &next);
+            };
+            size(&format!("{of}.blocks"), bytes(&dir.join("b"), ".block"));
+            if version == "v1"
+                && let Some(before) = &before
+            {
+                let program = fs::canonicalize(before).unwrap().display().to_string();
+                assert_eq!(call(&program, dir, "b status", ""), chain("b status", ""));
+                time(&format!("{of}.before.status"), || _ = call(&program, dir, "b status", ""));
+                time(&format!("{of}.before.vote"), || vote(&program));
+            }
+            time(&format!("{of}.status"), || _ = chain("b status", ""));
+            time(&format!("{of}.vote"), || vote(CHAIN));
+            time(&format!("{of}.propose"), || _ = chain("b propose market", ""));
+            time(&format!("{of}.supply"), || _ = chain("b supply ann", ""));
+            time(&format!("{of}.replay"), || {
+                fs::remove_dir_all(dir.join("b/work")).unwrap();
+                chain("b status", "");
+            });
+            let steps = bytes(&dir.join("b/work"), ".steps");
+            size(&format!("{of}.work"), bytes(&dir.join("b/work"), "") - steps);
+            if version == "v1" {
+                fs::remove_file(dir.join(format!("b/{}.vote", count + 1))).unwrap();
+                continue;
+            }
+            size(&format!("{of}.steps"), steps);
+            let from = chain(&format!("b start {}", count - 1), "");
+            let block = chain(&format!("b next {count}"), "");
+            let words = format!("- follow {pin}");
+            let input = format!("{from}\n{block}");
+            let said: Value = chain(&words, &input).parse().unwrap();
+            assert_eq!(said["start"], chain("b start", "").parse::<Value>().unwrap());
+            assert_eq!(said["checked"], json!(1));
+            size(&format!("{of}.one.start"), from.len() as u64);
+            size(&format!("{of}.one.block"), block.lines().next().unwrap().len() as u64);
+            size(&format!("{of}.one.next"), block.len() as u64);
+            time(&format!("{of}.one.check"), || _ = chain(&words, &input));
+            time(&format!("{of}.one.start_only"), || _ = chain(&words, &from));
+            time(&format!("{of}.start"), || _ = chain("b start", ""));
+            time(&format!("{of}.start_before"), || _ = chain(&format!("b start {}", count - 1), ""));
+            time(&format!("{of}.next"), || _ = chain(&format!("b next {count}"), ""));
+            fs::remove_file(dir.join(format!("b/{}.vote", count + 1))).unwrap();
+        }
+    }
+}

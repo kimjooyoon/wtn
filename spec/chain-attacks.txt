@@ -1,0 +1,274 @@
+attack src/bin/wtn-chain.rs: leave the state out of what is signed
+- digest(V2, (self.height, &self.parent, &self.state, &self.events))
++ digest(V2, (self.height, &self.parent, &self.events))
+
+attack src/bin/wtn-chain.rs: leave the height out of what is signed
+- digest(V2, (self.height, &self.parent, &self.state, &self.events))
++ digest(V2, (&self.parent, &self.state, &self.events))
+
+attack src/bin/wtn-chain.rs: leave the parent out of what is signed
+- digest(V2, (self.height, &self.parent, &self.state, &self.events))
++ digest(V2, (self.height, &self.state, &self.events))
+
+attack src/bin/wtn-chain.rs: leave the events out of what is signed
+- digest(V2, (self.height, &self.parent, &self.state, &self.events))
++ digest(V2, (self.height, &self.parent, &self.state))
+
+attack src/bin/wtn-chain.rs: give both versions one domain
+- Some(STATE) => V2,
++ Some(STATE) => V1,
+
+attack src/bin/wtn-chain.rs: take a genesis with another form of the state
+- Some(_) => return Err("unknown_state_form".into()),
++ Some(_) => V2,
+
+attack src/bin/wtn-chain.rs: take a genesis that is not the pinned one
+- if chain.id != pin {
++ if false {
+
+attack src/bin/wtn-chain.rs: take a genesis without states for a reader
+- chain.has_states()?;
+- Ok(chain)
++ Ok(chain)
+
+attack src/bin/wtn-chain.rs: let the first version ask for what needs states
+- if matches!(command, "certificate" | "start" | "next" | "accuse" | "evidence") {
++ if false {
+
+attack src/bin/wtn-chain.rs: mix blocks of both versions
+- if self.state.is_some() != chain.genesis.state.is_some() {
++ if false {
+
+attack src/bin/wtn-chain.rs: take a block of another chain of the same validators
+- if self.state.as_ref().is_some_and(|state| state.genesis != chain.id) {
++ if false {
+
+attack src/bin/wtn-chain.rs: finalize with two thirds and not more
+- if finalizing && seen.len() * 3 <= genesis.validators.len() * 2 {
++ if finalizing && seen.len() * 3 < genesis.validators.len() * 2 {
+
+attack src/bin/wtn-chain.rs: count a validator twice
+- if !genesis.validators.contains(who) || !seen.insert(who) {
++ if !genesis.validators.contains(who) || !seen.insert(who) && false {
+
+attack src/bin/wtn-chain.rs: count who is no validator
+- if !genesis.validators.contains(who) || !seen.insert(who) {
++ if !seen.insert(who) {
+
+attack src/bin/wtn-chain.rs: call a wrong signature what the system calls it
+- signed.map_err(|why| if self.state.is_some() { Error::from("invalid_vote") } else { why.into() })?;
++ signed?;
+
+attack src/bin/wtn-chain.rs: take a certificate without enough votes
+- self.check_votes(&chain.genesis, &id, true)?;
++ self.check_votes(&chain.genesis, &id, false)?;
+
+attack src/bin/wtn-chain.rs: take a certificate of another chain
+- self.check_chain(chain)?;
+- let id = self.id()?;
++ let id = self.id()?;
+
+attack src/bin/wtn-chain.rs: take a block with any number of lines
+- || self.state.is_some() && self.events[1].matches('\n').count() > LINES
++ || false
+
+attack src/bin/wtn-chain.rs: vote for the state that the proposer names
+- if block.state != Some(work.state(&holder)?) {
++ if false {
+
+attack src/bin/wtn-chain.rs: sign before the vote is written down
+- if !node.join(&name).try_exists()? {
+- publish(node, &name, id.as_bytes())?;
+- }
+- if fs::read_to_string(node.join(name))? != id {
++ if node.join(&name).try_exists()? && fs::read_to_string(node.join(name))? != id {
+
+attack src/bin/wtn-chain.rs: vote for two blocks of one height
+- return Err("voted_for_another_block".into());
++ fs::write(node.join(format!("{height}.vote")), &id)?;
+
+attack src/bin/wtn-chain.rs: go on after two finalized heads
+- if matches!(command, "propose" | "vote" | "commit") && !faults.is_empty() {
++ if false {
+
+attack src/bin/wtn-chain.rs: do not say in the status that there were two finalized heads
+- status["faults"] = faults.into();
++ drop(faults);
+
+attack src/bin/wtn-chain.rs: write other evidence over the first
+- if !node.join(&name).try_exists()? {
+- publish(node, &name, &serde_json::to_vec(evidence)?)?;
+- }
++ fs::write(node.join(&name), serde_json::to_vec(evidence)?)?;
+
+attack src/bin/wtn-chain.rs: do not keep what commit finds
+- accuse(node, &chain, &evidence)?;
+- return Err("two_finalized_heads".into());
++ return Err("two_finalized_heads".into());
+
+attack src/bin/wtn-chain.rs: overlook damaged evidence
+- faults.push(evidence.and_then(|it| it.judge(&chain.id)).map_err(|_| "damaged_evidence")?);
++ faults.extend(evidence.and_then(|it| it.judge(&chain.id)));
+
+attack src/bin/wtn-chain.rs: leave the folders of ended processes
+- fs::remove_dir_all(path)?;
++ drop(path);
+
+attack src/bin/wtn-chain.rs: stop at a file that an ended process left
+- let _ = fs::remove_file(&tmp);
++
+
+attack src/bin/wtn-chain/work.rs: replay finalized blocks each time
+- Ok(if blocks == kept.blocks { kept } else { none })
++ Ok(none)
+
+attack src/bin/wtn-chain/work.rs: do not notice a changed block
+- Ok(if blocks == kept.blocks { kept } else { none })
++ Ok(kept)
+
+attack src/bin/wtn-chain/work.rs: hash only the last block
+- blocks = link(&blocks, &block_bytes(node, height)?);
++ blocks = link(&blocks, &block_bytes(node, kept.height)?);
+
+attack src/bin/wtn-chain/work.rs: take the work of another genesis or of other rules
+- if kept.start != start || sum != digest(CHECKER, &kept)? {
++ if sum != digest(CHECKER, &kept)? {
+
+attack src/bin/wtn-chain/work.rs: take a damaged record
+- if kept.start != start || sum != digest(CHECKER, &kept)? {
++ if kept.start != start {
+
+attack src/bin/wtn-chain/work.rs: do not say that blocks are gone
+- if kept.height > count {
++ if false {
+
+attack src/bin/wtn-chain/work.rs: take other lines than those that were checked
+- if !is_same(name, &text.1) {
++ if false {
+
+attack src/bin/wtn-chain/work.rs: take other wallets of the first block
+- if !hashed(&folder.join("first")).is_ok_and(|(_, hash)| is_same("first", &hash)) {
++ if false {
+
+attack src/bin/wtn-chain/work.rs: take a snapshot that was not checked
+- if !hashed(&path).is_ok_and(|(_, hash)| is_same(&name, &hash)) {
++ if false {
+
+attack src/bin/wtn-chain/work.rs: give out steps that were not checked
+- (self.checked.files.get(&name)? == &deals::hash(steps.as_bytes())).then_some(steps)
++ Some(steps)
+
+attack src/bin/wtn-chain/work.rs: keep all steps for ever
+- if count > SHOWN.0 || bytes > SHOWN.1 && count > 1 {
++ if false {
+
+attack src/bin/wtn-chain/work.rs: keep steps of any size
+- if count > SHOWN.0 || bytes > SHOWN.1 && count > 1 {
++ if count > SHOWN.0 {
+
+attack src/bin/wtn-chain/work.rs: write lines that nobody finalized into the kept work
+- fs::copy(self.dir.join(name), &copy)?;
+- fs::rename(copy, self.dir.join(name))?;
++ drop((&copy, name));
+
+attack src/bin/wtn-chain/work.rs: commit a block that leads to another state
+- if self.state(&holder)? != *state {
+- return Err("other_state".into());
+- }
++
+
+attack src/bin/wtn-chain/work.rs: stop where a step has no witness
+- holder = self.whole().map_err(|why| match steps {
++ if let Err(refusal) = &steps { return Err(refused(refusal)) }
++ holder = self.whole().map_err(|why| match steps {
+
+attack src/bin/wtn-chain/work.rs: commit to a state in the middle of the work
+- if !holder.checkpoint().is_finished() {
++ if false {
+
+attack src/bin/wtn-chain/work.rs: leave needs out of the state
+- let needs = (self.texts[0].0, hex(&self.texts[0].1));
++ let needs = (0, String::new());
+
+attack src/bin/wtn-chain/work.rs: do not judge needs
+- self.needs.read().map_err(|why| rule(self.chain, why))?;
++
+
+attack src/bin/wtn-chain/work.rs: let more be issued than the genesis says
+- if self.chain.genesis.fixed.as_ref().is_some_and(|fixed| fixed.issued != ledger.issued) {
++ if false {
+
+attack src/bin/wtn-chain/light.rs: start without votes
+- let head = start.certificate.check(&chain)?;
++ let head = start.certificate.id()?;
+
+attack src/bin/wtn-chain/light.rs: start from a checkpoint that nobody signed
+- reader.compare(length)?;
+- Ok(reader)
++ let _ = length;
++ Ok(reader)
+
+attack src/bin/wtn-chain/light.rs: do not compare the state after a block
+- self.compare(length)
++ let _ = length;
++ Ok(())
+
+attack src/bin/wtn-chain/light.rs: start in the middle of the work
+- if !self.at.is_finished() {
+- return Err("unfinished".into());
+- }
++
+
+attack src/bin/wtn-chain/light.rs: do not compare what was issued with the genesis
+- if self.chain.genesis.fixed.as_ref().is_some_and(|fixed| fixed.issued != self.at.issued) {
++ if false {
+
+attack src/bin/wtn-chain/light.rs: say malformed where a witness is missing
+- if witness.is_empty() {
++ if false {
+
+attack src/bin/wtn-chain/light.rs: call a missing part of a witness a broken rule
+- Code::Missing => "missing_witness",
++ Code::Missing => "broken_rule",
+
+attack src/bin/wtn-chain/light.rs: call a witness of another state malformed
+- Code::OtherState => "witness_of_other_state",
++ Code::OtherState => "malformed",
+
+attack src/bin/wtn-chain/light.rs: do not say that a line needs the whole
+- if block.events[1].lines().any(|line| line.len() > LINE_BYTES) {
++ if false {
+
+attack src/bin/wtn-chain/light.rs: end a block with work left
+- while !self.at.is_finished() {
++ while false {
+
+attack src/bin/wtn-chain/light.rs: take a line that is in no block
+- if self.step("", input)? {
+- return Err("no_such_step".into());
+- }
++ self.step("", input)?;
+
+attack src/bin/wtn-chain/light.rs: read lines of any length
+- if line.len() as u64 > limit {
++ if false {
+
+attack src/bin/wtn-chain/light.rs: trust all blocks up to the last
+- "trusted":{"through":from,"signed":signed,"of":of},"checked":height - from,
++ "trusted":{"through":height,"signed":signed,"of":of},"checked":height - from,
+
+attack src/bin/wtn-chain/light.rs: do not say that needs were not judged
+- "unknown":["held_back_data","two_thirds_colluding","today","needs"],
++ "unknown":["held_back_data","two_thirds_colluding","today"],
+
+attack src/bin/wtn-chain/light.rs: call two blocks of different heights a fault
+- if one.height != two.height {
++ if false {
+
+attack src/bin/wtn-chain/light.rs: call one head twice a fault
+- if heads[0] == heads[1] {
++ if false {
+
+attack src/bin/wtn-chain/light.rs: name all who signed the first
+- one.votes.iter().map(|(who, _)| who).filter(|who| two.votes.iter().any(|(w, _)| w == *who)).collect();
++ one.votes.iter().map(|(who, _)| who).filter(|who| two.votes.iter().any(|(w, _)| w >= *who)).collect();
