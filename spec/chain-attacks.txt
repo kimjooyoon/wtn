@@ -28,7 +28,7 @@ attack src/bin/wtn-chain.rs: take a genesis that is not the pinned one
 
 attack src/bin/wtn-chain.rs: take a genesis without states for a reader
 - chain.has_states()?;
-- Ok(chain)
+-         Ok(chain)
 + Ok(chain)
 
 attack src/bin/wtn-chain.rs: let the first version ask for what needs states
@@ -65,7 +65,7 @@ attack src/bin/wtn-chain.rs: take a certificate without enough votes
 
 attack src/bin/wtn-chain.rs: take a certificate of another chain
 - self.check_chain(chain)?;
-- let id = self.id()?;
+-         let id = self.id()?;
 + let id = self.id()?;
 
 attack src/bin/wtn-chain.rs: take a block with any number of lines
@@ -78,9 +78,9 @@ attack src/bin/wtn-chain.rs: vote for the state that the proposer names
 
 attack src/bin/wtn-chain.rs: sign before the vote is written down
 - if !node.join(&name).try_exists()? {
-- publish(node, &name, id.as_bytes())?;
-- }
-- if fs::read_to_string(node.join(name))? != id {
+-                 publish(node, &name, id.as_bytes())?;
+-             }
+-             if fs::read_to_string(node.join(name))? != id {
 + if node.join(&name).try_exists()? && fs::read_to_string(node.join(name))? != id {
 
 attack src/bin/wtn-chain.rs: vote for two blocks of one height
@@ -97,13 +97,13 @@ attack src/bin/wtn-chain.rs: do not say in the status that there were two finali
 
 attack src/bin/wtn-chain.rs: write other evidence over the first
 - if !node.join(&name).try_exists()? {
-- publish(node, &name, &serde_json::to_vec(evidence)?)?;
-- }
+-         publish(node, &name, &serde_json::to_vec(evidence)?)?;
+-     }
 + fs::write(node.join(&name), serde_json::to_vec(evidence)?)?;
 
 attack src/bin/wtn-chain.rs: do not keep what commit finds
 - accuse(node, &chain, &evidence)?;
-- return Err("two_finalized_heads".into());
+-                     return Err("two_finalized_heads".into());
 + return Err("two_finalized_heads".into());
 
 attack src/bin/wtn-chain.rs: overlook damaged evidence
@@ -168,13 +168,13 @@ attack src/bin/wtn-chain/work.rs: keep steps of any size
 
 attack src/bin/wtn-chain/work.rs: write lines that nobody finalized into the kept work
 - fs::copy(self.dir.join(name), &copy)?;
-- fs::rename(copy, self.dir.join(name))?;
+-             fs::rename(copy, self.dir.join(name))?;
 + drop((&copy, name));
 
 attack src/bin/wtn-chain/work.rs: commit a block that leads to another state
 - if self.state(&holder)? != *state {
-- return Err("other_state".into());
-- }
+-                     return Err("other_state".into());
+-                 }
 +
 
 attack src/bin/wtn-chain/work.rs: stop where a step has no witness
@@ -204,9 +204,9 @@ attack src/bin/wtn-chain/light.rs: start without votes
 
 attack src/bin/wtn-chain/light.rs: start from a checkpoint that nobody signed
 - reader.compare(length)?;
-- Ok(reader)
+-         Ok(reader)
 + let _ = length;
-+ Ok(reader)
++         Ok(reader)
 
 attack src/bin/wtn-chain/light.rs: do not compare the state after a block
 - self.compare(length)
@@ -215,8 +215,8 @@ attack src/bin/wtn-chain/light.rs: do not compare the state after a block
 
 attack src/bin/wtn-chain/light.rs: start in the middle of the work
 - if !self.at.is_finished() {
-- return Err("unfinished".into());
-- }
+-             return Err("unfinished".into());
+-         }
 +
 
 attack src/bin/wtn-chain/light.rs: do not compare what was issued with the genesis
@@ -245,8 +245,8 @@ attack src/bin/wtn-chain/light.rs: end a block with work left
 
 attack src/bin/wtn-chain/light.rs: take a line that is in no block
 - if self.step("", input)? {
-- return Err("no_such_step".into());
-- }
+-                 return Err("no_such_step".into());
+-             }
 + self.step("", input)?;
 
 attack src/bin/wtn-chain/light.rs: read lines of any length
