@@ -566,3 +566,44 @@ fn first_version() {
     }
     println!("first version asked={asked} heights={heights} rounds={round} other={other:#?}");
 }
+
+/// Who asks for the steps of old blocks and doesn't read the answer keeps the lock of the node.
+#[test]
+fn a_reader_that_stops_reading_stops_the_node() {
+    let (dir, _) = new("slow", None);
+    let dir = &dir.0;
+    add::<deals::Ledger>(dir, "market", "market.deals", &format!("# {}", "x".repeat(200_000)));
+    let block = call(dir, "a propose market", "").unwrap();
+    let block = NODES.iter().fold(block, |block, node| call(dir, &format!("{node} vote"), &block).unwrap());
+    call(dir, "a commit", &block).unwrap();
+    add::<deals::Ledger>(dir, "market", "market.deals", &vec!["# y"; 3000].join("\n"));
+    let block = call(dir, "a propose market", "").unwrap();
+    call(dir, "b commit", &parse_first(dir)).unwrap();
+    call(dir, "c commit", &parse_first(dir)).unwrap();
+    let block = NODES.iter().fold(block, |block, node| call(dir, &format!("{node} vote"), &block).unwrap());
+    call(dir, "a commit", &block).unwrap();
+    // Nobody reads what this says.
+    let mut next = start(dir, "a next 2", "");
+    thread::sleep(Duration::from_millis(500));
+    for words in ["a status", "a supply ann", "a vote"] {
+        let mut other = start(dir, words, "");
+        let since = Instant::now();
+        let mut is_done = false;
+        while since.elapsed() < Duration::from_secs(5) && !is_done {
+            is_done = other.try_wait().unwrap().is_some();
+            thread::sleep(Duration::from_millis(5));
+        }
+        println!("found beside `next` that nobody reads: {words} ended={is_done} after {:?}", since.elapsed());
+        let _ = other.kill();
+        let _ = other.wait();
+    }
+    let _ = next.kill();
+    let _ = next.wait();
+    let since = Instant::now();
+    call(dir, "a status", "").unwrap();
+    println!("found once that is killed: {:?}", since.elapsed());
+}
+
+fn parse_first(dir: &Path) -> String {
+    call(dir, "a export 1", "").unwrap()
+}

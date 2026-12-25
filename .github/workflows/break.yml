@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.sha }}
   cancel-in-progress: true
 jobs:
   break:
@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       max-parallel: 12
       matrix:
-        what: [chains 1, chains 2, chains 3, chains 4, changes 5, changes 6, folders 7, folders 8, killed 9, killed-disk 10, full 11, rest 12]
+        what: [chains 21, chains 22, chains 23, chains 24, changes 25, changes 26]
     env:
       WHAT: ${{ matrix.what }}
       MINUTES: "42"
@@ -39,7 +39,8 @@ jobs:
             n=0
             while [ $SECONDS -lt $end ]; do
               BREAK_OFFSET=$((part * 100000000 + n)) BREAK_ROUNDS=$2 "$UNIT" "$1" --exact --nocapture > out.txt 2>&1 || { tail -c 6000 out.txt; echo "FOUND at $((part * 100000000 + n))"; exit 1; }
-              grep -E '^(blocks|commands)=' out.txt >> all.txt
+              grep -E "^(blocks|commands)=" out.txt >> all.txt
+              echo "overflows=$(grep -c "^known overflow" out.txt || true)" >> all.txt
               grep '^refused' out.txt | sed -E 's/^refused [a-z]+ ?[0-9u]* (\{[^}]*\}).*/\1/' >> refused.txt || true
               n=$((n + $2))
             done

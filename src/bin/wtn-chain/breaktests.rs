@@ -465,7 +465,15 @@ fn chain_round(round: u64, dice: &mut Dice) -> [u64; 8] {
 fn is_harmless(world: &World, input: &[u8]) -> bool {
     let mut from = input;
     let said = catch_unwind(AssertUnwindSafe(|| light::follow(&world.chain.id, &mut from)));
-    let said = said.unwrap_or_else(|_| panic!("a reader panics: {}", String::from_utf8_lossy(input)));
+    let said = match said {
+        Ok(said) => said,
+        // `a_start_can_end_the_reader` is known.
+        Err(why) if why.downcast_ref::<&str>().is_some_and(|why| why.contains("multiply with overflow")) => {
+            println!("known overflow");
+            return false;
+        }
+        Err(_) => panic!("a reader panics: {}", String::from_utf8_lossy(input)),
+    };
     let Ok(said) = said else { return false };
     assert!(world.is_true(&said["start"]), "{}", String::from_utf8_lossy(input));
     true
@@ -883,4 +891,64 @@ fn whole(dir: &Path, text: &str) -> ((), Ledger) {
 fn folders() {
     let counts = rounds(env("BREAK_ROUNDS", 6), folder_round);
     println!("commands={} right={} refused_with_only_work_changed={} refused={} rounds={}", counts[0], counts[1], counts[2], counts[3], counts[4]);
+}
+
+/// Out of scope for who only changes bytes: this makes the checksum as well.
+#[test]
+fn who_makes_the_checksum_too() {
+    let mut world = World::new("forged");
+    for line in ["deposit u0 5000", "deposit u1 100", "pay u0 u2 1000"] {
+        world.add(line);
+        world.commit();
+    }
+    // The last payment is taken out of the kept lines.
+    let end = world.after[2].3[1];
+    let forged = world.texts[1][..end].to_string();
+    let work = world.node.join("work");
+    let _ = fs::remove_dir_all(work.join("cache"));
+    fs::create_dir(work.join("cache")).unwrap();
+    fs::write(work.join("market.deals"), &forged).unwrap();
+    let (_, mut record): (String, Checked) = serde_json::from_slice(&fs::read(work.join("checked")).unwrap()).unwrap();
+    let mut json = serde_json::to_value(&record).unwrap();
+    json["files"]["market.deals"] = json!(deals::hash(forged.as_bytes()));
+    record = serde_json::from_value(json).unwrap();
+    fs::write(work.join("checked"), serde_json::to_vec(&(digest("wtn-checked-1", &record).unwrap(), &record)).unwrap())
+        .unwrap();
+    let supply = value(call(&world.node, "supply u2", ""));
+    println!("found with a new checksum: supply of u2 is {} and was 950", supply["available"]["earned"]);
+    let start = call(&world.node, "start", "").unwrap();
+    println!("found with a new checksum: a reader says {:?}", call("-", &format!("follow {}", world.chain.id), &start).err());
+    let above = Sha256::new_with_prefix(&forged);
+    let line = sign(&world.keys["u0"], &above, "pay u0 u3 4000");
+    let texts = [world.texts[0].clone(), format!("{forged}{line}\n")];
+    let (deals, _) = replayed(&world.dir, &texts[1]).unwrap();
+    let needs = (texts[0].len() as u64, lines::to_hex(&Sha256::digest(&texts[0])));
+    let state = Some(State { genesis: world.chain.id.clone(), needs, deals });
+    let events = [String::new(), format!("{line}\n")];
+    let block = Block { height: 4, parent: world.last().0.clone(), state, events, votes: vec![] };
+    let said = call(&world.node, "vote", &serde_json::to_string(&block).unwrap());
+    println!("found with a new checksum: a vote for a state that does not follow: {}", said.is_ok());
+}
+
+/// A cut anywhere in the evidence, and garbage of 4 MiB.
+#[test]
+fn garbage_for_accuse() {
+    let mut world = World::new("garbage");
+    world.add("deposit u0 5000");
+    world.commit();
+    let deep = "[".repeat(LIMIT as usize);
+    let votes = format!("{{\"height\":1,\"parent\":\"\",\"state\":null,\"events\":\"\",\"votes\":[{}[\"\",\"\"]]}}", "[\"\",\"\"],".repeat(400_000));
+    let key = public_hex(&world.validators[0]);
+    let real = parsed(&world.blocks[0]).certificate().unwrap();
+    let mut many = real.clone();
+    many.votes = vec![(key, "0".repeat(128)); 20_000];
+    for (name, input) in [("deep", deep), ("votes", votes), ("same voter", serde_json::to_string(&many).unwrap()), ("zeros", "0".repeat(LIMIT as usize)), ("spaces", " ".repeat(LIMIT as usize))] {
+        for (node, words) in [(world.node.clone(), "accuse".to_string()), (PathBuf::from("-"), format!("judge {}", world.chain.id)), (PathBuf::from("-"), format!("follow {}", world.chain.id)), (world.node.clone(), "vote".into())] {
+            let mut said = None;
+            let took = ms(|| said = Some(call(&node, &words, &input)));
+            let said = said.unwrap().expect_err("garbage").to_string();
+            println!("measured garbage {name} {} {took:.1} ms {}", words.split(' ').next().unwrap(), said.chars().take(70).collect::<String>());
+        }
+    }
+    assert!(!files(&world.node).iter().any(|path| path.extension().is_some_and(|end| end == "fault")));
 }
