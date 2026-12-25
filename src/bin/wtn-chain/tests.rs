@@ -1053,3 +1053,6 @@ fn v1_body_limit_counts_encoded_bytes() {
     block.events[0].insert(0, 'x');
     assert!(block.check(&chain, 2, &parent, false).unwrap_err().to_string().contains("split"));
 }
+
+#[path = "breaktests.rs"]
+mod breaktests;
