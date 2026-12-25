@@ -29,6 +29,8 @@ struct World {
     after: Vec<(String, State, String, [usize; 2])>,
     blocks: Vec<String>,
     serial: u64,
+    /// How a line is written that says the same: its signature in capitals, and one or two `\r` at its end.
+    style: u64,
 }
 
 impl Drop for World {
@@ -86,7 +88,7 @@ impl World {
         let above = Sha256::new_with_prefix(&first);
         let (texts, after) = ([first.clone(), first], vec![before]);
         let mut world =
-            Self { dir, node, validators, chain, keys, ledger, texts, above, after, blocks: vec![], serial: 0 };
+            Self { dir, node, validators, chain, keys, ledger, texts, above, after, blocks: vec![], serial: 0, style: 0 };
         for who in &PEOPLE[1..] {
             let line = format!("key {who} {} 0", public_hex(&world.keys[*who]));
             assert!(world.add(&line));
@@ -130,6 +132,11 @@ impl World {
             return false;
         }
         self.ledger.settle();
+        let mut line = line;
+        if self.style & 1 > 0 && let Some((statement, signature)) = line.rsplit_once(" ~").filter(|_| lines::split_signature(&line).1.is_some()) {
+            line = format!("{statement} ~{}", signature.to_uppercase());
+        }
+        line += ["", "\r", "\r\r"][(self.style >> 1) as usize % 3];
         self.write(&line);
         true
     }
@@ -338,6 +345,7 @@ fn chain_round(round: u64, dice: &mut Dice) -> [u64; 8] {
     for _ in 0..blocks {
         let before = world.last().3[1];
         for _ in 0..1 + dice.roll(14) {
+            world.style = if dice.roll(3) == 0 { dice.roll(6) } else { 0 };
             let statement = match dice.roll(12) {
                 0 => nothing(dice),
                 1 => {
@@ -360,6 +368,7 @@ fn chain_round(round: u64, dice: &mut Dice) -> [u64; 8] {
             };
             statement.split('\n').for_each(|line| _ = world.add(line));
         }
+        world.style = 0;
         if world.texts[1].len() == before {
             assert!(world.add("day"));
         }
@@ -780,7 +789,8 @@ fn folder_round(round: u64, dice: &mut Dice) -> [u64; 6] {
                     }
                     4 => fs::write(&one, [&bytes[..], b"#\n"].concat()).unwrap(),
                     5 => {
-                        fs::copy(&two, &one).unwrap();
+                        // A link of an earlier change can lead nowhere by now.
+                        let _ = fs::copy(&two, &one);
                     }
                     6 => {
                         if let Ok(bytes) = fs::read(old.join(&name)) {
@@ -951,4 +961,155 @@ fn garbage_for_accuse() {
         }
     }
     assert!(!files(&world.node).iter().any(|path| path.extension().is_some_and(|end| end == "fault")));
+}
+
+/// Thousands of orders that end on one day, wait in one fund, or hold free tokens when the season ends.
+fn crowd_round(round: u64, dice: &mut Dice) -> [u64; 4] {
+    let round = round + env("BREAK_OFFSET", 0);
+    *dice = Dice::for_round(round);
+    let mut world = World::new(&format!("crowd{round}"));
+    for who in PEOPLE {
+        world.add(&format!("deposit {who} 1000000000"));
+        world.add(&format!("grant {who} {}", 1 + dice.roll(200_000)));
+    }
+    world.add("judge u4");
+    world.commit();
+    let mut before = call(&world.node, "start", "").unwrap();
+    let proof = format!("sha256-{}", deals::hash(b"1"));
+    let count = 200 + dice.roll(env("BREAK_CROWD", 1500));
+    let mut counts = [0; 4];
+    let mut follow = |world: &mut World| {
+        world.commit();
+        let height = world.after.len() - 1;
+        let next = call(&world.node, &format!("next {height}"), "").unwrap();
+        let said = value(call("-", &format!("follow {}", world.chain.id), &format!("{before}\n{next}")));
+        assert!(said["height"] == json!(height) && world.is_true(&said["start"]));
+        before = said["start"].to_string();
+        counts[0] += 1;
+        counts[1] += next.lines().count() as u64;
+        counts[2] += next.lines().filter(|line| line.starts_with("[\"settle") || line.starts_with("[\"assign")).count() as u64;
+        counts[3] += next.lines().filter(|line| line.starts_with("[\"order") || line.starts_with("[\"person")).count() as u64;
+    };
+    for n in 0..count {
+        let (a, b) = (dice.roll(4), dice.roll(4));
+        let (a, b) = (format!("u{a}"), format!("u{}", if a == b { 4 } else { b }));
+        let amount = 2 + dice.roll(90);
+        match dice.roll(6) {
+            0 | 1 => {
+                world.add(&format!("offer o{n} {a} {amount} {b}"));
+                world.add(&format!("claim o{n} {b}"));
+                if dice.roll(5) == 0 {
+                    world.add(&format!("dispute o{n} {}", if dice.roll(2) == 0 { a } else { "u3".into() }));
+                }
+            }
+            2 => _ = world.add(&format!("offer o{n} {a} {amount}")),
+            3..=4 => {
+                world.add(&format!("offer o{n} {a} {amount} {proof}"));
+                let earned = world.ledger.find(&format!("o{n}")).map_or(0, |claim| claim.reward.earned);
+                world.add(&format!("join o{n} {a} fu 60 3 9 {earned}"));
+            }
+            _ => _ = world.add(&format!("pay {a} {b} {amount}")),
+        }
+        if dice.roll(400) == 0 {
+            follow(&mut world);
+        }
+    }
+    let mut ends = vec!["reserve fu u4 r", "day", "day", "season", "day", "day\nday\nday\nday", "day", "season", "day\nday\nday\nday\nday\nday\nday"];
+    let at = dice.roll(ends.len() as u64) as usize;
+    ends.swap(0, at);
+    for part in ends {
+        for line in part.split('\n') {
+            world.add(line);
+        }
+        if dice.roll(2) == 0 && world.last().3[1] < world.texts[1].len() {
+            follow(&mut world);
+        }
+        if dice.roll(3) == 0 {
+            world.add(&format!("grant u1 {}", 1 + dice.roll(5000)));
+        }
+    }
+    world.add("pay u1 u2 7");
+    follow(&mut world);
+    counts
+}
+
+#[test]
+fn crowds() {
+    let counts = rounds(env("BREAK_ROUNDS", 4), crowd_round);
+    println!("blocks={} rows={} settled={} expired={}", counts[0], counts[1], counts[2], counts[3]);
+}
+
+/// A download that ended early.
+#[test]
+fn a_stream_that_was_cut() {
+    let mut world = World::new("cut");
+    for line in ["deposit u0 5000", "pay u0 u1 1000", "pay u0 u1 1000"] {
+        world.add(line);
+        world.commit();
+    }
+    let stream = format!("{}\n{}", call(&world.node, "start 1", "").unwrap(), call(&world.node, "next 2 3", "").unwrap());
+    let mut codes = std::collections::BTreeMap::<String, usize>::new();
+    for end in 0..stream.len() {
+        let said = call("-", &format!("follow {}", world.chain.id), &stream[..end]);
+        let code = said.map_or_else(|why| why["error"].to_string(), |said| format!("height {}", said.parse::<Value>().unwrap()["height"]));
+        *codes.entry(code).or_default() += 1;
+    }
+    println!("found a stream of {} bytes cut at each byte: {codes:?}", stream.len());
+}
+
+/// Things in the folder that nobody made there on purpose. A second try shows whether it goes on by itself.
+#[test]
+fn odd_folders() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let mut world = World::new("odd");
+    for line in ["deposit u0 5000", "pay u0 u1 1000"] {
+        world.add(line);
+        world.commit();
+    }
+    world.add("pay u0 u1 50");
+    let (block, _) = world.next(&world.texts.clone()).unwrap();
+    let block = serde_json::to_string(&block).unwrap();
+    let mine = world.dir.join("mine");
+    let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    let cases: Vec<(&str, Box<dyn Fn()>)> = vec![
+        ("nothing", Box::new(|| {})),
+        ("read-only node", Box::new(|| mode(&mine, 0o500))),
+        ("read-only work", Box::new(|| mode(&mine.join("work"), 0o500))),
+        ("read-only work, changed", Box::new(|| {
+            fs::write(mine.join("work/first"), "").unwrap();
+            mode(&mine.join("work"), 0o500)
+        })),
+        ("work is a link to nothing", Box::new(|| {
+            fs::remove_dir_all(mine.join("work")).unwrap();
+            symlink("/nonexistent/x", mine.join("work")).unwrap()
+        })),
+        ("work is a file", Box::new(|| {
+            fs::remove_dir_all(mine.join("work")).unwrap();
+            fs::write(mine.join("work"), "x").unwrap()
+        })),
+        ("folder in work/cache", Box::new(|| fs::create_dir_all(mine.join("work/cache/x")).unwrap())),
+        ("folder work/first", Box::new(|| {
+            fs::remove_file(mine.join("work/first")).unwrap();
+            fs::create_dir(mine.join("work/first")).unwrap()
+        })),
+        ("folder work/checked.new", Box::new(|| fs::create_dir(mine.join("work/checked.new")).unwrap())),
+        ("file ._2.fault", Box::new(|| fs::write(mine.join("._2.fault"), "").unwrap())),
+    ];
+    for (name, change) in &cases {
+        copy(&world.node, &mine);
+        change();
+        for _ in 0..2 {
+            let said = ["status", "supply u1", "vote", "commit"].map(|words| {
+                let input = match words {
+                    "vote" => block.as_str(),
+                    "commit" => &world.blocks[1],
+                    _ => "",
+                };
+                call(&mine, words, input).map_or_else(|why| why.to_string().chars().take(90).collect(), |_| "ok".to_string())
+            });
+            println!("found {name}: {said:?}");
+        }
+        mode(&mine, 0o700);
+        let _ = fs::set_permissions(mine.join("work"), fs::Permissions::from_mode(0o700));
+    }
 }

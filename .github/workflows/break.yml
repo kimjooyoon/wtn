@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       max-parallel: 12
       matrix:
-        what: [chains 21, chains 22, chains 23, chains 24, changes 25, changes 26]
+        what: [chains 31, chains 32, chains 33, chains 34, changes 35, changes 36, crowds 37, crowds 38, folders 39, folders 40, rest 41]
     env:
       WHAT: ${{ matrix.what }}
       MINUTES: "42"
@@ -52,8 +52,9 @@ jobs:
           case $what in
             chains) TMPDIR=/dev/shm/t loop tests::breaktests::chains 1000 ;;
             changes) export BREAK_CHANGES=3000; TMPDIR=/dev/shm/t loop tests::breaktests::chains 100 ;;
+            crowds) export BREAK_CROWD=6000; TMPDIR=/dev/shm/t loop tests::breaktests::crowds 40 ;;
             folders) export BREAK_CHANGES=60; TMPDIR=/dev/shm/t loop tests::breaktests::folders 100 ;;
-            killed) BREAK_OFFSET=900000 BREAK_MICROS=12000 TMPDIR=/dev/shm/t "$OUTER" killed --exact --nocapture ;;
+            killed) BREAK_OFFSET=$((part * 100000)) BREAK_MICROS=12000 TMPDIR=/dev/shm/t "$OUTER" killed --exact --nocapture ;;
             killed-disk) BREAK_OFFSET=1000000 BREAK_MICROS=40000 "$OUTER" killed --exact --nocapture ;;
             full)
               sudo mkdir /small && sudo mount -t tmpfs -o size=3m,mode=777 tmpfs /small
@@ -66,10 +67,11 @@ jobs:
               git worktree add -q "$RUNNER_TEMP/before" c072231b8f550103e23bca4ef1d65d9d61a34ebe
               (cd "$RUNNER_TEMP/before" && cargo build --locked --release --bin wtn-chain --target-dir "$RUNNER_TEMP/old" 2>&1 | tail -1)
               export WTN_CHAIN_BEFORE="$RUNNER_TEMP/old/release/wtn-chain" TMPDIR=/dev/shm/t
-              BREAK_SECONDS=900 "$OUTER" first_version --exact --nocapture || echo "FOUND first_version"
+              BREAK_SECONDS=300 "$OUTER" first_version --exact --nocapture || echo "FOUND first_version"
               BREAK_SECONDS=400 "$OUTER" shared_work --exact --nocapture || echo "FOUND shared_work"
+              "$OUTER" a_reader_that_stops_reading_stops_the_node --exact --nocapture
               export BREAK_PEOPLE=200000
-              for t in a_start_can_end_the_reader many_lines_stop_the_proposals long_lines a_season a_full_block; do
+              for t in who_makes_the_checksum_too garbage_for_accuse a_stream_that_was_cut odd_folders a_start_can_end_the_reader many_lines_stop_the_proposals long_lines a_season a_full_block; do
                 "$UNIT" "tests::breaktests::$t" --exact --include-ignored --nocapture 2>&1 | grep -E 'found|measured|panicked|test result' || true
               done ;;
           esac
