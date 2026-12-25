@@ -607,8 +607,8 @@ fn a_damaged_stale_or_foreign_cache_never_leads_to_another_answer() {
     fs::write(mine.join("work/checked"), json!(["0".repeat(64), record]).to_string()).unwrap();
     check("a changed record");
     // It is bound to the rules, the genesis and each block.
-    let rules = ["wtn-checked-1", include_str!("../../../Cargo.lock"), deals::Ledger::SOURCE, needs::Document::SOURCE];
-    let start = digest(rules[0], (rules, deals::hash(&fs::read(node.join("genesis")).unwrap()))).unwrap();
+    let genesis = deals::hash(&fs::read(node.join("genesis")).unwrap());
+    let start = digest("wtn-checked-1", (work::RULES, genesis)).unwrap();
     let blocks = (1..=4).fold(start, |blocks, height| {
         let block = deals::hash(&fs::read(node.join(format!("{height}.block"))).unwrap());
         deals::hash(format!("{blocks}{block}").as_bytes())
@@ -770,6 +770,32 @@ fn two_finalized_heads_stay_as_evidence_and_end_the_votes() {
     assert!(!call(&net.nodes[0], "status", "").unwrap().contains("faults"));
     fs::write(node.join("2.fault"), &evidence[..evidence.len() / 2]).unwrap();
     assert_eq!(code(call(node, "status", "")), "damaged_evidence");
+}
+
+#[test]
+fn a_block_that_was_finalized_on_another_head_says_that_there_is_one() {
+    let (net, pin) = Net::new("fork");
+    net.block();
+    let (node, start) = (&net.nodes[0], call(&net.nodes[0], "start", "").unwrap());
+    net.deal("day");
+    let good = parsed(&net.propose().unwrap());
+    let said = |block: &str| {
+        let read = call("-", &format!("follow {pin}"), &format!("{start}\n{block}\n"));
+        [call(node, "commit", block), call(node, "vote", block), read].map(code)
+    };
+    let mut other = good.clone();
+    other.parent = "0".repeat(64);
+    let mut forked = parsed(&net.collude(other));
+    assert_eq!(said(&serde_json::to_string(&forked).unwrap()), ["finalized_on_other_head"; 3]);
+    // Anybody can write a parent there.
+    forked.votes.pop();
+    assert_eq!(said(&serde_json::to_string(&forked).unwrap()), ["other_height_or_parent"; 3]);
+    // A node that is behind sees no fork.
+    let mut later = good.clone();
+    later.height += 1;
+    assert_eq!(said(&net.collude(later)), ["other_height_or_parent"; 3]);
+    assert!(!node.join("2.vote").exists());
+    net.commit(&net.sign(serde_json::to_string(&good).unwrap()));
 }
 
 #[test]

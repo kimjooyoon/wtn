@@ -298,3 +298,11 @@ attack src/bin/wtn-chain/work.rs: keep snapshots without a record
 attack src/bin/wtn-chain/work.rs: replay for steps that were kept
 - self.checked.files.insert(name.clone(), hex(&hashed(&self.dir.join("steps"))?.1));
 +
+
+attack src/bin/wtn-chain.rs: call any other parent a fork
+- let is_fork = self.height == height && self.certificate()?.check(chain).is_ok();
++ let is_fork = self.height == height;
+
+attack src/bin/wtn-chain.rs: call a later block a fork
+- let is_fork = self.height == height && self.certificate()?.check(chain).is_ok();
++ let is_fork = self.certificate()?.check(chain).is_ok();

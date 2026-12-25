@@ -250,7 +250,9 @@ impl Block {
         self.check_chain(chain)?;
         let genesis = &chain.genesis;
         if self.height != height || self.parent != parent {
-            return Err("other_height_or_parent".into());
+            // Two thirds went on from another head: below this block, one height has two that are finalized.
+            let is_fork = self.height == height && self.certificate()?.check(chain).is_ok();
+            return Err(if is_fork { "finalized_on_other_head" } else { "other_height_or_parent" }.into());
         }
         if self.events.iter().all(String::is_empty) {
             return Err("empty_block".into());

@@ -1,0 +1,32 @@
+# What more than two thirds of the validators are worth: proved for the rule by which `wtn-chain` counts them.
+name: lean
+on:
+  push:
+    branches: [main, 'work/**']
+    paths: &paths [.github/workflows/lean.yml, 'spec/lean/**']
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      LEAN: lean-4.34.1-linux
+      LEAN_SHA256: 47bf4bbd78f70c2e9670598ab7124d92b6efb7330ff33e5fbb4030f6fd72e4e4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Get Lean, check its sum, and prove
+        run: |
+          test "$(cat spec/lean/lean-toolchain)" = leanprover/lean4:v4.34.1
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/lean" "https://github.com/leanprover/lean4/releases/download/v4.34.1/$LEAN.tar.zst"
+          echo "$LEAN_SHA256  $RUNNER_TEMP/lean" | sha256sum --check --strict
+          tar --zstd -xf "$RUNNER_TEMP/lean" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$LEAN/bin/lean" -DwarningAsError=true spec/lean/Chain.lean

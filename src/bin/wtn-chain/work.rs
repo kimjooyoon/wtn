@@ -16,9 +16,15 @@ use sha2::{Digest, Sha256};
 use crate::light::{refused, shown};
 use crate::{Block, Chain, Error, FILES, Result, State, bounded, digest};
 
-/// A change of what a block has to be needs another word here. Other versions of the rules have another lock file.
 const CHECKER: &str = "wtn-checked-1";
-const RULES: [&str; 4] = [CHECKER, include_str!("../../../Cargo.lock"), Ledger::SOURCE, needs::Document::SOURCE];
+/// All that says what a block has to be. After a change of any of it, each block is checked again.
+pub const RULES: [&str; 5] = [
+    include_str!("../wtn-chain.rs"),
+    include_str!("work.rs"),
+    include_str!("../../../Cargo.lock"),
+    Ledger::SOURCE,
+    needs::Document::SOURCE,
+];
 /// Steps for readers that are kept: of how many blocks, and how many bytes. Older ones are made again when asked for.
 const SHOWN: (usize, u64) = (64, 64 << 20);
 
