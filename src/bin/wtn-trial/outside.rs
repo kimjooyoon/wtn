@@ -4,6 +4,7 @@ use super::judge::{Kept, judged};
 use super::private::Private;
 use super::*;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::atomic::AtomicUsize;
 
 pub const OUTSIDE: &str = "outside";
@@ -135,6 +136,23 @@ pub struct Handed {
     pub verdicts: Vec<Value>,
 }
 
+/// The ledger as far as the calls came, so that each byte of it is hashed once however many calls there are.
+#[derive(Default)]
+struct Prefix(Sha256);
+
+impl Prefix {
+    fn add(&mut self, part: &str) {
+        self.0.update(part);
+        #[cfg(test)]
+        tests::HASHED.set(tests::HASHED.get() + part.len());
+    }
+
+    /// What `deals::hash` says of all that was added.
+    fn hash(&self) -> String {
+        lines::to_hex(&self.0.clone().finalize())
+    }
+}
+
 impl Packed {
     fn text(&self) -> Result<String> {
         let mut text = serde_json::to_string(&self.head)? + "\n";
@@ -205,8 +223,10 @@ impl Packed {
         if starts.len() != seats.len() || !starts.iter().enumerate().all(is_start) {
             return no("not one start for each seat".into());
         }
-        let hash = |ledger: &str| Some(deals::hash(ledger.as_bytes()));
-        if starts.iter().any(|line| line.ledger != hash(start)) {
+        let mut left = Prefix::default();
+        left.add(start);
+        let begun = left.hash();
+        if starts.iter().any(|line| line.ledger.as_ref() != Some(&begun)) {
             return refused("other_kit", "it began with another market than this build makes");
         }
         let is_bare = |line: &Line| line.asked.is_none() && line.answer.is_none() && line.n.is_none();
@@ -225,8 +245,11 @@ impl Packed {
             let part = next.and_then(|next| self.ledger.get(has..next));
             let is_next = line.n == Some(at as u64 + 1) && line.from == Some(has);
             let wrote = line.wrote.as_deref().unwrap_or_default();
-            let left = next.and_then(|next| self.ledger.get(..next));
-            if !is_next || !part.is_some_and(|part| part.starts_with(wrote)) || line.ledger != left.and_then(hash) {
+            let is_left = part.is_some_and(|part| {
+                left.add(part);
+                part.starts_with(wrote) && line.ledger == Some(left.hash())
+            });
+            if !is_next || !is_left {
                 return no(format!("call {} does not fit the ledger", at + 1));
             }
             has = next.unwrap_or(has);
@@ -525,4 +548,120 @@ pub fn accepted(case: &str) -> Result<(Vec<Handed>, usize)> {
         }
     }
     Ok((runs, no))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lines::dice::Dice;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// How many bytes of ledgers were hashed.
+        pub static HASHED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    const START: &str = "deposit ann 100\n";
+
+    fn line(value: Value) -> Line {
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// A run of one seat, where each call wrote its line.
+    fn run(calls: usize, wrote: &str) -> Packed {
+        let mut ledger = START.to_string();
+        let mut lines = vec![line(json!({"at":0,"channel":"start","as":"ann","ledger":deals::hash(START.as_bytes())}))];
+        for n in 1..=calls {
+            let from = ledger.len();
+            ledger += wrote;
+            let hash = deals::hash(ledger.as_bytes());
+            lines.push(line(json!({"at":n,"channel":"","n":n,"from":from,"wrote":wrote,"ledger":hash})));
+        }
+        let head = json!({"packed":FORMAT,"run":"","case_text":"","orders_again":true,"budget":"none","because":"x","read_past":false});
+        Packed { head: serde_json::from_value(head).unwrap(), lines, ledger }
+    }
+
+    /// The first call that does not fit, by hashing the ledger from its start for each call.
+    fn misfit(packed: &Packed) -> Option<usize> {
+        let mut calls: Vec<&Line> = packed.lines.iter().filter(|line| line.channel != "start").collect();
+        calls.sort_by_key(|line| line.n);
+        let mut has = START.len();
+        for (at, line) in calls.iter().enumerate() {
+            let next = calls.get(at + 1).map_or(Some(packed.ledger.len()), |next| next.from);
+            let part = next.and_then(|next| packed.ledger.get(has..next));
+            let is_next = line.n == Some(at as u64 + 1) && line.from == Some(has);
+            let wrote = line.wrote.as_deref().unwrap_or_default();
+            let left = next.and_then(|next| packed.ledger.get(..next)).map(|left| deals::hash(left.as_bytes()));
+            if !is_next || !part.is_some_and(|part| part.starts_with(wrote)) || line.ledger != left {
+                return Some(at + 1);
+            }
+            has = next.unwrap_or(has);
+        }
+        None
+    }
+
+    fn check(packed: &Packed) -> std::result::Result<(), String> {
+        packed.check_ledger(&["ann".into()], START).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_ledger_is_hashed_once_however_many_calls_there_are() {
+        for calls in [1, 10, 1000] {
+            let packed = run(calls, "day\n");
+            HASHED.set(0);
+            check(&packed).unwrap();
+            assert_eq!(HASHED.get(), packed.ledger.len(), "{calls} calls");
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn costly_checks_of_calls() {
+        for calls in [250, 500, 1000, 2000] {
+            let packed = run(calls, &format!("{}\n", "#".repeat(255)));
+            let ms = |ask: &dyn Fn()| {
+                let start = std::time::Instant::now();
+                ask();
+                start.elapsed().as_secs_f64() * 1e3
+            };
+            let (once, each) = (ms(&|| check(&packed).unwrap()), ms(&|| assert_eq!(misfit(&packed), None)));
+            println!("{calls} calls, {} bytes: hashed once {once:.2} ms, for each {each:.2} ms", packed.ledger.len());
+        }
+    }
+
+    #[test]
+    fn calls_fit_the_ledger_as_by_hashing_it_again_for_each() {
+        let (mut fits, mut misfits) = (0, 0);
+        for round in 0..5000 {
+            let dice = &mut Dice::for_round(round);
+            let mut packed = run(1 + dice.roll(6) as usize, ["day\n", "é\n", ""][dice.roll(3) as usize]);
+            for _ in 0..dice.roll(3) {
+                let at = 1 + dice.roll(packed.lines.len() as u64 - 1) as usize;
+                let other = 1 + dice.roll(packed.lines.len() as u64 - 1) as usize;
+                let length = packed.ledger.len();
+                let hash = packed.lines[other].ledger.clone();
+                let one = &mut packed.lines[at];
+                match dice.roll(8) {
+                    0 => one.from = Some(dice.roll(length as u64 + 3) as usize),
+                    1 => one.from = None,
+                    2 => one.wrote = [None, Some("x".into()), Some("d".into())][dice.roll(3) as usize].clone(),
+                    3 => one.ledger = hash,
+                    4 => one.ledger = None,
+                    5 => one.n = Some(dice.roll(7)),
+                    6 => packed.ledger += "day\n",
+                    _ => packed.lines.swap(at, other),
+                }
+            }
+            let expected = misfit(&packed);
+            match (check(&packed), expected) {
+                (Ok(()), None) => fits += 1,
+                (Err(why), Some(at)) => {
+                    assert!(why.contains(&format!("call {at} does not fit the ledger")), "{round}: {why}");
+                    misfits += 1;
+                }
+                (said, _) => panic!("{round}: {said:?} and {expected:?}"),
+            }
+        }
+        assert!(fits > 1000 && misfits > 1000, "{fits} {misfits}");
+    }
 }

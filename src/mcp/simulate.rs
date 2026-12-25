@@ -28,6 +28,7 @@ pub(super) fn simulate(
     ledger: &deals::Ledger,
     (actor, granted): (Option<&str>, &access::Granted),
     args: &Value,
+    work: Option<&deals::Work>,
 ) -> Result<Value, String> {
     let who = args["who"].as_str().unwrap();
     let number = |key: &str| args[key].as_i64().unwrap_or(0);
@@ -40,8 +41,8 @@ pub(super) fn simulate(
         access::check(ledger, actor, granted, id)?;
         texts.push(ledger.content(id)?);
     }
-    let mut kept = texts.iter().map(|t| ledger.draft(t)).collect::<Result<Vec<_>, _>>()?;
-    let mut draft = ledger.draft(args["text"].as_str().unwrap())?;
+    let mut kept = texts.iter().map(|t| ledger.draft_within(t, work)).collect::<Result<Vec<_>, _>>()?;
+    let mut draft = ledger.draft_within(args["text"].as_str().unwrap(), work)?;
     let mut phase = ledger.phase_labels();
     let mut seen = std::collections::HashSet::new();
     let mut sets = BTreeMap::from([("covered", vec![]), ("new", vec![]), ("unmet", vec![]), ("held", vec![])]);

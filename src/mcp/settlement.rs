@@ -18,6 +18,7 @@ type Marks = Vec<(&'static str, Instant)>;
 type Fault = Box<dyn FnOnce() -> String>;
 thread_local! {
     static TAKEN: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    static GIVEN: Cell<usize> = const { Cell::new(0) };
     static MARKS: RefCell<Option<Marks>> = const { RefCell::new(None) };
     static FAULT: RefCell<Option<Fault>> = const { RefCell::new(None) };
 }
@@ -25,6 +26,12 @@ thread_local! {
 fn taken(bytes: usize) {
     let (count, all) = TAKEN.get();
     TAKEN.set((count + 1, all.wrapping_add(bytes)));
+}
+
+/// How often this thread took memory, and how many bytes of it nobody gave back.
+pub(super) fn heap() -> [usize; 2] {
+    let (count, all) = TAKEN.get();
+    [count, all.wrapping_sub(GIVEN.get())]
 }
 
 unsafe impl GlobalAlloc for Counted {
@@ -37,10 +44,12 @@ unsafe impl GlobalAlloc for Counted {
         unsafe { INNER.alloc_zeroed(layout) }
     }
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        GIVEN.set(GIVEN.get().wrapping_add(layout.size()));
         unsafe { INNER.dealloc(p, layout) }
     }
     unsafe fn realloc(&self, p: *mut u8, old: Layout, size: usize) -> *mut u8 {
         taken(size.saturating_sub(old.size()));
+        GIVEN.set(GIVEN.get().wrapping_add(old.size().saturating_sub(size)));
         unsafe { INNER.realloc(p, old, size) }
     }
 }

@@ -5,6 +5,7 @@ use agent::{Agent, Market, check, proof, text_of};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
+use std::process::Command;
 
 const RULE: &str = "has barley";
 const TEXT: &str = "barley \"zebra-7431\"\nclover";
@@ -136,6 +137,68 @@ fn no_tool_tells_the_text_to_a_seat_that_has_not_paid() {
         let (told, answered, tools) = sweep(name, &["--as", who], order);
         assert_eq!(told, *shown, "{who} {order:?}");
         assert!(answered * 2 > tools, "{who} {answered} of {tools}");
+    }
+}
+
+/// The command line of whoever has the folder.
+fn owner(market: &Market, args: &[&str]) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wtn"));
+    command.arg(&market.0).args(args);
+    let said = command.env("LINES_CACHE", market.0.join("cache")).env("LINES_KEYS", market.0.join("keys")).output();
+    let said = said.unwrap();
+    let told = String::from_utf8(said.stdout).unwrap();
+    assert!(said.status.success(), "{args:?} {told}");
+    told
+}
+
+#[test]
+fn a_text_that_the_owner_kept_out_of_the_market_is_a_mark_in_every_answer() {
+    let market = Market::new("private-marks", "");
+    owner(&market, &["key", "admin"]);
+    owner(&market, &["add", &format!("need n1 by admin wants summary \"~{SECRET} of n1\"")]);
+    owner(&market, &["add", &format!("complaint c1 by admin \"~{SECRET} complains\"")]);
+    let kept = fs::read_to_string(market.0.join("market.needs")).unwrap();
+    assert!(
+        !kept.contains(SECRET) && fs::read_to_string(market.0.join("market.needs.private")).unwrap().contains(SECRET)
+    );
+    let has_mark = |said: &str| {
+        said.split('~').skip(1).any(|rest| rest.len() >= 32 && rest.as_bytes()[..32].iter().all(u8::is_ascii_hexdigit))
+    };
+    for options in [AS_OTHER, &["--as", "admin"], &[], &["--sponsor", "x"], &["--sessions", "2", "--as", "x"]] {
+        let mut agent = Agent::new(&market.0, options);
+        agent.send(0, "tools/list", json!({}));
+        let tools = agent.reply()["result"]["tools"].take();
+        let mut marked = BTreeSet::new();
+        for tool in tools.as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            let guesses = [false, true].map(|is_full| arguments(&tool["inputSchema"], is_full));
+            let named = guesses.clone().map(|args| args.to_string().replace("\"sold\"", "\"n1\""));
+            let named = named.map(|args| serde_json::from_str(&args).unwrap());
+            let known = [
+                json!({}),
+                json!({"name":"n1"}),
+                json!({"name":"admin"}),
+                json!({"name":"nobody"}),
+                json!({"id":"n1"}),
+                json!({"who":"admin"}),
+                json!({"words":"summary"}),
+                json!({"words":SECRET}),
+                json!({"need":"n1"}),
+            ];
+            for args in guesses.into_iter().chain(named).chain(known) {
+                let is_asked = args.to_string().contains(SECRET);
+                let said = agent.call(name, args.clone());
+                assert!(is_asked || !has_secret(&said), "{options:?} {name} {args} {said}");
+                if has_mark(&said.to_string()) {
+                    marked.insert(name.to_string());
+                }
+            }
+        }
+        // They do tell of the need and its complaint.
+        assert!(marked.contains("why"), "{options:?} {marked:?}");
+    }
+    for args in [&["why", "n1"][..], &["find", "summary"]] {
+        assert!(owner(&market, args).contains(SECRET), "{args:?}");
     }
 }
 

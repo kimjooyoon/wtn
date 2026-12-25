@@ -2122,6 +2122,7 @@ impl Tool {
         let arg = |key: &str| args[key].as_str().unwrap_or_default();
         let first = self.2.first().map_or("", |p| arg(p.0));
         let mut revision = None;
+        cache.work = Some(deals::Work::new(MOST_JUDGED));
         let mut answer = match self.0 {
             "publish_many" | "publish_need" | "publish_product" => publish_listings(m, actor, args, session),
             "complain" => {
@@ -2734,7 +2735,8 @@ impl Tool {
             "subscribe" => subscribe::subscribe(m, args, session, cache.input_waiting, cache.inbox.as_deref()),
             "simulate" => {
                 let granted = access::granted(m, actor, arg("revision"), strings(&args["sources"]))?;
-                simulate::simulate(snapshot(m, arg("revision"), &mut revision)?, (actor, &granted), args)
+                let ledger = snapshot(m, arg("revision"), &mut revision)?;
+                simulate::simulate(ledger, (actor, &granted), args, cache.work.as_ref())
             }
             "version_lineage" => lineage::version_lineage(m.needs.read()?, first, args["details"] == true),
             "replay_checks" => lineage::replay_checks(m, actor, args),
@@ -2798,7 +2800,7 @@ impl Tool {
                     let mut margin = 0;
                     let mut next = 0;
                     while next < plans.len() {
-                        let mut candidates = draft_candidates(ledger, plans, &mut next)?;
+                        let mut candidates = draft_candidates(ledger, plans, &mut next, cache.work.as_ref())?;
                         while candidates != 0 {
                             let i = candidates.trailing_zeros() as usize;
                             candidates &= candidates - 1;
@@ -2831,12 +2833,13 @@ impl Tool {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
                 if self.0 == "match_work" {
                     if let Some(texts) = work_texts(&args["text"]) {
-                        match_texts(ledger, first, args, texts)
+                        match_texts(ledger, first, args, texts, cache)
                     } else {
-                        let mut accepts = ledger.draft(arg("text"))?;
+                        let mut accepts = ledger.draft_within(arg("text"), cache.work.as_ref())?;
                         match_work(ledger, first, args, |proof| match accepts(proof) {
                             Some(true) => WorkMatch::Hit(0),
                             Some(false) => WorkMatch::Miss,
+                            None if cache.is_spent() => WorkMatch::Pause,
                             None => WorkMatch::Program,
                         })
                     }
@@ -2860,12 +2863,16 @@ impl Tool {
                 let who = arg("who");
                 let content = market::hex(arg("text"));
                 let mut checks = std::collections::HashMap::new();
+                let attempt = |id: &str, proof: &str| match &cache.work {
+                    Some(work) if !ledger.may_attempt(proof, arg("text").len(), work) => Err(TOO_MUCH.into()),
+                    _ => ledger.attempt(id, &content),
+                };
                 let mut preview = |id: &str| {
                     let c = proof_job(ledger, id, who)?;
                     let matches = if self.0 == "preview" {
-                        ledger.attempt(id, &content)?
+                        attempt(id, c.proof)?
                     } else {
-                        checks.entry(c.proof).or_insert_with(|| ledger.attempt(id, &content)).clone()?
+                        checks.entry(c.proof).or_insert_with(|| attempt(id, c.proof)).clone()?
                     };
                     Ok(json!({"id":id,"who":who,"day":ledger.day,"matches":matches}))
                 };
@@ -3012,6 +3019,10 @@ impl Tool {
                 }
             }
         }?;
+        // What was not judged looks like a text that nobody takes. Only match_work goes on where it paused.
+        if cache.is_spent() && self.0 != "match_work" {
+            return Err(TOO_MUCH.into());
+        }
         if let Some(version) = revision {
             answer["revision"] = Value::String(version);
         }
@@ -6993,7 +7004,9 @@ fn shared_drafts(
     let proofs = plans["proofs"].as_array().unwrap();
     let drafts: Vec<_> = texts.iter().map(|text| text.as_str().unwrap()).collect();
     let (prefix, suffix) = draft_wrap(plans);
-    let first_match = ledger.draft_parts(prefix, &drafts, suffix).map_err(|(i, e)| format!("plans.texts[{i}]: {e}"))?;
+    let first_match = ledger
+        .draft_parts_within(prefix, &drafts, suffix, cache.work.as_ref())
+        .map_err(|(i, e)| format!("plans.texts[{i}]: {e}"))?;
     const { assert!(DEMAND_LIMIT <= u8::MAX as usize) }
     let first = usize::from(session.draft.preferred);
     let matches: Vec<_> = std::iter::once(first)
@@ -7053,8 +7066,9 @@ fn draft_columns(
         }
     }
     let original = |k: usize| order.get(k).map_or(k, |&(_, i)| i);
-    let first_match =
-        ledger.draft_parts(prefix, &drafts, suffix).map_err(|(k, e)| format!("plans[{}]: {e}", original(k)))?;
+    let first_match = ledger
+        .draft_parts_within(prefix, &drafts, suffix, cache.work.as_ref())
+        .map_err(|(k, e)| format!("plans[{}]: {e}", original(k)))?;
     if let Some(k) = first_match(proof) {
         let i = original(k);
         let cost = cost_at(i);
@@ -7069,7 +7083,12 @@ fn draft_columns(
     Ok(json!({"index":null,"item":null}))
 }
 
-fn draft_candidates(ledger: &deals::Ledger, plans: &[Value], next: &mut usize) -> Result<u128, String> {
+fn draft_candidates(
+    ledger: &deals::Ledger,
+    plans: &[Value],
+    next: &mut usize,
+    work: Option<&deals::Work>,
+) -> Result<u128, String> {
     const { assert!(MAX_PLANS <= u128::BITS as usize) }
     let start = *next;
     *next += 1;
@@ -7097,7 +7116,7 @@ fn draft_candidates(ledger: &deals::Ledger, plans: &[Value], next: &mut usize) -
             plan["min_assigned_without_largest"].as_u64(),
             plan["compare_payers"] == true,
         );
-        if !groups.contains(&key) && ledger.draft(plan["text"].as_str().unwrap())?(proof) == Some(true) {
+        if !groups.contains(&key) && ledger.draft_within(plan["text"].as_str().unwrap(), work)?(proof) == Some(true) {
             groups.insert(key);
             candidates |= 1 << i;
         }
@@ -7137,7 +7156,7 @@ fn draft_above(
     shared: Option<&DraftSet>,
 ) -> Result<Option<Value>, String> {
     use std::cmp::Reverse;
-    let mut accepts = ledger.draft(text)?;
+    let mut accepts = ledger.draft_within(text, cache.work.as_ref())?;
     let limit = args["limit"].as_u64().unwrap_or(10) as usize;
     let input = &args["ids"];
     let capacity = if input.get("proof").is_some() { 64 } else { limit };
@@ -7525,7 +7544,13 @@ enum WorkMatch {
     Pause,
 }
 
-fn match_texts(ledger: &deals::Ledger, who: &str, args: &Value, texts: &[Value]) -> Result<Value, String> {
+fn match_texts(
+    ledger: &deals::Ledger,
+    who: &str,
+    args: &Value,
+    texts: &[Value],
+    cache: &RouterCache,
+) -> Result<Value, String> {
     let mut seen = std::collections::HashSet::with_capacity(texts.len());
     let (original, texts): (Vec<_>, Vec<_>) = texts
         .iter()
@@ -7538,7 +7563,7 @@ fn match_texts(ledger: &deals::Ledger, who: &str, args: &Value, texts: &[Value])
     drop(seen);
     let input = &args["text"];
     let (prefix, suffix) = draft_wrap(input);
-    let first = ledger.draft_parts(prefix, &texts, suffix).map_err(|(i, e)| {
+    let first = ledger.draft_parts_within(prefix, &texts, suffix, cache.work.as_ref()).map_err(|(i, e)| {
         let path = if input.is_object() { "text.texts" } else { "text" };
         format!("{path}[{}]: {e}", original[i])
     })?;
@@ -7566,6 +7591,9 @@ fn match_texts(ledger: &deals::Ledger, who: &str, args: &Value, texts: &[Value])
             return WorkMatch::Pause;
         }
         let index = first(proof);
+        if cache.is_spent() {
+            return WorkMatch::Pause;
+        }
         remaining -= index.map_or(texts.len(), |i| i + 1);
         let hit = match index {
             Some(i) => WorkMatch::Hit(original[i]),
@@ -7603,6 +7631,8 @@ fn match_work(
             continue;
         }
         let index = match accepts(c.proof) {
+            // The same request would pause here again.
+            WorkMatch::Pause if scanned == 1 => return Err(TOO_MUCH.into()),
             WorkMatch::Pause => {
                 paused = Some(place);
                 scanned -= 1;
@@ -10853,7 +10883,19 @@ struct RouterCache {
     market_curve: MarketCurves,
     // Slots in use without `initialize`, which a request of 2025-11-25 still has to send first.
     ungreeted: [u64; 4],
+    /// What the tool that runs may still judge.
+    work: Option<deals::Work>,
 }
+
+impl RouterCache {
+    fn is_spent(&self) -> bool {
+        self.work.as_ref().is_some_and(deals::Work::is_spent)
+    }
+}
+
+/// Text rules times bytes of the texts that one request may have judged. It ends in about a second at worst.
+const MOST_JUDGED: u64 = 1 << 28;
+const TOO_MUCH: &str = "too_much_to_judge: nothing was changed. The rules of these orders times the bytes of these texts pass what one request may ask. Ask again with fewer orders, fewer texts or shorter ones.";
 
 fn watch_token(key: &str) -> bool {
     key.len() == 64 && key.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
@@ -12860,8 +12902,8 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
         _ => return Err(USAGE.into()),
     };
     let mut m = if actor.is_some() { Market::open(folder)? } else { Market::connect(folder) };
-    m.deals = m.deals.with_sync().with_batched_snapshots();
-    m.needs = m.needs.with_sync();
+    m.deals = m.deals.with_sync().with_batched_snapshots().with_only_marks();
+    m.needs = m.needs.with_sync().with_only_marks();
     let mut sessions: Vec<_> =
         (0..count).map(|i| Session { slot: (count > 1).then_some(i as u8), ..Session::default() }).collect();
     let inbox = (count > 1).then(|| turns::Inbox::open(count));
@@ -12874,15 +12916,15 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
             cache.input_waiting = frames.is_waiting();
             frame
         } else {
-            inbox.as_ref().unwrap().take()?.map(Ok)
+            inbox.as_ref().unwrap().take()?
         };
         let response = match frame {
             None => {
                 m.deals.finish_snapshot();
                 return Ok(());
             }
-            Some(Ok((_, request))) => {
-                let id = turns::cancellable(&request).map(|(_, id)| id);
+            Some(Ok(request)) => {
+                let id = turns::cancellable(&request).cloned();
                 let response = dispatch(&mut m, actor, sponsor, &mut sessions, &mut cache, request);
                 let is_cancelled = match (id, &mut frames, &inbox) {
                     (Some(id), Some(frames), _) => frames.is_cancelled(&id)?,

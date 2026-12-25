@@ -367,6 +367,8 @@ impl Market {
     pub fn want(&mut self, argument: &str, maker: Option<&str>) -> Result<String, String> {
         let words: Vec<&str> = argument.trim().splitn(4, ' ').collect();
         let [name, who, reward, rules] = words[..] else { return Err("want NAME WHO N RULES".into()) };
+        // Text rules only, as for `want_many`: a program enters a ledger by a `check` statement of its own.
+        let is_any = deals::rules_accept_dot(rules)?;
         let proof = deals::hash(rules.as_bytes());
         let maker = maker.map(|by| format!(" {by}")).unwrap_or_default();
         let offer = format!("offer {name} {who} {reward}{maker}");
@@ -377,7 +379,6 @@ impl Market {
         self.deals.add_if(&statements, |deals| {
             deals.check(&offer).map_err(|error| format!("statement 2: {error}; nothing was added"))
         })?;
-        let is_any = self.deals.read()?.attempt(name, &hex("."))?;
         let hint = if is_any { " # a dot would be paid: say what it `has`, or how many words at least" } else { "" };
         Ok(format!("offered {name}: {rules}{hint}"))
     }

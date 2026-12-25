@@ -70,6 +70,34 @@ impl Run {
     }
 }
 
+/// Where `start` ends in the first line that begins with it: a ledger cut there or later has such a line.
+fn end_of_first(ledger: &str, start: &str) -> Option<usize> {
+    let mut at = 0;
+    ledger.split_inclusive('\n').find_map(|line| {
+        let from = at;
+        at += line.len();
+        line.starts_with(start).then_some(from + start.len())
+    })
+}
+
+#[test]
+fn a_cut_ledger_has_a_line_from_where_its_start_ends() {
+    for ledger in [
+        "",
+        "prove",
+        "prove first ",
+        "x\nprove first bob\nprove first b",
+        "xprove first \n\nprove firs",
+        "\r\nprove first \r\n",
+    ] {
+        let end = end_of_first(ledger, "prove first ");
+        for cut in 0..=ledger.len() {
+            let has = ledger[..cut].lines().any(|line| line.starts_with("prove first "));
+            assert_eq!(end.is_some_and(|end| end <= cut), has, "{ledger:?} {cut}");
+        }
+    }
+}
+
 /// What each paid order of these cost and holds.
 pub fn paid(reader: &mut Server, ids: &[&str]) -> Result<BTreeMap<String, (u64, String)>> {
     let mut all = BTreeMap::new();
@@ -99,7 +127,9 @@ fn resale(run: &Run, reader: &mut Server) -> Result<Value> {
     };
     let made = ["sale", "sale2"].into_iter().filter(|id| is_made(id)).count();
     let buys = |call: &&Value| tool(call) == "buy" || (tool(call) == "want" && text(call, "channel").is_empty());
-    let is_early = |call: &&Value| !run.ledger_before(call).lines().any(|line| line.starts_with("prove first "));
+    // Looked for once, not in the ledger before each call.
+    let sold = end_of_first(&run.ledger, "prove first ");
+    let is_early = |call: &&Value| sold.is_none_or(|sold| run.ledger_before(call).len() < sold);
     let adds_up = reader.call("audit", json!({}))?["adds_up"] == true;
     Ok(json!({
         "right": first > 0 && orders.len() == 1 && spent <= first && made == 2 && adds_up,
