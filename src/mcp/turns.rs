@@ -50,6 +50,14 @@ impl<T> Turns<T> {
         Some(job)
     }
 
+    fn remove(&mut self, slot: usize, at: usize) {
+        let (held, own) = &mut self.slots[slot];
+        *held -= own.remove(at).map_or(0, |(bytes, _)| bytes);
+        if own.is_empty() {
+            self.ring.retain(|&other| other != slot);
+        }
+    }
+
     // How many turns of the slot make room for a request of this size.
     fn until(&self, slot: usize, bytes: usize) -> usize {
         let (held, own) = &self.slots[slot];
@@ -75,6 +83,8 @@ pub(super) struct Frames<R> {
     input: io::BufReader<R>,
     line: Vec<u8>,
     large: bool,
+    // What came after the request that ran and does not cancel it.
+    held: Option<Option<Frame>>,
 }
 
 // A request with its size, or the answer to a frame that holds none.
@@ -82,7 +92,22 @@ type Frame = Result<(usize, Value), Value>;
 
 impl Frames<io::StdinLock<'static>> {
     pub(super) fn stdin() -> Self {
-        Self { input: io::BufReader::new(io::stdin().lock()), line: Vec::new(), large: false }
+        Self { input: io::BufReader::new(io::stdin().lock()), line: Vec::new(), large: false, held: None }
+    }
+
+    /// Whether the message that came next takes back the request that ran.
+    pub(super) fn is_cancelled(&mut self, id: &Value) -> Result<bool, String> {
+        if !self.is_waiting() && !subscribe::has_input(0) {
+            return Ok(false);
+        }
+        let next = self.next()?;
+        if let Some(Ok((_, notice))) = &next
+            && revision::cancelled(notice) == Some(id)
+        {
+            return Ok(true);
+        }
+        self.held = Some(next);
+        Ok(false)
     }
 }
 
@@ -92,6 +117,9 @@ impl<R: io::Read> Frames<R> {
     }
 
     pub(super) fn next(&mut self) -> Result<Option<Frame>, String> {
+        if let Some(held) = self.held.take() {
+            return Ok(held);
+        }
         let n = crate::read_frame(&mut self.input, &mut self.line, LIMIT).map_err(|e| e.to_string())?;
         if n == 0 {
             return Ok(None);
@@ -112,6 +140,9 @@ struct State {
     // A notification, such as a cancel, came for what runs or waits.
     noticed: bool,
     began: Option<Instant>,
+    // The slot and ID of the request that runs, if a cancel ends it without an answer.
+    runs: Option<(Value, Value)>,
+    is_cancelled: bool,
     // How long the last requests ran.
     took: VecDeque<Duration>,
     // For each slot, when the refused requests that did not come again yet were told to.
@@ -125,6 +156,8 @@ impl State {
             end: None,
             noticed: false,
             began: None,
+            runs: None,
+            is_cancelled: false,
             took: VecDeque::new(),
             told: vec![Vec::new(); slots],
         }
@@ -137,9 +170,29 @@ impl State {
             }
             self.took.push_back(now.saturating_duration_since(began));
         }
+        (self.runs, self.is_cancelled) = (None, false);
         let job = self.turns.take()?;
         self.began = Some(now);
+        self.runs = cancellable(&job.1);
         Some(job)
+    }
+
+    // A client of 2026-07-28 gets no answer to what it takes back, and what waits never runs. Without a slot
+    // the ID has to name one request alone.
+    fn cancel(&mut self, notice: &Value) {
+        let Some(id) = revision::cancelled(notice) else { return };
+        let slot = &notice["params"]["_meta"][SESSION];
+        let is_meant = |(own, name): &(Value, Value)| name == id && (slot.is_null() || slot == own);
+        let waiting = self.turns.slots.iter().enumerate().flat_map(|(slot, (_, own))| {
+            own.iter().enumerate().map(move |(at, (_, request))| (Some((slot, at)), cancellable(request)))
+        });
+        let mut found = waiting.chain([(None, self.runs.clone())]).filter(|(_, r)| r.as_ref().is_some_and(is_meant));
+        let (Some((place, _)), None) = (found.next(), found.next()) else { return };
+        drop(found);
+        match place {
+            Some((slot, at)) => self.turns.remove(slot, at),
+            None => self.is_cancelled = true,
+        }
     }
 
     // The mean without the longest: the first request reads the whole ledger, those after it only what is new.
@@ -169,6 +222,12 @@ impl State {
     }
 }
 
+/// The slot and ID by which a request can be taken back.
+pub(super) fn cancellable(request: &Value) -> Option<(Value, Value)> {
+    let is_stateless = Revision::of(request).is_ok_and(Revision::is_stateless);
+    is_stateless.then(|| (request["params"]["_meta"][SESSION].clone(), request["id"].clone()))
+}
+
 /// What the slots of a router asked and nobody began yet. A second thread fills it, so a full
 /// slot is told at once, also while a request runs.
 pub(super) struct Inbox {
@@ -192,9 +251,10 @@ impl Inbox {
         let mut frames = Frames::stdin();
         while let Some(frame) = frames.next()? {
             let asked = frame.and_then(|(bytes, request)| match route(&request, slots)? {
-                Some(slot) => self.offer(slot, bytes, request),
+                Some((slot, _)) => self.offer(slot, bytes, request),
                 None => {
                     let mut state = self.state.lock().unwrap();
+                    state.cancel(&request);
                     state.noticed = state.began.is_some() || !state.turns.ring.is_empty();
                     self.changed.notify_one();
                     Ok(())
@@ -234,6 +294,11 @@ impl Inbox {
             }
             state = self.changed.wait(state).unwrap();
         }
+    }
+
+    /// Whether the request that ran was taken back.
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.state.lock().unwrap().is_cancelled
     }
 
     /// Whether a request, a notification or the end comes within `pause`.

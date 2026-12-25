@@ -1,6 +1,6 @@
 #[cfg(test)]
 use super::navigation;
-use super::{Tool, Value, write_reply};
+use super::{Revision, Tool, Value, json, write_reply};
 use serde::Serialize;
 use serde_json::ser::{CharEscape, CompactFormatter, Formatter, Serializer};
 use std::collections::BTreeMap;
@@ -8,8 +8,8 @@ use std::io::{self, Write};
 
 pub(super) enum Response {
     Json(Value),
-    Call { id: Value, value: super::Payload, meta: Option<Value>, structured_only: bool },
-    List { id: Value, tools: Vec<&'static Tool>, linked: bool, route: Option<usize> },
+    Call { id: Value, value: super::Payload, meta: Option<Value>, structured_only: bool, revision: Revision },
+    List { id: Value, tools: Vec<&'static Tool>, linked: bool, route: Option<usize>, revision: Revision },
 }
 
 struct EscapeJson;
@@ -52,6 +52,7 @@ impl Links<'_> {
         Ok(())
     }
 
+    // An object without its last brace.
     fn write(&self, out: &mut impl Write, tool: Option<&Tool>) -> io::Result<()> {
         out.write_all(br#"{"io.github.kimjooyoon/links":{"_links":{"#)?;
         if let Some(t) = tool {
@@ -75,7 +76,7 @@ impl Links<'_> {
             out.write_all(t.0.as_bytes())?;
             out.write_all(br#""]"#)?;
         }
-        out.write_all(b"}}}}}}")
+        out.write_all(b"}}}}}")
     }
 }
 
@@ -89,9 +90,12 @@ impl<'a> Catalog<'a> {
         Self { actor, entries: BTreeMap::new() }
     }
     pub(super) fn write(&mut self, output: &mut impl Write, response: Response) -> io::Result<()> {
-        let (id, tools, linked, route) = match response {
+        let (id, tools, linked, route, revision) = match response {
             Response::Json(value) => return write_reply(output, &value),
-            Response::Call { id, value, meta, structured_only } => {
+            Response::Call { id, value, mut meta, structured_only, revision } => {
+                if revision == (Revision::Stateless { named: true }) {
+                    revision.sign(meta.get_or_insert(Value::Null));
+                }
                 let mut out = begin(output, &id)?;
                 if let Some(meta) = meta {
                     out.write_all(br#""_meta":"#)?;
@@ -104,13 +108,22 @@ impl<'a> Catalog<'a> {
                     value.serialize(&mut Serializer::with_formatter(&mut out, EscapeJson))?;
                     out.write_all(br#"","type":"text"}"#)?;
                 }
-                out.write_all(br#"],"structuredContent":"#)?;
+                out.write_all(b"],")?;
+                if revision.is_stateless() {
+                    out.write_all(br#""resultType":"complete","#)?;
+                }
+                out.write_all(br#""structuredContent":"#)?;
                 serde_json::to_writer(&mut out, &value)?;
                 out.write_all(b"}}\n")?;
                 return out.flush();
             }
-            Response::List { id, tools, linked, route } => (id, tools, linked, route),
+            Response::List { id, tools, linked, route, revision } => (id, tools, linked, route, revision),
         };
+        let mut head = json!({});
+        revision.complete(&mut head);
+        revision.cache(&mut head, true);
+        let head = head.as_object_mut().unwrap();
+        let server = head.remove("_meta").map(|meta| meta.to_string());
         let mut out = begin(output, &id)?;
         let mut digits = itoa::Buffer::new();
         let links = Links(match route {
@@ -120,7 +133,18 @@ impl<'a> Catalog<'a> {
         if linked {
             out.write_all(br#""_meta":"#)?;
             links.write(&mut out, None)?;
+            if let Some(server) = &server {
+                out.write_all(b",")?;
+                out.write_all(&server.as_bytes()[1..])?;
+            } else {
+                out.write_all(b"}")?;
+            }
             out.write_all(b",")?;
+        } else if let Some(server) = &server {
+            write!(out, r#""_meta":{server},"#)?;
+        }
+        for (key, value) in head {
+            write!(out, r#""{key}":{value},"#)?;
         }
         out.write_all(br#""tools":["#)?;
         for (index, t) in tools.into_iter().enumerate() {
@@ -134,7 +158,7 @@ impl<'a> Catalog<'a> {
             if linked {
                 out.write_all(br#"{"_meta":"#)?;
                 links.write(&mut out, Some(t))?;
-                out.write_all(b",")?;
+                out.write_all(b"},")?;
                 out.write_all(&schema[1..])?;
             } else {
                 out.write_all(schema)?;
@@ -145,10 +169,27 @@ impl<'a> Catalog<'a> {
     }
 }
 
+#[cfg(test)]
+const REVISIONS: [Revision; 3] =
+    [Revision::Handshake, Revision::Stateless { named: true }, Revision::Stateless { named: false }];
+
+// The bytes that 2025-11-25 always had. Since 2026-07-28 the same with what that adds, in any order.
+#[cfg(test)]
+fn same(revision: Revision, mut expected: Value, is_list: bool, actual: &[u8]) {
+    if revision == Revision::Handshake {
+        return assert_eq!(actual, format!("{expected}\n").as_bytes());
+    }
+    revision.complete(&mut expected["result"]);
+    if is_list {
+        revision.cache(&mut expected["result"], true);
+    }
+    assert_eq!(serde_json::from_slice::<Value>(actual).unwrap(), expected);
+    assert_eq!(actual.iter().position(|&b| b == b'\n'), Some(actual.len() - 1));
+}
+
 #[test]
 fn cached_schemas_preserve_wire_bytes_and_isolate_routes() {
     use super::TOOLS;
-    use serde_json::json;
     let mut catalog = Catalog::new(Some("ann"));
     for (id, linked, route) in [
         (json!("id\n\"한"), true, Some(255)),
@@ -174,16 +215,18 @@ fn cached_schemas_preserve_wire_bytes_and_isolate_routes() {
             }
             result["tools"].as_array_mut().unwrap().push(v);
         }
-        let mut actual = Vec::new();
-        catalog.write(&mut actual, Response::List { id, tools, linked, route }).unwrap();
-        assert_eq!(actual, format!("{expected}\n").into_bytes());
-        assert_eq!(catalog.entries.len(), TOOLS.len());
+        for revision in REVISIONS {
+            let mut actual = Vec::new();
+            let (id, tools) = (id.clone(), tools.clone());
+            catalog.write(&mut actual, Response::List { id, tools, linked, route, revision }).unwrap();
+            same(revision, expected.clone(), true, &actual);
+            assert_eq!(catalog.entries.len(), TOOLS.len());
+        }
     }
 }
 
 #[test]
 fn streamed_calls_match_json_for_escaped_text_routes_and_compact_results() {
-    use serde_json::json;
     let mut cache = Catalog::new(None);
     let id = json!("한\n\"\\");
     let ascii: String = (0..=127).map(char::from).collect();
@@ -202,19 +245,12 @@ fn streamed_calls_match_json_for_escaped_text_routes_and_compact_results() {
                 if let Some(m) = &meta {
                     expected["result"]["_meta"] = m.clone();
                 }
-                let mut bytes = Vec::new();
-                cache
-                    .write(
-                        &mut bytes,
-                        Response::Call {
-                            id: id.clone(),
-                            value: super::Payload::Plain(value.clone()),
-                            meta,
-                            structured_only,
-                        },
-                    )
-                    .unwrap();
-                assert_eq!(bytes, format!("{expected}\n").as_bytes());
+                for revision in REVISIONS {
+                    let mut bytes = Vec::new();
+                    let (id, value, meta) = (id.clone(), super::Payload::Plain(value.clone()), meta.clone());
+                    cache.write(&mut bytes, Response::Call { id, value, meta, structured_only, revision }).unwrap();
+                    same(revision, expected.clone(), false, &bytes);
+                }
             }
         }
     }

@@ -9,6 +9,7 @@ mod group_pages;
 mod lineage;
 mod navigation;
 mod rescan;
+mod revision;
 mod shared;
 mod simulate;
 mod subscribe;
@@ -18,6 +19,7 @@ use crate::market::{self, Market};
 use catalog::{Catalog, Response};
 use group_pages::GroupPages;
 use lines::Document as _;
+use revision::Revision;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::io::{self, Write};
@@ -10849,6 +10851,8 @@ struct RouterCache {
     group_pages: Option<Box<GroupPages>>,
     watch_generation: u64,
     market_curve: MarketCurves,
+    // Slots in use without `initialize`, which a request of 2025-11-25 still has to send first.
+    ungreeted: [u64; 4],
 }
 
 fn watch_token(key: &str) -> bool {
@@ -12203,6 +12207,10 @@ struct Session {
 }
 
 impl Session {
+    fn open(&mut self) {
+        (self.epoch, self.ready, self.reset_watches) = (1, true, true);
+    }
+
     fn watch_view<'a>(&mut self, m: &'a mut Market) -> Result<(&'a deals::Ledger, String), String> {
         let view = m.deals.read_versioned()?;
         if let Some(slot) = self.slot {
@@ -12387,8 +12395,10 @@ fn phase_alerts(m: &mut Market, sessions: &[Session], args: &Value, cache: &mut 
     Ok(result)
 }
 
-// The slot a request is for, or None if it wants no answer.
-fn route(request: &Value, slots: usize) -> Result<Option<usize>, Value> {
+const SESSION: &str = "io.github.kimjooyoon/session";
+
+// The slot a request is for and the revision it speaks, or None if it wants no answer.
+fn route(request: &Value, slots: usize) -> Result<Option<(usize, Revision)>, Value> {
     let id = &request["id"];
     if request["jsonrpc"] != "2.0"
         || !request["method"].is_string()
@@ -12396,11 +12406,17 @@ fn route(request: &Value, slots: usize) -> Result<Option<usize>, Value> {
     {
         return Err(error(&Value::Null, -32600, "Invalid request"));
     }
-    if request.get("id").is_none() || slots == 1 {
-        return Ok(request.get("id").map(|_| 0));
+    if request.get("id").is_none() {
+        return Ok(None);
     }
-    let slot = request["params"]["_meta"]["io.github.kimjooyoon/session"].as_u64().filter(|&n| n < slots as u64);
-    slot.map(|n| Some(n as usize))
+    let revision = Revision::of(request)?;
+    let slot = &request["params"]["_meta"][SESSION];
+    // What a client asks before it knows of slots uses nothing of any.
+    if slots == 1 || (slot.is_null() && request["method"] == "server/discover") {
+        return Ok(Some((0, revision)));
+    }
+    let slot = slot.as_u64().filter(|&n| n < slots as u64);
+    slot.map(|n| Some((n as usize, revision)))
         .ok_or_else(|| error(id, -32602, "Expected a valid params._meta[io.github.kimjooyoon/session] index"))
 }
 
@@ -12413,10 +12429,11 @@ fn dispatch(
     mut request: Value,
 ) -> Option<Response> {
     let multiplex = sessions.len() > 1;
-    let slot = match route(&request, sessions.len()) {
-        Ok(slot) => slot?,
+    let (slot, revision) = match route(&request, sessions.len()) {
+        Ok(route) => route?,
         Err(refusal) => return Some(Response::Json(refusal)),
     };
+    let stateless = revision.is_stateless();
     let error = |id: &Value, code, message: &str| Response::Json(error(id, code, message));
     let mut params = request.get_mut("params").map(Value::take).unwrap_or_default();
     let id = &request["id"];
@@ -12455,20 +12472,18 @@ fn dispatch(
     });
     let linked = params["_meta"][navigation::KEY] == true;
     let mut result = match method.unwrap() {
-        "initialize" => {
-            let all = params["_meta"].get(SLOTS);
-            if let Some(count) = all {
+        "initialize" | "ping" if stateless => return Some(error(id, -32601, "Method not found")),
+        "initialize" | "server/discover" => {
+            let all = params["_meta"].get(SLOTS).filter(|_| !stateless);
+            if stateless {
+            } else if let Some(count) = all {
                 if !multiplex || slot != 0 || count.as_u64() != Some(sessions.len() as u64) {
                     return Some(error(id, -32602, "Use initializeSlots on slot 0 with the exact --sessions count"));
                 }
                 if sessions.iter().any(|s| s.ready) {
                     return Some(error(id, -32602, "initializeSlots requires all slots to be unused"));
                 }
-                for session in sessions.iter_mut() {
-                    session.epoch = 1;
-                    session.ready = true;
-                    session.reset_watches = true;
-                }
+                sessions.iter_mut().for_each(Session::open);
             } else {
                 let session = &mut sessions[slot];
                 let Some(epoch) = session.epoch.checked_add(u32::from(multiplex)) else {
@@ -12481,8 +12496,15 @@ fn dispatch(
                 }
                 *session =
                     Session { ready: true, slot: session.slot, epoch, reset_watches: true, ..Session::default() };
+                cache.ungreeted[slot / 64] &= !(1 << (slot % 64));
             }
-            let mut result = json!({"protocolVersion":VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"wtn","version":env!("CARGO_PKG_VERSION")}});
+            let mut result = if stateless {
+                revision::discovered(sessions.len())
+            } else {
+                json!({"protocolVersion":VERSION,"capabilities":{"tools":{}},"serverInfo":revision::server()})
+            };
+            // Points that are left change with each purchase.
+            revision.cache(&mut result, buyer.is_none());
             if all.is_some() {
                 result["_meta"][SLOTS] = Value::from(sessions.len());
             }
@@ -12493,8 +12515,10 @@ fn dispatch(
             } else {
                 json!({"enum":names})
             };
-            result["capabilities"]["experimental"][navigation::KEY] = navigation::entry(
-                multiplex.then_some(slot),
+            let is_routed = multiplex && !params["_meta"][SESSION].is_null();
+            let group = if stateless { "extensions" } else { "experimental" };
+            result["capabilities"][group][navigation::KEY] = navigation::entry(
+                is_routed.then_some(slot),
                 choices,
                 linked,
                 buyer.map(|left| (left, cache.ledger_limit)),
@@ -12502,7 +12526,9 @@ fn dispatch(
             result
         }
         "ping" => json!({}),
-        _ if !sessions[slot].ready => return Some(error(id, -32002, "Initialize first")),
+        _ if !stateless && (!sessions[slot].ready || cache.ungreeted[slot / 64] >> (slot % 64) & 1 == 1) => {
+            return Some(error(id, -32002, "Initialize first"));
+        }
         "tools/list" => {
             let tools = if let Some(names) = params["_meta"].get(NAMES) {
                 let invalid = || error(id, -32602, "Expected a nonempty array of distinct available tool names");
@@ -12523,7 +12549,7 @@ fn dispatch(
             } else {
                 tools.collect()
             };
-            return Some(Response::List { id: id.clone(), tools, linked, route: multiplex.then_some(slot) });
+            return Some(Response::List { id: id.clone(), tools, linked, route: multiplex.then_some(slot), revision });
         }
         "tools/call" => {
             let Some(tool) = tools.into_iter().find(|t| params["name"] == t.0) else {
@@ -12551,16 +12577,21 @@ fn dispatch(
                                 let mut response =
                                     self::error(id, -32602, &format!("{path}: expected integer 1..={max}"));
                                 response["error"]["data"] = json!({"path":path,"minimum":1,"maximum":max});
-                                return Some(Response::Json(response));
+                                return Some(Response::Json(revision.wrong_arguments(response)));
                             }
                         }
                     }
                 }
-                return Some(error(
-                    id,
-                    -32602,
-                    &format!("Invalid arguments for {}. Expected {}", tool.0, tool.schema(actor)["inputSchema"]),
-                ));
+                let expected =
+                    format!("Invalid arguments for {}. Expected {}", tool.0, tool.schema(actor)["inputSchema"]);
+                return Some(Response::Json(revision.wrong_arguments(self::error(id, -32602, &expected))));
+            }
+            // Nothing a client sent before may matter, so all slots are there for its first call.
+            if stateless {
+                for (slot, session) in sessions.iter_mut().enumerate().filter(|(_, s)| !s.ready) {
+                    session.open();
+                    cache.ungreeted[slot / 64] |= 1 << (slot % 64);
+                }
             }
             if linked
                 && args.get("revision").is_none()
@@ -12738,7 +12769,7 @@ fn dispatch(
                         }
                         meta
                     });
-                    return Some(Response::Call { id: id.clone(), value, meta, structured_only });
+                    return Some(Response::Call { id: id.clone(), value, meta, structured_only, revision });
                 }
                 Err(message) => json!({"isError":true,"content":[{"type":"text","text":message}]}),
             }
@@ -12759,6 +12790,7 @@ fn dispatch(
     if let Some(remaining) = cache.buyer_remaining {
         result["_meta"]["io.github.kimjooyoon/buyerRemaining"] = remaining.into();
     }
+    revision.complete(&mut result);
     let mut response = json!({"jsonrpc":"2.0","id":id});
     response["result"] = result;
     Some(Response::Json(response))
@@ -12849,7 +12881,16 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
                 m.deals.finish_snapshot();
                 return Ok(());
             }
-            Some(Ok((_, request))) => dispatch(&mut m, actor, sponsor, &mut sessions, &mut cache, request),
+            Some(Ok((_, request))) => {
+                let id = turns::cancellable(&request).map(|(_, id)| id);
+                let response = dispatch(&mut m, actor, sponsor, &mut sessions, &mut cache, request);
+                let is_cancelled = match (id, &mut frames, &inbox) {
+                    (Some(id), Some(frames), _) => frames.is_cancelled(&id)?,
+                    (Some(_), _, Some(inbox)) => inbox.is_cancelled(),
+                    _ => false,
+                };
+                response.filter(|_| !is_cancelled)
+            }
             Some(Err(refusal)) => Some(Response::Json(refusal)),
         };
         if let Some(response) = response {

@@ -170,14 +170,18 @@ pub(super) fn subscribe(
 }
 
 /// Waits for the next request, so that it never has to wait for this one.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn interrupted(pause: Duration) -> bool {
+    has_input(pause.as_millis().max(1) as i32)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn has_input(wait_ms: i32) -> bool {
     let mut input = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
-    unsafe { libc::poll(&mut input, 1, pause.as_millis().max(1) as i32) != 0 }
+    unsafe { libc::poll(&mut input, 1, wait_ms) != 0 }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn interrupted(pause: Duration) -> bool {
-    std::thread::sleep(pause);
+pub(super) fn has_input(wait_ms: i32) -> bool {
+    std::thread::sleep(Duration::from_millis(wait_ms as u64));
     false
 }
