@@ -111,7 +111,7 @@ attack src/bin/wtn-chain.rs: overlook damaged evidence
 + faults.extend(evidence.and_then(|it| it.judge(&chain.id)));
 
 attack src/bin/wtn-chain.rs: leave the folders of ended processes
-- fs::remove_dir_all(path)?;
+- work::remove(&path)?;
 + drop(path);
 
 attack src/bin/wtn-chain.rs: stop at a file that an ended process left
@@ -163,8 +163,8 @@ attack src/bin/wtn-chain/work.rs: take a snapshot that was not checked
 + if false {
 
 attack src/bin/wtn-chain/work.rs: give out steps that were not checked
-- (self.checked.files.get(&name)? == &deals::hash(steps.as_bytes())).then_some(steps)
-+ Some(steps)
+- (is_same && steps.rewind().is_ok()).then_some(steps)
++ (steps.rewind().is_ok() || is_same).then_some(steps)
 
 attack src/bin/wtn-chain/work.rs: keep all steps for ever
 - if count > SHOWN.0 || bytes > SHOWN.1 && count > 1 {
@@ -292,7 +292,7 @@ attack src/bin/wtn-chain/work.rs: keep the steps of a block that nobody finalize
 +
 
 attack src/bin/wtn-chain/work.rs: keep snapshots without a record
-- fs::remove_dir_all(&folder)?;
+- remove(&folder)?;
 +
 
 attack src/bin/wtn-chain/work.rs: replay for steps that were kept
@@ -306,3 +306,60 @@ attack src/bin/wtn-chain.rs: call any other parent a fork
 attack src/bin/wtn-chain.rs: call a later block a fork
 - let is_fork = self.height == height && self.certificate()?.check(chain).is_ok();
 + let is_fork = self.certificate()?.check(chain).is_ok();
+
+attack src/bin/wtn-chain/work.rs: use files that another folder has too
+- false => about.is_file() && about.nlink() == 1,
++ false => about.is_file(),
+
+attack src/bin/wtn-chain/work.rs: use a folder that is a link to another one
+- fs::symlink_metadata(folder).is_ok_and(|about| about.is_dir())
++ folder.is_dir()
+
+attack src/bin/wtn-chain/work.rs: do not look into the folder of snapshots
+- true => depth > 0 && is_own(&path, depth - 1),
++ true => true,
+
+attack src/bin/wtn-chain/work.rs: stop where something else than a folder is
+- Ok(about) if about.is_dir() => fs::remove_dir_all(path),
++ Ok(_) => fs::read_dir(path).and_then(|_| fs::remove_dir_all(path)),
+
+attack src/bin/wtn-chain/work.rs: read steps into memory
+- let is_same = *self.checked.files.get(&name)? == hex(&hashed_file(&mut steps).ok()?.1);
++ let mut all = Vec::new();
++ let is_same = steps.read_to_end(&mut all).is_ok() && *self.checked.files.get(&name)? == deals::hash(&all);
+
+attack src/bin/wtn-chain/light.rs: finalize a hash that has counted too much
+- if needs[32..40] != (length / 64).to_le_bytes() {
++ if false {
+
+attack src/bin/wtn-chain.rs: hold the node while somebody reads
+- drop((work, lock));
++ drop(work);
+
+attack src/bin/wtn-chain.rs: propose any number of lines
+- for line in events.split_inclusive('\n').take(lines) {
++ for line in events.split_inclusive('\n').take(lines.max(usize::MAX)) {
+
+attack src/bin/wtn-chain.rs: count the bytes of a line and not of its JSON
+- let Some(rest) = left.checked_sub(json_length(line)?) else { break };
++ let Some(rest) = left.checked_sub(line.len()) else { break };
+
+attack src/bin/wtn-chain.rs: leave no room for deals
+- room - json_length(&needs)?.min(room / 2), LINES)?;
++ room - json_length(&needs)?.min(room), LINES)?;
+
+attack src/bin/wtn-chain.rs: leave no room for needs
+- room - json_length(&needs)?.min(room / 2), LINES)?;
++ room, LINES)?;
+
+attack src/bin/wtn-chain.rs: pin a part of what was allocated
+- if fs::metadata(Path::new(&args[1]).join(name))?.len() != events.len() as u64 {
++ if false {
+
+attack src/bin/wtn-chain.rs: propose a line that is not at its end
+- data.truncate(data.iter().rposition(|byte| *byte == b'\n').map_or(0, |last| last + 1));
++
+
+attack src/bin/wtn-chain.rs: take any name for evidence
+- if height.is_some_and(|height| height.parse().is_ok_and(|n: u64| n.to_string() == height)) {
++ if height.is_some() {

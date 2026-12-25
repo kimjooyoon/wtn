@@ -96,10 +96,14 @@ impl Reader {
         let head = start.certificate.check(&chain)?;
         let at = Checkpoint::read(&decoded(&start.checkpoint)?).map_err(|refusal| refused(&refusal))?;
         let needs = decoded(&start.needs)?;
-        let needs = needs[..].try_into().map_err(|_| "malformed")?;
-        let needs = Sha256::deserialize(needs).map_err(|_| "malformed")?;
-        let reader = Self { chain, certificate: start.certificate, head, at, needs };
+        let state = needs[..].try_into().map_err(|_| "malformed")?;
+        let state = Sha256::deserialize(state).map_err(|_| "malformed")?;
+        let reader = Self { chain, certificate: start.certificate, head, at, needs: state };
         let length = reader.state()?.needs.0;
+        // How many blocks it has taken in, after its eight words. To finalize it with too many would panic.
+        if needs[32..40] != (length / 64).to_le_bytes() {
+            return Err("other_state".into());
+        }
         reader.compare(length)?;
         Ok(reader)
     }

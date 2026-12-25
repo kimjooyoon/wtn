@@ -20,7 +20,7 @@ mod work;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::ExitCode;
@@ -110,6 +110,8 @@ const V1: &str = "wtn-chain-v1";
 const V2: &str = "wtn-chain-v2";
 /// `deals::Checkpoint` of the form 1, and the length and SHA-256 of the text of needs.
 const STATE: &str = "deals-1 needs-sha256";
+/// Of the JSON that a block without votes is, as a block of the first version. The votes have 16 KiB.
+const MOST: usize = LIMIT as usize - 16384 + V1.len() + br#"["",]"#.len();
 
 fn digest(domain: &str, value: impl Serialize) -> Result<String> {
     Ok(wtn::json_digest((domain, value))?.0)
@@ -272,10 +274,7 @@ impl Block {
             return Err("other_allocation".into());
         }
         let (id, encoded) = wtn::json_digest((V1, (height, parent, &self.events)))?;
-        let envelope = V1.len() + br#"["",]"#.len();
-        if encoded > LIMIT as usize - 16384 + envelope
-            || self.state.is_some() && self.events[1].matches('\n').count() > LINES
-        {
+        if encoded > MOST || self.state.is_some() && self.events[1].matches('\n').count() > LINES {
             return Err("split_the_proposal".into());
         }
         let id = if self.state.is_some() { self.certificate()?.id()? } else { id };
@@ -292,8 +291,8 @@ impl Block {
     }
 }
 
-/// What a market has beyond the finalized blocks.
-fn delta(work: &Work, market: &Path, name: &str) -> Result<String> {
+/// What a market has beyond the finalized blocks, or with states only as many whole lines as a block may ever have.
+fn delta(work: &Work, market: &Path, name: &str, is_cut: bool) -> Result<String> {
     let mut source = File::open(market.join(name))?;
     source.lock_shared()?;
     let mut old = File::open(work.text(name))?;
@@ -308,14 +307,50 @@ fn delta(work: &Work, market: &Path, name: &str) -> Result<String> {
             return Err("market_diverges".into());
         }
     }
-    Ok(String::from_utf8(bounded(source)?)?)
+    if !is_cut {
+        return Ok(String::from_utf8(bounded(source)?)?);
+    }
+    let mut data = Vec::new();
+    source.take(LIMIT).read_to_end(&mut data)?;
+    data.truncate(data.iter().rposition(|byte| *byte == b'\n').map_or(0, |last| last + 1));
+    Ok(String::from_utf8(data)?)
+}
+
+/// What a text takes inside of JSON.
+fn json_length(text: &str) -> Result<usize> {
+    Ok(serde_json::to_string(text)?.len() - 2)
+}
+
+/// The first lines, as many as fit.
+fn fitting(events: &str, bytes: usize, lines: usize) -> Result<&str> {
+    let (mut end, mut left) = (0, bytes);
+    for line in events.split_inclusive('\n').take(lines) {
+        let Some(rest) = left.checked_sub(json_length(line)?) else { break };
+        (end, left) = (end + line.len(), rest);
+    }
+    Ok(&events[..end])
+}
+
+/// The first lines of both that make a block. Half of the room is for needs, and what one leaves the other has.
+fn cut(height: u64, parent: &str, [needs, deals]: [String; 2]) -> Result<[String; 2]> {
+    let room = MOST - wtn::json_digest((V1, (height, parent, ["", ""])))?.1;
+    let first = fitting(&deals, room - json_length(&needs)?.min(room / 2), LINES)?;
+    let second = fitting(&needs, room - json_length(first)?, usize::MAX)?;
+    if [first, second] == ["", ""] && !(needs.is_empty() && deals.is_empty()) {
+        return Err("split_the_proposal".into());
+    }
+    Ok([second.into(), first.into()])
 }
 
 /// The next block, whose lines are in `work` from here on.
 fn proposal(work: &mut Work, chain: &Chain, market: &Path) -> Result<Block> {
     let state = chain.genesis.state.is_some().then(|| State { genesis: chain.id.clone(), ..State::default() });
     let (height, parent) = (work.height() + 1, work.head().to_string());
-    let events = [delta(work, market, FILES[0])?, delta(work, market, FILES[1])?];
+    let is_cut = state.is_some();
+    let mut events = [delta(work, market, FILES[0], is_cut)?, delta(work, market, FILES[1], is_cut)?];
+    if is_cut {
+        events = cut(height, &parent, events)?;
+    }
     let block = Block { height, parent, state, events, votes: vec![] };
     block.check(chain, height, &block.parent, false)?;
     work.append(&block)?;
@@ -480,7 +515,8 @@ fn faults(node: &Path, chain: &Chain) -> Result<Vec<lines::Value>> {
     let mut faults = Vec::new();
     for file in fs::read_dir(node)? {
         let path = file?.path();
-        if path.extension().is_some_and(|end| end == "fault") {
+        let height = path.file_name().and_then(|name| name.to_str()?.strip_suffix(".fault"));
+        if height.is_some_and(|height| height.parse().is_ok_and(|n: u64| n.to_string() == height)) {
             let evidence: Result<Evidence> =
                 bounded(File::open(path)?).and_then(|text| Ok(serde_json::from_slice(&text)?));
             faults.push(evidence.and_then(|it| it.judge(&chain.id)).map_err(|_| "damaged_evidence")?);
@@ -507,33 +543,37 @@ fn accuse(node: &Path, chain: &Chain, evidence: &Evidence) -> Result<lines::Valu
     Ok(fault)
 }
 
-/// A replay up to the block before `from`, for what isn't kept, and then the blocks with their steps.
-fn write_next(output: &mut dyn Write, node: &Path, chain: &Chain, work: &Work, from: u64, last: u64) -> Result<()> {
-    let mut write = |block: &Block, steps: &mut dyn Read| -> Result<()> {
+/// A replay up to the block before `from`, for what isn't kept, and then the blocks with their steps. In a file that has
+/// no name any more: who reads it may be slow, and the node doesn't wait for that.
+fn write_next(node: &Path, chain: &Chain, work: &Work, from: u64, last: u64) -> Result<File> {
+    let path = node.join(format!("{}{}-next", work::OWN, std::process::id()));
+    let mut output = File::options().read(true).write(true).create_new(true).mode(0o600).open(&path)?;
+    fs::remove_file(path)?;
+    let mut write = |block: &Block, steps: &mut File| -> Result<()> {
         output.write_all(&block.encode()?)?;
         output.write_all(b"\n")?;
-        io::copy(steps, output)?;
-        Ok(output.flush()?)
+        io::copy(steps, &mut output)?;
+        Ok(())
     };
     let mut height = from;
     while height <= last
-        && let Some(steps) = work.steps(height)
+        && let Some(mut steps) = work.steps(height)
     {
-        write(&block_at(node, height, last)?, &mut steps.as_bytes())?;
+        write(&block_at(node, height, last)?, &mut steps)?;
         height += 1;
     }
-    if height > last {
-        return Ok(());
-    }
-    let mut again = Work::beside(node, chain)?;
-    for at in 1..=last {
-        let block = again.take(at)?;
-        if at >= height {
-            let steps = again.last_steps().ok_or("not_covered")?;
-            write(&block, &mut File::open(steps)?)?;
+    if height <= last {
+        let mut again = Work::beside(node, chain)?;
+        for at in 1..=last {
+            let block = again.take(at)?;
+            if at >= height {
+                let steps = again.last_steps().ok_or("not_covered")?;
+                write(&block, &mut File::open(steps)?)?;
+            }
         }
     }
-    Ok(())
+    output.rewind()?;
+    Ok(output)
 }
 
 fn run(node: &Path, args: &[String], (input, output): Io) -> Result<String> {
@@ -579,6 +619,12 @@ fn run(node: &Path, args: &[String], (input, output): Io) -> Result<String> {
         if command != "init" {
             let mut work = Work::beside(node, &chain)?;
             let block = proposal(&mut work, &chain, Path::new(&args[1]))?;
+            // What the genesis pins is all that there is.
+            for (name, events) in FILES.iter().zip(&block.events) {
+                if fs::metadata(Path::new(&args[1]).join(name))?.len() != events.len() as u64 {
+                    return Err("split_the_proposal".into());
+                }
+            }
             if !block.events[1]
                 .lines()
                 .all(|line| matches!(line.split_whitespace().next(), Some("key" | "grant" | "deposit")))
@@ -627,7 +673,7 @@ fn run(node: &Path, args: &[String], (input, output): Io) -> Result<String> {
         count += u64::from(path.extension().is_some_and(|end| end == "block"));
         // Left by a process that was ended: who has the lock is alone here.
         if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(work::OWN)) {
-            fs::remove_dir_all(path)?;
+            work::remove(&path)?;
         }
     }
     let checked = Checked::read(node, &chain, &genesis)?;
@@ -689,6 +735,18 @@ fn run(node: &Path, args: &[String], (input, output): Io) -> Result<String> {
             };
             return Ok(accuse(node, &chain, &evidence)?.to_string());
         }
+        ("next", [from] | [from, _]) => {
+            let from = number(from)?;
+            let last = args.get(2).map_or(Ok(from), |last| number(last))?;
+            if from == 0 || from > last || last > count {
+                return Err("unknown_block".into());
+            }
+            let work = work.ok_or("no_command")?;
+            let mut answer = write_next(node, &chain, &work, from, last)?;
+            drop((work, lock));
+            io::copy(&mut answer, output)?;
+            return Ok(String::new());
+        }
         _ => {}
     }
     let work = work.as_mut().ok_or("no_command")?;
@@ -744,15 +802,6 @@ fn run(node: &Path, args: &[String], (input, output): Io) -> Result<String> {
             let work = before.as_mut().unwrap_or(work);
             let holder = work.whole()?;
             Ok(serde_json::to_string(&Start::new(&chain, certificate, holder.checkpoint(), work.needs_text()))?)
-        }
-        ("next", [from] | [from, _]) => {
-            let from = number(from)?;
-            let last = args.get(2).map_or(Ok(from), |last| number(last))?;
-            if from == 0 || from > last || last > count {
-                return Err("unknown_block".into());
-            }
-            write_next(output, node, &chain, work, from, last)?;
-            Ok(String::new())
         }
         ("propose", [folder]) => {
             work.detach()?;

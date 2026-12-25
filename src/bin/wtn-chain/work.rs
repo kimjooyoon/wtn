@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{BufWriter, ErrorKind, Read, Write};
+use std::io::{BufWriter, ErrorKind, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 
@@ -51,6 +51,32 @@ pub fn block_bytes(node: &Path, height: u64) -> Result<Vec<u8>> {
     bounded(file?)
 }
 
+/// Takes away what is at this place of this node, and never what a link leads to.
+pub fn remove(path: &Path) -> Result<()> {
+    let gone = match fs::symlink_metadata(path) {
+        Ok(about) if about.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(why) => Err(why),
+    };
+    match gone {
+        Err(why) if why.kind() != ErrorKind::NotFound => Err(why.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Whether nobody else has these files, by a link to them or to the folder: what is written there is seen there.
+fn is_own(folder: &Path, depth: usize) -> bool {
+    let is_entry = |entry: std::io::Result<fs::DirEntry>| {
+        let Ok((path, about)) = entry.and_then(|entry| Ok((entry.path(), entry.metadata()?))) else { return false };
+        match path.ends_with("cache") {
+            true => depth > 0 && is_own(&path, depth - 1),
+            false => about.is_file() && about.nlink() == 1,
+        }
+    };
+    fs::symlink_metadata(folder).is_ok_and(|about| about.is_dir())
+        && fs::read_dir(folder).is_ok_and(|mut entries| entries.all(is_entry))
+}
+
 fn link(blocks: &str, block: &[u8]) -> String {
     deals::hash(format!("{blocks}{}", deals::hash(block)).as_bytes())
 }
@@ -66,7 +92,8 @@ impl Checked {
             files: BTreeMap::new(),
             start: start.clone(),
         };
-        let kept = fs::read(node.join("work/checked")).unwrap_or_default();
+        let folder = node.join("work");
+        let kept = if is_own(&folder, 1) { fs::read(folder.join("checked")).unwrap_or_default() } else { vec![] };
         let Ok((sum, kept)) = serde_json::from_slice::<(String, Self)>(&kept) else { return Ok(none) };
         if kept.start != start || sum != digest(CHECKER, &kept)? {
             return Ok(none);
@@ -80,7 +107,11 @@ impl Checked {
 }
 
 fn hashed(path: &Path) -> Result<(u64, Sha256)> {
-    let (mut file, mut hash, mut length) = (File::open(path)?, Sha256::new(), 0);
+    hashed_file(&mut File::open(path)?)
+}
+
+fn hashed_file(file: &mut File) -> Result<(u64, Sha256)> {
+    let (mut hash, mut length) = (Sha256::new(), 0);
     let mut part = vec![0; 1 << 18];
     loop {
         match file.read(&mut part)? {
@@ -132,7 +163,7 @@ impl<'a> Work<'a> {
 
     fn new(node: &'a Path, chain: &'a Chain, end: &str) -> Result<Self> {
         let dir = node.join(format!("{OWN}{}{end}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        remove(&dir)?;
         let file = |i: usize| dir.join(FILES[i]).to_str().map(String::from).ok_or("bad_path");
         let (needs, ledger) = (Store::with_keys(&file(0)?, dir.clone()), Store::with_keys(&file(1)?, dir.clone()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
@@ -224,9 +255,7 @@ impl<'a> Work<'a> {
 
     fn clear(&mut self) -> Result<()> {
         let folder = self.node.join("work");
-        if folder.try_exists()? {
-            fs::remove_dir_all(&folder)?;
-        }
+        remove(&folder)?;
         mark!();
         fs::DirBuilder::new().mode(0o700).recursive(true).create(folder.join("cache"))?;
         FILES.iter().try_for_each(|name| File::create(folder.join(name)).map(|_| ()))?;
@@ -375,10 +404,11 @@ impl<'a> Work<'a> {
     }
 
     /// The steps of a block that were kept, if they are those that were written.
-    pub fn steps(&self, height: u64) -> Option<String> {
+    pub fn steps(&self, height: u64) -> Option<File> {
         let name = steps_of(height);
-        let steps = fs::read_to_string(self.node.join("work").join(&name)).ok()?;
-        (self.checked.files.get(&name)? == &deals::hash(steps.as_bytes())).then_some(steps)
+        let mut steps = File::open(self.node.join("work").join(&name)).ok()?;
+        let is_same = *self.checked.files.get(&name)? == hex(&hashed_file(&mut steps).ok()?.1);
+        (is_same && steps.rewind().is_ok()).then_some(steps)
     }
 
     /// The steps of the last block, before another one comes. None if only the whole ledger can judge it.

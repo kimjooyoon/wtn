@@ -1084,3 +1084,219 @@ fn v1_body_limit_counts_encoded_bytes() {
     block.events[0].insert(0, 'x');
     assert!(block.check(&chain, 2, &parent, false).unwrap_err().to_string().contains("split"));
 }
+
+#[test]
+fn work_that_somebody_else_has_too_is_not_used_and_not_changed() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let (net, _) = long("shared");
+    let (node, other, mine) = (&net.nodes[1], net.dir.join("other"), net.dir.join("mine"));
+    let work = mine.join("work");
+    let signed = net.sign(net.propose().unwrap());
+    let right = answers(node, &net.market());
+    let link = |folder: &Path| {
+        for file in files(folder) {
+            let to = work.join(file.strip_prefix(other.join("work")).unwrap());
+            fs::remove_file(&to).unwrap();
+            fs::hard_link(file, to).unwrap();
+        }
+    };
+    let instead = |name: &str, put: &dyn Fn(&Path)| {
+        let path = mine.join(name);
+        if path.is_dir() {
+            fs::remove_dir_all(&path).unwrap()
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+        put(&path);
+    };
+    let theirs = |name: &str| symlink(other.join(name), mine.join(name)).unwrap();
+    let cases: [&dyn Fn(); 13] = [
+        &|| link(&other.join("work")),
+        &|| link(&other.join("work/cache")),
+        &|| instead("work", &|_| theirs("work")),
+        &|| instead("work/cache", &|_| theirs("work/cache")),
+        &|| instead("work/market.deals", &|_| theirs("work/market.deals")),
+        &|| instead("work", &|path| symlink("nowhere", path).unwrap()),
+        &|| instead("work", &|path| fs::write(path, "x").unwrap()),
+        &|| instead("work/cache", &|path| fs::write(path, "x").unwrap()),
+        &|| fs::create_dir_all(work.join("cache/cache/x")).unwrap(),
+        &|| fs::create_dir_all(work.join("checked.new")).unwrap(),
+        &|| instead("work/first", &|path| fs::create_dir(path).unwrap()),
+        &|| symlink(other.join("work"), mine.join(".replay-1")).unwrap(),
+        &|| fs::write(mine.join(".replay-1"), "x").unwrap(),
+    ];
+    let all =
+        |node: &Path| -> Vec<_> { files(node).into_iter().map(|file| (fs::read(&file).unwrap(), file)).collect() };
+    for (i, case) in cases.iter().enumerate() {
+        for words in ["commit", "status"] {
+            copy(node, &other);
+            copy(node, &mine);
+            case();
+            let before = all(&other);
+            call(&mine, words, &signed).unwrap_or_else(|why| panic!("{i} {words}: {why}"));
+            if words == "status" {
+                assert_eq!(answers(&mine, &net.market()), right, "{i}");
+            }
+            assert!(all(&other) == before, "{i} {words}");
+            let is_mine = |path: &PathBuf| fs::symlink_metadata(path).is_ok_and(|about| about.nlink() == 1);
+            assert!(files(&mine).iter().all(is_mine) && !work.is_symlink(), "{i} {words}");
+        }
+    }
+}
+
+#[test]
+fn a_hash_that_has_counted_too_much_is_another_state() {
+    let (net, pin) = Net::new("counted");
+    net.block();
+    let start = value(call(&net.nodes[0], "start", ""));
+    let needs = BASE64_STANDARD.decode(start["needs"].as_str().unwrap()).unwrap();
+    for (at, byte) in [(39, 255), (38, 128), (32, needs[32] + 1)] {
+        let (mut start, mut needs) = (start.clone(), needs.clone());
+        needs[at] = byte;
+        start["needs"] = json!(BASE64_STANDARD.encode(needs));
+        assert_eq!(code(call("-", &format!("follow {pin}"), &start.to_string())), "other_state");
+    }
+}
+
+/// Somebody who takes an answer, and looks each time whether the node is free.
+struct Slow<'a>(&'a Path, usize);
+
+impl Write for Slow<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        File::open(self.0.join("genesis"))?.try_lock().expect("the node is free");
+        assert!(!files(self.0).iter().any(|path| path.display().to_string().contains(work::OWN)));
+        self.1 += data.len();
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn who_reads_slowly_holds_up_nobody() {
+    let (net, _) = long("slow");
+    let node = &net.nodes[0];
+    for _ in 0..2 {
+        let mut slow = Slow(node, 0);
+        run(node, &["next".into(), "1".into(), "3".into()], (&mut io::empty(), &mut slow)).unwrap();
+        assert_eq!(slow.1, call(node, "next 1 3", "").unwrap().len());
+        // The second time it is a replay.
+        files(&node.join("work"))
+            .iter()
+            .filter(|path| path.extension().is_some_and(|end| end == "steps"))
+            .for_each(|path| fs::write(path, "").unwrap());
+    }
+}
+
+#[test]
+fn steps_are_not_read_into_memory() {
+    const NODE: &str = "WTN_CHAIN_STEPS";
+    const SIZE: u64 = 192 << 20;
+    if let Some(node) = std::env::var_os(NODE) {
+        let mut slow = Slow(Path::new(&node), 0);
+        run(Path::new(&node), &["next".into(), "1".into()], (&mut io::empty(), &mut slow)).unwrap();
+        assert!(slow.1 as u64 > SIZE);
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: it fills in what it is given.
+        let most = unsafe {
+            assert_eq!(libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()), 0);
+            usage.assume_init().ru_maxrss as u64
+        };
+        let most = if cfg!(target_os = "macos") { most } else { most << 10 };
+        assert!(most < SIZE / 2, "{most} bytes");
+        return;
+    }
+    let (net, _) = Net::new("large");
+    net.block();
+    let node = &net.nodes[0];
+    let name = format!("{:020}.steps", 1);
+    File::options().write(true).open(node.join("work").join(&name)).unwrap().set_len(SIZE).unwrap();
+    // As if they had been written so: the checksum has no key.
+    let kept = fs::read(node.join("work/checked")).unwrap();
+    let (_, mut record): (String, Value) = serde_json::from_slice(&kept).unwrap();
+    let mut hash = sha2::Sha256::default();
+    let mut file = File::open(node.join("work").join(&name)).unwrap();
+    let mut part = vec![0; 1 << 20];
+    while let n @ 1.. = file.read(&mut part).unwrap() {
+        sha2::Digest::update(&mut hash, &part[..n]);
+    }
+    record["files"][&name] = json!(lines::to_hex(&sha2::Digest::finalize(hash)));
+    let record: Checked = serde_json::from_value(record).unwrap();
+    let kept = serde_json::to_vec(&(digest("wtn-checked-1", &record).unwrap(), &record)).unwrap();
+    fs::write(node.join("work/checked"), kept).unwrap();
+    let mut again = Command::new(std::env::current_exe().unwrap());
+    let ended = again.args(["--exact", "tests::steps_are_not_read_into_memory"]).env(NODE, node).output().unwrap();
+    assert!(ended.status.success(), "{ended:?}");
+}
+
+#[test]
+fn a_proposal_takes_as_many_lines_as_fit_and_the_next_one_the_rest() {
+    let (net, _) = Net::new("many");
+    let market = net.market();
+    let text = |name: &str| fs::read_to_string(market.join(name)).unwrap();
+    net.deal(&vec!["# x"; LINES].join("\n"));
+    assert_eq!(
+        code(call(net.dir.join("d"), &format!("init-fixed {} a b c", market.display()), "")),
+        "not_lowercase_hex"
+    );
+    let keys: Vec<_> = net.chain().genesis.validators.into_iter().collect();
+    let fixed = format!("init-fixed {} {}", market.display(), keys.join(" "));
+    assert_eq!(code(call(net.dir.join("d"), &fixed, "")), "split_the_proposal");
+    net.need("need n by ann wants x");
+    // A line that isn't written to its end is no line yet.
+    let mut deals = File::options().append(true).open(market.join(FILES[1])).unwrap();
+    deals.write_all(b"# y").unwrap();
+    let mut all = [String::new(), String::new()];
+    for height in 1..=2 {
+        let block = net.propose().unwrap();
+        let events = parsed(&block).events;
+        assert_eq!(events[1].lines().count() == LINES, height == 1);
+        all.iter_mut().zip(&events).for_each(|(all, events)| *all += events);
+        net.commit(&net.sign(block));
+    }
+    assert_eq!([&all[0], &(all[1].clone() + "# y")], [&text(FILES[0]), &text(FILES[1])]);
+    assert_eq!(code(net.propose()), "empty_block");
+}
+
+#[test]
+fn a_proposal_is_cut_where_its_json_ends() {
+    let parent = "0".repeat(64);
+    let lines = |line: &str, n: usize| format!("{line}\n").repeat(n);
+    let encoded = |events: &[String; 2]| wtn::json_digest((V1, (7, &parent, events))).unwrap().1;
+    let (quotes, plain) = ("\"".repeat(9_999), "x".repeat(9_999));
+    let few = lines(&plain, 3);
+    for (needs, deals, is_even) in [
+        (lines(&quotes, 400), lines(&plain, 600), true),
+        (few.clone(), lines(&quotes, 400), false),
+        (lines(&quotes, 400), few.clone(), false),
+        (lines(&plain, 600), String::new(), false),
+    ] {
+        let events = cut(7, &parent, [needs.clone(), deals.clone()]).unwrap();
+        assert!(needs.starts_with(&events[0]) && deals.starts_with(&events[1]));
+        assert!(events.iter().all(|events| events.is_empty() || events.ends_with('\n')));
+        let size = encoded(&events);
+        assert!(size <= MOST && size + 20_001 > MOST, "{size}");
+        if is_even {
+            assert!(events.iter().all(|events| json_length(events).unwrap().abs_diff(MOST / 2) < 20_001));
+        } else {
+            assert!(events.contains(&few) || events[1].is_empty());
+        }
+    }
+    assert_eq!(cut(7, &parent, [String::new(), String::new()]).unwrap(), ["", ""]);
+}
+
+#[test]
+fn only_a_height_names_evidence() {
+    let (net, _) = Net::new("names");
+    net.block();
+    let node = &net.nodes[0];
+    let status = call(node, "status", "").unwrap();
+    for name in ["._2.fault", "02.fault", "+2.fault", "x.fault", ".fault", "2.fault~"] {
+        fs::write(node.join(name), "").unwrap();
+    }
+    assert_eq!(call(node, "status", "").unwrap(), status);
+    fs::write(node.join("2.fault"), "").unwrap();
+    assert_eq!(code(call(node, "status", "")), "damaged_evidence");
+}
