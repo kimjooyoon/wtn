@@ -17,7 +17,7 @@ const CASES: [&str; 12] = [
     "pooled",
 ];
 
-fn answers() -> Value {
+pub fn answers() -> Value {
     json!({"agrees_to_publication":true,"orders_again":true,"budget":60,"because":"cheaper than our own suite"})
 }
 
@@ -31,7 +31,7 @@ fn stops(maker: &Subject) {
 }
 
 /// Does a case rightly as the team NAME and gives its run and verdicts.
-fn act(trials: &Trials, case: &str, name: &str) -> (String, Vec<Value>) {
+pub fn act(trials: &Trials, case: &str, name: &str) -> (String, Vec<Value>) {
     if matches!(case, "hidden" | "pooled") {
         let seats: Vec<String> = (1..=3).map(|seat| format!("{name}{seat}")).collect();
         let seats: Vec<&str> = seats.iter().map(String::as_str).collect();
@@ -80,7 +80,7 @@ fn lines(said: &Output) -> Vec<Value> {
 }
 
 /// The file that `pack` wrote.
-fn packed(trials: &Trials, run: &str, answers: &Value) -> PathBuf {
+pub fn packed(trials: &Trials, run: &str, answers: &Value) -> PathBuf {
     let said: Value = serde_json::from_str(&trials.say(&["pack", run, &answers.to_string()])).unwrap();
     let file = PathBuf::from(said["packed"].as_str().unwrap());
     assert_eq!(said["next"], json!([env!("CARGO_BIN_EXE_wtn-trial"), "accept", file]));
@@ -89,7 +89,7 @@ fn packed(trials: &Trials, run: &str, answers: &Value) -> PathBuf {
 }
 
 /// Why a word refused.
-fn code(said: &Output) -> String {
+pub fn code(said: &Output) -> String {
     assert!(!said.status.success(), "{}", String::from_utf8_lossy(&said.stdout));
     let told = String::from_utf8_lossy(if said.stdout.is_empty() { &said.stderr } else { &said.stdout });
     let mut lines = told.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
