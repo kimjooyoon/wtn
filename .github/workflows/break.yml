@@ -1,0 +1,74 @@
+# The adversary of the chain with states. This branch is never merged.
+name: break
+on:
+  push:
+    branches: [work/agent-chain-breaker]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  break:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        what: [chains 1, chains 2, chains 3, chains 4, changes 5, changes 6, folders 7, folders 8, killed 9, killed-disk 10, full 11, rest 12]
+    env:
+      WHAT: ${{ matrix.what }}
+      MINUTES: "42"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build
+        run: |
+          cargo test --locked --release --bin wtn-chain --test break_chain --no-run 2>&1 | tee build.txt
+          echo "UNIT=$PWD/$(sed -nE 's/.*unittests src\/bin\/wtn-chain.rs \((.*)\)/\1/p' build.txt)" >> "$GITHUB_ENV"
+          echo "OUTER=$PWD/$(sed -nE 's/.*tests\/break_chain.rs \((.*)\)/\1/p' build.txt)" >> "$GITHUB_ENV"
+      - name: Break
+        run: |
+          read -r what part <<< "$WHAT"
+          end=$((SECONDS + MINUTES * 60))
+          mkdir -p /dev/shm/t
+          loop() { # FILTER ROUNDS
+            n=0
+            while [ $SECONDS -lt $end ]; do
+              BREAK_OFFSET=$((part * 100000000 + n)) BREAK_ROUNDS=$2 "$UNIT" "$1" --exact --nocapture > out.txt 2>&1 || { tail -c 6000 out.txt; echo "FOUND at $((part * 100000000 + n))"; exit 1; }
+              grep -E '^(blocks|commands)=' out.txt >> all.txt
+              grep '^refused' out.txt | sed -E 's/^refused [a-z]+ ?[0-9u]* (\{[^}]*\}).*/\1/' >> refused.txt || true
+              n=$((n + $2))
+            done
+            awk '{for (i = 1; i <= NF; i++) {split($i, p, "="); s[p[1]] += p[2]}} END {for (k in s) printf "%s=%d ", k, s[k]; print "TOTAL"}' all.txt
+            [ -s refused.txt ] && sort refused.txt | uniq -c
+            true
+          }
+          export BREAK_SECONDS=$((MINUTES * 60))
+          case $what in
+            chains) TMPDIR=/dev/shm/t loop tests::breaktests::chains 1000 ;;
+            changes) export BREAK_CHANGES=3000; TMPDIR=/dev/shm/t loop tests::breaktests::chains 100 ;;
+            folders) export BREAK_CHANGES=60; TMPDIR=/dev/shm/t loop tests::breaktests::folders 100 ;;
+            killed) BREAK_OFFSET=900000 BREAK_MICROS=12000 TMPDIR=/dev/shm/t "$OUTER" killed --exact --nocapture ;;
+            killed-disk) BREAK_OFFSET=1000000 BREAK_MICROS=40000 "$OUTER" killed --exact --nocapture ;;
+            full)
+              sudo mkdir /small && sudo mount -t tmpfs -o size=3m,mode=777 tmpfs /small
+              for n in $(seq 1 400); do
+                [ $SECONDS -lt $end ] || break
+                BREAK_SMALL=/small BREAK_SECONDS=600 BREAK_OFFSET=$n "$OUTER" full_disk --exact --nocapture > out.txt 2>&1 || { tail -c 6000 out.txt; exit 1; }
+                grep '^full' out.txt
+              done ;;
+            rest)
+              git worktree add -q "$RUNNER_TEMP/before" c072231b8f550103e23bca4ef1d65d9d61a34ebe
+              (cd "$RUNNER_TEMP/before" && cargo build --locked --release --bin wtn-chain --target-dir "$RUNNER_TEMP/old" 2>&1 | tail -1)
+              export WTN_CHAIN_BEFORE="$RUNNER_TEMP/old/release/wtn-chain" TMPDIR=/dev/shm/t
+              BREAK_SECONDS=900 "$OUTER" first_version --exact --nocapture || echo "FOUND first_version"
+              BREAK_SECONDS=400 "$OUTER" shared_work --exact --nocapture || echo "FOUND shared_work"
+              export BREAK_PEOPLE=200000
+              for t in a_start_can_end_the_reader many_lines_stop_the_proposals long_lines a_season a_full_block; do
+                "$UNIT" "tests::breaktests::$t" --exact --include-ignored --nocapture 2>&1 | grep -E 'found|measured|panicked|test result' || true
+              done ;;
+          esac
