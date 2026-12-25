@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::digest::common::hazmat::SerializableState;
 use sha2::{Digest, Sha256};
 
-use crate::{Block, Certificate, Chain, Error, Genesis, LIMIT, Result, State, fault};
+use crate::{Block, Certificate, Chain, Error, Genesis, LIMIT, Result, Rounded, State, Written, fault};
 
 /// A genesis with 64 validators, their votes and a checkpoint take less than a third.
 pub const START: u64 = 1 << 16;
@@ -54,19 +54,23 @@ fn decoded(text: &str) -> Result<Vec<u8>> {
 }
 
 fn next<T: for<'a> Deserialize<'a>>(input: &mut impl BufRead, limit: u64) -> Result<Option<T>> {
+    Ok(line(input, limit)?.map(|line| serde_json::from_slice(&line)).transpose()?)
+}
+
+fn line(input: &mut impl BufRead, limit: u64) -> Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
     input.by_ref().take(limit + 1).read_until(b'\n', &mut line)?;
     if line.len() as u64 > limit {
         return Err("too_large".into());
     }
-    if line.is_empty() { Ok(None) } else { Ok(Some(serde_json::from_slice(&line)?)) }
+    Ok(Some(line).filter(|line| !line.is_empty()))
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Start {
+pub struct Start<C = Certificate> {
     genesis: Genesis,
-    certificate: Certificate,
+    certificate: C,
     /// `deals::Checkpoint` after the block, in base64.
     checkpoint: String,
     /// The state of SHA-256 after the text of needs, in base64: so the hash after the next lines can be compared too.
@@ -74,10 +78,21 @@ pub struct Start {
 }
 
 impl Start {
-    pub fn new(chain: &Chain, certificate: Certificate, checkpoint: &Checkpoint, needs: &Sha256) -> Self {
+    /// Of either form, and if it has none of them, why it isn't the one without rounds.
+    fn read(line: &[u8]) -> Result<Self> {
+        serde_json::from_slice(line).or_else(|why| {
+            let Ok(start) = serde_json::from_slice::<Start<Rounded<Certificate>>>(line) else { return Err(why.into()) };
+            let Start { genesis, certificate, checkpoint, needs } = start;
+            Ok(Start { genesis, certificate: certificate.into(), checkpoint, needs })
+        })
+    }
+}
+
+impl<'a> Start<Written<&'a Certificate>> {
+    pub fn new(chain: &Chain, certificate: &'a Certificate, checkpoint: &Checkpoint, needs: &Sha256) -> Self {
         let (checkpoint, needs) = (checkpoint.bytes(), needs.serialize());
         let [checkpoint, needs] = [&checkpoint[..], &needs[..]].map(|bytes| BASE64_STANDARD.encode(bytes));
-        Self { genesis: chain.genesis.clone(), certificate, checkpoint, needs }
+        Self { genesis: chain.genesis.clone(), certificate: certificate.written(), checkpoint, needs }
     }
 }
 
@@ -165,10 +180,11 @@ impl Reader {
 
 /// Reads what `start` said, and then what `next` said of any number of blocks. The answer has another start.
 pub fn follow(pin: &str, mut input: &mut dyn BufRead) -> Result<Value> {
-    let mut reader = Reader::new(next(&mut input, START)?.ok_or("missing_start")?, pin)?;
+    let mut reader = Reader::new(Start::read(&line(&mut input, START)?.ok_or("missing_start")?)?, pin)?;
     let from = reader.certificate.height;
     let signed = reader.certificate.votes.len();
-    while let Some(block) = next::<Block>(&mut input, LIMIT + 1)? {
+    while let Some(block) = line(&mut input, LIMIT + 1)? {
+        let block = Block::read(&reader.chain, &block)?;
         let height = reader.certificate.height.saturating_add(1);
         reader.block(&block, &mut input).map_err(|error| -> Error {
             let mut fault = fault(&*error);
@@ -181,7 +197,7 @@ pub fn follow(pin: &str, mut input: &mut dyn BufRead) -> Result<Value> {
     Ok(json!({"height":height,"head":head,"day":at.day,
         "trusted":{"through":from,"signed":signed,"of":of},"checked":height - from,
         "unknown":["held_back_data","two_thirds_colluding","today","needs"],
-        "start":Start::new(&chain, certificate, &at, &needs)}))
+        "start":Start::new(&chain, &certificate, &at, &needs)}))
 }
 
 /// Two finalized heads at one height. Whoever has the digest of the genesis can check it.

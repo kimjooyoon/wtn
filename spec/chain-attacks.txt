@@ -1,18 +1,18 @@
 attack src/bin/wtn-chain.rs: leave the state out of what is signed
-- digest(V2, (self.height, &self.parent, &self.state, &self.events))
-+ digest(V2, (self.height, &self.parent, &self.events))
+- digest(self.domain(), (self.height, &self.parent, &self.state, &self.events))
++ digest(self.domain(), (self.height, &self.parent, &self.events))
 
 attack src/bin/wtn-chain.rs: leave the height out of what is signed
-- digest(V2, (self.height, &self.parent, &self.state, &self.events))
-+ digest(V2, (&self.parent, &self.state, &self.events))
+- digest(self.domain(), (self.height, &self.parent, &self.state, &self.events))
++ digest(self.domain(), (&self.parent, &self.state, &self.events))
 
 attack src/bin/wtn-chain.rs: leave the parent out of what is signed
-- digest(V2, (self.height, &self.parent, &self.state, &self.events))
-+ digest(V2, (self.height, &self.state, &self.events))
+- digest(self.domain(), (self.height, &self.parent, &self.state, &self.events))
++ digest(self.domain(), (self.height, &self.state, &self.events))
 
 attack src/bin/wtn-chain.rs: leave the events out of what is signed
-- digest(V2, (self.height, &self.parent, &self.state, &self.events))
-+ digest(V2, (self.height, &self.parent, &self.state))
+- digest(self.domain(), (self.height, &self.parent, &self.state, &self.events))
++ digest(self.domain(), (self.height, &self.parent, &self.state))
 
 attack src/bin/wtn-chain.rs: give both versions one domain
 - Some(STATE) => V2,
@@ -36,32 +36,36 @@ attack src/bin/wtn-chain.rs: let the first version ask for what needs states
 + if false {
 
 attack src/bin/wtn-chain.rs: mix blocks of both versions
-- if self.state.is_some() != chain.genesis.state.is_some() {
+- if self.state.is_some() != chain.genesis.state.is_some() || self.round.is_some() != chain.has_rounds() {
 + if false {
+
+attack src/bin/wtn-chain.rs: mix blocks with rounds and without
+- || self.round.is_some() != chain.has_rounds() {
++ {
 
 attack src/bin/wtn-chain.rs: take a block of another chain of the same validators
 - if self.state.as_ref().is_some_and(|state| state.genesis != chain.id) {
 + if false {
 
 attack src/bin/wtn-chain.rs: finalize with two thirds and not more
-- if finalizing && seen.len() * 3 <= genesis.validators.len() * 2 {
-+ if finalizing && seen.len() * 3 < genesis.validators.len() * 2 {
+- votes.len() * 3 > self.validators.len() * 2
++ votes.len() * 3 >= self.validators.len() * 2
 
 attack src/bin/wtn-chain.rs: count a validator twice
-- if !genesis.validators.contains(who) || !seen.insert(who) {
-+ if !genesis.validators.contains(who) || !seen.insert(who) && false {
+- if !self.validators.contains(who) || !seen.insert(who) {
++ if !self.validators.contains(who) || !seen.insert(who) && false {
 
 attack src/bin/wtn-chain.rs: count who is no validator
-- if !genesis.validators.contains(who) || !seen.insert(who) {
+- if !self.validators.contains(who) || !seen.insert(who) {
 + if !seen.insert(who) {
 
 attack src/bin/wtn-chain.rs: call a wrong signature what the system calls it
-- signed.map_err(|why| if self.state.is_some() { Error::from("invalid_vote") } else { why.into() })?;
-+ signed?;
+- is_right.map_err(|why| if self.state.is_some() { Error::from("invalid_vote") } else { why.into() })?;
++ is_right?;
 
 attack src/bin/wtn-chain.rs: take a certificate without enough votes
-- self.check_votes(&chain.genesis, &id, true)?;
-+ self.check_votes(&chain.genesis, &id, false)?;
+- self.check_votes(chain, &id, true)?;
++ self.check_votes(chain, &id, false)?;
 
 attack src/bin/wtn-chain.rs: take a certificate of another chain
 - self.check_chain(chain)?;
@@ -92,7 +96,7 @@ attack src/bin/wtn-chain.rs: vote for two blocks of one height
 + fs::write(node.join(format!("{height}.vote")), &id)?;
 
 attack src/bin/wtn-chain.rs: go on after two finalized heads
-- if matches!(command, "propose" | "vote" | "commit") && !faults.is_empty() {
+- if is_step && !faults.is_empty() {
 + if false {
 
 attack src/bin/wtn-chain.rs: do not say in the status that there were two finalized heads
@@ -111,8 +115,8 @@ attack src/bin/wtn-chain.rs: do not keep what commit finds
 + return Err("two_finalized_heads".into());
 
 attack src/bin/wtn-chain.rs: overlook damaged evidence
-- faults.push(evidence.and_then(|it| it.judge(&chain.id)).map_err(|_| "damaged_evidence")?);
-+ faults.extend(evidence.and_then(|it| it.judge(&chain.id)));
+- faults.push(judged.map_err(|_| "damaged_evidence")?);
++ faults.extend(judged);
 
 attack src/bin/wtn-chain.rs: leave the folders of ended processes
 - work::remove(&path)?;
@@ -388,3 +392,367 @@ attack src/bin/wtn-chain.rs: propose any number of programs
 attack src/bin/wtn-chain.rs: count only programs with a space after the word
 - line.split('#').next().and_then(|words| words.split_whitespace().next()) == Some("check")
 + line.starts_with("check ")
+
+attack src/bin/wtn-chain.rs: leave no room for the certificates of a round
+- if self.has_rounds() { MOST - 2 * VOTES } else { MOST }
++ MOST
+
+attack src/bin/wtn-chain.rs: sign blocks with rounds as those without
+- if self.round.is_some() { V3 } else { V2 }
++ V2
+
+attack src/bin/wtn-chain.rs: change the genesis of a chain with rounds
+- Some(ROUNDS) => V3,
++ Some(ROUNDS) => V2,
+
+attack src/bin/wtn-chain.rs: go on with a round after two finalized heads
+- matches!(command, "prepare" | "learn" | "round");
++ false;
+
+attack src/bin/wtn-chain.rs: sign a state that is another one
+- if block.state != Some(work.state(&holder)?) {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: give votes and prepares one tag
+- digest(V3, ("vote", &chain.id, height, round, block))
++ digest(V3, ("prepare", &chain.id, height, round, block, None::<u32>))
+
+attack src/bin/wtn-chain/rounds.rs: change the tag of a prepare
+- digest(V3, ("prepare", &chain.id, height, round, block, since))
++ digest(V3, ("ready", &chain.id, height, round, block, since))
+
+attack src/bin/wtn-chain/rounds.rs: leave the round out of a vote
+- ("vote", &chain.id, height, round, block)
++ ("vote", &chain.id, height, block)
+
+attack src/bin/wtn-chain/rounds.rs: leave the height out of a vote
+- ("vote", &chain.id, height, round, block)
++ ("vote", &chain.id, round, block)
+
+attack src/bin/wtn-chain/rounds.rs: leave the chain out of a vote
+- ("vote", &chain.id, height, round, block)
++ ("vote", height, round, block)
+
+attack src/bin/wtn-chain/rounds.rs: leave the round out of a prepare
+- ("prepare", &chain.id, height, round, block, since)
++ ("prepare", &chain.id, height, block, since)
+
+attack src/bin/wtn-chain/rounds.rs: leave the height out of a prepare
+- ("prepare", &chain.id, height, round, block, since)
++ ("prepare", &chain.id, round, block, since)
+
+attack src/bin/wtn-chain/rounds.rs: leave the chain out of a prepare
+- ("prepare", &chain.id, height, round, block, since)
++ ("prepare", height, round, block, since)
+
+attack src/bin/wtn-chain/rounds.rs: leave the earlier round out of a prepare
+- ("prepare", &chain.id, height, round, block, since)
++ ("prepare", &chain.id, height, round, block)
+
+attack src/bin/wtn-chain/rounds.rs: call a vote in the same round left
+- voted < prepared && x != y
++ voted <= prepared && x != y
+
+attack src/bin/wtn-chain/rounds.rs: call the same block another
+- voted < prepared && x != y && since
++ voted < prepared && since
+
+attack src/bin/wtn-chain/rounds.rs: let the round of the vote itself not be enough
+- since.is_none_or(|since| since < voted)
++ since.is_none_or(|since| since <= voted)
+
+attack src/bin/wtn-chain/rounds.rs: leave a vote with any earlier round
+- since.is_none_or(|since| since < voted)
++ since.is_none()
+
+attack src/bin/wtn-chain/rounds.rs: take a certificate of anybody
+- chain.genesis.check_votes(&self.votes, &prepare(chain, height, self.round, &self.block, self.since)?)?;
++
+
+attack src/bin/wtn-chain/rounds.rs: take a certificate of fewer than two thirds
+- if !chain.genesis.is_enough(&self.votes) {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: take a certificate that names its own round
+- if self.since.is_some_and(|since| since >= self.round) {
+-             return Err("since_a_later_round".into());
+-         }
+-         Ok(())
++ Ok(())
+
+attack src/bin/wtn-chain/rounds.rs: take prepares of anybody
+- at.chain.genesis.check_votes(&self.prepares, &prepare(at.chain, height, self.round, &id, self.since)?)?;
++
+
+attack src/bin/wtn-chain/rounds.rs: take a proof of another round
+- if self.since != Some(proof.round) || proof.block != id {
++ if proof.block != id {
+
+attack src/bin/wtn-chain/rounds.rs: take a proof of another block
+- if self.since != Some(proof.round) || proof.block != id {
++ if self.since != Some(proof.round) {
+
+attack src/bin/wtn-chain/rounds.rs: take a proof without a look at it
+- proof.check(at.chain, height)?;
++
+
+attack src/bin/wtn-chain/rounds.rs: vote with any number of prepares
+- let is_enough = chain.genesis.is_enough(&self.prepares);
++ let is_enough = true;
+
+attack src/bin/wtn-chain/rounds.rs: read a link as the folder of a height
+- match fs::symlink_metadata(&all.folder) {
++ match fs::metadata(&all.folder) {
+
+attack src/bin/wtn-chain/rounds.rs: begin anew when files are damaged
+- .map_err(|_| "damaged_rounds".into())
++ .or_else(|_| Self::read_files(node.join("none"), chain, height))
+
+attack src/bin/wtn-chain/rounds.rs: believe what is said to be prepared
+- if signed != prepare(chain, height, round, &block, since)? {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: believe what is said to be voted
+- if signed != vote(chain, height, round, &block)? {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: believe a kept certificate
+- ready.check(chain, height)?;
+-                     if
++ if
+
+attack src/bin/wtn-chain/rounds.rs: read a certificate under another round
+- if ready.round != round {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: overlook that a certificate is gone
+- if !named.chain(&all.voted).all(|(round, block)| all.is_ready(*round, block)) {
++ if named.chain(&all.voted).count() > 99 {
+
+attack src/bin/wtn-chain/rounds.rs: forget a round without a signature
+- all.round = all.round.max(round);
++ all.round = if kind == "round" { all.round } else { all.round.max(round) };
+
+attack src/bin/wtn-chain/rounds.rs: prepare twice in a round
+- if self.prepared.get(&round).is_some_and(|(x, s)| (x.as_str(), *s) != (block, since)) {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: prepare a block with two earlier rounds
+- if self.prepared.get(&round).is_some_and(|(x, s)| (x.as_str(), *s) != (block, since)) {
++ if self.prepared.get(&round).is_some_and(|(x, _)| x != block) {
+
+attack src/bin/wtn-chain/rounds.rs: prepare without the certificate of the earlier round
+- if since.is_some_and(|since| since >= round || !self.is_ready(since, block)) {
++ if since.is_some_and(|since| since >= round) {
+
+attack src/bin/wtn-chain/rounds.rs: prepare with a later round
+- if since.is_some_and(|since| since >= round || !self.is_ready(since, block)) {
++ if since.is_some_and(|since| !self.is_ready(since, block)) {
+
+attack src/bin/wtn-chain/rounds.rs: leave the block of a vote
+- if self.voted.iter().any(|(r, x)| left((*r, x), (round, block, since))) {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: vote without a certificate
+- if !self.is_ready(round, block) {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: vote after another block was prepared since
+- if self.prepared.iter().any(|(q, (y, since))| left((round, block), (*q, y, *since))) {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: call any block of a round ready
+- self.ready.get(&round).is_some_and(|ready| ready.block == block)
++ self.ready.contains_key(&round)
+
+attack src/bin/wtn-chain/rounds.rs: sign again what may not be on the disk
+- sync(&File::open(self.folder.join(name))?)?;
++
+
+attack src/bin/wtn-chain/rounds.rs: sign again what may have no name on the disk
+- return sync(&File::open(&self.folder)?);
++ return Ok(());
+
+attack src/bin/wtn-chain/rounds.rs: sign in a folder that may not be on the disk
+- sync(&File::open(self.folder.parent().ok_or("bad_path")?)?)?;
++
+
+attack src/bin/wtn-chain/rounds.rs: prepare without a trace
+- self.keep(&format!("{round}.prepared"), &encode(&(&signed, block, since))?)?;
++
+
+attack src/bin/wtn-chain/rounds.rs: vote without a trace
+- self.keep(&format!("{round}.voted"), &encode(&(&signed, block))?)?;
++
+
+attack src/bin/wtn-chain/rounds.rs: prepare before the certificate is surely kept
+- since.map_or(Ok(()), |since| self.keep_ready(since))?;
++
+
+attack src/bin/wtn-chain/rounds.rs: vote before the certificate is surely kept
+- self.keep_ready(round)?;
+-         let signed = vote
++ let signed = vote
+
+attack src/bin/wtn-chain/rounds.rs: keep a certificate before its block
+- self.keep_block(&ready.block, block)?;
+-         self.ready.insert(ready.round, ready.clone());
+-         self.keep_ready(ready.round)
++ self.ready.insert(ready.round, ready.clone());
++         self.keep_ready(ready.round)?;
++         self.keep_block(&ready.block, block)
+
+attack src/bin/wtn-chain/rounds.rs: prepare before the proposal is kept
+- bound.keep_block(&id, &block)?;
+-         let signature
++ let signature
+
+attack src/bin/wtn-chain/rounds.rs: prepare without a check
+- self.may_prepare(round, block, since)?;
++
+
+attack src/bin/wtn-chain/rounds.rs: vote without a check
+- self.may_vote(round, block)?;
++
+
+attack src/bin/wtn-chain/rounds.rs: read a round that is written otherwise
+- .filter(|round: &u32| round.to_string() == word)
++
+
+attack src/bin/wtn-chain/rounds.rs: let the round begin again after the last
+- bound.round.checked_add(1).ok_or("no_round")?
++ bound.round.wrapping_add(1)
+
+attack src/bin/wtn-chain/rounds.rs: go back to an earlier round
+- if to < bound.round {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: let one validator propose in every round
+- ((self.count + 1) % n + u64::from(round) % n) % n
++ (self.count + 1) % n
+
+attack src/bin/wtn-chain/rounds.rs: let anybody propose
+- if self.proposer(round) != who {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: prepare what the proposer did not
+- if !sheet.prepares.iter().any(|(who, _)| who == self.proposer(sheet.round)) {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: prepare in another round
+- if sheet.round != bound.round {
++ if sheet.round < bound.round {
+
+attack src/bin/wtn-chain/rounds.rs: propose a new block after a certificate
+- } else if let Some((&since, ready)) = bound.ready.last_key_value() {
++ } else if let Some((&since, ready)) = bound.ready.last_key_value().filter(|_| false) {
+
+attack src/bin/wtn-chain/rounds.rs: propose another block when asked again
+- if let Some((id, since)) = bound.prepared.get(&round) {
++ if let Some((id, since)) = bound.prepared.get(&round).filter(|_| false) {
+
+attack src/bin/wtn-chain/rounds.rs: propose the block of the first certificate
+- } else if let Some((&since, ready)) = bound.ready.last_key_value() {
++ } else if let Some((&since, ready)) = bound.ready.first_key_value() {
+
+attack src/bin/wtn-chain/rounds.rs: prepare a state that nobody computed
+- judged(work, &sheet.block, &id)?;
+-         if let
++ if let
+
+attack src/bin/wtn-chain/rounds.rs: vote for a state that nobody computed
+- judged(work, &sheet.block, &id)?;
+-         let mut bound
++ let mut bound
+
+attack src/bin/wtn-chain/rounds.rs: finalize what too few voted for
+- let id = sheet.check(self, true)?;
++ let id = sheet.check(self, false)?;
+
+attack src/bin/wtn-chain/rounds.rs: wait for undamaged files to finalize
+- if let Ok(mut bound) = self.bound() {
++ if let Some(mut bound) = Some(self.bound()?) {
+
+attack src/bin/wtn-chain/rounds.rs: forget the certificates of a finalized block
+- if !bound.ready.contains_key(&ready.round) {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: keep the proposals of a finalized height
+- proposals.for_each(|path| _ = remove(&path));
++ drop(proposals);
+
+attack src/bin/wtn-chain/rounds.rs: overlook a second finalized block
+- if fork.judge(&self.chain.id).is_ok() {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: lose evidence to a later fork with less
+- if is_same && count(&said) > count(&before) {
++ if count(&said) != count(&before) {
+
+attack src/bin/wtn-chain/rounds.rs: keep the first evidence for ever
+- if is_same && count(&said) > count(&before) {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: name nobody in evidence
+- if broke.is_empty() {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: judge blocks of two heights
+- if height != finals[1].2.height {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: call one block two
+- if finals[0].1 == finals[1].1 {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: name validators by certificates that nobody signed
+- prepared.iter().try_for_each(|ready| ready.check(&chain, height))?;
++
+
+attack src/bin/wtn-chain/rounds.rs: say nothing of a missing certificate
+- if let Some((round, block)) = missing((*r, x), (*q, y), &prepared) {
++ if let Some((round, block)) = missing((*r, x), (*q, y), &prepared).filter(|_| false) {
+
+attack src/bin/wtn-chain/rounds.rs: follow the certificates past the vote
+- Some(since) if since >= x.0 => at.0 = since,
++ Some(since) => at.0 = since,
+
+attack src/bin/wtn-chain/rounds.rs: accuse who prepared one block twice
+- one.round == two.round && one.block != two.block
++ one.round == two.round
+
+attack src/bin/wtn-chain/rounds.rs: accuse who prepared in two rounds
+- one.round == two.round && one.block != two.block
++ one.block != two.block
+
+attack src/bin/wtn-chain/rounds.rs: name only by votes that were left
+- twice.chain(left).find(Broke::is_so)?
++ left.chain(twice.take(0)).find(Broke::is_so)?
+
+attack src/bin/wtn-chain/rounds.rs: name only by blocks of one round
+- twice.chain(left).find(Broke::is_so)?
++ twice.chain(left.take(0)).find(Broke::is_so)?
+
+attack src/bin/wtn-chain/rounds.rs: compare prepares as they came
+- prepares.sort_by_key(|it| it.round);
++
+
+attack src/bin/wtn-chain/rounds.rs: judge a chain without rounds by them
+- if !chain.has_rounds() {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: accuse with a signature of somebody else
+- chain.genesis.check_votes(&vec![(who.clone(), signature.into())], &signed)?;
++
+
+attack src/bin/wtn-chain/rounds.rs: accuse who broke no rule
+- if !broke.is_so() {
++ if false {
+
+attack src/bin/wtn-chain/rounds.rs: take an accusation of nobody
+- if named.is_empty() {
++ if false {
+
+attack src/bin/wtn-chain/light.rs: tell a reader of a start what the later version lacks
+- return Err(why.into())
++ return Err("json".into())

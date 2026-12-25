@@ -105,7 +105,7 @@ fn nothing_prints_prose() {
         assert!(PRINTS.contains(&(name, line)), "{name} prints {line}");
     }
     assert_eq!(printed.len(), PRINTS.len());
-    let chain = ["wtn-chain.rs", "wtn-chain/light.rs", "wtn-chain/work.rs"]
+    let chain = ["wtn-chain.rs", "wtn-chain/light.rs", "wtn-chain/rounds.rs", "wtn-chain/work.rs"]
         .map(|name| std::fs::read_to_string(source.join("bin").join(name)).unwrap())
         .concat();
     for start in ["Err(\"", "ok_or(\"", "map_err(|_| \""] {

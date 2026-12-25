@@ -384,9 +384,9 @@ fn agent_genesis_binds_equal_wallets_and_pays_for_verified_work() {
     run(&dir, CHAIN, &args, "", false);
 }
 
-const V1: &str = "tests/chain/v1.json";
-/// The program that writes the calls below, from a commit before there were states: c072231.
-const OLD: &str = "WTN_CHAIN_V1";
+/// Calls of each version, and by which name to find the program that wrote them: that of c072231, before there were
+/// states, and that of e25740f, before there were rounds.
+const VERSIONS: [(&str, &str); 2] = [("tests/chain/v1.json", "WTN_CHAIN_V1"), ("tests/chain/v2.json", "WTN_CHAIN_V2")];
 
 /// One call of a program in the folder of a chain, and what it said.
 fn said(dir: &Path, exe: &str, args: &[&str], input: &str) -> lines::Value {
@@ -412,11 +412,15 @@ fn kept_files(dir: &Path) -> lines::Value {
 }
 
 #[test]
-fn a_chain_of_the_first_version_still_gives_the_same_bytes() {
-    let chains: Vec<lines::Value> = serde_json::from_str(&fs::read_to_string(V1).unwrap()).unwrap();
+fn a_chain_of_an_earlier_version_still_gives_the_same_bytes() {
+    VERSIONS.iter().for_each(|(file, _)| repeat(file));
+}
+
+fn repeat(file: &str) {
+    let chains: Vec<lines::Value> = serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap();
     assert_eq!(chains.len(), 3);
     for (i, chain) in chains.iter().enumerate() {
-        let dir = Sandbox(std::env::temp_dir().join(format!("wtn-v1-{i}-{}", std::process::id())));
+        let dir = Sandbox(std::env::temp_dir().join(format!("wtn-kept-{i}-{}", std::process::id())));
         fs::create_dir_all(dir.0.join("market")).unwrap();
         for (node, secret) in chain["secrets"].as_object().unwrap() {
             fs::create_dir(dir.0.join(node)).unwrap();
@@ -429,7 +433,14 @@ fn a_chain_of_the_first_version_still_gives_the_same_bytes() {
                 fs::write(dir.0.join("market").join(name), text.as_str().unwrap()).unwrap();
             }
             let args: Vec<&str> = call["args"].as_array().unwrap().iter().map(|word| word.as_str().unwrap()).collect();
-            assert_eq!(said(&dir.0, CHAIN, &args, call["input"].as_str().unwrap()), call["answer"], "{args:?}");
+            let mut answers = [said(&dir.0, CHAIN, &args, call["input"].as_str().unwrap()), call["answer"].clone()];
+            // Which commands there are is a fact about the program and not about the chain.
+            for answer in &mut answers {
+                if answer["fault"].as_str().unwrap().contains(r#""error":"no_command""#) {
+                    answer["fault"] = "no_command".into();
+                }
+            }
+            assert_eq!(answers[0], answers[1], "{args:?}");
         }
         assert_eq!(kept_files(&dir.0.join("a")), chain["kept"]);
         for name in ["market.needs", "market.deals"] {
@@ -440,9 +451,16 @@ fn a_chain_of_the_first_version_still_gives_the_same_bytes() {
 }
 
 #[test]
-#[ignore = "writes the calls with the program that WTN_CHAIN_V1 names"]
-fn write_the_calls_of_the_first_version() {
-    let old = std::env::var(OLD).unwrap();
+#[ignore = "writes the calls with the programs that VERSIONS name"]
+fn write_the_calls_of_earlier_versions() {
+    for (i, (file, old)) in VERSIONS.iter().enumerate() {
+        if let Ok(old) = std::env::var(old) {
+            write_calls(file, &old, i == 1);
+        }
+    }
+}
+
+fn write_calls(file: &str, old: &str, has_states: bool) {
     let mut chains = Vec::new();
     for kind in ["init", "init-fixed", "init-agents"] {
         let dir = Sandbox(std::env::temp_dir().join(format!("wtn-write-{kind}-{}", std::process::id())));
@@ -460,21 +478,31 @@ fn write_the_calls_of_the_first_version() {
         };
         let nodes = ["a", "b", "c"];
         let keys =
-            nodes.map(|node| fact(said(&dir.0, &old, &[node, "key"], "")["said"].as_str().unwrap().into(), "key"));
+            nodes.map(|node| fact(said(&dir.0, old, &[node, "key"], "")["said"].as_str().unwrap().into(), "key"));
+        let (one, two) = (key("ann"), key("bob"));
+        let mut init = vec!["", kind, "market"];
+        if kind == "init-agents" {
+            init.extend(["ann", &one, "bob", &two]);
+        }
+        init.extend(keys.iter().map(String::as_str));
+        let mut genesis = String::new();
         for node in nodes {
-            let (one, two) = (key("ann"), key("bob"));
-            let mut args = vec![node, kind, "market"];
-            if kind == "init-agents" {
-                args.extend(["ann", &one, "bob", &two]);
+            init[0] = node;
+            genesis = fact(said(&dir.0, old, &init, "")["said"].as_str().unwrap().into(), "genesis");
+        }
+        // The same keys in other folders, for what nobody does who follows the rules.
+        let twins = if has_states { &["d", "e", "f"][..] } else { &[] };
+        for (twin, node) in twins.iter().zip(nodes) {
+            fs::create_dir(dir.0.join(twin)).unwrap();
+            for name in ["validator.private", "genesis"] {
+                fs::copy(dir.0.join(node).join(name), dir.0.join(twin).join(name)).unwrap();
             }
-            args.extend(keys.iter().map(String::as_str));
-            assert_eq!(said(&dir.0, &old, &args, "")["ok"], true);
         }
         let (mut calls, mut last) = (Vec::new(), lines::Value::Null);
         let mut call = |args: &[&str], input: &str| {
             let text = |name: &str| fs::read_to_string(dir.0.join("market").join(name)).unwrap();
             let market = lines::json!({"market.needs":text("market.needs"),"market.deals":text("market.deals")});
-            let answer = said(&dir.0, &old, args, input);
+            let answer = said(&dir.0, old, args, input);
             let changed = if market == last { lines::json!({}) } else { market.clone() };
             last = market;
             calls.push(lines::json!({"market":changed,"args":args,"input":input,"answer":answer}));
@@ -483,6 +511,14 @@ fn write_the_calls_of_the_first_version() {
         let mut head = String::new();
         call(&["a", "status"], "");
         call(&["a", "supply", "ann"], "");
+        if has_states {
+            init[0] = "new";
+            call(&init, "");
+            for args in [&["new", kind, "market"][..], &["no", kind], &["no", kind, "market", "x"], &["a", "prepare"]] {
+                call(args, "");
+            }
+        }
+        let follow = ["-", "follow", &genesis];
         for height in ["1", "2", "3", "4"] {
             match height {
                 "2" => {
@@ -499,6 +535,21 @@ fn write_the_calls_of_the_first_version() {
             call(&["a", "commit"], &proposed);
             for node in nodes {
                 head = fact(call(&[node, "commit"], &signed), "head");
+            }
+            if has_states {
+                if height == "1" {
+                    twins.iter().for_each(|twin| _ = call(&[twin, "commit"], &signed));
+                }
+                let certificate = call(&["b", "certificate", height], "");
+                call(&["b", "accuse"], &certificate);
+                call(&["b", "evidence", height], "");
+                call(&["b", "start", height], "");
+                let start = call(&["b", "start", "1"], "");
+                let next = call(&["b", "next", "2", height], "");
+                call(&follow, &format!("{start}\n{next}\n"));
+                call(&follow, &format!("{start}\n{}\n", next.replace(" 10 p1", " 11 p1")));
+                call(&follow, &start.replace("deals", "deal"));
+                call(&follow, "{}");
             }
             call(&["b", "commit"], &signed);
             call(&["b", "status", &head], "");
@@ -523,13 +574,31 @@ fn write_the_calls_of_the_first_version() {
         call(&["b", "vote"], &block);
         call(&["b", "vote"], &block.replace("deposit ann 5", "deposit ann 6"));
         call(&["b", "vote"], "{}");
+        if has_states {
+            // Two finalized blocks at the second height.
+            let other = call(&["d", "propose", "market"], "");
+            let signed = twins.iter().fold(other, |block, twin| call(&[twin, "vote"], &block));
+            for words in [&["a", "commit"][..], &["a", "status"], &["a", "propose", "market"]] {
+                call(words, &signed);
+            }
+            let evidence = call(&["a", "evidence", "2"], "");
+            call(&["-", "judge", &genesis], &evidence);
+            call(&["-", "judge", &head], &evidence);
+            call(&["-", "judge", &genesis], "{}");
+            call(&["b", "accuse"], &evidence);
+            call(&["b", "accuse"], "{}");
+            for words in ["prepare", "learn", "round", "highest"] {
+                call(&["c", words], &signed);
+            }
+            call(&["c", "trail", "1"], "");
+        }
         let secret = |node: &&str| (node.to_string(), fs::read(dir.0.join(node).join("validator.private")).unwrap());
-        let secrets: std::collections::BTreeMap<_, _> = nodes.iter().map(secret).collect();
+        let secrets: std::collections::BTreeMap<_, _> = nodes.iter().chain(twins).map(secret).collect();
         let genesis = fs::read_to_string(dir.0.join("a/genesis")).unwrap();
         chains.push(
             lines::json!({"secrets":secrets,"genesis":genesis,"calls":calls,"kept":kept_files(&dir.0.join("a"))}),
         );
     }
     fs::create_dir_all("tests/chain").unwrap();
-    fs::write(V1, serde_json::to_string(&chains).unwrap() + "\n").unwrap();
+    fs::write(file, serde_json::to_string(&chains).unwrap() + "\n").unwrap();
 }

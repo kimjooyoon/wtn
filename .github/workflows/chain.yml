@@ -1,4 +1,4 @@
-# Mistakes in the chain, one at a time: some test has to notice each of them. And what it costs.
+# Mistakes in the chain, one at a time: some test has to notice each of them. Many schedules of its rounds. And what it costs.
 name: chain
 on:
   push:
@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [0, 1, 2, 3, 4, 5]
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -29,9 +29,20 @@ jobs:
           sha256: 5e0beca2800696187efde384263d75a8d1faa3b6dbd906b5c54b70ebb7c66201
           run: |
             mkdir -p target
-            awk -v part="$NTH" '/^attack / {n++} (n - 1) % 6 == part' spec/chain-attacks.txt > target/part.txt
+            awk -v part="$NTH" '/^attack / {n++} (n - 1) % 12 == part' spec/chain-attacks.txt > target/part.txt
             grep '^attack ' target/part.txt
             cargo formal weaken target/part.txt
+  plays:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: kimjooyoon/formal@719dddf1d3d3c6c9be6d2ee43d5680e15716915d
+        with:
+          sha256: 5e0beca2800696187efde384263d75a8d1faa3b6dbd906b5c54b70ebb7c66201
+          run: WTN_CHAIN_PLAYS=30000 cargo test --locked --release --bin wtn-chain no_schedule -- --nocapture
   cost:
     runs-on: ubuntu-latest
     timeout-minutes: 40

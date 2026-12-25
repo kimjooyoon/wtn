@@ -1,4 +1,4 @@
-//! #67: what a command of a long chain costs, and one block that is checked from a commitment alone.
+//! #67 and #68: what a command of a long chain costs, and one block that is checked from a commitment alone.
 //! WTN_CHAIN_BEFORE=another wtn-chain, which reads the chain of the first version beside this one.
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -135,7 +135,8 @@ fn check_cost() {
 #[ignore = "a measurement"]
 fn chain_cost() {
     let before = env::var("WTN_CHAIN_BEFORE").ok();
-    for version in ["v1", "v2"] {
+    for version in ["v1", "v2", "v3"] {
+        let has_rounds = version == "v3";
         let dir = Sandbox(env::temp_dir().join(format!("wtn-chain-cost-{version}-{}", std::process::id())));
         let dir = &dir.0;
         fs::create_dir_all(dir.join("market")).unwrap();
@@ -156,8 +157,9 @@ fn chain_cost() {
             let said: Value = chain(&format!("{node} key"), "").parse().unwrap();
             said["key"].as_str().unwrap().to_string()
         };
-        let keys = nodes.map(key).join(" ");
-        let said: Value = chain(&format!("b init market {keys}"), "").parse().unwrap();
+        let keys = nodes.map(key);
+        let rounds = if has_rounds { " --rounds" } else { "" };
+        let said: Value = chain(&format!("b init{rounds} market {}", keys.join(" ")), "").parse().unwrap();
         let pin = said["genesis"].as_str().unwrap();
         if version == "v1" {
             let mut genesis: Value = fs::read_to_string(dir.join("b/genesis")).unwrap().parse().unwrap();
@@ -167,25 +169,51 @@ fn chain_cost() {
         // One folder has the chain, and each validator signs there in turn: its own at last.
         let private = |from: &str, to: &str| fs::copy(dir.join(from), dir.join(to)).unwrap();
         private("b/validator.private", "a/own");
+        let secrets = ["a/validator.private", "a/own", "c/validator.private"];
+        let mut proposers: Vec<_> = keys.iter().zip(secrets).collect();
+        proposers.sort();
+        let forget = |height: u64| {
+            let _ = fs::remove_file(dir.join(format!("b/{height}.vote")));
+            let _ = fs::remove_dir_all(dir.join(format!("b/{height}.rounds")));
+        };
+        // Of the validator whose turn it is, which without rounds is any of them.
+        let propose = |height: u64| {
+            forget(height);
+            private(proposers[(height % 3) as usize].1, "b/validator.private");
+            chain("b propose market", "")
+        };
+        let sign = |height: u64, words: &str, block: String| {
+            secrets.iter().fold(block, |block, key| {
+                forget(height);
+                private(key, "b/validator.private");
+                chain(words, &block)
+            })
+        };
         let mut height = 0;
         for count in SIZES {
             while height < count {
                 grow(dir, height);
-                let mut block = chain("b propose market", "");
-                for key in ["a/validator.private", "c/validator.private", "a/own"] {
-                    let _ = fs::remove_file(dir.join(format!("b/{}.vote", height + 1)));
-                    private(key, "b/validator.private");
-                    block = chain("b vote", &block);
+                let mut block = propose(height + 1);
+                if has_rounds {
+                    block = sign(height + 1, "b prepare", block);
                 }
-                chain("b commit", &block);
+                chain("b commit", &sign(height + 1, "b vote", block));
                 height += 1;
             }
             let of = format!("chain.{version}.{count}");
             // One more line each time, so that this height is voted for only once and another height is next.
             grow(dir, 1_000_000 + count);
-            let next = chain("b propose market", "");
+            let mut next = propose(count + 1);
+            if has_rounds {
+                let proposed = next.clone();
+                next = sign(count + 1, "b prepare", next);
+                time(&format!("{of}.prepare"), || {
+                    forget(count + 1);
+                    chain("b prepare", &proposed);
+                });
+            }
             let vote = |program: &str| {
-                let _ = fs::remove_file(dir.join(format!("b/{}.vote", count + 1)));
+                forget(count + 1);
                 call(program, dir, "b vote", &next);
             };
             size(&format!("{of}.blocks"), bytes(&dir.join("b"), ".block"));
@@ -199,7 +227,13 @@ fn chain_cost() {
             }
             time(&format!("{of}.status"), || _ = chain("b status", ""));
             time(&format!("{of}.vote"), || vote(CHAIN));
-            time(&format!("{of}.propose"), || _ = chain("b propose market", ""));
+            propose(count + 1);
+            time(&format!("{of}.propose"), || {
+                if has_rounds {
+                    forget(count + 1);
+                }
+                chain("b propose market", "");
+            });
             time(&format!("{of}.supply"), || _ = chain("b supply ann", ""));
             time(&format!("{of}.replay"), || {
                 fs::remove_dir_all(dir.join("b/work")).unwrap();
@@ -208,7 +242,7 @@ fn chain_cost() {
             let steps = bytes(&dir.join("b/work"), ".steps");
             size(&format!("{of}.work"), bytes(&dir.join("b/work"), "") - steps);
             if version == "v1" {
-                fs::remove_file(dir.join(format!("b/{}.vote", count + 1))).unwrap();
+                forget(count + 1);
                 continue;
             }
             size(&format!("{of}.steps"), steps);
@@ -227,7 +261,7 @@ fn chain_cost() {
             time(&format!("{of}.start"), || _ = chain("b start", ""));
             time(&format!("{of}.start_before"), || _ = chain(&format!("b start {}", count - 1), ""));
             time(&format!("{of}.next"), || _ = chain(&format!("b next {count}"), ""));
-            fs::remove_file(dir.join(format!("b/{}.vote", count + 1))).unwrap();
+            forget(count + 1);
         }
     }
 }

@@ -10,7 +10,16 @@ use lines::{Document, Store, Value, json};
 
 use super::*;
 
-thread_local! { static MARKS: Cell<u64> = const { Cell::new(0) }; }
+#[path = "roundtests.rs"]
+mod rounded;
+
+thread_local! {
+    static MARKS: Cell<u64> = const { Cell::new(0) };
+    /// At which place a call of this thread ends as if the process had, for tests with many calls.
+    static KILL_AT: Cell<u64> = const { Cell::new(0) };
+    /// Whether nothing is put on the disk here, which would take most of the time of such tests.
+    static IN_MEMORY: Cell<bool> = const { Cell::new(false) };
+}
 const END_AT: &str = "WTN_CHAIN_END_AT";
 const ENDED: i32 = 77;
 
@@ -21,12 +30,17 @@ pub fn mark() {
     if std::env::var(END_AT).is_ok_and(|at| at == n.to_string()) {
         std::process::exit(ENDED);
     }
+    if KILL_AT.get() == n {
+        std::panic::resume_unwind(Box::new(ENDED));
+    }
 }
 
 thread_local! { static SYNCED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) }; }
 
-pub fn synced(file: &File) {
+/// Counts what is put on the disk. Whether that can be left out.
+pub fn synced(file: &File) -> bool {
     SYNCED.with_borrow_mut(|all| all.push(std::os::unix::fs::MetadataExt::ino(&file.metadata().unwrap())));
+    IN_MEMORY.get()
 }
 
 struct Net {
@@ -141,11 +155,16 @@ impl Net {
     }
 
     fn propose(&self) -> Said {
-        call(&self.nodes[0], &format!("propose {}", self.market().display()), "")
+        let status = value(call(&self.nodes[0], "status", ""));
+        let is_next = |node: &&PathBuf| call(node, "key", "").unwrap().contains(status["proposer"].as_str().unwrap());
+        let node = if status["proposer"].is_null() { &self.nodes[0] } else { self.nodes.iter().find(is_next).unwrap() };
+        call(node, &format!("propose {}", self.market().display()), "")
     }
 
     fn sign(&self, block: String) -> String {
-        self.nodes.iter().fold(block, |block, node| call(node, "vote", &block).unwrap())
+        let all =
+            |word: &str, block: String| self.nodes.iter().fold(block, |block, node| call(node, word, &block).unwrap());
+        all("vote", if self.chain().has_rounds() { all("prepare", block) } else { block })
     }
 
     fn commit(&self, block: &str) {
@@ -315,6 +334,11 @@ fn every_start_leads_to_every_later_state_of_a_plain_chain() {
 }
 
 #[test]
+fn every_start_leads_to_every_later_state_of_a_chain_with_rounds() {
+    every_start_leads_to_every_later_state("rounds", "init --rounds");
+}
+
+#[test]
 fn every_start_leads_to_every_later_state_of_a_fixed_chain() {
     every_start_leads_to_every_later_state("fixed", "init-fixed");
 }
@@ -431,7 +455,8 @@ fn nobody_can_issue_more_than_the_genesis_says_with_the_right_state() {
     net.deal("deposit ann 5");
     assert_eq!(code(net.propose()), "additional_issuance");
     let events = fs::read_to_string(net.market().join(FILES[1])).unwrap()[length..].to_string();
-    let block = Block { height: 2, parent: head, state: None, events: [String::new(), events], votes: vec![] };
+    let block =
+        Block { height: 2, parent: head, state: None, events: [String::new(), events], votes: vec![], round: None };
     let block = stated(&net, block);
     assert_eq!(code(call(&net.nodes[1], "vote", &serde_json::to_string(&block).unwrap())), "additional_issuance");
     assert!(!net.nodes[1].join("2.vote").exists());
@@ -647,13 +672,27 @@ fn a_damaged_stale_or_foreign_cache_never_leads_to_another_answer() {
     assert_eq!(code(call(&mine, "status", "")), "missing_data");
 }
 
+const ROLE: &str = "WTN_CHAIN_ROLE";
+
+/// Whether this process was started by the one below, and has done what it was for.
+fn has_played() -> bool {
+    let role = std::env::var(ROLE).map(|role| serde_json::from_str::<Vec<String>>(&role).unwrap());
+    role.is_ok_and(|role| call(&role[0], &role[1], &role[2]).is_ok())
+}
+
+/// Whether a process of its own, which does this in the given test, ended at this place.
+fn is_ended(test: &str, (node, words, input): (&Path, &str, &str), at: u64) -> bool {
+    let mut again = Command::new(std::env::current_exe().unwrap());
+    again.args(["--exact", test, "--nocapture"]).env(ROLE, json!([node, words, input]).to_string());
+    let ended = again.env(END_AT, at.to_string()).output().unwrap();
+    assert!(ended.status.success() || ended.status.code() == Some(ENDED), "{ended:?}");
+    !ended.status.success()
+}
+
 #[test]
 fn a_process_that_ends_at_any_write_leaves_a_node_that_works() {
-    const ROLE: &str = "WTN_CHAIN_ROLE";
     const TEST: &str = "tests::a_process_that_ends_at_any_write_leaves_a_node_that_works";
-    if let Ok(role) = std::env::var(ROLE) {
-        let role: Vec<String> = serde_json::from_str(&role).unwrap();
-        call(&role[0], &role[1], &role[2]).unwrap();
+    if has_played() {
         return;
     }
     let (net, _) = long("ended");
@@ -674,12 +713,7 @@ fn a_process_that_ends_at_any_write_leaves_a_node_that_works() {
         let mut at = 1;
         loop {
             copy(from, &mine);
-            let role = json!([mine, words, input]).to_string();
-            let mut again = Command::new(std::env::current_exe().unwrap());
-            again.args(["--exact", TEST, "--nocapture"]).env(ROLE, role).env(END_AT, at.to_string());
-            let ended = again.output().unwrap();
-            if ended.status.code() != Some(ENDED) {
-                assert!(ended.status.success(), "{ended:?}");
+            if !is_ended(TEST, (&mine, words, input), at) {
                 break;
             }
             let what = format!("{words} at {at}");
@@ -1085,7 +1119,7 @@ fn v1_body_limit_counts_encoded_bytes() {
     let chain = Chain::new(genesis).unwrap();
     let parent = "a".repeat(64);
     let events = ["한글 \"\\\n".into(), String::new()];
-    let mut block = Block { height: 2, parent: parent.clone(), state: None, events, votes: vec![] };
+    let mut block = Block { height: 2, parent: parent.clone(), state: None, events, votes: vec![], round: None };
     let size = serde_json::to_vec(&(2u64, &parent, &block.events)).unwrap().len();
     block.events[0].insert_str(0, &"x".repeat(LIMIT as usize - 16384 - size));
     let bytes = serde_json::to_vec(&("wtn-chain-v1", (2u64, &parent, &block.events))).unwrap();
@@ -1282,7 +1316,7 @@ fn a_proposal_is_cut_where_its_json_ends() {
         (lines(&quotes, 400), few.clone(), false),
         (lines(&plain, 600), String::new(), false),
     ] {
-        let events = cut(7, &parent, [needs.clone(), deals.clone()]).unwrap();
+        let events = cut(7, &parent, MOST, [needs.clone(), deals.clone()]).unwrap();
         assert!(needs.starts_with(&events[0]) && deals.starts_with(&events[1]));
         assert!(events.iter().all(|events| events.is_empty() || events.ends_with('\n')));
         let size = encoded(&events);
@@ -1293,7 +1327,7 @@ fn a_proposal_is_cut_where_its_json_ends() {
             assert!(events.contains(&few) || events[1].is_empty());
         }
     }
-    assert_eq!(cut(7, &parent, [String::new(), String::new()]).unwrap(), ["", ""]);
+    assert_eq!(cut(7, &parent, MOST, [String::new(), String::new()]).unwrap(), ["", ""]);
 }
 
 #[test]

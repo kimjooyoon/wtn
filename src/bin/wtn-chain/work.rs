@@ -18,8 +18,9 @@ use crate::{Block, Chain, Error, FILES, Result, State, bounded, digest};
 
 const CHECKER: &str = "wtn-checked-1";
 /// All that says what a block has to be. After a change of any of it, each block is checked again.
-pub const RULES: [&str; 5] = [
+pub const RULES: [&str; 6] = [
     include_str!("../wtn-chain.rs"),
+    include_str!("rounds.rs"),
     include_str!("work.rs"),
     include_str!("../../../Cargo.lock"),
     Ledger::SOURCE,
@@ -210,7 +211,7 @@ impl<'a> Work<'a> {
     /// The next block of this node.
     pub fn take(&mut self, height: u64) -> Result<Block> {
         let bytes = block_bytes(self.node, height)?;
-        let block: Block = serde_json::from_slice(&bytes)?;
+        let block: Block = Block::read(self.chain, &bytes)?;
         let id = block.check(self.chain, height, &self.checked.head, true)?;
         self.extend(&block, id, &bytes)?;
         Ok(block)
