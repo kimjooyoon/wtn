@@ -558,7 +558,7 @@ impl At<'_> {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Trail {
-    certificate: Rounded<Certificate>,
+    pub certificate: Rounded<Certificate>,
     #[serde(default)]
     prepared: Vec<Ready>,
 }

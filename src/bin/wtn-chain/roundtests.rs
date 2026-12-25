@@ -624,7 +624,8 @@ fn only_one_validator_proposes_in_a_round() {
             assert_eq!(next.contains("propose"), node == by);
             if node == by {
                 let made = said.unwrap();
-                assert_eq!(call(&start.net.nodes[node], &market, "").unwrap(), made);
+                let other = market.replace("m0", "m1");
+                assert_eq!(call(&start.net.nodes[node], &other, "").unwrap(), made, "it was asked before");
                 assert_eq!(sheet(&made).prepares[0].0, start.who[by]);
             } else {
                 assert_eq!(code(said), "not_the_proposer");
@@ -709,6 +710,7 @@ fn a_vote_of_one_kind_round_height_or_chain_is_none_of_another() {
         }
     }
     assert_eq!(texts.len(), 32);
+    assert_eq!(digest("wtn-chain-v3", &start.chain.genesis).unwrap(), start.chain.id);
     // What is signed is part of the format, and is the same in every program.
     let known = |tag: &str, more: Value| {
         let mut all = vec![json!(tag), json!(start.chain.id), json!(2), json!(1), json!(start.ids[0])];
@@ -717,10 +719,20 @@ fn a_vote_of_one_kind_round_height_or_chain_is_none_of_another() {
     };
     assert_eq!(vote(&start.chain, 2, 1, &start.ids[0]).unwrap(), known("vote", json!([])));
     assert_eq!(prepare(&start.chain, 2, 1, &start.ids[0], Some(0)).unwrap(), known("prepare", json!([0])));
+    let Block { parent, state, events, .. } = &start.blocks[0];
+    let events = digest("wtn-chain-v3", events).unwrap();
+    assert_eq!(start.ids[0], digest("wtn-chain-v3", (2, parent, state, events)).unwrap(), "nothing of the round");
     // Neither counts as the other, and neither in another round.
     let mut mixed = start.sheet((0, 0, None), &[0, 1, 2], &[0, 1, 2], None);
     std::mem::swap(&mut mixed.prepares, &mut mixed.block.votes);
     assert_eq!(code(start.call(3, "vote", &mixed)), "invalid_vote");
+    let mut forged = start.sheet((0, 0, None), &[0, 1, start.net.proposer(2, 0)], &[], None);
+    forged.prepares.sort();
+    forged.prepares.dedup();
+    forged.prepares[0].1 = start.vote(0, (0, 0));
+    for words in ["prepare", "vote", "learn"] {
+        assert_eq!(code(start.call(3, words, &forged)), "invalid_vote");
+    }
     let mut later = start.sheet((0, 0, None), &[], &[0, 1, 2], None);
     later.round = 1;
     assert_eq!(code(start.call(3, "commit", &later)), "invalid_vote");
@@ -728,7 +740,10 @@ fn a_vote_of_one_kind_round_height_or_chain_is_none_of_another() {
     let three = Start::new("thirds", 3);
     assert_eq!(code(three.call(0, "vote", &three.sheet((0, 0, None), &[1, 2], &[], None))), "two_thirds_missing");
     assert_eq!(code(three.call(0, "commit", &three.sheet((0, 0, None), &[], &[1, 2], None))), "two_thirds_missing");
-    three.call(0, "commit", &three.sheet((0, 0, None), &[], &[0, 1, 2], None)).unwrap();
+    three.call(0, "commit", &three.sheet((0, 0, None), &[0, 1, 2], &[0, 1, 2], None)).unwrap();
+    // Whoever finalizes keeps what a later accusation needs.
+    let trail = value(call(&three.net.nodes[0], "trail 2", ""));
+    assert_eq!(trail["prepared"][0]["block"], three.ids[0].as_str());
 }
 
 #[test]
@@ -861,8 +876,19 @@ fn damaged_files_of_a_round_are_refused_and_stay() {
     }
     for name in ["0.ready", "1.ready"] {
         let whole = text(name);
+        let mut forged: Ready = serde_json::from_str(&whole).unwrap();
+        forged.votes[0].1 = forged.votes[1].1.clone();
+        fs::write(folder.join(name), json!(forged).to_string()).unwrap();
+        is_refused(&format!("{name} forged"));
         fs::remove_file(folder.join(name)).unwrap();
         is_refused(&format!("{name} gone"));
+        fs::write(folder.join(name), whole).unwrap();
+    }
+    for (name, more) in [("1.prepared", json!([start.ids[0], 0])), ("1.voted", json!([start.ids[0]]))] {
+        let whole = text(name);
+        let signed = [json!(["0".repeat(64)]), more].map(|part| part.as_array().unwrap().clone()).concat();
+        fs::write(folder.join(name), json!(signed).to_string()).unwrap();
+        is_refused(&format!("{name} of another text"));
         fs::write(folder.join(name), whole).unwrap();
     }
     for name in ["01.round", "x.voted", "4294967296.round", "-1.prepared"] {
@@ -977,6 +1003,19 @@ fn two_finalized_blocks_name_more_than_a_third() {
         let is_caught = named * 3 > start.keys.len();
         assert!(is_caught || !is_whole && said["missing"].is_object(), "{said}");
         assert!(!is_whole || said["missing"].is_null(), "{said}");
+        let first = u64::from(fork.trails[0].certificate.round);
+        assert!(
+            said["missing"]["round"].as_u64().is_none_or(|round| round >= first),
+            "nothing below shows more: {said}"
+        );
+        // Nobody is named by what they did not sign.
+        let (mut forged, mut trail) = (json!(fork), json!(fork.trails[1]));
+        if let Some(signature) = trail.pointer_mut("/prepared/0/votes/0/1") {
+            *signature = json!("0".repeat(128));
+            forged["trails"][1] = trail;
+            let forged: Fork = serde_json::from_value(forged).unwrap();
+            assert_eq!(forged.judge(&start.chain.id).err().unwrap().to_string(), "invalid_vote");
+        }
         let mut kinds = [0, 0];
         if named > 0 {
             let genesis = start.chain.genesis.clone();
@@ -1041,9 +1080,16 @@ fn a_fork_names_its_makers_and_nobody_else() {
         let judged = value(call("-", &format!("judge {}", start.chain.id), &evidence));
         let kind = if name == "same" { "twice" } else { "left" };
         assert_eq!(judged["named"], json!({&start.who[a]:kind,&start.who[b]:kind}));
+        let [first, second] = ["trail 1", "trail 2"].map(|words| value(call(&start.net.nodes[y], words, "")));
+        let heights = json!({"genesis":start.chain.genesis,"trails":[first,second]}).to_string();
+        assert_eq!(code(call(&start.net.nodes[x], "accuse", &heights)), "other_height");
         // Less evidence takes nothing away.
         assert_eq!(code(call(&start.net.nodes[x], "commit", &block)), "two_finalized_heads");
         assert_eq!(of(&start.net.status(x)["faults"][0]), named);
+        // And a third block doesn't take the place of the second.
+        let third = start.sheet((last, 2, None), &[a, b, x, y], &[a, b, x, y], None);
+        assert_eq!(code(start.call(x, "commit", &third)), "two_finalized_heads");
+        assert_eq!(start.net.status(x)["faults"][0]["heads"], said["heads"]);
         fs::write(start.net.nodes[x].join("2.fault"), "{}").unwrap();
         assert_eq!(code(call(&start.net.nodes[x], "status", "")), "damaged_evidence");
     }

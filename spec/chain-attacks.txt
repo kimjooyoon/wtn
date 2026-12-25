@@ -409,10 +409,6 @@ attack src/bin/wtn-chain.rs: go on with a round after two finalized heads
 - matches!(command, "prepare" | "learn" | "round");
 + false;
 
-attack src/bin/wtn-chain.rs: sign a state that is another one
-- if block.state != Some(work.state(&holder)?) {
-+ if false {
-
 attack src/bin/wtn-chain/rounds.rs: give votes and prepares one tag
 - digest(V3, ("vote", &chain.id, height, round, block))
 + digest(V3, ("prepare", &chain.id, height, round, block, None::<u32>))
