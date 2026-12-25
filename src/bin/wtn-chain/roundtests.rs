@@ -17,6 +17,11 @@ impl Net {
     /// With one finalized block. `init` takes no fewer than three.
     fn rounded(name: &str, count: usize) -> (Self, String) {
         let net = Self::empty(name, count);
+        // Always the same keys, and so the same order of proposers: a play can be repeated by its number.
+        for (i, node) in net.nodes.iter().enumerate() {
+            fs::create_dir_all(node).unwrap();
+            fs::write(node.join("validator.private"), [i as u8 + 1; 32]).unwrap();
+        }
         net.open();
         let pin = if count < 3 {
             let key = |node| value(call(node, "key", ""))["key"].as_str().unwrap().to_string();
