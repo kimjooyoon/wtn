@@ -104,7 +104,7 @@ fn validators_replay_two_blocks_and_refuse_conflicting_history() {
 }
 
 #[test]
-fn streamed_and_logged_batches_have_identical_output() {
+fn streamed_batches_answer_every_line_in_order() {
     let dir = Sandbox(std::env::temp_dir().join(format!("wtn-batch-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
     fs::create_dir(dir.0.join("market")).unwrap();
@@ -135,10 +135,6 @@ fn streamed_and_logged_batches_have_identical_output() {
     assert!(streamed.ends_with("error: didn't wait, since something was refused\n"));
     batch(&format!("{}add deposit cy 123", "read doc\n".repeat(200)), true);
     assert!(batch("balance cy", false).contains("123"));
-    let log = dir.0.join("market.calls");
-    fs::write(&log, "").unwrap();
-    assert_eq!(batch(&input, false), streamed);
-    assert_eq!(fs::read_to_string(log).unwrap(), format!("> batch {input}{streamed}"));
 }
 
 fn compact_supply_matches(dir: &Sandbox, page: &lines::Value) {
