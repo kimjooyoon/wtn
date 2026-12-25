@@ -73,6 +73,64 @@ fn grow(dir: &Path, i: u64) {
     add::<needs::Document>(dir, "market.needs", &format!("need n{i} by ann wants x"));
 }
 
+/// A program that starts by counting to `most`.
+fn counting(most: u32) -> String {
+    // As a signed number of five times seven bits.
+    let most: [u8; 5] = std::array::from_fn(|i| (most >> (7 * i)) as u8 & 127 | if i < 4 { 128 } else { 0 });
+    let start =
+        [&[1, 1, 0x7f, 3, 0x40, 0x20, 0, 0x41, 1, 0x6a, 0x22, 0, 0x41][..], &most, &[0x49, 0x0d, 0, 0x0b, 0x0b]];
+    let start = start.concat();
+    let code = [&[2, start.len() as u8][..], &start, &[4, 0, 0x41, 1, 0x0b]].concat();
+    let types = [1, 10, 2, 0x60, 0, 0, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 3, 3, 2, 0, 1, 5, 3, 1, 0, 1];
+    let names =
+        [&[7, 0x12, 2, 6][..], b"memory", &[2, 0, 5], b"check", &[0, 1, 8, 1, 0, 10, code.len() as u8]].concat();
+    format!("check {}", lines::to_hex(&[&b"\0asm\x01\0\0\0"[..], &types, &names, &code].concat()))
+}
+
+/// As many programs as a block may have, each of which takes all the steps there are.
+#[test]
+#[ignore = "a measurement"]
+fn check_cost() {
+    let mut ledger = deals::Ledger::new(lines::Text::Memory(String::new()));
+    let (mut most, mut over) = (1, 10_000_000);
+    while over - most > 1 {
+        let middle = (most + over) / 2;
+        *(if ledger.add(0, &counting(middle)).is_ok() { &mut most } else { &mut over }) = middle;
+    }
+    let dir = Sandbox(env::temp_dir().join(format!("wtn-chain-cost-check-{}", std::process::id())));
+    let dir = &dir.0;
+    fs::create_dir_all(dir.join("market")).unwrap();
+    let market = |name: &str| dir.join("market").join(name).to_str().unwrap().to_string();
+    Store::<deals::Ledger>::with_keys(&market("market.deals"), dir.join("keys")).key("ann").unwrap();
+    Store::<needs::Document>::with_keys(&market("market.needs"), dir.join("keys")).key("ann").unwrap();
+    let chain = |words: &str, input: &str| call(CHAIN, dir, words, input);
+    let nodes = ["a", "b", "c"];
+    let key = |node| chain(&format!("{node} key"), "").parse::<Value>().unwrap()["key"].as_str().unwrap().to_string();
+    let words = format!("init market {}", nodes.map(key).join(" "));
+    let said = nodes.map(|node| chain(&format!("{node} {words}"), "").parse::<Value>().unwrap());
+    let sign = |block: String| nodes.iter().fold(block, |block, node| chain(&format!("{node} vote"), &block));
+    let commit = |block: String| nodes.iter().for_each(|node| _ = chain(&format!("{node} commit"), &block));
+    commit(sign(chain("a propose market", "")));
+    let start = chain("a start", "");
+    let line = counting(most);
+    add::<deals::Ledger>(dir, "market.deals", &vec![line.as_str(); 300].join("\n"));
+    let block = chain("a propose market", "");
+    let count = block.matches("check ").count();
+    size("chain.check.line", line.len() as u64);
+    println!("measured chain.check.lines {count}");
+    time("chain.check.propose", || _ = chain("a propose market", ""));
+    time("chain.check.vote", || _ = chain("a vote", &block));
+    let block = sign(block);
+    commit(block);
+    time("chain.check.replay", || {
+        fs::remove_dir_all(dir.join("a/work")).unwrap();
+        chain("a status", "");
+    });
+    let input = format!("{start}\n{}", chain("a next 2", ""));
+    let words = format!("- follow {}", said[0]["genesis"].as_str().unwrap());
+    time("chain.check.follow", || _ = chain(&words, &input));
+}
+
 #[test]
 #[ignore = "a measurement"]
 fn chain_cost() {

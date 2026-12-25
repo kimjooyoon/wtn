@@ -69,8 +69,8 @@ attack src/bin/wtn-chain.rs: take a certificate of another chain
 + let id = self.id()?;
 
 attack src/bin/wtn-chain.rs: take a block with any number of lines
-- || self.state.is_some() && self.events[1].matches('\n').count() > LINES
-+ || false
+- deals.matches('\n').count() > LINES || deals
++ deals
 
 attack src/bin/wtn-chain/work.rs: vote for the state that the proposer names
 - self.state(&holder)? == *state;
@@ -79,6 +79,10 @@ attack src/bin/wtn-chain/work.rs: vote for the state that the proposer names
 attack src/bin/wtn-chain.rs: sign before the vote is written down
 - if !node.join(&name).try_exists()? {
 -                 publish(node, &name, id.as_bytes())?;
+-             } else {
+-                 // Whoever wrote it may have been ended before it was on the disk.
+-                 sync(&File::open(node.join(&name))?)?;
+-                 sync(&File::open(node)?)?;
 -             }
 -             if fs::read_to_string(node.join(name))? != id {
 + if node.join(&name).try_exists()? && fs::read_to_string(node.join(name))? != id {
@@ -341,16 +345,16 @@ attack src/bin/wtn-chain.rs: propose any number of lines
 + for line in events.split_inclusive('\n').take(lines.max(usize::MAX)) {
 
 attack src/bin/wtn-chain.rs: count the bytes of a line and not of its JSON
-- let Some(rest) = left.checked_sub(json_length(line)?) else { break };
-+ let Some(rest) = left.checked_sub(line.len()) else { break };
+- left.0.checked_sub(json_length(line)?)
++ left.0.checked_sub(line.len())
 
 attack src/bin/wtn-chain.rs: leave no room for deals
-- room - json_length(&needs)?.min(room / 2), LINES)?;
-+ room - json_length(&needs)?.min(room), LINES)?;
+- room - json_length(&needs)?.min(room / 2), [LINES, CHECKS])?;
++ room - json_length(&needs)?.min(room), [LINES, CHECKS])?;
 
 attack src/bin/wtn-chain.rs: leave no room for needs
-- room - json_length(&needs)?.min(room / 2), LINES)?;
-+ room, LINES)?;
+- room - json_length(&needs)?.min(room / 2), [LINES, CHECKS])?;
++ room, [LINES, CHECKS])?;
 
 attack src/bin/wtn-chain.rs: pin a part of what was allocated
 - if fs::metadata(Path::new(&args[1]).join(name))?.len() != events.len() as u64 {
@@ -363,3 +367,24 @@ attack src/bin/wtn-chain.rs: propose a line that is not at its end
 attack src/bin/wtn-chain.rs: take any name for evidence
 - if height.is_some_and(|height| height.parse().is_ok_and(|n: u64| n.to_string() == height)) {
 + if height.is_some() {
+
+attack src/bin/wtn-chain.rs: sign a vote that may not be on the disk
+- sync(&File::open(node.join(&name))?)?;
++
+
+attack src/bin/wtn-chain.rs: sign a vote whose name may not be on the disk
+- sync(&File::open(node.join(&name))?)?;
+-                 sync(&File::open(node)?)?;
++ sync(&File::open(node.join(&name))?)?;
+
+attack src/bin/wtn-chain.rs: take a block with any number of programs
+- || deals.lines().filter(|line| is_check(line)).count() > CHECKS
++ || deals.lines().filter(|line| is_check(line)).count() > LINES
+
+attack src/bin/wtn-chain.rs: propose any number of programs
+- [LINES, CHECKS])?;
++ [LINES, LINES])?;
+
+attack src/bin/wtn-chain.rs: count only programs with a space after the word
+- line.split('#').next().and_then(|words| words.split_whitespace().next()) == Some("check")
++ line.starts_with("check ")

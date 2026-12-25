@@ -37,6 +37,8 @@ const FILES: [&str; 2] = ["market.needs", "market.deals"];
 const LIMIT: u64 = 4 * 1024 * 1024;
 /// Each line of the ledger is a step with a witness, also if it is empty: more than its bytes cost.
 const LINES: usize = 1 << 14;
+/// As many programs to try, which needs no signature and takes more than a thousand other lines do.
+const CHECKS: usize = 1 << 8;
 const CALLS: [&str; 20] = [
     "key",
     "init MARKET PUBLIC_KEY...",
@@ -175,6 +177,13 @@ fn bounded(reader: impl Read) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Puts it on the disk.
+fn sync(file: &File) -> Result<()> {
+    #[cfg(test)]
+    tests::synced(file);
+    Ok(file.sync_all()?)
+}
+
 fn publish(node: &Path, name: &str, data: &[u8]) -> Result<()> {
     let tmp = node.join(format!(".pending-{}", std::process::id()));
     // Of an earlier process with this number, which was ended.
@@ -184,10 +193,10 @@ fn publish(node: &Path, name: &str, data: &[u8]) -> Result<()> {
         mark!();
         file.write_all(data)?;
         mark!();
-        file.sync_all()?;
+        sync(&file)?;
         fs::hard_link(&tmp, node.join(name))?;
         mark!();
-        File::open(node)?.sync_all()?;
+        sync(&File::open(node)?)?;
         mark!();
         Ok(())
     })();
@@ -274,7 +283,10 @@ impl Block {
             return Err("other_allocation".into());
         }
         let (id, encoded) = wtn::json_digest((V1, (height, parent, &self.events)))?;
-        if encoded > MOST || self.state.is_some() && self.events[1].matches('\n').count() > LINES {
+        let is_long = |deals: &str| {
+            deals.matches('\n').count() > LINES || deals.lines().filter(|line| is_check(line)).count() > CHECKS
+        };
+        if encoded > MOST || self.state.is_some() && is_long(&self.events[1]) {
             return Err("split_the_proposal".into());
         }
         let id = if self.state.is_some() { self.certificate()?.id()? } else { id };
@@ -321,12 +333,18 @@ fn json_length(text: &str) -> Result<usize> {
     Ok(serde_json::to_string(text)?.len() - 2)
 }
 
+/// Whether deals reads this line as a program.
+fn is_check(line: &str) -> bool {
+    line.split('#').next().and_then(|words| words.split_whitespace().next()) == Some("check")
+}
+
 /// The first lines, as many as fit.
-fn fitting(events: &str, bytes: usize, lines: usize) -> Result<&str> {
-    let (mut end, mut left) = (0, bytes);
+fn fitting(events: &str, bytes: usize, [lines, checks]: [usize; 2]) -> Result<&str> {
+    let (mut end, mut left) = (0, (bytes, checks));
     for line in events.split_inclusive('\n').take(lines) {
-        let Some(rest) = left.checked_sub(json_length(line)?) else { break };
-        (end, left) = (end + line.len(), rest);
+        let rest = (left.0.checked_sub(json_length(line)?), left.1.checked_sub(is_check(line).into()));
+        let (Some(bytes), Some(checks)) = rest else { break };
+        (end, left) = (end + line.len(), (bytes, checks));
     }
     Ok(&events[..end])
 }
@@ -334,8 +352,8 @@ fn fitting(events: &str, bytes: usize, lines: usize) -> Result<&str> {
 /// The first lines of both that make a block. Half of the room is for needs, and what one leaves the other has.
 fn cut(height: u64, parent: &str, [needs, deals]: [String; 2]) -> Result<[String; 2]> {
     let room = MOST - wtn::json_digest((V1, (height, parent, ["", ""])))?.1;
-    let first = fitting(&deals, room - json_length(&needs)?.min(room / 2), LINES)?;
-    let second = fitting(&needs, room - json_length(first)?, usize::MAX)?;
+    let first = fitting(&deals, room - json_length(&needs)?.min(room / 2), [LINES, CHECKS])?;
+    let second = fitting(&needs, room - json_length(first)?, [usize::MAX; 2])?;
     if [first, second] == ["", ""] && !(needs.is_empty() && deals.is_empty()) {
         return Err("split_the_proposal".into());
     }
@@ -855,6 +873,10 @@ fn run(node: &Path, args: &[String], (input, output): Io) -> Result<String> {
             let name = format!("{height}.vote");
             if !node.join(&name).try_exists()? {
                 publish(node, &name, id.as_bytes())?;
+            } else {
+                // Whoever wrote it may have been ended before it was on the disk.
+                sync(&File::open(node.join(&name))?)?;
+                sync(&File::open(node)?)?;
             }
             if fs::read_to_string(node.join(name))? != id {
                 return Err("voted_for_another_block".into());

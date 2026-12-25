@@ -23,6 +23,12 @@ pub fn mark() {
     }
 }
 
+thread_local! { static SYNCED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
+pub fn synced(file: &File) {
+    SYNCED.with_borrow_mut(|all| all.push(std::os::unix::fs::MetadataExt::ino(&file.metadata().unwrap())));
+}
+
 struct Net {
     dir: PathBuf,
     nodes: Vec<PathBuf>,
@@ -989,7 +995,10 @@ fn what_a_step_cannot_cover_is_said_and_needs_the_whole() {
     let (net, pin) = Net::new("cover");
     net.block();
     let start = call(&net.nodes[0], "start", "").unwrap();
-    net.deal(&format!("# {}\npay ann bob 5", "x".repeat(deals::LINE_BYTES)));
+    // The store adds no such line, so somebody else has written it.
+    let long = format!("# {}\n", "x".repeat(deals::LINE_BYTES));
+    File::options().append(true).open(net.market().join(FILES[1])).unwrap().write_all(long.as_bytes()).unwrap();
+    net.deal("pay ann bob 5");
     net.block();
     net.deal("pay ann bob 6");
     net.block();
@@ -1299,4 +1308,63 @@ fn only_a_height_names_evidence() {
     assert_eq!(call(node, "status", "").unwrap(), status);
     fs::write(node.join("2.fault"), "").unwrap();
     assert_eq!(code(call(node, "status", "")), "damaged_evidence");
+}
+
+/// As the nodes of the first version were made.
+fn first_version(net: &Net) {
+    for node in &net.nodes {
+        let mut genesis: Value = fs::read_to_string(node.join("genesis")).unwrap().parse().unwrap();
+        genesis.as_object_mut().unwrap().remove("state").unwrap();
+        fs::write(node.join("genesis"), genesis.to_string()).unwrap();
+    }
+}
+
+#[test]
+fn a_vote_is_on_the_disk_before_each_signature() {
+    use std::os::unix::fs::MetadataExt;
+    for is_first in [true, false] {
+        let (net, _) = Net::new("synced");
+        if is_first {
+            first_version(&net);
+        }
+        let (node, block) = (&net.nodes[1], net.propose().unwrap());
+        for _ in 0..2 {
+            SYNCED.take();
+            call(node, "vote", &block).unwrap();
+            // The first time the vote has another name until it is written. A link has the same number.
+            let wanted = [node.join("1.vote"), node.clone()].map(|path| fs::metadata(path).unwrap().ino());
+            assert!(SYNCED.take().ends_with(&wanted), "{is_first}");
+        }
+    }
+}
+
+#[test]
+fn a_block_has_only_so_many_programs_to_try() {
+    let program = hex("has 1");
+    let forms = [format!("check {program}"), format!("check\t{program}#"), format!("check\u{2003}{program} # check")];
+    for is_first in [true, false] {
+        let (net, _) = Net::new("programs");
+        if is_first {
+            first_version(&net);
+        }
+        net.block();
+        net.deal(&format!("# check {program}\npay ann check 2\n{}", forms.join("\n")));
+        let more: Vec<_> = (0..CHECKS).map(|i| forms[i % 3].as_str()).collect();
+        net.deal(&more.join("\n"));
+        let block = net.propose().unwrap();
+        let count = |block: &str| parsed(block).events[1].lines().filter(|line| is_check(line)).count();
+        if is_first {
+            assert_eq!(count(&block), CHECKS + 3);
+            continue;
+        }
+        assert_eq!((count(&block), parsed(&block).events[1].lines().count()), (CHECKS, CHECKS + 2));
+        let mut long = parsed(&block);
+        long.events[1] += &format!("check {program}\n");
+        assert_eq!(code(call(&net.nodes[1], "vote", &serde_json::to_string(&long).unwrap())), "split_the_proposal");
+        net.commit(&net.sign(block));
+        let rest = net.propose().unwrap();
+        assert_eq!(count(&rest), 3);
+        net.commit(&net.sign(rest));
+        assert_eq!(code(net.propose()), "empty_block");
+    }
 }
