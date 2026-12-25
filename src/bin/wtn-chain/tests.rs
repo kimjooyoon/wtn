@@ -505,6 +505,7 @@ fn a_finalized_block_is_not_replayed_and_a_changed_one_is_noticed() {
     let record = work();
     let right = answers(node, &net.market());
     assert!(right.iter().all(|said| said.is_ok()), "{right:?}");
+    call(node, "vote", &net.propose().unwrap()).unwrap();
     assert!(work() == record, "only a finalized block changes it");
     // It is the work of these rules, this genesis and these blocks.
     fs::remove_dir_all(node.join("work")).unwrap();
