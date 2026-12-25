@@ -43,7 +43,11 @@ fn put(path: impl Into<String>, text: impl AsRef<[u8]>) -> Change<'static> {
 
 impl Season {
     fn closed(name: &str) -> Self {
-        let season = Self(std::env::temp_dir().join(format!("wtn-credit-test-{name}-{}.noindex", std::process::id())));
+        // Keys are refused in a repository, and `cargo formal ship` has its scratch folder in this one.
+        let scratch = std::env::temp_dir();
+        let is_inside = scratch.ancestors().any(|above| above.join(".git").exists());
+        let place = if is_inside { "/tmp".into() } else { scratch };
+        let season = Self(place.join(format!("wtn-credit-test-{name}-{}.noindex", std::process::id())));
         fs::create_dir_all(season.0.join("repo")).unwrap();
         season.git(&["init", "-q", "-b", "main"], b"");
         fs::write(season.0.join("repo/README.md"), "a market\n").unwrap();
