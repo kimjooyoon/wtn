@@ -273,4 +273,28 @@ attack src/bin/wtn-chain/light.rs: call one head twice a fault
 
 attack src/bin/wtn-chain/light.rs: name all who signed the first
 - one.votes.iter().map(|(who, _)| who).filter(|who| two.votes.iter().any(|(w, _)| w == *who)).collect();
-+ one.votes.iter().map(|(who, _)| who).filter(|who| two.votes.iter().any(|(w, _)| w >= *who)).collect();
++ one.votes.iter().map(|(who, _)| who).collect();
+
+attack src/bin/wtn-chain/light.rs: follow a block without enough votes
+- block.check(&self.chain, height, &self.head, true)?;
++ block.check(&self.chain, height, &self.head, false)?;
+
+attack src/bin/wtn-chain/work.rs: believe a block file without enough votes
+- block.check(self.chain, height, &self.checked.head, true)?;
++ block.check(self.chain, height, &self.checked.head, false)?;
+
+attack src/bin/wtn-chain/work.rs: replay without judging needs and what was issued
+- work.judge()?;
++
+
+attack src/bin/wtn-chain/work.rs: keep the steps of a block that nobody finalized
+- self.is_kept = false;
++
+
+attack src/bin/wtn-chain/work.rs: keep snapshots without a record
+- fs::remove_dir_all(&folder)?;
++
+
+attack src/bin/wtn-chain/work.rs: replay for steps that were kept
+- self.checked.files.insert(name.clone(), hex(&hashed(&self.dir.join("steps"))?.1));
++

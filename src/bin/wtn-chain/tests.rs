@@ -496,11 +496,16 @@ fn a_finalized_block_is_not_replayed_and_a_changed_one_is_noticed() {
     let propose = format!("propose {}", net.market().display());
     // Three for the lines of the one new block, nothing for those before.
     assert_eq!((marks("status", ""), marks("supply ann", ""), marks(&propose, "")), (0, 0, 3));
+    assert_eq!(marks("next 1 3", ""), 0);
     assert!(files(&node.join("work/cache")).iter().any(|path| path.extension().is_some_and(|end| end == "lines")));
-    let record = fs::read(node.join("work/checked")).unwrap();
+    let work = || -> Vec<_> {
+        let all = files(&node.join("work")).into_iter();
+        all.map(|path| (fs::read(&path).unwrap(), path)).collect()
+    };
+    let record = work();
     let right = answers(node, &net.market());
     assert!(right.iter().all(|said| said.is_ok()), "{right:?}");
-    assert_eq!(fs::read(node.join("work/checked")).unwrap(), record);
+    assert!(work() == record, "only a finalized block changes it");
     // It is the work of these rules, this genesis and these blocks.
     fs::remove_dir_all(node.join("work")).unwrap();
     assert!(marks("status", "") > 9);
@@ -575,6 +580,18 @@ fn a_damaged_stale_or_foreign_cache_never_leads_to_another_answer() {
                 check(&format!("{} of {}", name.display(), from.display()));
             }
         }
+    }
+    // Without the record nothing is known of the snapshots.
+    for file in work.iter().filter(|path| path.extension().is_some_and(|end| end == "lines")) {
+        copy(node, &mine);
+        fs::remove_file(mine.join("work/checked")).unwrap();
+        let mut bytes = fs::read(file).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        let file = mine.join(file.strip_prefix(node).unwrap());
+        fs::write(&file, &bytes).unwrap();
+        check("a snapshot without a record");
+        assert_ne!(fs::read(&file).ok(), Some(bytes));
     }
     for from in [&stale, &other.nodes[1]] {
         copy(node, &mine);
@@ -899,6 +916,19 @@ fn after_the_start_a_reader_does_not_believe_the_validators() {
     };
     let both = |code: &str| (Some(code.to_string()), Some(code.to_string()));
     assert_eq!(next(good.clone()), (None, None));
+    let chain = net.chain();
+    let mut few = parsed(&net.collude(good.clone()));
+    few.votes.pop();
+    let few = serde_json::to_string(&few).unwrap();
+    assert_eq!(code(call("-", &format!("follow {pin}"), &format!("{start}\n{few}\n"))), "two_thirds_missing");
+    // Nor does a node believe the files that it finds in its folder.
+    let found = |block: &str| {
+        let node = net.dir.join("found");
+        copy(&net.nodes[0], &node);
+        fs::write(node.join("2.block"), block).unwrap();
+        code(call(&node, "status", ""))
+    };
+    assert_eq!(found(&few), "two_thirds_missing");
     let with = |change: &dyn Fn(&mut Block)| {
         let mut block = good.clone();
         change(&mut block);
@@ -912,13 +942,13 @@ fn after_the_start_a_reader_does_not_believe_the_validators() {
     // Of needs a reader knows only that the text is the one that was signed.
     let mut block = good.clone();
     block.events[0] = "nonsense\n".into();
-    let chain = net.chain();
     let mut work = Work::beside(&net.nodes[0], &chain).unwrap();
     work.take(1).unwrap();
     work.append(&block).unwrap();
     let holder = work.whole().unwrap();
     block.state = Some(work.state(&holder).unwrap());
     drop((holder, work));
+    assert_eq!(found(&net.collude(block.clone())), "broken_rule");
     assert_eq!(next(block), (Some("broken_rule".into()), None));
 }
 
