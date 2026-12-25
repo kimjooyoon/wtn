@@ -27,7 +27,18 @@ fn run(dir: &Sandbox, exe: &str, args: &[&str], input: &str, success: bool) -> S
     child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(i32::from(!success)), "{args:?}: {out:?}");
-    String::from_utf8(if success { out.stdout } else { out.stderr }).unwrap().trim().to_string()
+    let said = String::from_utf8(if success { out.stdout } else { out.stderr }).unwrap().trim().to_string();
+    if !success {
+        let fault: lines::Value = said.parse().unwrap_or_else(|_| panic!("{args:?}: {said}"));
+        assert!(fault["error"].is_string(), "{args:?}: {fault}");
+    }
+    said
+}
+
+// The one fact that `key`, `init` and `commit` answer.
+fn fact(said: String, name: &str) -> String {
+    let said: lines::Value = said.parse().unwrap();
+    said[name].as_str().unwrap().to_string()
 }
 
 #[test]
@@ -39,10 +50,11 @@ fn validators_replay_two_blocks_and_refuse_conflicting_history() {
     let reject = |args: &[&str], input: &str| run(&dir, CHAIN, args, input, false);
     let market = |args: &[&str]| run(&dir, MARKET, args, "", true);
     let nodes = ["a", "b", "c", "d"];
-    let keys = nodes.map(|node| chain(&[node, "key"], ""));
+    assert!(reject(&["a", "nothing"], "").contains("genesis") || reject(&["a"], "").contains("no_command"));
+    let keys = nodes.map(|node| fact(chain(&[node, "key"], ""), "key"));
     let [a, b, c, d] = keys.each_ref().map(String::as_str);
     let init = |node| chain(&[node, "init", "market", a, b, c, d], "");
-    assert!(reject(&["a", "init", "market", a, b, c, c], "").contains("distinct"));
+    assert!(reject(&["a", "init", "market", a, b, c, c], "").contains("distinct_validators"));
     market(&["market", "key", "ann"]);
     market(&["market", "add", "deposit ann 100"]);
     market(&["market", "add", "need n by ann wants x"]);
@@ -53,14 +65,14 @@ fn validators_replay_two_blocks_and_refuse_conflicting_history() {
     let first = chain(&["a", "vote"], &one);
     assert_eq!(chain(&["a", "vote"], &first), first);
     let second = chain(&["b", "vote"], &first);
-    assert!(reject(&["d", "commit"], &second).contains("two thirds"));
+    assert!(reject(&["d", "commit"], &second).contains("two_thirds_missing"));
     let mut duplicate: lines::Value = second.parse().unwrap();
     let votes = duplicate["votes"].as_array_mut().unwrap();
     votes.push(votes[0].clone());
     assert!(reject(&["d", "commit"], &duplicate.to_string()).contains("duplicate"));
     market(&["market", "add", "deposit ann 8"]);
     let competing = chain(&["c", "propose", "market"], "");
-    assert!(reject(&["a", "vote"], &competing).contains("already voted"));
+    assert!(reject(&["a", "vote"], &competing).contains("voted_for_another_block"));
     let certified = chain(&["c", "vote"], &second);
     reject(&["d", "commit"], &certified.replace("deposit ann 100", "deposit ann 110"));
     for node in nodes {
@@ -76,7 +88,7 @@ fn validators_replay_two_blocks_and_refuse_conflicting_history() {
     let status = chain(&["a", "status"], "");
     let parsed: lines::Value = status.parse().unwrap();
     let expected = parsed["head"].as_str().unwrap();
-    assert!(reject(&["d", "restore", "replica", expected], "").contains("checkpoint"));
+    assert!(reject(&["d", "restore", "replica", expected], "").contains("other_head"));
     chain(&["d", "commit"], &chain(&["a", "export", "2"], ""));
     assert_eq!(status, chain(&["d", "restore", "replica", expected], ""));
     reject(&["d", "restore", "market"], "");
@@ -86,7 +98,7 @@ fn validators_replay_two_blocks_and_refuse_conflicting_history() {
             fs::read(dir.0.join("replica").join(file)).unwrap()
         );
     }
-    assert!(market(&["replica", "balance", "ann"]).contains("has 108"));
+    assert!(market(&["replica", "balance", "ann"]).contains(r#""has":108"#));
     assert!(reject(&["d", "propose", "market"], "").contains("empty"));
     market(&["market", "add", "need next by ann wants y"]);
     let three = chain(&["a", "propose", "market"], "");
@@ -127,12 +139,12 @@ fn streamed_batches_answer_every_line_in_order() {
         String::from_utf8(out.stdout).unwrap()
     };
     let setup = batch("add deposit ann 100\nwant doc ann 10 starts text\ngive doc bob \"text 한글\\n끝\"", false);
-    assert!(!setup.contains("error:"), "{setup}");
+    assert!(!setup.contains("\"error\""), "{setup}");
     let input = format!("# skip\n{}nosuch\nbalance ann\nwait ann 0\n", "read doc\n".repeat(100));
     let streamed = batch(&input, false);
     assert_eq!(streamed.lines().count(), 103);
     assert_eq!(streamed.matches("한글\\n끝").count(), 100);
-    assert!(streamed.ends_with("error: didn't wait, since something was refused\n"));
+    assert!(streamed.ends_with("{\"error\":\"not_waited\"}\n"));
     batch(&format!("{}add deposit cy 123", "read doc\n".repeat(200)), true);
     assert!(batch("balance cy", false).contains("123"));
 }
@@ -192,21 +204,21 @@ fn fixed_allocation_pins_owners_and_rejects_reissuance_after_expiry() {
     let reject = |args: &[&str], input: &str| run(&dir, CHAIN, args, input, false);
     let market = |args: &[&str]| run(&dir, MARKET, args, "", true);
     let nodes = ["a", "b", "c"];
-    let keys = nodes.map(|n| chain(&[n, "key"], ""));
+    let keys = nodes.map(|n| fact(chain(&[n, "key"], ""), "key"));
     let [a, b, c] = keys.each_ref().map(String::as_str);
     market(&["market", "key", "ann"]);
-    assert!(reject(&["a", "init-fixed", "market", a, b, c], "").contains("empty allocation"));
+    assert!(reject(&["a", "init-fixed", "market", a, b, c], "").contains("empty_allocation"));
     market(&["market", "add", "deposit ann 100"]);
     market(&["market", "key", "bob"]);
     market(&["market", "add", "grant bob 50"]);
     let ids = nodes.map(|n| chain(&[n, "init-fixed", "market", a, b, c], ""));
     assert!(ids.iter().all(|id| id == &ids[0]));
-    assert!(reject(&["a", "supply", "ann"], "").contains("nothing finalized"));
+    assert!(reject(&["a", "supply", "ann"], "").contains("nothing_finalized"));
     let first = chain(&["a", "propose", "market"], "");
     assert!(reject(&["a", "vote"], &first.replace("deposit ann", "deposit bob")).contains("allocation"));
     let finalize = |block: String| {
         let signed = nodes.iter().fold(block, |s, n| chain(&[n, "vote"], &s));
-        let heads = nodes.map(|n| chain(&[n, "commit"], &signed));
+        let heads = nodes.map(|n| fact(chain(&[n, "commit"], &signed), "head"));
         assert!(heads.iter().all(|h| h == &heads[0]));
         heads[0].clone()
     };
@@ -237,14 +249,14 @@ fn fixed_allocation_pins_owners_and_rejects_reissuance_after_expiry() {
     market(&["market", "want", "doc", "ann", "10", "starts hello"]);
     market(&["market", "give", "doc", "bob", "hello"]);
     market(&["market", "want", "pending", "ann", "5", "starts hello"]);
-    assert!(reject(&["other", "init-fixed", "market", a, b, c], "").contains("only keys"));
+    assert!(reject(&["other", "init-fixed", "market", a, b, c], "").contains("only_keys_grants_deposits"));
     let latest = finalize(chain(&["a", "propose", "market"], ""));
     writeln!(input, "{query}").unwrap();
     drop(input);
     assert_eq!(replies.next().unwrap().unwrap(), pinned);
     assert!(replies.next().is_none());
     assert!(stream.wait().unwrap().success());
-    assert!(reject(&["b", "supply-stream", &head], "").contains("checkpoint"));
+    assert!(reject(&["b", "supply-stream", &head], "").contains("other_head"));
     let args = ["b", "supply-stream", &latest];
     let large = serde_json::to_string(&(0..257).map(|n| format!("id{n}")).collect::<Vec<_>>()).unwrap();
     let requests = format!("not-json\n[]\n[\"ann\",\"ann\"]\n[\"a b\"]\n{large}\n[\"new\",\"ann\"]\n");
@@ -259,9 +271,9 @@ fn fixed_allocation_pins_owners_and_rejects_reissuance_after_expiry() {
     assert_eq!(chain(&args, mixed), format!("{invalid}\n{invalid}\n{expected_pair}\n{expected_one}"));
     let expected = chain(&["b", "supply-many", "--compact", &latest, "new", "ann"], "");
     assert_eq!(output, format!("{}{expected}", concat!(r#"{"error":"invalid_wallets"}"#, "\n").repeat(5)));
-    assert!(reject(&args, &" ".repeat(65537)).contains("64 KiB"));
-    assert!(reject(&["b", "supply", "ann", &head], "").contains("checkpoint"));
-    assert!(reject(&["b", "supply-many", &head, "bob", "ann"], "").contains("checkpoint"));
+    assert!(reject(&args, &" ".repeat(65537)).contains("request_over_64_kib"));
+    assert!(reject(&["b", "supply", "ann", &head], "").contains("other_head"));
+    assert!(reject(&["b", "supply-many", &head, "bob", "ann"], "").contains("other_head"));
     let summary: lines::Value = chain(&["c", "supply", "ann", &latest], "").parse().unwrap();
     assert_eq!(summary["fixed"], true);
     assert_eq!(summary["first_block_available"]["earned"], 100);
@@ -273,7 +285,7 @@ fn fixed_allocation_pins_owners_and_rejects_reissuance_after_expiry() {
     assert_eq!(summary["withdrawn"]["earned"], 5);
     let page: lines::Value = chain(&["b", "supply-many", &latest, "ann", "bob"], "").parse().unwrap();
     compact_supply_matches(&dir, &page);
-    assert!(reject(&["b", "supply-many", "--compact", &head, "ann"], "").contains("checkpoint"));
+    assert!(reject(&["b", "supply-many", "--compact", &head, "ann"], "").contains("other_head"));
     assert_eq!(page["items"][0]["usage"], summary["usage"]);
     assert_eq!(page["expired"], summary["expired"]);
     assert_eq!(page["withdrawn"], summary["withdrawn"]);
@@ -282,10 +294,10 @@ fn fixed_allocation_pins_owners_and_rejects_reissuance_after_expiry() {
     for event in ["grant bob 50", "deposit ann 5"] {
         fs::write(&file, &base).unwrap();
         market(&["market", "add", event]);
-        assert!(reject(&["a", "propose", "market"], "").contains("additional issuance"));
+        assert!(reject(&["a", "propose", "market"], "").contains("additional_issuance"));
         let ledger = fs::read_to_string(&file).unwrap();
         let bad = lines::json!({"height":3,"parent":latest,"events":["",&ledger[base.len()..]],"votes":[]});
-        assert!(reject(&["b", "vote"], &bad.to_string()).contains("additional issuance"));
+        assert!(reject(&["b", "vote"], &bad.to_string()).contains("additional_issuance"));
         assert!(!dir.0.join("b/3.vote").exists());
     }
 }
@@ -298,7 +310,7 @@ fn agent_genesis_binds_equal_wallets_and_pays_for_verified_work() {
     let chain = |args: &[&str], input: &str| run(&dir, CHAIN, args, input, true);
     let market = |args: &[&str]| run(&dir, MARKET, args, "", true);
     let nodes = ["a", "b", "c"];
-    let keys = nodes.map(|n| chain(&[n, "key"], ""));
+    let keys = nodes.map(|n| fact(chain(&[n, "key"], ""), "key"));
     let [a, b, c] = keys.each_ref().map(String::as_str);
     for who in ["reserve", "rewards", "agent"] {
         market(&["market", "key", who]);
@@ -313,16 +325,16 @@ fn agent_genesis_binds_equal_wallets_and_pays_for_verified_work() {
     };
     market(&["market", "add", "deposit reserve 100"]);
     market(&["market", "add", "deposit rewards 99"]);
-    assert!(init("a", r, p, false).contains("half"));
+    assert!(init("a", r, p, false).contains("not_half_each"));
     market(&["market", "add", "deposit rewards 1"]);
-    assert!(init("a", r, r, false).contains("distinct"));
-    assert!(init("a", p, r, false).contains("matching"));
+    assert!(init("a", r, r, false).contains("same_wallets"));
+    assert!(init("a", p, r, false).contains("no_matching_wallet_key"));
     let ids = nodes.map(|n| init(n, r, p, true));
     assert!(ids.iter().all(|id| id == &ids[0]));
     let finalize = || {
         let first = chain(&["a", "propose", "market"], "");
         let signed = nodes.iter().fold(first, |s, n| chain(&[n, "vote"], &s));
-        let heads = nodes.map(|n| chain(&[n, "commit"], &signed));
+        let heads = nodes.map(|n| fact(chain(&[n, "commit"], &signed), "head"));
         assert!(heads.iter().all(|h| h == &heads[0]));
         heads[0].clone()
     };

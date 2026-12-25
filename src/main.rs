@@ -13,7 +13,7 @@ use std::process::ExitCode;
 #[allow(unused_imports)] // cargo formal weaken asks crate::formal_mistake, which it adds to the library.
 use wtn::*;
 
-use market::{Market, START, TRADE};
+use market::Market;
 
 fn main() -> ExitCode {
     if std::env::args().nth(2).as_deref() == Some("mcp") {
@@ -21,7 +21,8 @@ fn main() -> ExitCode {
         return match mcp::serve(&args[0], &args[2..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("{error}");
+                // What it answers are the messages of the protocol.
+                eprintln!("{}", lines::fault(&error));
                 ExitCode::FAILURE
             }
         };
@@ -43,18 +44,15 @@ fn main() -> ExitCode {
         return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("{error}");
+                println!("{}", lines::fault(&error));
                 ExitCode::FAILURE
             }
         };
     }
-    lines::main(
-        || format!("{START}\n{TRADE}"),
-        |folder, tool, argument| {
-            let mut market = Market::open(folder)?;
-            if tool == "key" { market.key(argument) } else { market.ask(tool, argument) }
-        },
-    )
+    lines::main(market::start, |folder, tool, argument| {
+        let mut market = Market::open(folder)?;
+        if tool == "key" { market.key(argument) } else { market.data(tool, argument) }
+    })
 }
 
 fn write_answer(output: &mut impl Write, answer: &impl serde::Serialize) -> io::Result<()> {
@@ -70,6 +68,10 @@ fn paid_line(out: &mut impl Write, by: &str, id: &str, payer: &str, tail: &[u8])
     out.write_all(br#","due_on_day":null,"payer":"#)?;
     serde_json::to_writer(&mut *out, payer)?;
     out.write_all(tail)
+}
+
+fn refused(code: &str, name: &str) -> String {
+    lines::json!({"error":code,"name":name}).to_string()
 }
 
 const STREAM_LIMIT: usize = mcp::LIMIT + b"phase_counts ".len() + 2;
@@ -135,16 +137,16 @@ fn stream(
                         || line.starts_with(b"phase_counts ")
                         || line.starts_with(b"phase_runs "))
                 {
-                    mcp::PHASE_ERROR.to_string()
+                    lines::fault(mcp::PHASE_ERROR)
                 } else {
-                    format!("request exceeds {STREAM_LIMIT} bytes")
+                    lines::json!({"error":"request_too_long","most":STREAM_LIMIT})
                 };
-                write_answer(&mut output, &lines::json!({"error":error}))?;
+                write_answer(&mut output, &error)?;
                 ""
             } else if let Ok(text) = std::str::from_utf8(&line) {
                 text
             } else {
-                write_answer(&mut output, &lines::json!({"error":"invalid UTF-8"}))?;
+                write_answer(&mut output, &lines::json!({"error":"not_utf8"}))?;
                 ""
             }
         };
@@ -156,7 +158,7 @@ fn stream(
             };
             let answer = if let Some(document) = quotes {
                 if !argument.is_empty() && !argument.trim_start().starts_with('#') {
-                    Err("quote - needs one name per line".to_string())
+                    Err(refused("one_name_per_line", name))
                 } else {
                     market::quote_with(document, &mut sellers, name)
                 }
@@ -164,7 +166,7 @@ fn stream(
                 if argument.is_empty() {
                     Ok(mcp::phase_totals(ledger))
                 } else {
-                    Err("phase_totals takes no IDs".to_string())
+                    Err(refused("takes_no_argument", name))
                 }
             } else if matches!(name, "phases" | "phase_counts" | "phase_runs") {
                 mcp::snapshot_phases(ledger.day, argument, name, &mut phases)
@@ -180,17 +182,17 @@ fn stream(
                     }
                     continue;
                 }
-                Err(format!("there is no claim {id}"))
+                Err(refused("no_claim", id))
             } else {
                 match deals::TOOL.questions.iter().find(|q| q.name == name) {
-                    None => Err(format!("{name} is not a ledger question")),
+                    None => Err(refused("no_tool", name)),
                     Some(_) if argument.is_empty() && !matches!(name, "offers" | "audit") => {
-                        Err(format!("{name} needs an argument"))
+                        Err(refused("no_argument", name))
                     }
                     Some(q) => (q.answer)(ledger, argument.trim()),
                 }
             };
-            let value = answer.unwrap_or_else(|error| lines::json!({"error": error}));
+            let value = answer.unwrap_or_else(|error| lines::fault(&error));
             write_answer(&mut output, &value)?;
         }
         input.consume(consumed);

@@ -375,6 +375,6 @@ fn subscriptions_leave_the_ledger_and_the_wait_history_alone() {
     agent.ok("subscribe", json!({"who":"n","cost":5}));
     assert_eq!(fs::read(market.0.join("market.deals")).unwrap(), before);
     assert_eq!(run("poll", "m"), quiet, "already told");
-    assert_eq!(run("wait", "m 0").trim(), "# nothing new for m");
+    assert_eq!(run("wait", "m 0").trim(), "[]");
     assert_eq!(run("poll", "n"), told.replace("\"m\"", "\"n\"").replace("give t m", "give t n"), "not yet told");
 }

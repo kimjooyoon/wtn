@@ -467,7 +467,7 @@ impl Market {
         let mut ready = BTreeMap::new();
         for who in names {
             if !wtn::id_word(who) {
-                ready.insert(who, "error: not a name".to_string());
+                ready.insert(who, lines::json!({"error":"no_name"}));
                 continue;
             }
             let mut lines = Vec::new();
@@ -477,7 +477,7 @@ impl Market {
             });
             let text = lines.join("\n");
             if text.lines().any(|line| deed(line).is_some()) {
-                ready.insert(who, text);
+                ready.insert(who, text.into());
             }
         }
         serde_json::to_string(&ready).map_err(|e| e.to_string())

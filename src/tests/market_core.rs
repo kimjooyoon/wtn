@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use deals::{Phase, Place};
 
-use super::{DEALS, Folder, NEEDS};
+use super::{DEALS, Folder, NEEDS, told_last};
 use crate::market::{Market, Quote, SHOWN};
 
 fn has(market: &mut Market, who: &str) -> u64 {
@@ -103,10 +103,8 @@ fn each_next(market: &mut Market, names: &str) -> Told {
     let calls: Vec<String> = names.iter().map(|who| format!("next {who}")).collect();
     let answers = market.ask("batch", &calls.join("\n")).unwrap();
     assert_eq!(answers.lines().count(), names.len());
-    let answer = |line: &str| match line.strip_prefix("error: ") {
-        Some(error) => Err(error.to_string()),
-        None if line.starts_with('"') => Ok(line.parse::<lines::Value>().unwrap().as_str().unwrap().to_string()),
-        None => Ok(line.to_string()),
+    let answer = |line: &str| {
+        serde_json::from_str::<Vec<String>>(line).map(|told| told.join("\n")).map_err(|_| line.to_string())
     };
     names.into_iter().map(str::to_string).zip(answers.lines().map(answer)).collect()
 }
@@ -163,12 +161,12 @@ fn a_lost_poll_reply_is_recovered_without_touching_deliveries() {
     }
     assert_eq!(lost.ask("wait", "eve 0").unwrap(), kept.ask("wait", "eve 0").unwrap());
 
-    let wrong = recovered(&mut lost, "eve bad\"name");
-    assert_eq!(wrong["bad\"name"], "error: not a name");
+    let wrong: lines::Value = lost.ask("recover", "eve bad\"name").unwrap().parse().unwrap();
+    assert_eq!(wrong["bad\"name"], lines::json!({"error":"no_name"}));
     assert_eq!(wrong["eve"], recovered(&mut lost, "eve")["eve"]);
     assert!(lost.ask("recover", "").is_err());
     let answers = lost.ask("batch", "next eve\nnext\nnext ann").unwrap();
-    let errors = answers.lines().map(|line| line.starts_with("error: ")).collect::<Vec<_>>();
+    let errors = answers.lines().map(|line| line.contains(r#""error":"#)).collect::<Vec<_>>();
     assert_eq!(errors, [false, true, false], "an answer for each, also after an error");
     let alone = folders[0].with_keys("keys").ask("recover", names).unwrap();
     assert_eq!(alone, with_cache(&folders[0]).ask("recover", names).unwrap(), "without a cache");
@@ -224,12 +222,6 @@ struct Asks {
     counted: (usize, usize),
 }
 
-fn told_last(said: &str) -> Vec<String> {
-    let last = said.lines().last().unwrap_or_default();
-    let text = if last.starts_with('"') { serde_json::from_str(last).unwrap() } else { last.to_string() };
-    text.lines().map(str::to_string).collect()
-}
-
 fn trade_by(way: Way, latency: std::time::Duration) -> (Asks, String) {
     let (folder, people) = (Folder::new("ways"), ["ann", "bob", "cy", "eve"]);
     let needs = "product p by bob takes b gives a cost=10\nproduct q by cy gives b cost=10\n\
@@ -239,7 +231,7 @@ fn trade_by(way: Way, latency: std::time::Duration) -> (Asks, String) {
     let mut ask = |market: &mut Market, tool: &str, argument: &str| {
         std::thread::sleep(latency);
         let said = market.ask(tool, argument).unwrap();
-        assert!(!said.contains("error: "), "{argument}\n{said}");
+        assert!(!said.contains(r#""error":"#), "{argument}\n{said}");
         asks.all += 1;
         asks.quiet += usize::from(tool == "wait" && said.starts_with("# nothing new"));
         asks.bytes += said.len() + 1;
@@ -382,8 +374,8 @@ fn after_refusal(way: Way, dependent_first: bool) -> Failed {
             calls = vec![format!("then {dependent}"), independent.into()];
         }
         let said = ask("batch", &format!("{refused}\n{}\nwait ann 0", calls.join("\n"))).unwrap();
-        wasted += usize::from(!said.contains("then needs a successful"));
-        waited = !said.ends_with("error: didn't wait, since something was refused");
+        wasted += usize::from(!said.contains("previous_call_failed"));
+        waited = !said.ends_with(r#"{"error":"not_waited"}"#);
     }
     if !waited {
         ask("wait", "ann 0").unwrap();

@@ -281,14 +281,15 @@ fn everybody_makes_their_own_key() {
     let folder = Folder::new("own-keys");
     folder.market("", "");
     let on = |who: &str| folder.with_keys(who);
-    assert_eq!(on("root").key("root").unwrap(), "root has a key here");
+    assert_eq!(on("root").key("root").unwrap(), r#"{"key":"root"}"#);
     for who in ["ann", "bob"] {
-        let error = on(who).key(who).unwrap_err();
-        let call = error.rsplit_once(": key ").unwrap().1;
+        let error: lines::Value = on(who).key(who).unwrap_err().parse().unwrap();
+        assert_eq!(error["error"], "admin_has_to_add");
+        let call = error["_links"]["next"]["argv"][3].as_str().unwrap();
         assert!(call.starts_with(&format!("{who} ")) && on("eve").key(call).is_err(), "{error}");
         assert!(on(who).ask("add", &format!("product {who}.p by {who} gives x")).is_err());
         on("root").key(call).unwrap();
-        assert_eq!(on(who).key(who).unwrap(), format!("{who} has a key here"), "nobody has to sign that again");
+        assert_eq!(on(who).key(who).unwrap(), format!(r#"{{"key":"{who}"}}"#), "nobody has to sign that again");
         on(who).ask("add", &format!("product {who}.p by {who} gives x cost=5")).unwrap();
         on("root").ask("add", &format!("deposit {who} 100")).unwrap();
         assert_eq!(std::fs::read_dir(folder.0.join(who)).unwrap().count(), 1);
@@ -306,8 +307,8 @@ fn the_trade_that_is_shown_works() {
     let folder = Folder::new("shown");
     for other in ["add clear", "add refute"] {
         let mut market = folder.market("", "");
-        let calls = crate::market::TRADE.split('`').skip(1).step_by(2).filter(|call| !call.starts_with(other));
-        for call in calls.filter(|call| *call != "key NAME") {
+        let calls = crate::market::TRADE.iter().flat_map(|(_, calls)| *calls).filter(|call| !call.starts_with(other));
+        for call in calls {
             let (tool, argument) = call.split_once(' ').unwrap();
             market.ask(tool, argument).unwrap_or_else(|error| panic!("{call}: {error}"));
         }
@@ -570,8 +571,8 @@ fn a_quote_never_spends_and_a_changed_order_is_refused() {
     assert_eq!(log(), before);
     let new: lines::Value = market.ask("quote", "n").unwrap().parse().unwrap();
     let command = new["buy"].as_str().unwrap();
-    assert_eq!(market.ask("batch", command).unwrap(), "offered n.cheaper ann 4 eve");
-    assert!(market.ask("batch", command).unwrap().starts_with("error: "));
+    assert_eq!(market.ask("batch", command).unwrap(), r#"["offered n.cheaper ann 4 eve"]"#);
+    assert!(market.ask("batch", command).unwrap().starts_with(r#"{"#) && market.ask("buy", buy).is_err());
 }
 
 #[test]
@@ -591,7 +592,7 @@ fn the_same_price_does_not_authorize_a_different_kind_of_spending() {
     assert_eq!(second["offers"], first["offers"]);
     other.ask("deposit", "ann 1").unwrap();
     let paid = market.ask("batch", second["buy"].as_str().unwrap()).unwrap();
-    assert!(paid.starts_with("\"offered"), "{paid}");
+    assert!(paid.starts_with("[\"offered"), "{paid}");
     assert_eq!(market.ledger().purse(&Place::Person("ann".into())), deals::Purse { free: 0, earned: 81 });
 }
 
@@ -660,10 +661,12 @@ fn a_batch_gives_one_line_for_each_call() {
         .unwrap();
     let answers: Vec<&str> = answers.lines().collect();
     assert_eq!(answers.len(), 5, "{answers:?}");
-    assert!(answers[1].starts_with("\"# n has to wait") && answers[1].contains("\\n"), "{}", answers[1]);
-    assert!(answers[2].starts_with("error: no tool") && answers[3].starts_with("error: no batch"));
+    let next: Vec<String> = serde_json::from_str(answers[1]).unwrap();
+    assert!(next.len() > 1 && next[0].starts_with("# n has to wait"), "{next:?}");
+    let fault = |n: usize| answers[n].parse::<lines::Value>().unwrap()["error"].clone();
+    assert_eq!((fault(2), fault(3)), ("no_tool".into(), "batch_in_batch".into()));
     let calls = "nosuch\nbalance ann\nwait ann 0\n# done";
-    assert!(market.ask("batch", calls).unwrap().ends_with("error: didn't wait, since something was refused"));
+    assert!(market.ask("batch", calls).unwrap().ends_with(r#"{"error":"not_waited"}"#));
     assert_eq!(market.wait("ann 18446744073709551615").unwrap_err(), "too many seconds");
 }
 
@@ -764,9 +767,9 @@ fn who_waits_is_woken_once_for_each_thing() {
     assert_eq!(ask("wait", "bob 0"), "# nothing new for bob");
     assert!(ask("next", "ann").contains("buy n # costs 10"));
     assert_eq!(ask("wait", "ann 0"), "# nothing new for ann");
-    assert_eq!(ask("batch", "balance bob\nwait bob 0").lines().last(), Some("# nothing new for bob"));
-    assert!(ask("batch", "claim none\nwait bob").ends_with("error: didn't wait, since something was refused"));
-    assert!(ask("batch", "wait bob\nbalance bob").starts_with("error: wait has to be the last line"));
+    assert_eq!(ask("batch", "balance bob\nwait bob 0").lines().last(), Some("[]"));
+    assert!(ask("batch", "claim none\nwait bob").ends_with(r#"{"error":"not_waited"}"#));
+    assert!(ask("batch", "wait bob\nbalance bob").starts_with(r#"{"error":"wait_not_last"}"#));
 
     std::thread::scope(|scope| {
         let bob = scope.spawn(|| (ask("wait", "bob 20"), std::time::Instant::now()));
@@ -862,8 +865,7 @@ fn who_calls_a_thing_by_another_name_is_told() {
     let folder = Folder::new("misnamed");
     let mut market = folder.market("need n by ann wants german\n", "");
     let told = market.ask("add", "product p by mal gives german-translation").unwrap();
-    let said = "added 1; others say german, not german-translation, and only the same word meets a need";
-    assert_eq!(told, said);
+    assert_eq!(told, r#"{"added":1,"hints":[{"others_say":["german"],"word":"german-translation"}]}"#);
     for other in [
         "product q by mal gives german-translation",
         "product r by bob takes german gives french",
@@ -871,7 +873,7 @@ fn who_calls_a_thing_by_another_name_is_told() {
         "need o by ann wants translation-german",
     ] {
         let told = market.ask("add", other).unwrap();
-        assert_eq!(told.contains("others say german"), other.contains("wants"), "{other}: {told}");
+        assert_eq!(told.contains(r#""others_say":["german"#), other.contains("wants"), "{other}: {told}");
     }
 }
 
@@ -1039,7 +1041,7 @@ fn who_pays_has_the_last_word_when_no_judge_comes() {
     assert!(ask("next", "ann").contains("# add accept n.p ann # if it is right, whatever eve says: bob is paid now"));
     ask("add", &"day\n".repeat(14));
     assert!(ask("next", "ann").contains("no judge answered eve, and now only ann can dispute it"));
-    assert_eq!(ask("add", "dispute n.p ann \"It says nothing\""), "added 2");
+    assert_eq!(ask("add", "dispute n.p ann \"It says nothing\""), r#"{"added":2}"#);
     let judge = ask("next", "judy");
     assert!(judge.contains("why n.p.ann #") && judge.contains("why n.p.ann.1 #"), "{judge}");
 }
@@ -1057,7 +1059,7 @@ fn who_makes_a_part_is_told_which_and_a_dispute_says_why() {
     market.ask("batch", "give n.t bob 2, 3").unwrap();
     assert!(market.ask("next", "eve").unwrap().contains("why n # what is wanted\n"));
     let said = market.ask("batch", "add dispute n.t ann \"5 is missing\"").unwrap();
-    assert_eq!(said, "added 2");
+    assert_eq!(said, r#"{"added":2}"#);
     let judge = market.ask("next", "judy").unwrap();
     assert!(judge.contains("bob gives table for it") && judge.contains("why n.t.ann # what ann says"), "{judge}");
     assert!(market.ask("why", "n.t.ann").unwrap().contains("5 is missing"));
@@ -1082,7 +1084,7 @@ fn work_that_people_judge_can_be_read_before_it_is_paid() {
     assert!(market.ask("next", "bob").unwrap().starts_with("why n # what is wanted\n# give n.p bob TEXT #"));
     assert!(market.ask("why", "n").unwrap().contains("The lamp is out."));
     let said = market.ask("batch", "give n.p bob \"Die Lampe\\nist aus.\"").unwrap();
-    assert_eq!(said, "given; paid on day 7, unless disputed");
+    assert_eq!(said, r#"{"given":"n.p","paid_on_day":7}"#);
     market.ask("add", "claim m.q mal").unwrap();
     let next = market.ask("next", "ann").unwrap();
     assert!(next.contains("read n.p # what bob gave") && !next.contains("read m.q"), "{next}");
@@ -1094,12 +1096,13 @@ fn work_that_people_judge_can_be_read_before_it_is_paid() {
     assert_eq!(judged.matches("read n.p # what bob gave").count(), 1, "{judged}");
     assert_eq!(judged.matches("why n # what is wanted").count(), 1, "{judged}");
     let told = market.ask("add", "clear n.p judy").unwrap();
-    assert_eq!(told, "added 1; bob is paid in some days, bob gets 9, judy gets 1");
+    assert_eq!(told, r#"{"added":1,"by":"bob","claim":"paid_later","gets":{"bob":9,"judy":1}}"#);
     market.ask("add", "judge jo\ndispute m.q ann").unwrap();
     let told = market.ask("add", "refute m.q judy").unwrap();
-    assert_eq!(told, "added 1; another judge has to find it wrong too");
-    let told = market.ask("add", "refute m.q jo").unwrap();
-    assert!(told.starts_with("added 1; mal isn't paid, ann gets ") && told.contains(", jo gets "), "{told}");
+    assert_eq!(told, r#"{"added":1,"by":"mal","claim":"another_judge","gets":{}}"#);
+    let told: lines::Value = market.ask("add", "refute m.q jo").unwrap().parse().unwrap();
+    assert_eq!((&told["claim"], &told["by"]), (&"not_paid".into(), &"mal".into()));
+    assert!(told["gets"]["ann"].is_u64() && told["gets"]["jo"].is_u64(), "{told}");
     assert_eq!(market.ask("read", "n.p").unwrap(), "Die Lampe\nist aus.");
     market.ask("add", &"day\n".repeat(7)).unwrap();
     let next = market.ask("next", "ann").unwrap();
@@ -1108,6 +1111,11 @@ fn work_that_people_judge_can_be_read_before_it_is_paid() {
     assert!(error.ends_with("; of an order, say the product: p"), "{error}");
     let error = market.ask("add", "complaint c by ann about nobody").unwrap_err();
     assert!(!error.contains("of an order"), "{error}");
+}
+
+// The lines for who acts, as the last answer of a batch has them.
+fn told_last(said: &str) -> Vec<String> {
+    serde_json::from_str(said.lines().last().unwrap_or_default()).unwrap_or_else(|_| panic!("{said}"))
 }
 
 fn trade() -> (usize, usize) {
@@ -1143,7 +1151,7 @@ fn trade() -> (usize, usize) {
                 if !todo.is_empty() {
                     let said = market.ask("batch", &format!("{}\nwait {who} 0", todo.join("\n"))).unwrap();
                     bytes += said.len() + 1;
-                    *told = said.replace("\\n", "\n").replace('"', "");
+                    *told = told_last(&said).join("\n");
                 }
             }
         }
@@ -1163,7 +1171,7 @@ fn a_trade_takes_few_calls() {
 #[ignore = "a measurement"]
 fn the_costs_of_a_trade() {
     let (calls, bytes) = trade();
-    let start = crate::market::START.len() + crate::market::TRADE.len() + include_str!("../AGENTS.md").len();
+    let start = crate::market::start().to_string().len() + include_str!("../AGENTS.md").len();
     measured("start.bytes", start as f64, "bytes");
     measured("trade.calls", calls as f64, "calls");
     measured("trade.bytes", bytes as f64, "bytes");
@@ -1278,26 +1286,29 @@ fn woken(path: &str, line: &str, keep_open: bool) -> f64 {
 fn help_finds_what_is_asked_for() {
     let folder = Folder::new("help");
     let mut market = folder.market("", "");
-    let mut help = |words: &str| market.ask("help", words);
-    let all = help("").unwrap();
+    let mut help = |words: &str| {
+        let said: lines::Value = market.ask("help", words)?.parse().unwrap();
+        let calls: Vec<[String; 2]> = serde_json::from_value(said["calls"].clone()).unwrap();
+        Ok::<_, String>((calls, said["also"].clone()))
+    };
+    let (all, _) = help("").unwrap();
     for name in ["wait WHO", "balance WHO", "add offer NAME WHO N", "add KIND NAME by WHO", "key NAME"] {
-        assert_eq!(all.lines().filter(|line| line.starts_with(name)).count(), 1, "{name}: {all}");
+        assert_eq!(all.iter().filter(|[call, _]| call.starts_with(name)).count(), 1, "{name}: {all:?}");
     }
-    let claim = help("CLAIM").unwrap();
-    let lines: Vec<&str> = claim.lines().map(|line| line.split(" NAME").next().unwrap()).collect();
-    assert_eq!(
-        lines,
-        ["claim", "add claim", "also in: give, snapshot, balance, offers, add offer, add cancel, add dispute, add day"]
-    );
-    assert!(
-        help("add").unwrap().starts_with("add STATEMENTS: ") && help("add").unwrap().contains("\nadd KIND NAME by WHO")
-    );
-    let both = help("bond reward").unwrap();
-    assert!(both.lines().all(|line| line.contains("bond") && line.contains("reward")), "{both}");
+    let (claim, also) = help("CLAIM").unwrap();
+    let names: Vec<&str> = claim.iter().map(|[call, _]| call.split(" NAME").next().unwrap()).collect();
+    assert_eq!(names, ["claim", "add claim"]);
+    let others = ["give", "snapshot", "balance", "offers", "add offer", "add cancel", "add dispute", "add day"];
+    assert_eq!(also, lines::json!(others));
+    let (add, _) = help("add").unwrap();
+    assert!(add[0][0] == "add STATEMENTS" && add.iter().any(|[call, _]| call.starts_with("add KIND NAME by WHO")));
+    let (both, _) = help("bond reward").unwrap();
+    let both: Vec<String> = both.iter().map(|line| line.concat()).collect();
+    assert!(both.iter().all(|line| line.contains("bond") && line.contains("reward")), "{both:?}");
     assert!(help("xyzzy").is_err());
-    let named: Vec<String> = all.lines().map(|line| line.split([' ', ':']).next().unwrap().to_string()).collect();
+    let named: Vec<String> = all.iter().map(|[call, _]| call.split(' ').next().unwrap().to_string()).collect();
     for tool in named.iter().filter(|tool| !["wait", "key", "trade"].contains(&tool.as_str())) {
-        assert!(!market.ask(tool, "").is_err_and(|e| e.contains("no tool")), "{tool}");
+        assert!(!market.ask(tool, "").is_err_and(|e| e.contains("no_tool")), "{tool}");
     }
 }
 
@@ -1464,7 +1475,7 @@ fn who_does_all_without_a_thought_loses_nothing() {
             let next = market.ask("next", "hal").unwrap();
             told += next.lines().filter(|line| line.starts_with("# add ")).count() as u64;
             let said = market.ask("batch", &next).unwrap();
-            assert!(!said.contains("error: "), "{next}\n{said}");
+            assert!(!said.contains(r#""error":"#), "{next}\n{said}");
         }
         let claims = market.ledger().claims();
         assert!(claims.values().all(|claim| claim.by != "hal" && claim.disputed_by != "hal"));
@@ -1562,25 +1573,27 @@ fn what_newcomers_try_is_understood() {
     let folder = Folder::new("tries");
     let mut market = folder.market("product fix by bob gives fixed cost=10\n", "deposit ann 100\ndeposit bob 100\n");
     let mut ask = |tool: &str, argument: &str| market.ask(tool, argument);
-    assert_eq!(ask("need", "n by ann wants fixed").unwrap(), "added 1", "without `add`");
-    assert_eq!(ask("pay", "ann bob 5").unwrap(), "added 1");
+    let added = r#"{"added":1}"#;
+    assert_eq!(ask("need", "n by ann wants fixed").unwrap(), added, "without `add`");
+    assert_eq!(ask("pay", "ann bob 5").unwrap(), added);
     assert!(ask("need", "fix by ann wants fixed").unwrap_err().contains("take another name"));
-    assert_eq!(ask("sell", "fix").unwrap_err(), "no tool sell: ask `help WORDS`");
+    let error: lines::Value = ask("sell", "fix").unwrap_err().parse().unwrap();
+    assert_eq!((&error["error"], &error["tool"]), (&"no_tool".into(), &"sell".into()));
     for wrong in ["n liked=1", "fix", "nothing"] {
         assert!(ask("buy", wrong).unwrap_err().ends_with("liked=N`, then buy NAME"), "{wrong}");
     }
     for wrong in ["\"give poem bob Rain\"", "add product q by bob has fixed"] {
-        assert!(ask("batch", wrong).unwrap().starts_with("error: "), "{wrong}");
+        assert!(ask("batch", wrong).unwrap().contains(r#""error":""#), "{wrong}");
     }
     ask("buy", "n").unwrap();
     assert!(ask("buy", "n").unwrap_err().ends_with("there or on its way"));
-    assert_eq!(ask("claim", "n.fix bob").unwrap(), "added 1", "what bob says, and no question");
+    assert_eq!(ask("claim", "n.fix bob").unwrap(), added, "what bob says, and no question");
     let new = "need o by bob wants fixed";
     assert_eq!(ask("diff", &format!("add {new}\nadd {new}2")), ask("diff", &format!("{new}\n{new}2")));
     assert_eq!(ask("help", "forget haiku"), ask("help", "forget"), "what has most of the words");
     ask("batch", r#"want poem ann 5 "lines = 2; starts Rain""#).unwrap();
     assert!(ask("give", "poem bob Snow").unwrap_err().contains("lines = 2; starts Rain"), "it says what is wanted");
-    assert_eq!(ask("batch", r#"give poem bob "Rain\nagain""#).unwrap(), "poem is paid to bob");
+    assert_eq!(ask("batch", r#"give poem bob "Rain\nagain""#).unwrap(), r#"{"given":"poem","paid_to":"bob"}"#);
     assert_eq!(ask("read", "poem").unwrap(), "Rain\nagain");
     ask("want", "ode ann 5 has Rain").unwrap();
     assert_eq!(
@@ -1589,10 +1602,11 @@ fn what_newcomers_try_is_understood() {
         "without quotes it is one line"
     );
     for half in ["give ode bob \"Rain", "give ode bob \"Rain\" again"] {
-        assert!(ask("batch", half).unwrap().starts_with("error: a text in quotes"), "nobody pays for {half}");
+        assert!(ask("batch", half).unwrap().starts_with(r#"{"because":"a text in quotes"#), "nobody pays for {half}");
     }
     let two = "give ode bob \"Rain\nagain\"\nread ode\nfind \"";
-    assert_eq!(ask("batch", two).unwrap(), "ode is paid to bob\n\"Rain\\nagain\"\ncount 0");
+    let said = "{\"given\":\"ode\",\"paid_to\":\"bob\"}\n\"Rain\\nagain\"\n{\"count\":0}";
+    assert_eq!(ask("batch", two).unwrap(), said);
     for (rules, is_any) in [("words <= 20", true), ("lacks x", true), ("words >= 2", false), ("has Rain", false)] {
         let name = rules.replace([' ', '<', '>', '='], "");
         assert_eq!(
@@ -1604,15 +1618,17 @@ fn what_newcomers_try_is_understood() {
     ask("want", "elegy ann 5 has Rain").unwrap();
     ask("want", "psalm ann 5 has Rain").unwrap();
     let inch = "give elegy bob 5\" of Rain\nread elegy\ngive psalm bob \"Rain \\\" \nagain\"\nread psalm";
-    let said = "elegy is paid to bob\n5\" of Rain\npsalm is paid to bob\n\"Rain \\\" \\nagain\"";
-    assert_eq!(ask("batch", inch).unwrap(), said, "no line is lost in a text");
+    let said = ask("batch", inch).unwrap();
+    let said: Vec<lines::Value> = said.lines().map(|line| line.parse().unwrap()).collect();
+    assert_eq!(said.len(), 4, "no line is lost in a text");
+    assert_eq!((&said[1], &said[3]), (&"5\" of Rain".into(), &"Rain \" \nagain".into()));
     ask("want", "path ann 5 has Rain").unwrap();
     let path = r#"give path bob "Rain\\"
 read path"#;
-    assert_eq!(ask("batch", path).unwrap(), "path is paid to bob\nRain\\");
+    assert_eq!(ask("batch", path).unwrap(), "{\"given\":\"path\",\"paid_to\":\"bob\"}\n\"Rain\\\\\"");
     let names = ask("help", "haiku").unwrap_err();
     assert!(
-        names.contains("there is add, ") && names.contains("want") && names.contains("buy") && names.len() < 400,
+        names.contains(r#""no_help""#) && names.contains("want") && names.contains("buy") && names.len() < 400,
         "{names}"
     );
 }
@@ -1717,7 +1733,7 @@ fn quotes_follow_the_latest_outcome_across_unrelated_purchases() {
     let after = quote(&mut market);
     assert_eq!(after["offers"][0], "offer n.p ann 5 bob");
     assert_ne!(before["quote_id"], after["quote_id"]);
-    assert!(market.ask("batch", before["buy"].as_str().unwrap()).unwrap().starts_with("error: "));
+    assert!(market.ask("batch", before["buy"].as_str().unwrap()).unwrap().starts_with(r#"{"because":"#));
 }
 
 #[test]
@@ -1829,8 +1845,8 @@ fn then_needs_success_but_independent_calls_can_continue() {
             "then add day\nnosuch\n# add day\nthen add day\nthen add day\nbalance ann\nthen add day\nwait ann 0",
         )
         .unwrap();
-    assert_eq!(replies.matches("then needs a successful").count(), 3, "{replies}");
-    assert!(replies.ends_with("error: didn't wait, since something was refused"));
+    assert_eq!(replies.matches("previous_call_failed").count(), 3, "{replies}");
+    assert!(replies.ends_with(r#"{"error":"not_waited"}"#));
     assert_eq!(market.ledger().day, 1);
     let replies = market
         .ask(
@@ -1839,12 +1855,12 @@ fn then_needs_success_but_independent_calls_can_continue() {
         )
         .unwrap();
     assert!(replies.contains(r#""error: text\nadd day""#), "{replies}");
-    assert!(replies.ends_with("error: no batch in a batch"));
+    assert!(replies.ends_with(r#"{"error":"batch_in_batch"}"#));
     assert_eq!(market.ledger().day, 1);
     let replies = market
         .ask("batch", "want msg ann 10 starts error\nthen give msg bob error: ok\nread msg\nthen add day")
         .unwrap();
-    assert!(replies.contains("\nerror: ok\n"), "{replies}");
+    assert!(replies.contains("\n\"error: ok\"\n"), "{replies}");
     assert_eq!(market.ledger().day, 2);
 }
 
@@ -2597,7 +2613,8 @@ fn streamed_claims_match_inspection_across_pages_and_errors() {
     let mut expected = String::new();
     for id in ["c", "a", "gift", "b", "누락", "bad\"id", "c", "a"].into_iter().cycle().take(1025) {
         input.push_str(&format!("claim  {id}\r\n"));
-        let value = ledger.inspect(id).map(|(_, answer)| answer).unwrap_or_else(|error| lines::json!({"error": error}));
+        let missing = |_| lines::json!({"error":"no_claim","name":id});
+        let value = ledger.inspect(id).map(|(_, answer)| answer).unwrap_or_else(missing);
         expected.push_str(&format!("{value}\n"));
     }
     let mut out = Vec::new();
@@ -2758,8 +2775,8 @@ fn snapshot_and_quote_recover_after_bad_utf8_and_oversized_frames() {
         let rows: Vec<lines::Value> = std::str::from_utf8(&out).unwrap().lines().map(|s| s.parse().unwrap()).collect();
         assert_eq!(rows.len(), 4);
         assert!(rows[0].get("error").is_none());
-        assert_eq!(rows[1]["error"], "invalid UTF-8");
-        assert!(rows[2]["error"].as_str().unwrap().contains("exceeds"));
+        assert_eq!(rows[1], lines::json!({"error":"not_utf8"}));
+        assert_eq!(rows[2], lines::json!({"error":"request_too_long","most":limit}));
         assert_eq!(rows[0], rows[3]);
     }
 }
@@ -2894,10 +2911,10 @@ fn successful_error_text_does_not_block_wait() {
         );
         let replies = market.ask("batch", &calls).unwrap();
         if text == "normal" {
-            assert!(replies.contains("didn't wait"), "{replies}");
+            assert!(replies.contains("not_waited"), "{replies}");
         } else {
-            assert_eq!(replies.matches("is paid to bob").count(), 1, "{replies}");
-            assert!(replies.ends_with("# nothing new for bob"), "{replies}");
+            assert_eq!(replies.matches(r#""paid_to":"bob""#).count(), 1, "{replies}");
+            assert!(replies.ends_with("\n[]"), "{replies}");
             assert_eq!(market.ledger().purse(&Place::Person("bob".into())).sum(), 9);
         }
     }

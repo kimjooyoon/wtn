@@ -8,15 +8,40 @@ use needs::{Document, Held, Known, Statement};
 
 pub(crate) mod grants;
 
-pub const START: &str = "\
-wtn FOLDER wait WHO: blocks until WHO has new lines to ask here
-wtn FOLDER batch -: stdin lines in order; `# ` before a line = do it only if its condition holds, without the `# `; a last `wait WHO` blocks for what is next
-wtn FOLDER next WHO: all that WHO can do now, also what was told before
-wtn FOLDER mcp: MCP over stdio, read-only without --as WHO, --sponsor WHO, --buyer WHO POINTS or --ledger-buyer WHO POINTS
-wtn FOLDER help WORDS: tools and statements with these words";
+const START: [(&str, &str); 5] = [
+    ("wait WHO", "blocks until WHO has new lines to ask here"),
+    (
+        "batch -",
+        "stdin lines in order, one answer on a line; `# ` before a line = do it only if its condition holds, without the `# `; a last `wait WHO` blocks for what is next",
+    ),
+    ("next WHO", "all that WHO can do now, also what was told before"),
+    (
+        "mcp",
+        "MCP over stdio, read-only without --as WHO, --sponsor WHO, --buyer WHO POINTS or --ledger-buyer WHO POINTS",
+    ),
+    ("help WORDS", "tools and statements with these words"),
+];
 
-pub const TRADE: &str = "\
-trade: seller, bond 4x price: `add deposit bob 100`, `add product p by bob gives x cost=5`; buyer: `add deposit ann 100`, `add need n by ann wants x`, `buy n`; deliver: `give n.p bob The work`, `read n.p`; late: `next ann` has the refund line; paid after 7 `add day`, or judged: `add dispute n.p ann \"It is empty\"`, `add judge jo`, then `add clear n.p jo` or `add refute n.p jo`; rating: `add complaint c by ann about p`, `add retract c by ann`; paid at once by rules: `want t ann 5 words <= 9; has blue`, `give t bob The blue sky`; signed market: `key NAME` first, admin adds the tokens";
+/// When, and the calls for it.
+pub const TRADE: [(&str, &[&str]); 8] = [
+    ("seller, bond 4x price", &["add deposit bob 100", "add product p by bob gives x cost=5"]),
+    ("buyer", &["add deposit ann 100", "add need n by ann wants x", "buy n"]),
+    ("deliver", &["give n.p bob The work", "read n.p"]),
+    ("late: has the refund line", &["next ann"]),
+    ("paid after 7", &["add day"]),
+    (
+        "or judged, clear or refute",
+        &["add dispute n.p ann \"It is empty\"", "add judge jo", "add clear n.p jo", "add refute n.p jo"],
+    ),
+    ("rating", &["add complaint c by ann about p", "add retract c by ann"]),
+    ("paid at once by rules", &["want t ann 5 words <= 9; has blue", "give t bob The blue sky"]),
+];
+
+/// What `wtn` says without words.
+pub fn start() -> lines::Value {
+    lines::json!({"argv":["wtn", "FOLDER", "TOOL", "ARGUMENT"],"calls":START,"trade":TRADE,
+        "signed":{"first":"key NAME","then":"the admin adds the tokens"}})
+}
 
 const HELP: &str = r#"next WHO: all lines WHO can do now, also what `wait` told
 poll WHO ...: new lines per agent as a JSON object, quiet agents omitted. Shares delivery history with wait. Check # conditions
@@ -37,14 +62,17 @@ batch LINES: one call per line, one answer per line, several lines as a JSON str
 snapshot -: CLI only. Fixed ledger, JSONL. Ask balance, claim, offers, audit, rules, usage or read. phases IDS returns day,codes,legend in order (null=missing). phase_totals returns day,counts for all recorded IDs once. phase_counts IDS returns day,counts including missing. 1..32768 space-separated IDs, <=1 MiB, duplicates count. Restart to refresh.
 key NAME [KEY]: makes a key here. First in an empty market = admin, then all sign. Others: run it where they are; it returns the line the admin has to add"#;
 
-fn help(words: &str) -> Result<String, String> {
+// Calls with what they are for, as "CALL: WHAT".
+fn help(words: &str) -> Result<lines::Value, String> {
     let events = deals::EVENTS.iter().map(|event| format!("add {}: {}", event.0, event.2));
-    let tools =
-        [TRADE.into(), HELP.replace("RULES.", &format!("{}.", deals::RULES)), needs::TOOL.list(), deals::TOOL.list()]
-            .join("\n");
-    let lines: Vec<String> =
-        tools.lines().map(str::to_string).chain(events).chain([format!("add {}", (needs::TOOL.statement)())]).collect();
-    let lines: Vec<String> = lines.into_iter().filter(|line| !line.is_empty()).collect();
+    let trade = TRADE.iter().map(|(when, calls)| format!("{when}: `{}`", calls.join("`, `")));
+    let trade = format!("trade: {}", Vec::from_iter(trade).join("; "));
+    let tools = HELP.replace("RULES.", &format!("{}.", deals::RULES));
+    let questions = needs::TOOL.list().chain(deals::TOOL.list()).map(|(call, what)| format!("{call}: {what}"));
+    let lines = [trade].into_iter().chain(tools.lines().map(str::to_string)).chain(questions).chain(events);
+    let lines: Vec<String> = lines.chain([format!("add {}", (needs::TOOL.statement)())]).collect();
+    let shown =
+        |line: &String| line.split_once(": ").map_or([&**line, ""], |(call, what)| [call, what]).map(String::from);
     let named = |line: &String| {
         let mut names = line.split([' ', ':']);
         let (tool, event) = (names.next().unwrap_or_default(), names.next().unwrap_or_default());
@@ -56,21 +84,30 @@ fn help(words: &str) -> Result<String, String> {
         let line = line.to_lowercase();
         words.split_whitespace().filter(|word| line.contains(&word.to_lowercase())).count()
     };
-    let wanted: Vec<&str> = lines.iter().filter(is_wanted).map(String::as_str).collect();
+    let wanted: Vec<_> = lines.iter().filter(is_wanted).map(shown).collect();
     if !wanted.is_empty() {
         let others = lines.iter().filter(|line| !is_wanted(line) && words_in(line) > 0).map(|line| named(line).1);
-        let others = Vec::from_iter(others).join(", ");
-        let more = if others.is_empty() { others } else { format!("\nalso in: {others}") };
-        return Ok(wanted.join("\n") + &more);
+        return Ok(lines::json!({"calls":wanted,"also":Vec::from_iter(others)}));
     }
     let most = lines.iter().map(|line| words_in(&line)).max().unwrap_or(0);
     let is_found = |line: &&String| (most > 0 || words.is_empty()) && words_in(line) == most;
-    let found: Vec<String> = lines.iter().filter(is_found).cloned().collect();
+    let found: Vec<_> = lines.iter().filter(is_found).map(shown).collect();
     if !found.is_empty() {
-        return Ok(found.join("\n"));
+        return Ok(lines::json!({"calls":found}));
     }
     let names: BTreeSet<&str> = lines.iter().filter_map(|line| line.split([' ', ':']).next()).collect();
-    Err(format!("nothing about {words}; there is {}", Vec::from_iter(names).join(", ")))
+    Err(lines::json!({"error":"no_help","words":words,"names":names}).to_string())
+}
+
+// With the call that comes next.
+fn linked(error: &str, mut facts: lines::Value, [tool, argument]: [&str; 2]) -> String {
+    facts["error"] = error.into();
+    facts["_links"] = lines::json!({"next":{"argv":["wtn", "FOLDER", tool, argument]}});
+    facts.to_string()
+}
+
+fn code(error: &str) -> String {
+    lines::json!({"error":error}).to_string()
 }
 
 pub const SHOWN: usize = 20;
@@ -122,79 +159,123 @@ impl Market {
             let_in(&mut self.needs, about)?;
             let_in(&mut self.deals, about)?;
         }
-        Ok(format!("{} has a key here", about.split(' ').next().unwrap_or_default()))
+        Ok(lines::json!({"key":about.split(' ').next()}).to_string())
     }
 
+    /// As the server says it.
     pub(crate) fn give(&mut self, name: &str, who: &str, text: &str, judged_only: bool) -> Result<String, String> {
+        Ok(match self.given(name, who, text, judged_only)? {
+            Some(day) => format!("given; paid on day {day}, unless disputed"),
+            None => format!("{name} is paid to {who}"),
+        })
+    }
+
+    // The day on which it is paid unless disputed, or none if it is paid.
+    fn given(&mut self, name: &str, who: &str, text: &str, judged_only: bool) -> Result<Option<u64>, String> {
         let is_judged = self.deals.read()?.find(name).is_some_and(|claim| claim.proof.is_empty());
         if judged_only && !is_judged {
             return Err("zlib delivery requires a judged offer".into());
         }
         self.add(&format!("{} {name} {who} {}", if is_judged { "claim" } else { "prove" }, hex(text)))?;
-        Ok(match self.deals.read()?.find(name).filter(|_| is_judged) {
-            Some(claim) => format!("given; paid on day {}, unless disputed", Ledger::due(&claim)),
-            None => format!("{name} is paid to {who}"),
-        })
+        Ok(self.deals.read()?.find(name).filter(|_| is_judged).map(|claim| Ledger::due(&claim)))
     }
 
+    /// As text: `find`, `why` and `gaps` as the server says them, and lines for who acts on them in this process.
     pub fn ask(&mut self, tool: &str, argument: &str) -> Result<String, String> {
+        self.answer(tool, argument, true)
+    }
+
+    /// As the program prints it: JSON on one line, or for a batch one such line for each call.
+    pub fn data(&mut self, tool: &str, argument: &str) -> Result<String, String> {
+        self.answer(tool, argument, false)
+    }
+
+    fn answer(&mut self, tool: &str, argument: &str, is_text: bool) -> Result<String, String> {
         let one = || query_argument(argument);
+        let lines = |text: String| {
+            let lines = || text.lines().filter(|line| !line.starts_with("# nothing ")).collect::<Vec<_>>();
+            if is_text { text } else { lines::json!(lines()).to_string() }
+        };
         match tool {
             "next" => {
                 let answer = self.next(one(), SHOWN)?;
                 self.tell(one(), answer.lines());
-                Ok(answer)
+                Ok(lines(answer))
             }
-            "wait" => self.wait(one()),
+            "wait" => self.wait(one()).map(lines),
             "recover" => self.recover(one()),
             "poll-drain" => self.drain(one()),
             "poll" | "poll-groups" | "poll-pages" | "poll-index" => self.poll(tool, one()),
-            "help" => help(one()),
-            "snapshot" => Err("run wtn FOLDER snapshot - with ledger questions on stdin".into()),
+            "help" => help(one()).map(|value| value.to_string()),
+            "snapshot" => Err(linked("questions_on_stdin", lines::json!({}), ["snapshot", "-"])),
             "quote" => quote(self.needs.read()?, self.deals.read()?, one()).map(|value| value.to_string()),
             "buy" => {
                 let argument = one();
                 let (need, expected) = argument.split_once(" if=").map_or((argument, None), |(n, id)| (n, Some(id)));
-                self.buy(need, expected, None, None, None)
+                self.buy(need, expected, None, None, None).map(lines)
             }
             "add" => self.add(argument),
-            "want" => self.want(argument, None),
+            "want" if is_text => self.want(argument, None),
+            "want" => {
+                let (name, rules, is_any) = self.wanted(argument, None)?;
+                let mut said = lines::json!({"offered":name,"rules":rules});
+                if is_any {
+                    // Say what it `has`, or how many words at least.
+                    said["warning"] = "a_dot_would_be_paid".into();
+                }
+                Ok(said.to_string())
+            }
             "give" => {
-                let wrong = r#"give NAME WHO TEXT; in a batch on one line, as "LINE\nLINE" if it has many"#;
-                let (name, rest) = argument.trim_start().split_once([' ', '\n']).ok_or(wrong)?;
-                let (who, text) = rest.trim_start().split_once([' ', '\n']).ok_or(wrong)?;
-                self.give(name, who, text, false)
+                let wrong = || {
+                    lines::json!({"error":"no_argument","call":r#"give NAME WHO TEXT, in a batch "LINE\nLINE""#})
+                        .to_string()
+                };
+                let (name, rest) = argument.trim_start().split_once([' ', '\n']).ok_or_else(wrong)?;
+                let (who, text) = rest.trim_start().split_once([' ', '\n']).ok_or_else(wrong)?;
+                if is_text {
+                    return self.give(name, who, text, false);
+                }
+                let day = self.given(name, who, text, false)?;
+                Ok(match day {
+                    Some(day) => lines::json!({"given":name,"paid_on_day":day}),
+                    None => lines::json!({"given":name,"paid_to":who}),
+                }
+                .to_string())
             }
             "diff" => {
                 let statements: Vec<&str> =
                     argument.lines().map(|line| line.trim_start().trim_start_matches("add ")).collect();
-                needs::TOOL.ask(&mut self.needs, tool, &statements.join("\n"))
+                asked(&needs::TOOL, is_text)(&mut self.needs, tool, &statements.join("\n"))
             }
-            "forget" => needs::TOOL.ask(&mut self.needs, tool, argument),
+            "forget" => needs::TOOL.data(&mut self.needs, tool, argument),
             "batch" => Ok(self.batch(argument)),
-            "then" => Err("then needs a previous call in a batch".into()),
-            "why" => needs::TOOL
-                .ask(&mut self.needs, tool, one())
+            "then" => Err(code("then_outside_batch")),
+            "why" => asked(&needs::TOOL, is_text)(&mut self.needs, tool, one())
                 .and_then(|answer| {
                     let (document, deals) = (self.needs.read()?, self.deals.read()?);
                     let count = |s: &Statement, _| praise(document, deals, s, COUNTED);
-                    let praise = document.get(one(), count).flatten();
+                    let Some((n, buyers)) = document.get(one(), count).flatten() else { return Ok(answer) };
+                    if !is_text {
+                        let mut answer: lines::Value = answer.parse().map_err(|_| "no answer")?;
+                        answer["praise"] = lines::json!({"count":n,"buyers":buyers,"or_more":n >= COUNTED});
+                        return Ok(answer.to_string());
+                    }
                     Ok(answer
-                        + &praise.map_or(String::new(), |(n, buyers)| match n < COUNTED {
+                        + &match n < COUNTED {
                             true => format!(", praise {n} from {buyers} buyers"),
                             false => format!(", praise {n} or more"),
-                        }))
+                        })
                 })
-                .or_else(|error| deals::TOOL.ask(&mut self.deals, "claim", one()).map_err(|_| error)),
+                .or_else(|error| asked(&deals::TOOL, is_text)(&mut self.deals, "claim", one()).map_err(|_| error)),
             "claim" if one().contains(' ') => self.add(&format!("claim {}", one())),
             _ if deals::TOOL.questions.iter().any(|question| question.name == tool) => {
-                deals::TOOL.ask(&mut self.deals, tool, one())
+                asked(&deals::TOOL, is_text)(&mut self.deals, tool, one())
             }
             _ if needs::TOOL.questions.iter().any(|question| question.name == tool) => {
-                needs::TOOL.ask(&mut self.needs, tool, argument)
+                asked(&needs::TOOL, is_text)(&mut self.needs, tool, argument)
             }
             _ => self.add(&format!("{tool} {argument}")).map_err(|error| match error.contains("no kind") {
-                true => format!("no tool {tool}: ask `help WORDS`"),
+                true => linked("no_tool", lines::json!({"tool":tool}), ["help", "WORDS"]),
                 false => error,
             }),
         }
@@ -274,13 +355,14 @@ impl Market {
             let conditional = tool == "then";
             let (tool, argument) = if conditional { command(argument) } else { (tool, argument) };
             let result = match tool {
-                _ if conditional && !succeeded => Err("then needs a successful previous call".into()),
-                "" | "then" if conditional => Err("then needs one command".into()),
-                "batch" => Err("no batch in a batch".into()),
-                "wait" if calls.peek().is_some() => Err("wait has to be the last line".into()),
-                "wait" if is_refused => Err("didn't wait, since something was refused".into()),
-                "want" | "give" => unquoted(argument).and_then(|argument| self.ask(tool, &argument)),
-                tool => self.ask(tool, argument),
+                _ if conditional && !succeeded => Err(code("previous_call_failed")),
+                "" | "then" if conditional => Err(code("then_without_command")),
+                "batch" => Err(code("batch_in_batch")),
+                "wait" if calls.peek().is_some() => Err(code("wait_not_last")),
+                // Something was refused.
+                "wait" if is_refused => Err(code("not_waited")),
+                "want" | "give" => unquoted(argument).and_then(|argument| self.data(tool, &argument)),
+                tool => self.data(tool, argument),
             };
             succeeded = result.is_ok();
             is_refused |= !succeeded;
@@ -316,7 +398,7 @@ impl Market {
             needs::TOOL.ask(&mut self.needs, "diff", &context)?;
             self.add(event)?;
             self.add(&context)?;
-            return Ok("added 2".into());
+            return Ok(lines::json!({"added":2}).to_string());
         }
         let first = |line: &str| line.split_whitespace().next().unwrap_or_default().to_string();
         let words: BTreeSet<String> = statements.lines().map(first).filter(|word| !word.is_empty()).collect();
@@ -326,12 +408,10 @@ impl Market {
             0 => {
                 let document = self.needs.read()?;
                 let misnamed = statements.lines().take(SHOWN).flat_map(|line| document.misnamed(line));
-                let hints: String = misnamed
-                    .map(|(thing, others)| {
-                        format!("; others say {}, not {thing}, and only the same word meets a need", others.join(", "))
-                    })
-                    .collect();
-                needs::TOOL.ask(&mut self.needs, "add", statements).map(|added| added + &hints).map_err(|error| {
+                // Only the same word meets a need.
+                let hints: Vec<_> =
+                    misnamed.map(|(thing, others)| lines::json!({"word":thing,"others_say":others})).collect();
+                self.needs.add(statements).map(|added| receipt(added, hints)).map_err(|error| {
                     let order = error
                         .split(' ')
                         .find(|word| word.contains('.') && error.contains(&format!("{word} isn't defined")));
@@ -346,25 +426,38 @@ impl Market {
                     ["clear" | "refute", id, who] => self.deals.read()?.find(id).map(|claim| (id, who, claim)),
                     _ => None,
                 };
-                let Some((id, who, claim)) = judged else { return deals::TOOL.ask(&mut self.deals, "add", statements) };
+                let Some((id, who, claim)) = judged else {
+                    return self.deals.add(statements).map(|added| receipt(added, Vec::new()));
+                };
                 let people = BTreeSet::from([who, &claim.by, &claim.payer, &claim.disputed_by]);
                 let all = |deals: &Ledger| -> Vec<u64> { people.iter().map(|who| has(deals, who)).collect() };
                 let before = all(self.deals.read()?);
-                let added = deals::TOOL.ask(&mut self.deals, "add", statements)?;
+                let added = self.deals.add(statements)?;
                 let deals = self.deals.read()?;
                 let gets = people.iter().zip(all(deals)).zip(before).filter(|((_, now), before)| now > before);
-                let gets: String = gets.map(|((who, now), before)| format!(", {who} gets {}", now - before)).collect();
-                Ok(match deals.find(id).map(|claim| claim.phase) {
-                    Some(Phase::Disputed) => format!("{added}; another judge has to find it wrong too"),
-                    Some(Phase::Refuted) => format!("{added}; {} isn't paid{gets}", claim.by),
-                    _ => format!("{added}; {} is paid in some days{gets}", claim.by),
-                })
+                let gets: lines::Value =
+                    gets.map(|((who, now), before)| (who.to_string(), lines::Value::from(now - before))).collect();
+                let next = match deals.find(id).map(|claim| claim.phase) {
+                    // Another one has to find it wrong too.
+                    Some(Phase::Disputed) => "another_judge",
+                    Some(Phase::Refuted) => "not_paid",
+                    _ => "paid_later",
+                };
+                Ok(lines::json!({"added":added,"by":claim.by,"claim":next,"gets":gets}).to_string())
             }
             _ => Err("these belong to both documents: add those for the needs and those for the deals apart".into()),
         }
     }
 
+    /// As the server says it.
     pub fn want(&mut self, argument: &str, maker: Option<&str>) -> Result<String, String> {
+        let (name, rules, is_any) = self.wanted(argument, maker)?;
+        let hint = if is_any { " # a dot would be paid: say what it `has`, or how many words at least" } else { "" };
+        Ok(format!("offered {name}: {rules}{hint}"))
+    }
+
+    // Its name and rules, and if any text keeps them.
+    fn wanted<'a>(&mut self, argument: &'a str, maker: Option<&str>) -> Result<(&'a str, &'a str, bool), String> {
         let words: Vec<&str> = argument.trim().splitn(4, ' ').collect();
         let [name, who, reward, rules] = words[..] else { return Err("want NAME WHO N RULES".into()) };
         // Text rules only, as for `want_many`: a program enters a ledger by a `check` statement of its own.
@@ -379,8 +472,7 @@ impl Market {
         self.deals.add_if(&statements, |deals| {
             deals.check(&offer).map_err(|error| format!("statement 2: {error}; nothing was added"))
         })?;
-        let hint = if is_any { " # a dot would be paid: say what it `has`, or how many words at least" } else { "" };
-        Ok(format!("offered {name}: {rules}{hint}"))
+        Ok((name, rules, is_any))
     }
 
     pub fn next(&mut self, who: &str, shown: usize) -> Result<String, String> {
@@ -743,11 +835,30 @@ fn let_in<D: lines::Document>(store: &mut lines::Store<D>, about: &str) -> Resul
     }
     let why = |error: String| match statement.split(' ').collect::<Vec<_>>()[..] {
         [_, name, key, _] if about == name && error.contains("has to sign this") => {
-            format!("{error}. {name} has a key on this computer now; this lets it in, on the admin's: key {name} {key}")
+            // It has a key on this computer now; the admin lets it in.
+            linked("admin_has_to_add", lines::json!({"because":error}), ["key", &format!("{name} {key}")])
         }
         _ => error,
     };
     store.add(&statement).map(|_| ()).map_err(why)
+}
+
+fn receipt(added: usize, hints: Vec<lines::Value>) -> String {
+    let mut said = lines::json!({"added":added});
+    if !hints.is_empty() {
+        said["hints"] = hints.into();
+    }
+    said.to_string()
+}
+
+type Asked<D> = fn(&lines::Tool<D>, &mut Store<D>, &str, &str) -> Result<String, String>;
+
+fn asked<D: lines::Document>(
+    tool: &'static lines::Tool<D>,
+    is_text: bool,
+) -> impl Fn(&mut Store<D>, &str, &str) -> Result<String, String> {
+    let asked: Asked<D> = if is_text { lines::Tool::ask } else { lines::Tool::data };
+    move |store, name, argument| asked(tool, store, name, argument)
 }
 
 pub(crate) fn query_argument(argument: &str) -> &str {

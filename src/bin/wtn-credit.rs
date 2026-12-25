@@ -1016,7 +1016,7 @@ fn main() -> ExitCode {
             (said.to_string(), is_done)
         }
         Err(error) if error.is::<Refused>() => (error.to_string(), false),
-        Err(error) => (json!({"error":error.to_string()}).to_string(), false),
+        Err(error) => (lines::fault(&error.to_string()).to_string(), false),
     };
     println!("{said}");
     if is_done { ExitCode::SUCCESS } else { ExitCode::FAILURE }
