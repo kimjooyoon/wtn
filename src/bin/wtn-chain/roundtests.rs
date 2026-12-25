@@ -1088,7 +1088,10 @@ fn a_fork_names_its_makers_and_nobody_else() {
         assert_eq!(of(&start.net.status(x)["faults"][0]), named);
         // And a third block doesn't take the place of the second.
         let third = start.sheet((last, 2, None), &[a, b, x, y], &[a, b, x, y], None);
-        assert_eq!(code(start.call(x, "commit", &third)), "two_finalized_heads");
+        let ready = start.ready((last, 2, None), &[a, b, x, y]);
+        let trail = json!({"certificate":third.block.certificate().unwrap().written(),"prepared":[ready]}).to_string();
+        let other = value(call(&start.net.nodes[x], "accuse", &trail));
+        assert!(of(&other).len() > named.len() && other["heads"] != said["heads"], "{other}");
         assert_eq!(start.net.status(x)["faults"][0]["heads"], said["heads"]);
         fs::write(start.net.nodes[x].join("2.fault"), "{}").unwrap();
         assert_eq!(code(call(&start.net.nodes[x], "status", "")), "damaged_evidence");
