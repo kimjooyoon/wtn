@@ -12918,24 +12918,24 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
         } else {
             inbox.as_ref().unwrap().take()?
         };
-        let response = match frame {
+        let responses = match frame {
             None => {
                 m.deals.finish_snapshot();
                 return Ok(());
             }
-            Some(Ok(request)) => {
+            Some(Ok(request)) => turns::together(&mut m, inbox.as_deref(), request, |m, request| {
                 let id = turns::cancellable(&request).cloned();
-                let response = dispatch(&mut m, actor, sponsor, &mut sessions, &mut cache, request);
+                let response = dispatch(m, actor, sponsor, &mut sessions, &mut cache, request);
                 let is_cancelled = match (id, &mut frames, &inbox) {
                     (Some(id), Some(frames), _) => frames.is_cancelled(&id)?,
                     (Some(_), _, Some(inbox)) => inbox.is_cancelled(),
                     _ => false,
                 };
-                response.filter(|_| !is_cancelled)
-            }
-            Some(Err(refusal)) => Some(Response::Json(refusal)),
+                Ok(response.filter(|_| !is_cancelled))
+            })?,
+            Some(Err(refusal)) => vec![Response::Json(refusal)],
         };
-        if let Some(response) = response {
+        for response in responses {
             catalog.write(&mut io::stdout().lock(), response).map_err(|e| e.to_string())?;
         }
     }

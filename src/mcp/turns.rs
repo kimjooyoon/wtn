@@ -13,6 +13,8 @@ const FIRST: Duration = Duration::from_millis(100);
 // How many of the last requests say how long the next take, and how many promises a slot keeps.
 const RECENT: usize = 16;
 const PROMISES: usize = 1024;
+// How many deliveries share a sync at most. The first of them waits for the work of the others.
+const TOGETHER: usize = 16;
 
 struct Turns<T> {
     slots: Vec<(usize, VecDeque<(usize, T)>)>,
@@ -164,12 +166,22 @@ enum Kept {
     Bytes(Box<[u8]>),
 }
 
+impl Kept {
+    fn read(self) -> Frame {
+        match self {
+            Kept::Read(request) => Ok(request),
+            Kept::Bytes(line) => parse(&line),
+        }
+    }
+}
+
 /// What takes a request back: the slot that it names, and a hash of its ID, which can be as long as the frame.
 type Name = (Option<u64>, u64);
 
 struct Waiting {
     request: Kept,
     name: Option<Name>,
+    delivers: bool,
 }
 
 struct State {
@@ -315,9 +327,9 @@ impl Inbox {
         let (bytes, id) = (line.len(), request["id"].clone());
         let mut state = self.state.lock().unwrap();
         if state.turns.has_room(slot, bytes) {
-            let is_next = state.turns.ring.is_empty();
+            let (is_next, delivers) = (state.turns.ring.is_empty(), delivers(&request));
             let request = if is_next { Kept::Read(request) } else { Kept::Bytes(line.into()) };
-            state.turns.offer(slot, bytes, Waiting { request, name });
+            state.turns.offer(slot, bytes, Waiting { request, name, delivers });
             self.changed.notify_one();
             return Ok(());
         }
@@ -335,16 +347,23 @@ impl Inbox {
         loop {
             if let Some(request) = state.take(Instant::now()) {
                 drop(state);
-                return Ok(Some(match request {
-                    Kept::Read(request) => Ok(request),
-                    Kept::Bytes(line) => parse(&line),
-                }));
+                return Ok(Some(request.read()));
             }
             if let Some(end) = state.end.take() {
                 return end.map(|()| None);
             }
             state = self.changed.wait(state).unwrap();
         }
+    }
+
+    /// The next request if it is there already and delivers.
+    fn take_delivery(&self) -> Option<Value> {
+        let mut state = self.state.lock().unwrap();
+        let slot = *state.turns.ring.front()?;
+        let is_one = state.turns.slots[slot].1.front().is_some_and(|(_, next)| next.delivers);
+        let next = is_one.then(|| state.take(Instant::now())).flatten()?;
+        drop(state);
+        next.read().ok()
     }
 
     /// Whether the request that ran was taken back.
@@ -364,9 +383,155 @@ impl Inbox {
     }
 }
 
+fn delivers(request: &Value) -> bool {
+    request["method"] == "tools/call" && request["params"]["name"] == "give"
+}
+
+/// Runs `request` and, if it delivers, the deliveries that wait right behind it, with one sync of the ledger
+/// for all. No answer is given before that. Only `give` may run so: until the sync the ledger is locked, and
+/// `give` opens it nowhere but in `Market::deals`.
+pub(super) fn together(
+    m: &mut Market,
+    inbox: Option<&Inbox>,
+    request: Value,
+    mut dispatch: impl FnMut(&mut Market, Value) -> Result<Option<Response>, String>,
+) -> Result<Vec<Response>, String> {
+    let Some(inbox) = inbox.filter(|_| delivers(&request)) else {
+        return Ok(dispatch(m, request)?.into_iter().collect());
+    };
+    m.deals.hold(true);
+    let next = std::iter::from_fn(|| inbox.take_delivery());
+    let mut answers = Vec::new();
+    let ran = std::iter::once(request).chain(next).take(TOGETHER).try_for_each(|request| {
+        answers.extend(dispatch(m, request)?);
+        Ok(())
+    });
+    m.deals.hold(false);
+    let synced = m.deals.sync();
+    ran.map(|()| told(answers, synced))
+}
+
+// What was written says so only if it is on the disk.
+fn told(mut answers: Vec<Response>, synced: Result<(), String>) -> Vec<Response> {
+    if let Err(lost) = synced {
+        for answer in &mut answers {
+            if let Response::Call { id, revision, .. } = answer {
+                let mut result = json!({"isError":true,"content":[{"type":"text","text":lost}]});
+                revision.complete(&mut result);
+                *answer = Response::Json(json!({"jsonrpc":"2.0","id":id.take(),"result":result}));
+            }
+        }
+    }
+    answers
+}
+
+#[cfg(test)]
+fn given(id: usize, slot: usize, order: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+        "name":"give","arguments":{"id":order,"text":"x"},"_meta":{"io.github.kimjooyoon/session":slot}}})
+}
+
+// Runs what waits as `serve` does. While 44 runs, its client takes back 45. Gives the ids of the answers that
+// left together, and whether they say that it was written.
+#[cfg(test)]
+fn drained(m: &mut Market, inbox: &Inbox, path: &std::path::Path) -> Vec<Vec<(u64, bool)>> {
+    let mut sessions: Vec<_> = (0..5).map(|i| Session { ready: true, slot: Some(i), ..Session::default() }).collect();
+    let (mut cache, mut left) = (RouterCache::default(), Vec::new());
+    let (mut held, mut behind) = (0, 0);
+    let is_free = || std::fs::File::open(path).unwrap().try_lock_shared().is_ok();
+    while !inbox.state.lock().unwrap().turns.ring.is_empty() {
+        let request = inbox.take().unwrap().unwrap().unwrap();
+        let mut ran = 0;
+        let answers = together(m, Some(inbox), request, |m, request| {
+            // Nothing but a delivery runs while nobody else can read the ledger.
+            assert!(delivers(&request) || is_free());
+            held += usize::from(ran > 0 && !is_free());
+            behind += usize::from(ran > 0);
+            ran += 1;
+            if request["id"] == 44 {
+                inbox.state.lock().unwrap().turns.remove(1, 0);
+            }
+            Ok(dispatch(m, Some("m"), false, &mut sessions, &mut cache, request))
+        });
+        assert!(is_free());
+        let id = |answer| match answer {
+            Response::Call { id, .. } => (id.as_u64().unwrap(), true),
+            Response::Json(answer) => (answer["id"].as_u64().unwrap(), false),
+            Response::List { .. } => unreachable!(),
+        };
+        left.push(answers.unwrap().into_iter().map(id).collect());
+    }
+    // An append that took long saves a snapshot, and syncs before it.
+    assert!(2 * held >= behind, "{held} of {behind} ran before the sync of the one before");
+    left
+}
+
+#[test]
+fn deliveries_that_wait_share_a_sync_and_no_answer_leaves_before_it() {
+    let folder = std::env::temp_dir().join(format!("wtn-together-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    let offers: String = (0..60).map(|i| format!("offer o{i} p 10 m {proof}\n")).collect();
+    let path = folder.join("market.deals");
+    std::fs::write(&path, format!("deposit p 1000\n{offers}")).unwrap();
+    let mut m = Market::connect(folder.to_str().unwrap());
+    m.deals = m.deals.with_sync();
+    let inbox = Inbox { state: Mutex::new(State::new(5)), changed: Condvar::new() };
+    let ask = |slot: usize, request: Value| inbox.offer(slot, request.to_string().as_bytes(), request, None).unwrap();
+    // One that is refused among them, and one that isn't a delivery, which waits for nobody.
+    for id in 0..40 {
+        let order = if id == 7 { "nowhere".to_string() } else { format!("o{id}") };
+        ask(id % 5, given(id, id % 5, &order));
+    }
+    let left = drained(&mut m, &inbox, &path);
+    assert_eq!(left.iter().map(Vec::len).collect::<Vec<_>>(), [16, 16, 8]);
+    let wanted: Vec<_> = (0..40).map(|id| (id, id != 7)).collect();
+    assert_eq!(left.concat(), wanted);
+    let ping = |id: usize, slot: usize| {
+        let meta = json!({"io.github.kimjooyoon/session":slot});
+        ask(slot, json!({"jsonrpc":"2.0","id":id,"method":"ping","params":{"_meta":meta}}));
+    };
+    ask(0, given(40, 0, "o40"));
+    ping(41, 1);
+    ask(2, given(42, 2, "o42"));
+    ask(3, given(43, 3, "o43"));
+    assert_eq!(drained(&mut m, &inbox, &path).iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 2]);
+    // The one behind goes, and what comes then waits for nothing and holds nothing up.
+    ask(0, given(44, 0, "o44"));
+    ask(1, given(45, 1, "o45"));
+    ping(46, 2);
+    assert_eq!(drained(&mut m, &inbox, &path), [[(44, true)], [(46, false)]]);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let proved: Vec<_> = text.lines().filter(|line| line.starts_with("prove ")).collect();
+    let orders = (0..45).filter(|id| ![7, 41].contains(id));
+    assert_eq!(proved, orders.map(|id| format!("prove o{id} m 78")).collect::<Vec<_>>());
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_lost_sync_is_told_to_every_delivery_that_waited_for_it() {
+    let call = |id: usize| Response::Call {
+        id: id.into(),
+        value: Payload::Plain(json!("paid")),
+        meta: None,
+        structured_only: false,
+        revision: if id == 1 { Revision::Handshake } else { Revision::Stateless { named: false } },
+    };
+    let refused = json!({"jsonrpc":"2.0","id":2,"result":{"isError":true,"content":[{"type":"text","text":"no"}]}});
+    let answers = vec![call(1), Response::Json(refused.clone()), call(3)];
+    let answers = told(answers, Err("written but durability uncertain: x".into()));
+    let answers: Vec<_> =
+        answers.into_iter().map(|a| if let Response::Json(a) = a { a } else { panic!("told as written") }).collect();
+    assert_eq!(answers[1], refused);
+    for (at, id) in [(0, 1), (2, 3)] {
+        assert_eq!((&answers[at]["id"], &answers[at]["result"]["isError"]), (&json!(id), &json!(true)));
+        assert_eq!(answers[at]["result"]["content"][0]["text"], "written but durability uncertain: x");
+    }
+}
+
 #[cfg(test)]
 fn nothing() -> Waiting {
-    Waiting { request: Kept::Read(Value::Null), name: None }
+    Waiting { request: Kept::Read(Value::Null), name: None, delivers: false }
 }
 
 /// An inbox that read all of these lines while nobody took one, and what that took of the heap.
