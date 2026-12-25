@@ -15,6 +15,8 @@ const RECENT: usize = 16;
 const PROMISES: usize = 1024;
 // How many deliveries share a sync at most. The first of them waits for the work of the others.
 const TOGETHER: usize = 16;
+// No further one starts after this: other processes wait for the ledger, and a check can take long.
+pub(super) const HELD: Duration = Duration::from_millis(20);
 
 struct Turns<T> {
     slots: Vec<(usize, VecDeque<(usize, T)>)>,
@@ -394,13 +396,15 @@ pub(super) fn together(
     m: &mut Market,
     inbox: Option<&Inbox>,
     request: Value,
+    longest: Duration,
     mut dispatch: impl FnMut(&mut Market, Value) -> Result<Option<Response>, String>,
 ) -> Result<Vec<Response>, String> {
     let Some(inbox) = inbox.filter(|_| delivers(&request)) else {
         return Ok(dispatch(m, request)?.into_iter().collect());
     };
     m.deals.hold(true);
-    let next = std::iter::from_fn(|| inbox.take_delivery());
+    let start = Instant::now();
+    let next = std::iter::from_fn(|| if start.elapsed() < longest { inbox.take_delivery() } else { None });
     let mut answers = Vec::new();
     let ran = std::iter::once(request).chain(next).take(TOGETHER).try_for_each(|request| {
         answers.extend(dispatch(m, request)?);
@@ -434,7 +438,7 @@ fn given(id: usize, slot: usize, order: &str) -> Value {
 // Runs what waits as `serve` does. While 44 runs, its client takes back 45. Gives the ids of the answers that
 // left together, and whether they say that it was written.
 #[cfg(test)]
-fn drained(m: &mut Market, inbox: &Inbox, path: &std::path::Path) -> Vec<Vec<(u64, bool)>> {
+fn drained(m: &mut Market, inbox: &Inbox, path: &std::path::Path, longest: Duration) -> Vec<Vec<(u64, bool)>> {
     let mut sessions: Vec<_> = (0..5).map(|i| Session { ready: true, slot: Some(i), ..Session::default() }).collect();
     let (mut cache, mut left) = (RouterCache::default(), Vec::new());
     let (mut held, mut behind) = (0, 0);
@@ -442,7 +446,7 @@ fn drained(m: &mut Market, inbox: &Inbox, path: &std::path::Path) -> Vec<Vec<(u6
     while !inbox.state.lock().unwrap().turns.ring.is_empty() {
         let request = inbox.take().unwrap().unwrap().unwrap();
         let mut ran = 0;
-        let answers = together(m, Some(inbox), request, |m, request| {
+        let answers = together(m, Some(inbox), request, longest, |m, request| {
             // Nothing but a delivery runs while nobody else can read the ledger.
             assert!(delivers(&request) || is_free());
             held += usize::from(ran > 0 && !is_free());
@@ -483,7 +487,7 @@ fn deliveries_that_wait_share_a_sync_and_no_answer_leaves_before_it() {
         let order = if id == 7 { "nowhere".to_string() } else { format!("o{id}") };
         ask(id % 5, given(id, id % 5, &order));
     }
-    let left = drained(&mut m, &inbox, &path);
+    let left = drained(&mut m, &inbox, &path, Duration::MAX);
     assert_eq!(left.iter().map(Vec::len).collect::<Vec<_>>(), [16, 16, 8]);
     let wanted: Vec<_> = (0..40).map(|id| (id, id != 7)).collect();
     assert_eq!(left.concat(), wanted);
@@ -495,15 +499,18 @@ fn deliveries_that_wait_share_a_sync_and_no_answer_leaves_before_it() {
     ping(41, 1);
     ask(2, given(42, 2, "o42"));
     ask(3, given(43, 3, "o43"));
-    assert_eq!(drained(&mut m, &inbox, &path).iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 2]);
+    assert_eq!(drained(&mut m, &inbox, &path, Duration::MAX).iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 2]);
     // The one behind goes, and what comes then waits for nothing and holds nothing up.
     ask(0, given(44, 0, "o44"));
     ask(1, given(45, 1, "o45"));
     ping(46, 2);
-    assert_eq!(drained(&mut m, &inbox, &path), [[(44, true)], [(46, false)]]);
+    assert_eq!(drained(&mut m, &inbox, &path, Duration::MAX), [[(44, true)], [(46, false)]]);
+    // Out of time, each has a sync of its own.
+    (47..50).for_each(|id| ask(id % 5, given(id, id % 5, &format!("o{id}"))));
+    assert_eq!(drained(&mut m, &inbox, &path, Duration::ZERO), [[(47, true)], [(48, true)], [(49, true)]]);
     let text = std::fs::read_to_string(&path).unwrap();
     let proved: Vec<_> = text.lines().filter(|line| line.starts_with("prove ")).collect();
-    let orders = (0..45).filter(|id| ![7, 41].contains(id));
+    let orders = (0..50).filter(|id| ![7, 41, 45, 46].contains(id));
     assert_eq!(proved, orders.map(|id| format!("prove o{id} m 78")).collect::<Vec<_>>());
     std::fs::remove_dir_all(folder).unwrap();
 }

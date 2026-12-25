@@ -12923,7 +12923,7 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
                 m.deals.finish_snapshot();
                 return Ok(());
             }
-            Some(Ok(request)) => turns::together(&mut m, inbox.as_deref(), request, |m, request| {
+            Some(Ok(request)) => turns::together(&mut m, inbox.as_deref(), request, turns::HELD, |m, request| {
                 let id = turns::cancellable(&request).cloned();
                 let response = dispatch(m, actor, sponsor, &mut sessions, &mut cache, request);
                 let is_cancelled = match (id, &mut frames, &inbox) {
