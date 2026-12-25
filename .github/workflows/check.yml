@@ -1,7 +1,7 @@
 name: check
 on:
   push:
-    branches: [main]
+    branches: [main, 'work/**']
   pull_request:
   workflow_dispatch:
 permissions:
@@ -10,27 +10,56 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  check:
+  lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - uses: kimjooyoon/formal@2fdee9a92e36506bd13a7e66e5e1bfc95b13df53
+      - uses: kimjooyoon/formal@510a12491e3df9f4783157e6e89fab620e09f3d0
         with:
           sha256: 893f7e2d74e2d8308655d0de05b2261083341ccf42a02377eaad4de3f3564146
-      # The first answer to a run of another team, also where something else has failed: accepted, or refused with a reason.
-      - if: ${{ !cancelled() }}
-        env:
-          CARGO_INCREMENTAL: 0
-        run: |
-          cargo build --locked --quiet --config profile.dev.debug=false --bins
-          target/debug/wtn-trial check
-      # This runs the code of the request, so it proves nothing to who merges: they run it from a clean build of main.
-      - if: ${{ !cancelled() }}
-        env:
-          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
-        run: |
-          if [ -n "$BASE" ]; then target/debug/wtn-credit check "$BASE" HEAD; else target/debug/wtn-credit replay; fi
+          part: lint
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: kimjooyoon/formal@510a12491e3df9f4783157e6e89fab620e09f3d0
+        with:
+          sha256: 893f7e2d74e2d8308655d0de05b2261083341ccf42a02377eaad4de3f3564146
+          part: ${{ strategy.job-index }}/${{ strategy.job-total }}
+  # The first answer to a run of another team, also where something else has failed: accepted, or refused with a reason.
+  # This runs the code of the request, so it proves nothing to who merges: they run it from a clean build of main.
+  outside:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: kimjooyoon/formal@510a12491e3df9f4783157e6e89fab620e09f3d0
+        with:
+          sha256: 893f7e2d74e2d8308655d0de05b2261083341ccf42a02377eaad4de3f3564146
+          run: |
+            cargo build --locked --quiet --config profile.dev.debug=false --bins
+            failed=0
+            target/debug/wtn-trial check || failed=1
+            # A branch may be new or rewritten: all that main doesn't have is looked at.
+            case "$GITHUB_REF" in refs/heads/work/*) BASE=$(git merge-base origin/main HEAD) ;; esac
+            if [ -n "$BASE" ]; then
+              target/debug/wtn-credit check "$BASE" HEAD || failed=1
+            else
+              target/debug/wtn-credit replay || failed=1
+            fi
+            exit $failed
