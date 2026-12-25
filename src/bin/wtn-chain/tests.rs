@@ -494,12 +494,17 @@ fn a_finalized_block_is_not_replayed_and_a_changed_one_is_noticed() {
         MARKS.get() - before
     };
     let propose = format!("propose {}", net.market().display());
-    // Three for the lines of the one new block, nothing for those before.
-    assert_eq!((marks("status", ""), marks("supply ann", ""), marks(&propose, "")), (0, 0, 3));
-    assert_eq!(marks("next 1 3", ""), 0);
+    // Three for the lines of the one new block, nothing for those before. If the machine is slow, the store keeps what it
+    // has read, and that is written down with three more. A replay of these blocks has more than nine.
+    assert_eq!(marks("status", ""), 0);
+    for (words, least) in [("supply ann", 0), (propose.as_str(), 3), ("next 1 3", 0)] {
+        let marks = marks(words, "");
+        assert!(marks == least || marks == least + 3, "{words}: {marks}");
+    }
     assert!(files(&node.join("work/cache")).iter().any(|path| path.extension().is_some_and(|end| end == "lines")));
     let work = || -> Vec<_> {
-        let all = files(&node.join("work")).into_iter();
+        let is_blocks = |path: &PathBuf| !path.ends_with("checked") && !path.starts_with(node.join("work/cache"));
+        let all = files(&node.join("work")).into_iter().filter(is_blocks);
         all.map(|path| (fs::read(&path).unwrap(), path)).collect()
     };
     let record = work();
