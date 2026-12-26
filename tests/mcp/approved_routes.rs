@@ -5,23 +5,31 @@ fn selected_supply_preserves_funding_and_requires_a_current_review() {
     for (cash, targets) in [(12, "y z"), (18, "y z"), (12, "z y"), (18, "z y")] {
         let dir = market("selected-supply");
         let path = &dir.0;
-        let catalog = format!(
-            "product pair by bob gives x y cost=4\nproduct convert by cy takes x gives z cost=2\nneed n by ann wants {targets} cost<=9\n"
-        );
+        let products = "product pair by bob gives x y cost=4\nproduct convert by cy takes x gives z cost=2\n";
         let ledger = format!("deposit ann {cash}\ndeposit bob 40\ndeposit cy 40\ndeposit sam 40\n");
-        fs::write(path.join(FILES[0]), &catalog).unwrap();
+        let initial = format!("product old by sam gives y z cost=5\nneed n by ann wants {targets} cost<=9\n");
+        fs::write(path.join(FILES[0]), &initial).unwrap();
         fs::write(path.join(FILES[1]), &ledger).unwrap();
         let mut buyer = Peer::open(path, &["--buyer", "ann", "18"], false, None);
         let mut pick = json!({"needs":["n"],"pick":{"payer":"ann","sellers":["bob","cy","sam"],"reserve":0,"max_cost":9,"max_stake":9}});
         let prior = call(&mut buyer, "quotes", pick.clone());
-        assert_eq!(prior["structuredContent"]["winner"]["cost"], 6, "{prior}");
-        fs::write(path.join(FILES[0]), format!("{catalog}product solo by sam gives x cost=3\n")).unwrap();
+        assert_eq!(prior["structuredContent"]["winner"]["cost"], 5, "{prior}");
+        let next = format!("{initial}retract old by sam\n{products}");
+        fs::write(path.join(FILES[0]), &next).unwrap();
         let saved = snapshot(path);
         assert_eq!(buyer.visit(&links(&prior)["review"], Value::Null)["isError"], true);
+        assert_eq!(snapshot(path), saved);
+        pick["pick"]["search_approved"] = true.into();
+        let bound = call(&mut buyer, "quotes", pick.clone());
+        assert_eq!(bound["structuredContent"]["winner"]["cost"], 6, "{bound}");
+        fs::write(path.join(FILES[0]), format!("{next}product solo by sam gives x cost=3\n")).unwrap();
+        let saved = snapshot(path);
+        assert_eq!(buyer.visit(&links(&bound)["review"], Value::Null)["isError"], true);
         for search in [false, true] {
             pick["pick"]["search_approved"] = search.into();
             let current = call(&mut buyer, "quotes", pick.clone());
             let winner = &current["structuredContent"]["winner"];
+            assert_eq!(winner["offers"], bound["structuredContent"]["winner"]["offers"]);
             assert_eq!(winner["offers"], json!(["offer n.pair ann 4 bob", "offer n.convert ann 2 cy"]), "{current}");
             assert_eq!(winner["cost"], 6);
             assert_eq!(winner["stake"], 6);
