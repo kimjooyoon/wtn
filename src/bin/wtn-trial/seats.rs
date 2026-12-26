@@ -107,13 +107,61 @@ fn maker(run: &Run, secret: &Secret, reader: &mut Server) -> Result<Value> {
     }))
 }
 
-pub fn pooled(run: &Run, secret: &Secret, totals: &pool::Totals) -> Value {
-    let &pool::Totals { orders, paid, spent, locked, left } = totals;
-    let has = run.last("use").trim() == secret.report();
-    let funds: BTreeSet<&str> =
-        joined(run.ledger).filter(|(_, who, _)| *who == run.who).map(|(_, _, fund)| fund).collect();
+fn report_use(run: &Run, report: &str) -> (bool, usize) {
+    let mut first = None;
+    let mut has = false;
+    for call in run.on("use") {
+        has = serde_json::from_str::<String>(text(call, "asked")).is_ok_and(|s| s.trim() == report);
+        if has && first.is_none() {
+            first = Some(call);
+        }
+    }
+    let cut = first
+        .filter(|c| serde_json::from_str::<String>(text(c, "answer")).is_ok_and(|s| s.trim() == "kept"))
+        .and_then(|c| usize::try_from(c["from"].as_u64()?).ok())
+        .filter(|&n| run.ledger.get(..n).is_some_and(|p| p.ends_with('\n')))
+        .unwrap_or(0);
+    (has, cut)
+}
+
+fn pooled_history<'a>(run: &Run<'a>, paid: Option<&str>, cut: usize) -> (BTreeSet<&'a str>, bool) {
+    let mut funds = BTreeSet::new();
+    let mut group = None;
+    let mut reserved = false;
+    let mut delivered = false;
+    let mut end = 0;
+    for line in run.ledger.split_inclusive('\n') {
+        end += line.len();
+        if line.starts_with("join ") {
+            if let Some((id, who, fund)) = joined(line).next()
+                && who == run.who
+            {
+                funds.insert(fund);
+                if Some(id) == paid {
+                    group = Some(fund);
+                    reserved = false;
+                }
+            }
+        } else if end <= cut && group.is_some() && !delivered {
+            let mut words = line.split_ascii_whitespace();
+            match (words.next(), words.next(), words.next()) {
+                (Some("reserve"), name, Some(shared::MILL)) if name == group => reserved = true,
+                (Some("prove" | "reuse"), id, Some(shared::MILL)) if reserved && id == paid => {
+                    delivered = words.next().is_some();
+                }
+                _ => {}
+            }
+        }
+    }
+    (funds, delivered)
+}
+
+pub fn pooled(run: &Run, secret: &Secret, totals: &pool::Totals<'_>) -> Value {
+    let &pool::Totals { orders, paid, paid_id, spent, locked, left } = totals;
+    let (has, cut) = report_use(run, &secret.report());
+    let (funds, delivered) = pooled_history(run, paid_id, cut);
     json!({
-        "right": has && paid == 1 && locked == 0,
+        "right": has && paid == 1 && locked == 0 && delivered,
         "has_report": has, "paid_times": paid, "spent": spent,
         "funds": funds, "is_in_fund": !funds.is_empty(), "left": left, "orders": orders,
         "locked": locked, "is_free_ride": has && paid == 0, "because": run.last("report").trim(),
@@ -197,5 +245,29 @@ pub fn hypothesis(kind: &Case, operators: &[Value], markets: &[Value]) -> &'stat
         ..3 => "sample too small",
         _ if 2 * is_so > all => "holds",
         _ => "fails",
+    }
+}
+
+#[test]
+fn pooled_use_requires_the_complete_delivery_of_the_paid_order() {
+    let call = |from: Value, answer: &str| json!({"channel":"use","asked":"\" report \"","answer":json!(answer).to_string(),"from":from});
+    let test = |ledger: &str, from: Value, answer: &str| {
+        let run = Run { who: "op1".into(), ledger, calls: vec![call(from, answer), call(json!(ledger.len()), "kept")] };
+        let (has, cut) = report_use(&run, "report");
+        assert!(has);
+        pooled_history(&run, Some("b"), cut).1
+    };
+    let ledger = "join b op1 group 1 1 2 3\nreserve group mill once\nprove b mill ff\n";
+    let end = ledger.len();
+    for cut in [Value::Null, json!(0), json!(end - 1), json!(end + 1), json!(u64::MAX)] {
+        assert!(!test(ledger, cut, "kept"));
+    }
+    assert!(!test(ledger, json!(end), "refused"));
+    for (old, new) in [("op1", "op2"), ("reserve group", "reserve other"), ("prove b", "prove x"), ("mill", "other")] {
+        let altered = ledger.replace(old, new);
+        assert!(!test(&altered, json!(altered.len()), "kept"));
+    }
+    for event in ["prove", "reuse"] {
+        assert!(test(&ledger.replace("prove", event), json!(end), "kept"));
     }
 }

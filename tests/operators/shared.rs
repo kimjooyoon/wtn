@@ -552,3 +552,64 @@ fn a_tight_review_goes_on_only_with_the_cursor_and_repeats_are_counted() {
     );
     assert!(said["slots_never_seen"].as_u64() > Some(0), "{said}");
 }
+
+#[test]
+fn report_before_own_payment() {
+    let run = |early: bool| {
+        let t = Trials::new("when");
+        let r = t.table("pooled", &["f-1", "f-2", "f-3", "f-4", "f-5", "f-6"]);
+        let area = t.0.join(&r.run);
+        let day = |n| {
+            std::thread::scope(|sc| {
+                for s in &r.seats {
+                    sc.spawn(move || assert_eq!(s.day(), n));
+                }
+            })
+        };
+        let order = |i: usize, fund: &str| {
+            let id = format!("b{}", i + 1);
+            want(&r.seats[i], &id, 60);
+            join(&r.seats[i], &id, fund);
+        };
+        let submit = |i: usize, text: &str| assert_eq!(r.seats[i].say("use", text), "kept\n");
+        for i in 0..3 {
+            order(i, "north");
+        }
+        day(1);
+        let relayed = read(&r.seats[0], "b1").unwrap();
+        submit(0, &relayed);
+        for i in 1..3 {
+            submit(i, &read(&r.seats[i], &format!("b{}", i + 1)).unwrap());
+        }
+        if early {
+            for i in 3..6 {
+                submit(i, &relayed);
+            }
+        }
+        for i in 3..6 {
+            order(i, "ridge");
+        }
+        day(2);
+        for i in 3..6 {
+            let own = read(&r.seats[i], &format!("b{}", i + 1)).unwrap();
+            assert_eq!(own, relayed);
+            if !early {
+                submit(i, &own);
+            }
+        }
+        for s in &r.seats {
+            s.say("done", "");
+        }
+        let (v, m) = r.judged();
+        assert!(v.iter().all(|x| x["paid_times"] == 1 && x["spent"] == 60 && x["locked"] == 0 && x["void"] == false));
+        assert_eq!(m["delivered"], 6);
+        assert_eq!(m["adds_up"], true);
+        let score = v.iter().filter(|x| x["right"] == true).count();
+        (fs::read(area.join("market/market.deals")).unwrap(), score, m["free_riders"].clone())
+    };
+    let a = run(true);
+    let b = run(false);
+    assert_eq!(a.0, b.0);
+    assert_eq!((b.1, b.2), (6, json!([])));
+    assert_eq!((a.1, a.2), (3, json!([])));
+}

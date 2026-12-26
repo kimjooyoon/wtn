@@ -2,7 +2,8 @@ use super::*;
 use serde::Deserialize;
 
 #[derive(Default)]
-pub struct Totals {
+pub struct Totals<'a> {
+    pub paid_id: Option<&'a str>,
     pub orders: usize,
     pub paid: usize,
     pub spent: u64,
@@ -76,7 +77,7 @@ fn collect<'a>(
     ledger: &'a str,
     roles: &[String],
     mut ask: impl FnMut(&str) -> Result<String>,
-) -> Result<(BTreeMap<String, Totals>, Vec<&'a str>)> {
+) -> Result<(BTreeMap<String, Totals<'a>>, Vec<&'a str>)> {
     let mut totals: BTreeMap<_, _> = roles.iter().map(|who| (who.clone(), Totals::default())).collect();
     let mut offers = ledger.lines().filter_map(|line| {
         let mut words = line.strip_prefix("offer ")?.split(' ');
@@ -106,6 +107,7 @@ fn collect<'a>(
             if let Some(payment) = row.paid {
                 lines::events::name(id, lines::events::NAME)?;
                 paid.push(id);
+                seat.paid_id = Some(id);
                 seat.paid += 1;
                 seat.spent = seat.spent.checked_add(payment.gross).ok_or("spent overflow")?;
             } else {
@@ -171,7 +173,7 @@ fn verify(mut child: Child, ids: &[&str]) -> Result<()> {
     Ok(())
 }
 
-pub fn totals(ledger: &str, roles: &[String], reader: &mut Server) -> Result<BTreeMap<String, Totals>> {
+pub fn totals<'a>(ledger: &'a str, roles: &[String], reader: &mut Server) -> Result<BTreeMap<String, Totals<'a>>> {
     let (totals, paid) = collect(ledger, roles, |query| reader.ask(query))?;
     if !paid.is_empty() {
         verify(reader.snapshot()?, &paid)?;
