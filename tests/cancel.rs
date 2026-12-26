@@ -170,3 +170,67 @@ fn a_named_maker_who_left_an_order_is_recorded_as_ignoring_it() {
     assert_eq!(done(&mut p, "late", "already_cancelled")["amount"], 10);
     assert_eq!(purse(&mut p, "p"), [0, 100]);
 }
+
+#[test]
+fn pooled_exit_reconciles_the_original_ids_without_retrying() {
+    const LINKS: &str = "io.github.kimjooyoon/links";
+    const NAMES: &str = "io.github.kimjooyoon/toolNames";
+    for (left, first, expected) in [
+        ("a", "b", json!(["cancelled", 0, 0, "ignored", "ignored"])),
+        ("b", "a", json!([0, "cancelled", 0, "ignored", "ignored"])),
+        ("d", "b", json!(["ignored", 0, 0, "cancelled", "ignored"])),
+    ] {
+        let d = market("pooled-exit", "");
+        let add = |line| assert!(Process::start(&d.0, &["add", line]).finish());
+        let mut p = Agent::open_as(&d.0, "p");
+        let ids = ["a", "b", "c", "d", "e"];
+        for id in ids {
+            add("grant p 15");
+            add("deposit p 45");
+            p.call("want", json!({"id":id,"reward":60,"maker":"mill","rules":"starts report on the north field"}));
+            let mut terms = json!({"id":id,"fund":"north","target":150,"closes":3,"due":5});
+            terms["commit_revision"] = p.call("join_fund", terms.clone())["revision"].clone();
+            assert_eq!(p.call("join_fund", terms)["counted"], 42);
+        }
+        let before = ledger(&d);
+        let entry = p.request("tools/list", json!({"_meta":{(LINKS):true,(NAMES):["leave_fund"]}}));
+        let links = &entry["tools"][0]["_meta"][LINKS]["_links"];
+        assert!(links["form"].is_null());
+        let recover = &links["reconcile"];
+        assert_eq!(recover["method"], "tools/list");
+        assert_eq!(recover["params"]["_meta"][NAMES], json!(["receipts", "activity"]));
+        let catalog = p.request("tools/list", recover["params"].clone());
+        let tools = catalog["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(ledger(&d), before);
+        p.call("leave_fund", json!({"id":left}));
+        let mut maker = Agent::open_as(&d.0, "mill");
+        assert_eq!(maker.call("reserve_fund", json!({"fund":"north","request":"take"}))["counted"], 168);
+        drop(p);
+        add("season");
+        let pay = json!({"ids":[first,"c"],"text":"report on the north field\nsample","min_total_earned":84});
+        assert_eq!(maker.call("give_many", pay)["status"], "paid");
+        for _ in 0..5 {
+            add("day");
+        }
+        let before = ledger(&d);
+        let mut peer = Agent::open_as(&d.0, "p");
+        let mut read = |name: &str, args: Value| {
+            let t = tools.iter().find(|t| t["name"] == name).unwrap();
+            let form = &t["_meta"][LINKS]["_links"]["form"];
+            assert_eq!(form["method"], "tools/call");
+            let mut params = form["params"].clone();
+            assert_eq!(params["name"], name);
+            params["arguments"] = args;
+            peer.request("tools/call", params)["structuredContent"].clone()
+        };
+        let receipts = read("receipts", json!({"ids":ids,"revision":"latest"}));
+        assert!(receipts["revision"].is_string() && receipts["next_cursor"].is_null());
+        let activity = read("activity", json!({"payers":["p"],"with_balances":true,"revision":receipts["revision"]}));
+        assert_eq!(activity["revision"], receipts["revision"]);
+        assert_eq!(activity["rows"], json!([[2, 90, 0, 0, 135]]));
+        assert_eq!(receipts["positions"], expected);
+        assert_eq!(receipts["rows"], json!([[45, 3, 42, 0, 42, 0]]));
+        assert_eq!(ledger(&d), before);
+    }
+}

@@ -1,4 +1,3 @@
-#[cfg(test)]
 use super::navigation;
 use super::{Revision, Tool, Value, json, write_reply};
 use serde::Serialize;
@@ -55,7 +54,7 @@ impl Links<'_> {
     // An object without its last brace.
     fn write(&self, out: &mut impl Write, tool: Option<&Tool>) -> io::Result<()> {
         out.write_all(br#"{"io.github.kimjooyoon/links":{"_links":{"#)?;
-        if let Some(t) = tool {
+        let names = if let Some(t) = tool {
             if !t.3 || t.0 == "complain" {
                 out.write_all(br#""form":{"href":"wtn:tool/"#)?;
                 out.write_all(t.0.as_bytes())?;
@@ -69,18 +68,34 @@ impl Links<'_> {
                     out.write_all(br#""}},"#)?;
                 }
             }
+            if let Some(reads) = navigation::recovery_reads(t.0) {
+                out.write_all(br#""reconcile":"#)?;
+                self.selector(out, reads)?;
+                out.write_all(b",")?;
+            }
             out.write_all(br#""self":"#)?;
+            std::slice::from_ref(&t.0)
         } else {
             out.write_all(br#""catalog":"#)?;
-        }
+            &[]
+        };
+        self.selector(out, names)?;
+        out.write_all(b"}}")
+    }
+
+    fn selector(&self, out: &mut impl Write, names: &[&str]) -> io::Result<()> {
         out.write_all(br#"{"href":"wtn:tools","method":"tools/list","params":{"_meta":"#)?;
         self.session(out)?;
-        if let Some(t) = tool {
+        if let Some((first, rest)) = names.split_first() {
             out.write_all(br#","io.github.kimjooyoon/toolNames":[""#)?;
-            out.write_all(t.0.as_bytes())?;
+            out.write_all(first.as_bytes())?;
+            for name in rest {
+                out.write_all(br#"",""#)?;
+                out.write_all(name.as_bytes())?;
+            }
             out.write_all(br#""]"#)?;
         }
-        out.write_all(b"}}}}}")
+        out.write_all(b"}}}")
     }
 }
 

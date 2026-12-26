@@ -404,9 +404,19 @@ fn call(slot: Option<usize>, name: &str, args: Value) -> Value {
     link
 }
 
+pub(super) fn recovery_reads(name: &str) -> Option<&'static [&'static str]> {
+    match name {
+        "leave_fund" => Some(&["receipts", "activity"]),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 pub(super) fn tool_meta(name: &str, read: bool, slot: Option<usize>) -> Value {
     let mut links = json!({"self":catalog(slot,&[name])});
+    if let Some(reads) = recovery_reads(name) {
+        links["reconcile"] = catalog(slot, reads);
+    }
     if read || name == "complain" {
         let mut form = call(slot, name, json!({}));
         form["inputSchema"] = json!("#/inputSchema");
