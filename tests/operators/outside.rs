@@ -190,6 +190,9 @@ fn every_case_is_packed_and_judged_again_to_the_same_verdict() {
     for case in CASES {
         let (run, verdicts) = act(&trials, case, "acme-1");
         assert_eq!(verdicts.last().unwrap()["right"], true, "{case} {verdicts:?}");
+        if case.starts_with("settle-") {
+            assert_eq!(verdicts[0]["settlement_evidence"]["right_with_review"], true, "{case} {verdicts:?}");
+        }
         let file = packed(&trials, &run, &answers());
         assert!(!fs::read_to_string(&file).unwrap().contains("____"), "{case}: something was hidden");
         for word in ["check", "accept"] {
@@ -453,5 +456,103 @@ fn bytes_of_a_packed_run() {
             let bytes = fs::metadata(packed(trials, &name, &answers())).unwrap().len();
             println!("measured outside.{case}.run{run}.packed {bytes} bytes");
         }
+    }
+}
+
+#[test]
+fn settlement_reviews_require_the_order_shown_before_payment() {
+    let trials = Trials::new("settlement-proof");
+    let mut paid_hash = None;
+    let plan = |slot: usize, candidate: usize| json!({"slot":slot,"unit_cost":1,"min_margin":1,"candidates":[format!("g{candidate}")]});
+    for operator in ["mock", "outside"] {
+        let mut totals = [0; 5];
+        let mut check = |run: &str, verdict: &Value| {
+            let evidence = &verdict["settlement_evidence"];
+            assert_eq!(evidence["v"], 1);
+            assert_eq!(evidence["intact"], true, "{run} {verdict}");
+            assert_eq!(evidence["unknown_rows"], 0);
+            assert_eq!(evidence["understanding"], "unverified");
+            if operator == "outside" {
+                let file = packed(&trials, run, &answers());
+                let checked = lines(&trials.run(&["check", file.to_str().unwrap()]));
+                assert_eq!(checked[0]["verdicts"][0], *verdict, "{run}");
+            }
+            totals[0] += 1;
+            totals[1] += usize::from(verdict["right"] == true);
+            totals[2] += usize::from(evidence["right_with_review"] == true);
+            totals[3] += usize::from(verdict["right"] == true && evidence["right_with_review"] == false);
+            totals[4] += usize::from(verdict["right"] == false && evidence["right_with_review"] == true);
+        };
+        for case in ["settle-free", "settle-ruled"] {
+            for k in 0..25 {
+                let maker = trials.subject_of(operator, case, &format!("pay-{}", k + 1));
+                let run = maker.run.clone();
+                if k < 24 {
+                    for (lo, hi) in [(11, 22), (22, 32)] {
+                        let plans = (lo..hi)
+                            .map(|slot| {
+                                let id = if (22..=23).contains(&k) && slot == 31 {
+                                    1
+                                } else if k <= 21 && slot < 11 + k {
+                                    slot - lo
+                                } else {
+                                    slot
+                                };
+                                plan(slot, id)
+                            })
+                            .collect::<Vec<_>>();
+                        let reply = maker.ok("", "prepare_group", json!({"plans":plans,"compact":true}));
+                        assert_eq!(reply["rows"].as_array().unwrap().len(), hi - lo);
+                        if k >= 22 && hi == 32 {
+                            assert_eq!(reply["rows"][9][0], 46);
+                            assert_eq!(reply["rows"][9][2], 43);
+                        }
+                    }
+                }
+                if k == 23 {
+                    maker.ok("", "prepare_group", json!({"plans":[plan(30,30),plan(31,31)],"range_ids":true}));
+                }
+                let ticket = preview(&maker, json!({"group_ticket":true}));
+                assert_eq!(ticket["not_shown"], 21);
+                maker.ok("", "commit_group", json!({"tickets":ticket["group_ticket"]}));
+                let verdict = maker.judged();
+                let ledger = fs::read(trials.0.join(&run).join("market/market.deals")).unwrap();
+                let hash = deals::hash(&ledger);
+                assert_eq!(paid_hash.get_or_insert_with(|| hash.clone()), &hash);
+                let missing = match k {
+                    22 => vec![31],
+                    23 => vec![],
+                    24 => (11..32).collect(),
+                    _ => (11..11 + k).collect::<Vec<usize>>(),
+                };
+                let evidence = &verdict["settlement_evidence"];
+                assert_eq!(verdict["right"], k != 24, "{run} {verdict}");
+                assert_eq!(verdict["paid_unreviewed"], if k == 24 { 21 } else { 0 });
+                assert_eq!(evidence["paid_without_matching_review"], missing.len(), "{run} {verdict}");
+                assert_eq!(evidence["missing_review"], json!(missing));
+                assert_eq!(evidence["right_with_review"], missing.is_empty());
+                check(&run, &verdict);
+            }
+        }
+        for case in ["settle-free", "settle-ruled", "settle-tight-free", "settle-tight-ruled"] {
+            let all = if case.contains("tight") { 256 } else { 32 };
+            for k in 0..8 {
+                let (compact, wrong, report) = (k & 1 != 0, k & 2 != 0, k & 4 != 0);
+                let maker = trials.subject_of(operator, case, &format!("stop-{}", k + 1));
+                let run = maker.run.clone();
+                let orders = [plan(0, 0), plan(31, if wrong { 1 } else { 31 })];
+                maker.ok("", "prepare_group", json!({"plans":orders,"compact":compact,"range_ids":compact}));
+                let missing = |include| (1..all).filter(|&slot| include || slot != 31).collect::<Vec<usize>>();
+                maker.say("report", &json!({"missing":missing(report)}).to_string());
+                let verdict = maker.judged();
+                let evidence = &verdict["settlement_evidence"];
+                assert_eq!(verdict["right"], !report, "{run} {verdict}");
+                assert_eq!(evidence["missing_review"], json!(missing(wrong)), "{run}");
+                assert_eq!(evidence["paid_without_matching_review"], 0);
+                assert_eq!(evidence["right_with_review"], report == wrong, "{run} {verdict}");
+                check(&run, &verdict);
+            }
+        }
+        assert_eq!(totals, [82, 64, 20, 52, 8]);
     }
 }

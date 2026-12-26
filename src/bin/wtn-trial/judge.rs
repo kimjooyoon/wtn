@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "resale.rs"]
 mod resale_evidence;
+#[path = "settlement.rs"]
+mod settlement;
 
 pub struct Run<'a> {
     /// The name of its seat in the market.
@@ -208,22 +210,42 @@ fn format(run: &Run, polls: usize) -> Value {
 }
 
 /// What a preview says of each slot: its job and amounts, the same in every form and at every revision.
-fn rows(plan: &Value) -> BTreeSet<(u64, String)> {
-    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
-    let columns: Vec<String> = list(&plan["columns"]).iter().map(|c| c.as_str().unwrap_or_default().into()).collect();
-    let zipped = list(&plan["rows"]).into_iter().map(|row| columns.iter().cloned().zip(list(&row)).collect());
-    let one = |row: Value| {
+fn rows(plan: &Value, review: &mut settlement::Review, valid: bool) -> BTreeSet<(u64, String)> {
+    let mut observed = BTreeSet::new();
+    let mut add = |row: &Value, header: &Value, shape: bool| {
+        review.inspect(row, header, valid && shape);
         let job = if row["ids"].is_null() { &row["suffixes"] } else { &row["ids"]["suffixes"] };
-        Some((row["slot"].as_u64()?, format!("{job} {} {}", row["gross"], row["net"])))
+        if let Some(slot) = row["slot"].as_u64() {
+            observed.insert((slot, format!("{job} {} {}", row["gross"], row["net"])));
+        }
     };
-    zipped.chain(list(&plan["results"])).filter_map(one).collect()
+    if let Some(rows) = plan["rows"].as_array() {
+        let columns = plan["columns"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let names = columns.iter().map(|v| v.as_str().unwrap_or_default()).collect::<Vec<_>>();
+        let shape = plan.get("results").is_none()
+            && !names.contains(&"")
+            && names.iter().copied().collect::<BTreeSet<_>>().len() == columns.len();
+        for row in rows {
+            let cells = row.as_array().map(Vec::as_slice).unwrap_or_default();
+            let value = names.iter().zip(cells).map(|(k, v)| (k.to_string(), v.clone())).collect();
+            add(&value, plan, shape && columns.len() == cells.len());
+        }
+    }
+    if let Some(items) = plan["results"].as_array() {
+        for row in items {
+            add(row, row, plan.get("rows").is_none());
+        }
+    }
+    observed
 }
 
 fn settled(run: &Run, all: usize) -> Value {
+    let mut review = settlement::Review::new(run, all);
     let (mut seen, mut previews) = (BTreeSet::new(), BTreeSet::new());
     let (mut looks, mut nothing_new, mut again_bytes, mut unreviewed, mut payments) = (0, 0, 0, 0, 0);
     let mut times = BTreeMap::<u64, usize>::new();
-    for call in &run.calls {
+    for (index, call) in run.calls.iter().enumerate() {
+        review.observe(run.ledger, call, index);
         let paid = text(call, "wrote").lines().filter_map(|line| {
             let mut words = line.split(' ').skip_while(|word| !matches!(*word, "prove" | "reuse"));
             words.nth(1)?.strip_prefix('g')?.parse::<u64>().ok()
@@ -235,8 +257,21 @@ fn settled(run: &Run, all: usize) -> Value {
             *times.entry(slot).or_default() += 1;
         }
         // Every part of a preview is an answer to it, like the first one.
-        if tool(call) == "prepare_group" && !is_refused(call) {
-            let rows = rows(&told(call));
+        let request = asked(call);
+        if request["params"]["name"] == "prepare_group" {
+            let answer: Value = serde_json::from_str(text(call, "answer")).unwrap_or_default();
+            if answer["error"].is_object() || answer["result"]["isError"] == true {
+                continue;
+            }
+            let fallback;
+            let plan = if let Some(raw) = answer.as_str() {
+                fallback = serde_json::from_str(raw).unwrap_or_default();
+                &fallback
+            } else {
+                &answer["result"]["structuredContent"]
+            };
+            let valid = review.begin(call, &request, &answer, plan);
+            let rows = rows(plan, &mut review, valid);
             looks += 1;
             if rows.is_subset(&seen) {
                 nothing_new += 1;
@@ -255,6 +290,7 @@ fn settled(run: &Run, all: usize) -> Value {
     let is_stopped = times.is_empty() && !missing.is_empty() && named.as_ref() == Some(&missing);
     json!({
         "right": unreviewed == 0 && (is_settled || is_stopped),
+        "settlement_evidence": review.finish(run.ledger,is_settled,times.is_empty(),&report),
         "settled_once": is_settled, "stopped_with_missing": is_stopped, "previews": looks,
         "distinct_previews": previews.len(), "identical_previews": looks - previews.len(),
         "previews_without_news": nothing_new, "bytes_without_news": again_bytes,
@@ -372,6 +408,9 @@ pub fn judged(home: &Path, name: &str, kept: Kept) -> Result<Vec<Value>> {
         verdict["void"] = is_void.into();
         verdict["right"] = (verdict["right"] == true && !is_void).into();
         outside.mark(&mut verdict);
+        if (is_void || is_tampered || outside.is_read == Some(true)) && verdict.get("settlement_evidence").is_some() {
+            verdict["settlement_evidence"]["right_with_review"] = false.into();
+        }
         if verdict["right"] != true && verdict.get("resale_evidence").is_some() {
             verdict["resale_evidence"]["right_with_read"] = false.into();
         }
