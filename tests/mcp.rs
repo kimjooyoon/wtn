@@ -1396,6 +1396,63 @@ fn reads_page_by_utf8_bytes_and_reset_indexes_for_each_suffix() {
 }
 
 #[test]
+fn same_text_indexes_only_visible_literals_on_each_page() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-visible-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let mut data = String::from("deposit p 100\ndeposit x 100\n");
+    let proof = deals::hash("가".as_bytes());
+    for (id, payer, price) in [("first", "p", 10), ("other", "x", 10), ("own", "p", 20)] {
+        data += &format!("offer {id} {payer} {price} sha256-{proof}\nprove {id} maker eab080\n");
+    }
+    data += &format!(
+        "offer copy p 10 sha256-{proof}\nreuse copy maker own\noffer diff p 10 sha256-{}\nprove diff maker 30\n",
+        deals::hash(b"0")
+    );
+    let path = dir.0.join("market.deals");
+    fs::write(&path, &data).unwrap();
+    let ids = ["missing", "first", "other", "own", "diff", "copy", "other", "first"];
+    let calls = vec![
+        ("reads", json!({"ids": ids})),
+        ("reads", json!({"ids": ids, "same_text":false})),
+        ("reads", json!({"ids": ids, "same_text":true})),
+        ("claims", json!({"ids": ids, "include_text":true})),
+        ("claims", json!({"ids": ids, "include_text":true, "same_text":true})),
+        ("reads", json!({"ids":["first","own","copy"],"same_text":true,"max_bytes":9})),
+        ("reads", json!({"ids":["copy","own"],"same_text":true,"max_bytes":9})),
+        ("reads", json!({"ids":["first"],"same_text":1})),
+        ("claims", json!({"ids":ids,"same_text":true})),
+    ];
+    let replies = session(&dir.0, &["--as", "p"], calls);
+    let result = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(result(0), result(1));
+    assert_eq!(result(0)["items"][3], "가");
+    assert_eq!(result(0)["items"][5], 3);
+    let mut expected = result(0).clone();
+    expected["items"][3] = json!(1);
+    expected["items"][5] = json!(1);
+    assert_eq!(result(2), &expected);
+    assert_eq!(result(2)["items"][2]["withheld"], "not_paid");
+    assert_eq!(result(2)["items"][6]["withheld"], "not_paid");
+    assert_eq!(result(2)["items"][4], "0");
+    let mut claims = result(3).clone();
+    claims["items"][3]["text"] = json!(1);
+    claims["items"][5]["text"] = json!(1);
+    assert_eq!(result(4), &claims);
+    assert_eq!(result(4)["items"][3]["paid"]["gross"], 20);
+    assert_eq!(result(5), &json!({"items":["가",0],"next_index":2}));
+    assert_eq!(result(6), &json!({"items":["가",0],"next_index":null}));
+    assert_eq!(replies[7]["error"]["code"], -32602);
+    assert!(result(8)["items"].as_array().unwrap().iter().all(|row| row.get("text").is_none()));
+    let other = session(&dir.0, &["--as", "x"], vec![("reads", json!({"ids":ids,"same_text":true}))]);
+    let items = &other[0]["result"]["structuredContent"]["items"];
+    assert_eq!(items[1]["withheld"], "not_paid");
+    assert_eq!(items[2], "가");
+    assert_eq!(items[3]["withheld"], "not_paid");
+    assert_eq!(items[6], 2);
+    assert_eq!(fs::read_to_string(path).unwrap(), data);
+}
+
+#[test]
 fn claims_can_pair_status_and_delivery_on_one_page() {
     let dir = Sandbox(std::env::temp_dir().join(format!("wtn-claim-text-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
