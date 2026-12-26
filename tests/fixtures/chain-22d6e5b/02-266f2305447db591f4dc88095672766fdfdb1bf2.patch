@@ -1,0 +1,15 @@
+diff --git a/src/bin/wtn-chain/breaktests.rs b/src/bin/wtn-chain/breaktests.rs
+index 1178ab051b439ac174aa3ab58363ed5c9a257667..708d95587946dc3b5e9c1bc665a0045c80aef1a7 100644
+--- a/src/bin/wtn-chain/breaktests.rs
++++ b/src/bin/wtn-chain/breaktests.rs
+@@ -863,6 +863,10 @@ fn folder_round(round: u64, dice: &mut Dice) -> [u64; 6] {
+                     Err(why) if only_work => {
+                         // The second of two commits comes too late.
+                         let code = why["error"].as_str().unwrap();
++                        if code == "not_covered" {
++                            let whole = call(&world.node, words, "").map_err(|why| why["error"].clone());
++                            assert_eq!(whole.err(), Some(json!("not_covered")), "only the damaged node refuses {words} {told:?}");
++                        }
+                         if !matches!((words, code), ("commit" | "vote", "other_height_or_parent")) {
+                             counts[2] += 1;
+                             let told: Vec<_> = told.iter().map(|all| all.split(' ').take(2).collect::<Vec<_>>().join(" ")).collect();

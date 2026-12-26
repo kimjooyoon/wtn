@@ -1,0 +1,135 @@
+diff --git a/src/bin/wtn-chain/breaktests.rs b/src/bin/wtn-chain/breaktests.rs
+index dc2fb3053e393f4c1b11691376d0e2cdce8c3011..1178ab051b439ac174aa3ab58363ed5c9a257667 100644
+--- a/src/bin/wtn-chain/breaktests.rs
++++ b/src/bin/wtn-chain/breaktests.rs
+@@ -8,7 +8,7 @@ use lines::{Signer as By, Text, events};
+ use sha2::{Digest, Sha256};
+
+ use super::*;
+-use crate::light::Start;
++use crate::light::{Evidence, Start};
+
+ fn env(name: &str, or: u64) -> u64 {
+     std::env::var(name).ok().and_then(|n| n.parse().ok()).unwrap_or(or)
+@@ -1113,3 +1113,121 @@ fn odd_folders() {
+         let _ = fs::set_permissions(mine.join("work"), fs::Permissions::from_mode(0o700));
+     }
+ }
++
++/// Votes of validators who sign once per height, and of a few who sign all, put together in any way.
++#[test]
++fn evidence_of_any_kind() {
++    let (mut told, mut refused, mut honest) = (0u64, std::collections::BTreeMap::<String, u64>::new(), 0u64);
++    for round in 0..env("BREAK_ROUNDS", 3000) {
++        let mut dice = Dice::for_round(round + env("BREAK_OFFSET", 0));
++        let count = 1 + dice.roll(7) as usize;
++        let keys: Vec<_> = (0..count).map(|i| secret(&format!("evidence {i}"))).collect();
++        let genesis = |state: &str| Genesis {
++            validators: keys.iter().map(public_hex).collect(),
++            roots: Default::default(),
++            fixed: None,
++            state: Some(state.into()),
++        };
++        let chain = Chain::new(genesis(STATE)).unwrap();
++        // The first `bad` sign whatever they are asked for, each other one a single head.
++        let bad = dice.roll(count as u64 + 1) as usize;
++        let certificate = |height: u64, n: u64| Block {
++            height,
++            parent: deals::hash(b"parent"),
++            state: Some(State { genesis: chain.id.clone(), needs: (n, "0".repeat(64)), deals: "0".repeat(64) }),
++            events: deals::hash(&n.to_le_bytes()),
++            votes: vec![],
++        };
++        let mut pair = [certificate(3, 0), certificate(3, 1)];
++        let ids = [pair[0].id().unwrap(), pair[1].id().unwrap()];
++        let votes_of = |id: &str, key: &SigningKey| (public_hex(key), lines::to_hex(&key.sign(id.as_bytes()).to_bytes()));
++        for (i, key) in keys.iter().enumerate() {
++            let one = dice.roll(2) as usize;
++            for at in 0..2 {
++                if (i < bad || at == one) && dice.roll(8) > 0 {
++                    pair[at].votes.push(votes_of(&ids[at], key));
++                }
++            }
++        }
++        for _ in 0..dice.roll(3) {
++            let at = dice.roll(2) as usize;
++            let votes = pair[at].votes.len() as u64;
++            match dice.roll(8) {
++                0 if votes > 0 => {
++                    let again = pair[at].votes[dice.roll(votes) as usize].clone();
++                    pair[at].votes.push(again);
++                }
++                1 if votes > 0 => {
++                    // One validator twice, written in another way.
++                    let (who, vote) = pair[at].votes[dice.roll(votes) as usize].clone();
++                    pair[at].votes.push((who.to_uppercase(), vote));
++                }
++                2 if votes > 0 => {
++                    let of = dice.roll(votes) as usize;
++                    pair[at].votes[of].1 = pair[at].votes[of].1.to_uppercase();
++                }
++                3 => {
++                    let more = pair[1 - at].votes.clone();
++                    pair[at].votes.extend(more);
++                }
++                4 => pair[at].votes.push(votes_of(&ids[at], &secret("nobody"))),
++                5 => pair[at].height += 1,
++                6 => pair[at].state.as_mut().unwrap().needs.0 += 1,
++                _ => pair[at] = serde_json::from_str(&serde_json::to_string(&pair[1 - at]).unwrap()).unwrap(),
++            }
++        }
++        // By itself: whose votes are really for what this says.
++        let voters = pair.each_ref().map(|one| {
++            let id = one.id().unwrap();
++            let is_vote = |key: &&SigningKey| one.votes.contains(&votes_of(&id, key));
++            (id.clone(), keys.iter().filter(is_vote).map(public_hex).collect::<std::collections::BTreeSet<_>>())
++        });
++        let is_fault = pair[0].height == pair[1].height
++            && voters[0].0 != voters[1].0
++            && voters.iter().all(|(_, who)| 3 * who.len() > 2 * count);
++        let evidence = serde_json::to_string(&Evidence { genesis: genesis(STATE), certificates: pair }).unwrap();
++        match call("-", &format!("judge {}", chain.id), &evidence) {
++            Ok(said) => {
++                assert!(is_fault, "evidence of nothing: {evidence}");
++                let both: std::collections::BTreeSet<_> =
++                    value(Ok(said))["both"].as_array().unwrap().iter().map(|who| who.as_str().unwrap().to_string()).collect();
++                assert_eq!(both, voters[0].1.intersection(&voters[1].1).cloned().collect());
++                assert!(3 * both.len() > count && bad > 0, "honest validators are accused");
++                told += 1;
++            }
++            Err(why) => {
++                *refused.entry(format!("{} fault={is_fault}", why["error"].as_str().unwrap())).or_default() += 1;
++                honest += u64::from(3 * bad <= count);
++            }
++        }
++    }
++    println!("found evidence: told={told} refused={refused:?} with_at_most_a_third_bad={honest}");
++}
++
++#[test]
++#[ignore = "a measurement"]
++fn many_faults() {
++    let mut world = World::new("faults");
++    world.add("deposit u0 5000");
++    world.commit();
++    for (count, height) in [(0, 0), (100, 10), (1000, 1000), (5000, 10_000)] {
++        for n in 0..count {
++            let pair = [0u64, 1].map(|m| {
++                let state = Some(State { genesis: world.chain.id.clone(), needs: (m, "0".repeat(64)), deals: "0".repeat(64) });
++                let mut one = Block { height: height + n, parent: "0".repeat(64), state, events: "0".repeat(64), votes: vec![] };
++                let id = one.id().unwrap();
++                one.votes = world.validators.iter().map(|key| (public_hex(key), lines::to_hex(&key.sign(id.as_bytes()).to_bytes()))).collect();
++                one
++            });
++            let evidence = Evidence { genesis: world.chain.genesis.clone(), certificates: pair };
++            fs::write(world.node.join(format!("{}.fault", height + n)), serde_json::to_vec(&evidence).unwrap()).unwrap();
++        }
++        let took = ms(|| _ = call(&world.node, "status", "").unwrap());
++        let foreign = files(&world.node).len();
++        println!("measured status with {count} more faults, {foreign} files: {took:.1} ms");
++    }
++    for n in 0..100_000 {
++        fs::write(world.node.join(format!("foreign{n}")), "").unwrap();
++    }
++    println!("measured status with 100000 foreign files more: {:.1} ms", ms(|| _ = call(&world.node, "status", "").unwrap()));
++}
