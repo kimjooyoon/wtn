@@ -1,9 +1,6 @@
 # Mistakes in the chain, one at a time: some test has to notice each of them. Many schedules of its rounds. And what it costs.
 name: chain
 on:
-  push:
-    branches: ['work/**']
-    paths: ['src/bin/wtn-chain.rs', 'src/bin/wtn-chain/**', 'spec/chain-attacks.txt', '.github/workflows/chain.yml', 'Cargo.lock']
   workflow_dispatch:
 permissions:
   contents: read

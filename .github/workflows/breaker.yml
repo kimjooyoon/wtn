@@ -1,0 +1,40 @@
+# The adversary of the chain with rounds. This branch is never merged.
+name: breaker
+on:
+  push:
+    branches: [work/agent-rounds-breaker]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: true
+jobs:
+  breaker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 175
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix:
+        what: [model 3 4, model 3 5, model 4 2, model 4 3, model 4 4, model 5 2, model 5 3, model 6 2, model 6 3, model 7 2, model 7 3,
+          forks 3, forks 4, kills 0, kills 1, kills 2, kills 3, kills 4, kills 5, kills 6, kills 7, plays 1, plays 2, plays 3, plays 4, rest 0]
+    env:
+      WHAT: ${{ matrix.what }}
+      BREAK_MOST: "250000000"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: |
+          cargo test --locked --release --bin wtn-chain --no-run 2>&1 | tee build.txt
+          unit="$PWD/$(sed -nE 's/.*unittests src\/bin\/wtn-chain.rs \((.*)\)/\1/p' build.txt)"
+          mkdir -p /dev/shm/t && export TMPDIR=/dev/shm/t
+          read -r what a b <<< "$WHAT"
+          at() { "$unit" "tests::breaker::$1" --ignored --nocapture --test-threads 1 2>&1 | grep -v 'goes on by\|: damaged_rounds$' | cut -c1-3000; return "${PIPESTATUS[0]}"; }
+          case $what in
+            model) BREAK_COUNT=$a BREAK_ROUNDS=$b at model::held_no_order ;;
+            forks) BREAK_ROUNDS=$a BREAK_FORKS=40000 at model::held_each_fork ;;
+            kills) BREAK_PART=$a BREAK_PARTS=8 at kills::held_two_ends ;;
+            plays) BREAK_FIRST=${a}00000000 BREAK_PLAYS=9999999 BREAK_SECONDS=6000 at soup::held_one_good_round ;;
+            rest) for t in broken seen soup::held_readers soup::held_no_label soup::seen kills::held_no_damage; do at $t; done ;;
+          esac

@@ -13,6 +13,9 @@ use super::*;
 #[path = "roundtests.rs"]
 mod rounded;
 
+#[path = "breaker.rs"]
+mod breaker;
+
 thread_local! {
     static MARKS: Cell<u64> = const { Cell::new(0) };
     /// At which place a call of this thread ends as if the process had, for tests with many calls.
