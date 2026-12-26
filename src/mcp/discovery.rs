@@ -214,6 +214,17 @@ fn graph_covers_the_live_tools_and_their_write_scope() {
         if let Some(op) = node["op"].as_str().filter(|s| s.starts_with("mcp.")) {
             assert_eq!(expected.remove(id), Some(op), "{id}");
             assert!(inputs.contains("mcp"), "{id}");
+            let anchors = |field: &str| node[field].as_array().into_iter().flatten().filter_map(Value::as_str);
+            assert!(
+                anchors("src").any(|anchor| anchor.split_once('#').is_some_and(|(path, item)| {
+                    path.starts_with("src/mcp/")
+                        && !path.starts_with("src/mcp/tools")
+                        && !path.ends_with("/schema.rs")
+                        && !item.starts_with("const ")
+                })),
+                "{id} lacks an MCP implementation anchor"
+            );
+            assert!(anchors("test").any(|anchor| anchor.contains("#fn ")), "{id} lacks a regression test anchor");
             if op == "mcp.write" {
                 assert!(inputs.contains("actor") || inputs.contains("sponsor"), "{id}");
             }
