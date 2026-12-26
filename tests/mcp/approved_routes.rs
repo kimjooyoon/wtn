@@ -30,6 +30,9 @@ fn selected_supply_preserves_funding_and_requires_a_current_review() {
             let current = call(&mut buyer, "quotes", pick.clone());
             let winner = &current["structuredContent"]["winner"];
             assert_eq!(winner["offers"], bound["structuredContent"]["winner"]["offers"]);
+            if search {
+                assert_ne!(winner["quote_id"], bound["structuredContent"]["winner"]["quote_id"]);
+            }
             assert_eq!(winner["offers"], json!(["offer n.pair ann 4 bob", "offer n.convert ann 2 cy"]), "{current}");
             assert_eq!(winner["cost"], 6);
             assert_eq!(winner["stake"], 6);
