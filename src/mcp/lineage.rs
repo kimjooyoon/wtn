@@ -619,24 +619,61 @@ pub(super) fn reuse_checks(m: &mut Market, args: &Value) -> Result<Value, String
     let text = if is_given { body(m.deals.read()?, args, None)? } else { None };
     let hash = text.map_or_else(|| version.body.clone(), |text| deals::hash(text.as_bytes()));
     let all = lineage.versions.iter().flat_map(|(v, records)| records.iter().map(move |r| (v, r)));
-    let ran: Vec<_> = all.filter(|(_, r)| matches!(r.scope, "proved" | "tested" | "failed")).collect();
-    let items = conditions.iter().map(|condition| {
-        let parts = condition.terms.parts(&hash);
-        let changed = |v: &Version, r: &Record| -> Vec<&str> {
-            let old = r.terms.parts(&v.body);
-            parts.iter().zip(old).filter(|(new, old)| *new != old).map(|(new, _)| new.0).collect()
+    let ran = all.filter(|(_, r)| matches!(r.scope, "proved" | "tested" | "failed"));
+    let requested = (conditions.len() > 1)
+        .then(|| conditions.iter().enumerate().map(|(i, c)| (c.terms.condition(), i)).collect::<HashMap<_, _>>());
+    let keys: Vec<_> = conditions.iter().map(|c| c.terms.key(&hash)).collect();
+    let mut exact: Vec<Option<(&Version, &Record)>> = vec![None; conditions.len()];
+    for (v, r) in ran.clone() {
+        let index = match &requested {
+            Some(map) => map.get(&r.terms.condition()).copied(),
+            None if conditions.is_empty() => break,
+            None => Some(0),
         };
-        let closest = ran
-            .iter()
-            .enumerate()
-            .min_by_key(|(at, (v, r))| (changed(v, r).len(), r.name != condition.name, std::cmp::Reverse(*at)));
-        let key = condition.terms.key(&hash);
-        let Some((_, (v, r))) = closest else {
+        if let Some(i) = index
+            && r.terms.parts(&v.body) == conditions[i].terms.parts(&hash)
+            && (r.name == conditions[i].name || exact[i].is_none_or(|(_, old)| old.name != conditions[i].name))
+        {
+            exact[i] = Some((v, r));
+        }
+    }
+    let mut scopes: HashMap<_, _> =
+        keys.iter().zip(&exact).filter_map(|(key, hit)| hit.map(|(_, r)| (key.as_str(), r.scope))).collect();
+    if let Some(&first) = scopes.values().next() {
+        let shared = scopes.values().all(|s| *s == first).then_some(first);
+        for (v, r) in ran.clone().filter(|(_, r)| Some(r.scope) != shared) {
+            if let Some(scope) = scopes.get_mut(r.terms.key(&v.body).as_str())
+                && *scope != r.scope
+            {
+                *scope = "conflict";
+            }
+        }
+    }
+    let items = conditions.iter().enumerate().map(|(i, condition)| {
+        let key = &keys[i];
+        let parts = condition.terms.parts(&hash);
+        let closest = exact[i].or_else(|| {
+            let mut best = None;
+            let mut rank = (usize::MAX, true);
+            for (v, r) in ran.clone().rev() {
+                let count = parts.iter().zip(r.terms.parts(&v.body)).filter(|(new, old)| *new != old).count();
+                let score = (count, r.name != condition.name);
+                if score < rank {
+                    best = Some((v, r));
+                    rank = score;
+                    if rank == (1, false) {
+                        break;
+                    }
+                }
+            }
+            best
+        });
+        let Some((v, r)) = closest else {
             return json!({"name":condition.name,"key":key,"reuse":false,"changed":["unrecorded"]});
         };
-        let mut changed = changed(v, r);
-        let mut same = ran.iter().filter(|(v, other)| other.terms.key(&v.body) == key);
-        if changed.is_empty() && !same.all(|(_, other)| other.scope == r.scope) {
+        let mut changed: Vec<_> =
+            parts.iter().zip(r.terms.parts(&v.body)).filter_map(|(new, old)| (*new != old).then_some(new.0)).collect();
+        if changed.is_empty() && scopes.get(key.as_str()) != Some(&r.scope) {
             changed.push("conflict");
         }
         json!({"name":condition.name,"key":key,"reuse":changed.is_empty(),"changed":changed,

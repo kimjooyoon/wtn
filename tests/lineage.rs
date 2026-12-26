@@ -103,6 +103,91 @@ fn only_what_changed_is_checked_again_and_a_display_name_changes_no_key() {
 }
 
 #[test]
+fn reuse_resolves_ties_before_and_after_a_merge_in_request_order() {
+    let market = Market::new("reuse-rank", "");
+    let mut maker = Agent::new(&market.0, &["--as", "ann"]);
+    let text = "case 1 => blue\ncase 2 => blue";
+    let good = |name: &str| json!({"name":name,"input":"1","check":RULE});
+    let bad = json!({"name":"red","input":"2","check":"has red"});
+    let a = record(&mut maker, "a", &[], text, json!([good("first"), bad]));
+    let b = record(&mut maker, "b", &["a"], text, json!([good("next")]));
+    let c = record(&mut maker, "c", &["a"], text, json!([good("last")]));
+    record(&mut maker, "left", &["b", "c"], text, json!([]));
+    record(&mut maker, "right", &["c", "b"], text, json!([]));
+    record(&mut maker, "empty", &[], text, json!([]));
+    let mut reader = Agent::new(&market.0, &[]);
+    let files = || (needs(&market), fs::read(market.0.join("market.deals")).unwrap());
+    let before = files();
+    for id in ["left", "right"] {
+        for (name, picked) in [("first", &a), ("next", &b), ("unknown", &c)] {
+            let mut wanted = good(name);
+            wanted["input"] = json!(" 1 ");
+            for policy in ["tested", "proved"] {
+                wanted["policy"] = json!(policy);
+                let page = reader.ok("reuse_checks", json!({"id":id,"conditions":[bad,wanted]}));
+                let (fail, hit) = (&page["items"][0], &page["items"][1]);
+                assert_eq!(fail["closest"]["record"], a["items"][1]["record"]);
+                assert_eq!(fail["closest"]["scope"], "failed");
+                assert_eq!(fail["reuse"], true);
+                assert_eq!(hit["closest"]["record"], picked["items"][0]["record"]);
+                assert_eq!(hit["changed"], if policy == "tested" { json!([]) } else { json!(["policy"]) });
+            }
+        }
+    }
+    let missing = reader.ok("reuse_checks", json!({"id":"empty","conditions":[bad]}));
+    assert_eq!(missing["items"][0]["changed"], json!(["unrecorded"]));
+    let mut other = good("first");
+    other["input"] = json!("3");
+    other["check"] = json!(OTHER);
+    other["policy"] = json!("proved");
+    other["environment"] = json!("lab");
+    let page = reader.ok("reuse_checks", json!({"id":"left","text":"new","conditions":[other]}));
+    assert_eq!(page["items"][0]["changed"], json!(["body", "input", "checker", "environment", "policy"]));
+    assert_eq!(page["items"][0]["closest"]["record"], a["items"][0]["record"]);
+    let duplicate = json!({"id":"right","conditions":[good("first"),good("next")]});
+    assert!(refused(&mut reader, "reuse_checks", duplicate).contains("same check and input twice"));
+    assert_eq!(files(), before);
+}
+
+#[test]
+fn reuse_keeps_conflicting_scopes_in_their_own_ancestry() {
+    let market = Market::new("reuse-conflict", "");
+    let mut maker = Agent::new(&market.0, &["--as", "ann"]);
+    let mut reader = Agent::new(&market.0, &[]);
+    let query = |name: &str, input: &str| json!({"name":name,"input":input,"check":RULE,"environment":"lab"});
+    let declare = |name: &str, input: &str, scope: &str| {
+        let mut c = query(name, input);
+        c["scope"] = json!(scope);
+        c["evidence"] = json!(deals::hash(scope.as_bytes()));
+        c
+    };
+    let one =
+        record(&mut maker, "one", &[], "x", json!([declare("known", "1", "tested"), declare("bad", "2", "failed")]));
+    record(&mut maker, "two", &["one"], "x", json!([declare("later", "1", "failed")]));
+    record(&mut maker, "three", &["two"], "x", json!([declare("latest", "1", "tested")]));
+    record(&mut maker, "aside", &["one"], "x", json!([declare("latest", "1", "tested")]));
+    let before = needs(&market);
+    for (id, conflict) in [("one", false), ("two", true), ("three", true), ("aside", false)] {
+        for many in [false, true] {
+            let mut conditions = vec![query("known", "1")];
+            if many {
+                conditions.push(query("bad", "2"));
+            }
+            let page = reader.ok("reuse_checks", json!({"id":id,"conditions":conditions}));
+            let hit = &page["items"][0];
+            assert_eq!(hit["closest"]["record"], one["items"][0]["record"]);
+            assert_eq!(hit["changed"], if conflict { json!(["conflict"]) } else { json!([]) });
+            assert_eq!(hit["reuse"], !conflict);
+            if many {
+                assert_eq!(page["items"][1]["reuse"], true);
+                assert_eq!(page["items"][1]["closest"]["scope"], "failed");
+            }
+        }
+    }
+    assert_eq!(needs(&market), before);
+}
+
+#[test]
 fn two_signed_reviewers_reproduce_an_example_and_nothing_else_looks_like_success() {
     let market = Market::new("lineage-replay", "");
     let file = market.0.join("market.needs");
@@ -159,6 +244,60 @@ fn two_signed_reviewers_reproduce_an_example_and_nothing_else_looks_like_success
     assert_eq!(results(&|_| ()), failed(["differs", "reproduced"]));
     let page = raj.ok("version_lineage", json!({"id":"v"}));
     assert!(page["conditions"].as_array().unwrap().iter().any(|c| c["final"] == "conflict" && c["passes"] == false));
+}
+
+#[test]
+#[ignore = "a measurement"]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn reuse_cost_at_full_width() {
+    let market = Market::new("reuse-cost", "");
+    let mut maker = Agent::new(&market.0, &["--as", "ann"]);
+    let text = (1..=64).map(|i| format!("case {i} => blue")).collect::<Vec<_>>().join("\n");
+    let conditions: Vec<_> =
+        (1..=64).map(|i| json!({"name":format!("c{i}"),"input":i.to_string(),"check":RULE})).collect();
+    for i in 1..=64 {
+        let mut args = json!({"id":format!("v{i}"),"text":text,"conditions":conditions});
+        if i > 1 {
+            args["parents"] = json!([format!("v{}", i - 1)]);
+        }
+        let page = maker.ok("record_checks", args);
+        assert_eq!(page["new_version"], true);
+        assert!(page["items"].as_array().unwrap().iter().all(|r| r["scope"] == "tested" && r["known"] == false));
+    }
+    drop(maker);
+    let before = needs(&market);
+    for (mode, width, misses) in [("one", 1, 0), ("exact", 64, 0), ("policy", 64, 64), ("last", 64, 63)] {
+        let mut ask = conditions[..width].to_vec();
+        for c in &mut ask[..misses] {
+            c["policy"] = json!("proved");
+        }
+        let params = json!({"name":"reuse_checks","arguments":{"id":"v64","conditions":ask},
+            "_meta":{"io.github.kimjooyoon/structuredOnly":true}});
+        let mut reader = Agent::new(&market.0, &[]);
+        let mut times = vec![];
+        for round in 0..=7 {
+            let frame = params.clone();
+            let start = std::time::Instant::now();
+            reader.send(0, "tools/call", frame);
+            let reply = reader.reply();
+            if round > 0 {
+                times.push(start.elapsed().as_nanos());
+            }
+            let items = reply["result"]["structuredContent"]["items"].as_array().unwrap();
+            assert_eq!(items.len(), width);
+            for (i, item) in items.iter().enumerate() {
+                assert_eq!(item["closest"]["version"], "v64");
+                assert_eq!(item["name"], conditions[i]["name"]);
+                assert_eq!(item["changed"], if i < misses { json!(["policy"]) } else { json!([]) });
+                assert_eq!(item["reuse"], i >= misses);
+            }
+        }
+        times.sort_unstable();
+        let (rss, _) = reader.finish();
+        println!("measured reuse.{mode}.client {} ns/call", times[3]);
+        println!("measured reuse.{mode}.session {rss} KiB");
+    }
+    assert_eq!(needs(&market), before);
 }
 
 #[test]
