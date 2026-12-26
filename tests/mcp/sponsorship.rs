@@ -242,3 +242,51 @@ fn sponsor_pages_skip_self_and_restart_after_new_publications() {
     publish(&mut author, "q10", "one more");
     assert_eq!(pool.visit(next, Value::Null)["isError"], true);
 }
+
+#[test]
+fn a_reviewed_demand_is_paid_once_and_buys_a_report() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-demands-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    fs::write(dir.0.join("market.deals"), "deposit pool 100\n").unwrap();
+    let call = |opts: &[&str], tool, args| session(&dir.0, opts, vec![(tool, args)]).remove(0);
+    let mina = &["--as", "mina"][..];
+    let seller = &["--as", "seller"][..];
+    let sponsor = &["--sponsor", "pool"][..];
+    let ask = json!({"id":"c","text":"PDF 보고서가 필요해요","public":true});
+    let review = json!({"id":"c","reward":100});
+    assert_eq!(call(&[], "complain", ask.clone())["error"]["code"], -32602);
+    assert_eq!(call(sponsor, "complain", ask.clone())["error"]["code"], -32602);
+    assert_eq!(call(sponsor, "give", json!({"id":"x","text":"x"}))["error"]["code"], -32602);
+    for text in ["  ", "bad\ncomplaint c by seller", "~private", "injected\""] {
+        assert_eq!(call(mina, "complain", json!({"id":"bad","text":text,"public":true}))["result"]["isError"], true);
+    }
+    assert_eq!(call(mina, "complain", ask)["result"]["structuredContent"]["status"], "published");
+    assert_eq!(call(mina, "review_reward", review.clone())["error"]["code"], -32602);
+    assert_eq!(call(&["--sponsor", "mina"], "review_reward", review.clone())["result"]["isError"], true);
+    let preview = call(sponsor, "review_reward", review.clone());
+    let q = &preview["result"]["structuredContent"];
+    assert_eq!(q["net"], 95, "{preview:?}");
+    assert_eq!(q["author"], "mina");
+    let pay = |reward| json!({"id":"c","reward":reward,"review_id":q["review_id"]});
+    assert_eq!(call(mina, "reward_demand", pay(100))["error"]["code"], -32602);
+    assert_eq!(call(sponsor, "reward_demand", pay(90))["result"]["isError"], true);
+    assert_eq!(call(sponsor, "reward_demand", pay(100))["result"]["structuredContent"]["status"], "paid");
+    let file = dir.0.join("market.deals");
+    let paid = fs::read_to_string(&file).unwrap();
+    fs::write(&file, format!("{paid}deposit pool 100\n")).unwrap();
+    assert_eq!(call(sponsor, "reward_demand", pay(100))["result"]["isError"], true);
+    let duplicate = call(seller, "complain", json!({"id":"d","text":"pdf   보고서가 필요해요","public":true}));
+    assert_eq!(duplicate["result"]["structuredContent"]["author"], "seller");
+    assert_eq!(call(sponsor, "review_reward", json!({"id":"d","reward":90}))["result"]["isError"], true);
+    assert!(call(mina,"want",json!({"id":"report","reward":60,"rules":"starts PDF"}))["result"]["structuredContent"]["receipt"].is_string());
+    assert_eq!(call(seller, "give", json!({"id":"report","text":"wrong"}))["result"]["isError"], true);
+    assert!(
+        call(seller, "give", json!({"id":"report","text":"PDF report"}))["result"]["structuredContent"]["receipt"]
+            .is_string()
+    );
+    let r = call(&[], "balances", json!({"people":["pool","mina","seller"]}));
+    let accounts = &r["result"]["structuredContent"]["accounts"];
+    assert_eq!(accounts["mina"]["earned"], 35);
+    assert_eq!(accounts["seller"]["earned"], 57);
+    assert_eq!(accounts["pool"]["earned"], 100);
+}
