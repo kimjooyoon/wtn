@@ -194,3 +194,68 @@ fn a_returning_defect_keeps_its_need_and_is_not_paid_again() {
     error(&maker.call("give", json!({"id":need,"text":"blue"})));
     assert_eq!(files(&market), before);
 }
+
+#[test]
+fn follow_up_approval_respects_direct_parent_withdrawal_in_append_order() {
+    for order in ["withdraw_first", "approve_first", "race"] {
+        let market = Market::new("follow-retract", "");
+        let mut maker = Agent::new(&market.0, &["--as", "ann"]);
+        let mut sponsor = Agent::new(&market.0, &["--sponsor", "pool"]);
+        record(&mut maker, "a", &[], "red", json!([]));
+        record(&mut maker, "v", &["a"], "red", json!([condition(RULE)]));
+        let draft = drafts(&mut sponsor, "v").remove(0);
+        let retract = |id: &str| {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_wtn"))
+                .arg(&market.0)
+                .arg("add")
+                .arg(format!("retract {id} by ann"))
+                .env("LINES_KEYS", market.0.join("keys"))
+                .env("LINES_CACHE", market.0.join("cache"))
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap()["added"], 1);
+        };
+        retract("a");
+        assert_eq!(drafts(&mut sponsor, "v")[0]["next"], draft["next"]);
+        let before = files(&market);
+        if order == "withdraw_first" {
+            retract("v");
+        }
+        sponsor.send(0, "tools/call", draft["next"].clone());
+        if order == "race" {
+            retract("v");
+        }
+        let reply = sponsor.reply();
+        if order == "approve_first" {
+            retract("v");
+        }
+        let after = files(&market);
+        let change = after[0].strip_prefix(&before[0]).unwrap();
+        let published = change.starts_with("need fix-");
+        if order != "race" {
+            assert_eq!(published, order == "approve_first");
+        }
+        assert!(change.ends_with("retract v by ann\n"), "{change}");
+        assert_eq!(change.lines().count(), 1 + usize::from(published));
+        let page = sponsor.ok("follow_ups", json!({"id":"v"}));
+        assert_eq!(page["retracted"], true);
+        let item = &page["items"][0];
+        assert_eq!(item["key"], draft["key"]);
+        assert_eq!(item["history"], draft["history"]);
+        assert!(item.get("next").is_none());
+        let retry = approve(&mut sponsor, &draft);
+        if published {
+            assert_eq!(reply["result"]["structuredContent"]["status"], "published");
+            assert_eq!(retry["result"]["structuredContent"]["status"], "linked");
+            assert_eq!(item["need"], retry["result"]["structuredContent"]["need"]);
+            assert_eq!(item["need"]["rewarded"], false);
+        } else {
+            assert!(error(&reply).contains("version_retracted"));
+            assert!(error(&retry).contains("version_retracted"));
+            assert!(item["need"].is_null());
+        }
+        assert_eq!(before[1], after[1]);
+        assert_eq!(files(&market), after);
+    }
+}

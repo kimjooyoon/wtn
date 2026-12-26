@@ -33,6 +33,7 @@ struct Drafts {
     open: Vec<Draft>,
     solved: Vec<String>,
     outside: usize,
+    retracted: bool,
 }
 
 fn need_id(key: &str) -> String {
@@ -51,10 +52,11 @@ impl Drafts {
         let name = |at: usize| lineage.versions[at].0.id.as_str();
         // Versions made from the same first one share their defects, so a defect that returns keeps its key.
         let mut first = lineage.versions.len() - 1;
+        let retracted = lineage.versions[first].0.retracted;
         while let Some(parent) = lineage.parents[first].first() {
             first = *parent;
         }
-        let mut drafts = Self { open: Vec::new(), solved: Vec::new(), outside: 0 };
+        let mut drafts = Self { open: Vec::new(), solved: Vec::new(), outside: 0, retracted };
         for ((check, input), trail) in lineage.trails() {
             let key = deals::hash(format!("wtn-follow-up-v1 {} {check} {input}", name(first)).as_bytes());
             let Known { state, repaired, .. } = trail.end;
@@ -113,14 +115,18 @@ pub(in crate::mcp) fn follow_ups(m: &mut Market, args: &Value) -> Result<Value, 
         let mut value = draft.value;
         value["rules"] = json!(ledger.rules(value["check"].as_str().unwrap_or_default()));
         value["need"] = need(document, &draft.key).map_or(Value::Null, |need| linked(ledger, &draft.key, need));
-        if value["need"].is_null() && draft.kind != "out_of_scope" {
+        if !drafts.retracted && value["need"].is_null() && draft.kind != "out_of_scope" {
             value["next"] = json!({"name":"approve_follow_up",
                 "arguments":{"id":id,"key":draft.key,"review_id":draft.review}});
         }
         value
     });
-    Ok(json!({"id":id,"items":items.collect::<Vec<_>>(),"omitted":omitted,"solved":drafts.solved,
-        "out_of_scope":drafts.outside}))
+    let mut page = json!({"id":id,"items":items.collect::<Vec<_>>(),"omitted":omitted,"solved":drafts.solved,
+        "out_of_scope":drafts.outside});
+    if drafts.retracted {
+        page["retracted"] = true.into();
+    }
+    Ok(page)
 }
 
 pub(in crate::mcp) fn approve_follow_up(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
@@ -143,6 +149,9 @@ pub(in crate::mcp) fn approve_follow_up(m: &mut Market, who: &str, args: &Value)
     // Checked again under the lock of the append, so of many approvals at once one publishes.
     let added = m.needs.add_if(&line, |document| {
         let drafts = Drafts::read(document, id, false)?;
+        if drafts.retracted {
+            return Err("version_retracted".into());
+        }
         let draft = drafts.open.iter().find(|draft| draft.key == key).ok_or("no open draft has this key")?;
         if draft.review != review {
             return Err("the draft changed, review follow_ups again".into());
