@@ -158,3 +158,151 @@ fn skipped_offers_bind_the_review_without_creating_a_claim() {
     assert_eq!(check(&mut reader, &link, "unknown")["purchase"]["reason"], "changed_terms");
     assert_eq!(snapshot(path), saved);
 }
+
+#[test]
+fn approved_routes_follow_paid_dependencies_and_bind_the_review() {
+    let dir = market("approved");
+    let path = &dir.0;
+    let catalog = "product a by bob gives fields cost=7\nproduct b by cal takes fields gives report cost=5\nneed task by ann wants report\nneed other by ann wants report\n";
+    let deals = "deposit ann 100\ndeposit bob 100\ndeposit cal 100\ndeposit eve 100\n";
+    fs::write(path.join(FILES[0]), catalog).unwrap();
+    fs::write(path.join(FILES[1]), deals).unwrap();
+    let host = Host::open(path);
+    let mut buyer = host.client(path, None, &["--buyer", "ann", "30"], true, Some(1));
+    let mut pick = json!({"needs":["task","other","task"],"pick":{"payer":"ann","sellers":["cal","bob","bob"],"reserve":76,"max_cost":12,"max_stake":12,"search_approved":true},"since":"start"});
+    let prior = call(&mut buyer, "quotes", pick.clone());
+    let review = links(&prior)["review"].clone();
+    assert_eq!(review["requires_review"], true, "{prior}");
+    let mixed = format!("{catalog}product cheaper by eve gives fields cost=4\n");
+    fs::write(path.join(FILES[0]), mixed).unwrap();
+    let saved = snapshot(path);
+    let first = buyer.visit(&links(&prior)["poll"], Value::Null);
+    let q = &first["structuredContent"];
+    assert_eq!(q["eligible"], 2, "{first}");
+    assert_eq!(q["winner"]["offers"], json!(["offer task.a ann 7 bob", "offer task.b ann 5 cal"]));
+    assert_ne!(q["winner"]["quote_id"], prior["structuredContent"]["winner"]["quote_id"]);
+    let receipt = recovery(&first);
+    let buy = &links(&first)["review"];
+    assert_eq!(buyer.visit(&links(&first)["poll"], Value::Null)["structuredContent"]["unchanged"], true);
+    let mut normal = pick.clone();
+    normal["pick"].as_object_mut().unwrap().remove("search_approved");
+    assert_eq!(call(&mut buyer, "quotes", normal)["structuredContent"]["eligible"], 0);
+    pick["pick"]["sellers"] = json!(["bob", "cal", "eve"]);
+    assert_eq!(call(&mut buyer, "quotes", pick.clone())["structuredContent"]["winner"]["cost"], 9);
+    pick["pick"]["sellers"] = json!(["bob", "cal"]);
+    assert_eq!(call(&mut buyer, "quotes", pick.clone())["structuredContent"]["winner"], q["winner"]);
+    for (field, n) in [("reserve", 77), ("max_stake", 11), ("max_cost", 11)] {
+        let mut tight = pick.clone();
+        tight["pick"][field] = n.into();
+        assert!(links(&call(&mut buyer, "quotes", tight))["review"].is_null());
+    }
+    assert_eq!(buyer.visit(&review, Value::Null)["isError"], true);
+    for (field, v) in [
+        ("/reserve", json!(0)),
+        ("/approved/max_cost", json!(30)),
+        ("/approved/sellers", json!(["bob", "cal", "dan"])),
+        ("/sellers", json!(["bob", "cal", "eve"])),
+    ] {
+        let mut altered = q["guard"].clone();
+        *altered.pointer_mut(field).unwrap() = v;
+        assert_eq!(buyer.visit(buy, json!({"guard":altered}))["isError"], true);
+    }
+    let mut wrong = buy.clone();
+    wrong["params"]["arguments"].as_object_mut().unwrap().remove("guard");
+    assert_eq!(buyer.visit(&wrong, Value::Null)["isError"], true);
+    let mut next = host.client(path, None, &["--buyer", "ann", "30"], true, Some(1));
+    assert_eq!(next.visit(buy, Value::Null)["isError"], true);
+    let refreshed = next.visit(&links(&first)["poll"], Value::Null);
+    assert_ne!(refreshed["structuredContent"]["winner"]["quote_id"], q["winner"]["quote_id"]);
+    assert_eq!(refreshed["structuredContent"]["winner"]["offers"], q["winner"]["offers"]);
+    assert_eq!(snapshot(path), saved);
+    let paid = buyer.visit(buy, Value::Null);
+    assert_eq!(paid["structuredContent"]["buyer_remaining"], 6, "{paid}");
+    let saved = snapshot(path);
+    assert_eq!(buyer.visit(buy, Value::Null)["isError"], true);
+    let mut reader = host.client(path, None, &["--ledger-buyer", "ann", "0"], false, Some(1));
+    assert_eq!(check(&mut reader, &receipt, "not_paid")["purchase"]["orders"], 2);
+    assert_eq!(snapshot(path), saved);
+}
+
+#[test]
+fn approved_purchase_recovers_verified_terms_at_zero_allowance() {
+    let dir = market("approved-receipts");
+    let path = &dir.0;
+    fixture(path, 2);
+    let host = Host::open(path);
+    let opts = ["--ledger-buyer", "mina", "10"];
+    let mut buyer = host.client(path, None, &opts, false, None);
+    let pick = json!({"needs":["kit"],"pick":{"payer":"mina","sellers":["mill"],"reserve":0,"max_cost":10,"max_stake":0,"search_approved":true}});
+    let old = call(&mut buyer, "quotes", pick.clone());
+    let mut file = fs::OpenOptions::new().append(true).open(path.join(FILES[1])).unwrap();
+    writeln!(file, "deposit cal 5").unwrap();
+    let saved = snapshot(path);
+    assert_eq!(buyer.visit(&links(&old)["review"], Value::Null)["isError"], true);
+    assert_eq!(snapshot(path), saved);
+    let quote = call(&mut buyer, "quotes", pick);
+    let mut link = recovery(&quote);
+    assert_eq!(link["params"]["arguments"]["purchase"]["v"], 2);
+    buyer.submit(&links(&quote)["review"], Value::Null);
+    drop(buyer);
+    let mut seller = host.client(path, None, &["--as", "mill"], true, None);
+    for (id, text) in [("kit.p00", "p00"), ("kit.p01", "p01")] {
+        let got = call(&mut seller, "give", json!({"id":id,"text":text}));
+        assert!(got["structuredContent"]["receipt"].is_string(), "{got}");
+    }
+    let mut reader = host.client(path, None, &["--buyer", "mina", "0"], true, None);
+    let saved = snapshot(path);
+    let verified = check(&mut reader, &link, "paid");
+    assert_eq!(verified["purchase"]["quote_id"], quote["structuredContent"]["winner"]["quote_id"]);
+    link["params"]["arguments"]["purchase"]["approval"] = "0".repeat(64).into();
+    assert_eq!(check(&mut reader, &link, "unknown")["purchase"]["reason"], "changed_terms");
+    assert_eq!(snapshot(path), saved);
+}
+
+#[test]
+fn approved_sellers_only_apply_to_new_paid_steps() {
+    let dir = market("approved-steps");
+    let path = &dir.0;
+    let catalog = "product a by eve gives held cost=5\nproduct b by eve gives gift cost=0\nproduct c by ann gives own cost=4\nproduct d by bob takes held gift own gives report cost=7\nproduct e by eve gives report cost=3\nneed task by ann wants report\n";
+    fs::write(path.join(FILES[0]), catalog).unwrap();
+    fs::write(path.join(FILES[1]), "deposit ann 100\ndeposit bob 100\ndeposit eve 100\noffer task.a ann 5 eve\n")
+        .unwrap();
+    let mut buyer = Peer::open(path, &["--buyer", "ann", "14"], false, None);
+    let pick = json!({"needs":["task"],"pick":{"payer":"ann","sellers":["bob"],"reserve":0,"max_cost":7,"max_stake":7,"search_approved":true}});
+    let first = call(&mut buyer, "quotes", pick.clone());
+    assert_eq!(first["structuredContent"]["winner"]["cost"], 7, "{first}");
+    let saved = snapshot(path);
+    for role in [["--buyer", "eve", "14"], ["--buyer", "ann", "15"], ["--ledger-buyer", "ann", "14"]] {
+        let mut wrong = Peer::open(path, &role, false, None);
+        assert_eq!(wrong.visit(&links(&first)["review"], Value::Null)["isError"], true);
+    }
+    assert_eq!(snapshot(path), saved);
+    fs::write(path.join(FILES[0]), format!("{catalog}retract d by bob\n")).unwrap();
+    let saved = snapshot(path);
+    assert_eq!(buyer.visit(&links(&first)["review"], Value::Null)["isError"], true);
+    let missing = call(&mut buyer, "quotes", pick);
+    assert_eq!(missing["structuredContent"]["eligible"], 0);
+    assert!(links(&missing)["review"].is_null());
+    assert_eq!(snapshot(path), saved);
+}
+
+#[test]
+fn exceeding_approved_checks_never_recommends_a_partial_winner() {
+    let dir = market("approved-bounds");
+    let path = &dir.0;
+    let mut catalog =
+        "product okay by bob gives standard cost=7\nneed best by ann wants standard\nneed larger by ann wants fields\n"
+            .to_string();
+    for i in 0..8193 {
+        catalog.push_str(&format!("product p{i} by eve gives fields cost=4\n"));
+    }
+    fs::write(path.join(FILES[0]), catalog).unwrap();
+    fs::write(path.join(FILES[1]), "deposit ann 100\ndeposit bob 100\ndeposit eve 100\n").unwrap();
+    let mut buyer = Peer::open(path, &["--buyer", "ann", "14"], true, None);
+    let pick = json!({"needs":["best","larger"],"pick":{"payer":"ann","sellers":["bob"],"reserve":0,"max_cost":7,"max_stake":7,"search_approved":true}});
+    let saved = snapshot(path);
+    let reply = call(&mut buyer, "quotes", pick);
+    assert_eq!(reply["structuredContent"]["incomplete"], true, "{reply}");
+    assert!(reply["structuredContent"]["winner"].is_null() && links(&reply)["review"].is_null());
+    assert_eq!(snapshot(path), saved);
+}

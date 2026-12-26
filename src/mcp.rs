@@ -266,6 +266,12 @@ const PICK: Tool = Tool(
         ("max_stake", Cost(u64::MAX)),
         ("reserve", Cost(u64::MAX)),
         ("sellers", Names(256)),
+        (
+            "search_approved",
+            Flag(
+                "Search approved sellers on each paid step. Keep the returned guard and quote_id together. A new pinned connection needs a fresh review. No winner on incomplete.",
+            ),
+        ),
     ],
     false,
 );
@@ -1287,7 +1293,7 @@ impl Tool {
                     policy
                 }
                 BuyGuard => {
-                    json!({"type":"object","description":"Recheck exact point cost and stake, remaining balance after both, pinned sellers and warnings at ledger commit.","additionalProperties":false,"required":["cost","stake","reserve","sellers"],"properties":{"cost":{"type":"integer","minimum":1},"stake":{"type":"integer","minimum":0},"reserve":{"type":"integer","minimum":0},"sellers":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"string","minLength":1}}}})
+                    json!({"type":"object","description":"Recheck exact point cost and stake, remaining balance after both, pinned sellers and warnings at ledger commit.","additionalProperties":false,"required":["cost","stake","reserve","sellers"],"properties":{"approved":{"type":"object","required":["max_cost","max_stake","sellers"],"additionalProperties":false,"properties":{"max_cost":{"type":"integer","minimum":0},"max_stake":{"type":"integer","minimum":0},"sellers":{"type":"array","minItems":1,"maxItems":256,"uniqueItems":true,"items":{"type":"string","minLength":1}}}},"cost":{"type":"integer","minimum":1},"stake":{"type":"integer","minimum":0},"reserve":{"type":"integer","minimum":0},"sellers":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"string","minLength":1}}}})
                 }
                 Conditions => lineage::conditions_schema(),
                 OrderGroups => order_schema(),
@@ -1851,7 +1857,13 @@ impl Tool {
                     Pick => args.get(field).is_none_or(|v| PICK.valid_fields(v)),
                     BuyGuard => args.get(field).is_none_or(|value| {
                         <market::BuyGuard as serde::Deserialize>::deserialize(value).is_ok_and(|g| {
-                            g.cost > 0 && (1..=256).contains(&g.sellers.len()) && g.sellers.iter().all(|s| name(s))
+                            let valid = |ids: &[String]| (1..=256).contains(&ids.len()) && ids.iter().all(|s| name(s));
+                            g.cost > 0
+                                && valid(&g.sellers)
+                                && match g.approved {
+                                    None => value.get("approved").is_none(),
+                                    Some(a) => valid(&a.sellers) && a.sellers.windows(2).all(|pair| pair[0] < pair[1]),
+                                }
                         })
                     }),
                     OrderGroups if v.is_object() => valid_order_columns(v),
@@ -10874,6 +10886,12 @@ fn indexed(
 }
 
 /// The ledger takes this ID once, so a text is rewarded once.
+pub(crate) fn pinned_review() -> &'static [u8; 32] {
+    use sha2::Digest;
+    static CONNECTION: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    CONNECTION.get_or_init(|| ticket_hash(b"wtn pinned review v1").finalize().into())
+}
+
 fn demand_receipt(text: &str) -> String {
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     format!("demand-{}", deals::hash(normalized.as_bytes()))
@@ -10913,9 +10931,7 @@ fn reward(
     let terms = (id, &text, &pay, fee, free, &version, route);
     let mut binding = serde_json::to_vec(&terms).map_err(|e| e.to_string())?;
     if m.named.pin.is_some() {
-        use sha2::Digest;
-        static CONNECTION: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-        binding.extend_from_slice(CONNECTION.get_or_init(|| ticket_hash(b"wtn pinned review v1").finalize().into()));
+        binding.extend_from_slice(pinned_review());
     }
     let token = deals::hash(&binding);
     let mut result = json!({"id":id,"author":author,"sponsor":sponsor,"gross":amount,"fee":fee,"net":amount-fee,
@@ -12029,6 +12045,7 @@ fn quote_rows<T: Into<QuoteRow>>(
 
 #[derive(Default)]
 struct Quotes {
+    scope: Option<Box<str>>,
     needs: String,
     deals: String,
     entries: std::collections::VecDeque<(Box<str>, PackedQuote, u64)>,
@@ -12091,14 +12108,32 @@ impl Quotes {
     ) -> Result<Payload, String> {
         let (doc, needs) = m.needs.read_versioned()?;
         let (ledger, deals) = m.deals.read_versioned()?;
+        let limit = buyer.as_ref().and_then(|b| b.2);
         let buyer = buyer.map(|(who, remaining, limit)| {
             if let Some(cap) = limit {
                 *remaining = cap.saturating_sub(ledger.committed(who));
             }
             (who, *remaining)
         });
-        if self.needs != needs || self.deals != deals {
-            *self = Self { needs, deals, ..Self::default() };
+        let pick = args.get("pick");
+        let approved = pick.filter(|p| p["search_approved"] == true).map(|p| {
+            let mut sellers: Vec<String> =
+                p["sellers"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_owned()).collect();
+            sellers.sort_unstable();
+            sellers.dedup();
+            market::Approved {
+                sellers,
+                max_cost: p["max_cost"].as_u64().unwrap(),
+                max_stake: p["max_stake"].as_u64().unwrap(),
+            }
+        });
+        let pinned = m.named.pin.is_some();
+        let scope = approved.as_ref().map(|_| {
+            deals::hash(&serde_json::to_vec(&(buyer, limit, pick, pinned.then(pinned_review))).unwrap())
+                .into_boxed_str()
+        });
+        if self.needs != needs || self.deals != deals || self.scope != scope {
+            *self = Self { scope, needs, deals, ..Self::default() };
         }
         let mut fields = Value::Null;
         let check = args["needs"].get("check").and_then(Value::as_str);
@@ -12117,7 +12152,9 @@ impl Quotes {
         if let Some(since) = args["since"].as_str() {
             let version = if args["factor"] == true { "factored-quotes-v1" } else { "quotes-v1" };
             let key = (version, &self.needs, &self.deals, buyer, &args["needs"], args["compact"] == true);
-            let revision = if let Some(pick) = args.get("pick") {
+            let revision = if let Some(scope) = &self.scope {
+                deals::hash(&serde_json::to_vec(&("approved-v1", key, scope)).unwrap())
+            } else if let Some(pick) = pick {
                 deals::hash(&serde_json::to_vec(&("pick-v1", key, pick)).unwrap())
             } else {
                 deals::hash(&serde_json::to_vec(&key).unwrap())
@@ -12129,7 +12166,6 @@ impl Quotes {
                 return Ok(Payload::Plain(fields));
             }
         }
-        let pick = args.get("pick");
         let pick_key = || deals::hash(&serde_json::to_vec(&(buyer, args)).unwrap());
         if let Some((key, answer)) = &self.picked
             && pick.is_some()
@@ -12236,7 +12272,7 @@ impl Quotes {
                 }
                 return Ok(q);
             }
-            let reply = market::Quote::plan_with(doc, &mut sellers, id);
+            let reply = market::Quote::plan_with(doc, &mut sellers, id, approved.as_ref());
             let packed = reply
                 .as_ref()
                 .map(|q| {
@@ -12295,7 +12331,33 @@ impl Quotes {
             )?;
             if let Some(policy) = pick {
                 let Payload::CompactQuotes { items, positions, fields } = page else { unreachable!() };
-                let result = pick_quote(&items, &positions, fields, policy)?;
+                if approved.is_some() && items.iter().any(|r| r.0["error"] == market::INCOMPLETE) {
+                    let mut fields = fields;
+                    fields["incomplete"] = true.into();
+                    fields["winner"] = Value::Null;
+                    return Ok(Payload::Plain(fields));
+                }
+                let mut result = pick_quote(&items, &positions, fields, policy)?;
+                if let Some(approved) = approved
+                    && let Payload::Plain(answer) = &mut result
+                    && answer["winner"].is_object()
+                {
+                    let mut guard: market::BuyGuard =
+                        serde_json::from_value(answer["guard"].take()).map_err(|err| err.to_string())?;
+                    guard.approved = Some(approved);
+                    let winner = &mut answer["winner"];
+                    let binding = guard.binding(
+                        winner["need"].as_str().unwrap(),
+                        winner["payer"].as_str().unwrap(),
+                        buyer.map(|(_, left)| (left, limit)),
+                        &self.needs,
+                        &self.deals,
+                        pinned,
+                    );
+                    winner["quote_id"] = market::scoped_id(&binding, winner["quote_id"].as_str().unwrap()).into();
+                    winner["approval"] = binding.into();
+                    answer["guard"] = serde_json::to_value(guard).unwrap();
+                }
                 if (overflow || items.len() >= 32)
                     && let Payload::Plain(answer) = &result
                 {

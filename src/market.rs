@@ -293,20 +293,40 @@ impl Market {
         guard: Option<BuyGuard>,
         budget: Option<(&mut u64, Option<u64>)>,
     ) -> Result<String, String> {
-        let order = Order::plan(self.needs.read()?, self.deals.read()?, need)?;
+        let allowance = budget.as_ref().map(|(left, limit)| (**left, *limit));
+        let (order, snapshot) = if let Some(g) = guard.as_ref().filter(|g| g.approved.is_some()) {
+            let (document, needs) = self.needs.read_versioned()?;
+            let (ledger, deals) = self.deals.read_versioned()?;
+            let order = Order::plan(document, ledger, need, g.approved.as_ref())?;
+            let payer = actor.ok_or("buyer required")?;
+            let binding = g.binding(need, payer, allowance, &needs, &deals, self.named.pin.is_some());
+            (order, Some((ledger, needs, deals, binding)))
+        } else {
+            (Order::plan(self.needs.read()?, self.deals.read()?, need, None)?, None)
+        };
         if actor.is_some_and(|who| who != order.payer) {
             return Err("the need belongs to a different payer".into());
         }
         let statements = order.offers.join("\n");
-        self.deals.add_if(&statements, |ledger| {
+        let mut remaining = None;
+        let mut validate = |ledger: &Ledger, scoped: Option<&str>| {
             let purse = ledger.purse(&deals::Place::Person(order.payer.as_str().into()));
-            if expected.is_some_and(|id| id != order.price.id(&statements, purse.free)) {
+            let changed = if let Some(binding) = scoped {
+                expected.is_none_or(|id| id != scoped_id(binding, &order.price.id(&statements, purse.free)))
+            } else {
+                expected.is_some_and(|id| id != order.price.id(&statements, purse.free))
+            };
+            if changed {
+                if scoped.is_some() {
+                    return Err("approval changed, repeat quotes with search_approved".into());
+                }
                 return Err(format!("offers changed, spending changed or invalid quote: ask `quote {need}` again"));
             }
             if let Some(guard) = &guard {
                 let price = &order.price;
                 if price.cost != guard.cost
                     || price.stake != guard.stake
+                    || guard.approved.as_ref().is_some_and(|a| price.cost > a.max_cost || price.stake > a.max_stake)
                     || purse
                         .sum()
                         .checked_sub(price.cost)
@@ -329,17 +349,29 @@ impl Market {
             if let Some(reason) = order.price.refused(ledger, &order.offers, &order.payer, purse.sum()) {
                 return Err(reason);
             }
-            if let Some((left, limit)) = budget {
-                if let Some(cap) = limit {
-                    *left = cap.saturating_sub(ledger.committed(&order.payer));
-                }
-                *left = left
-                    .checked_sub(order.price.cost)
-                    .and_then(|n| n.checked_sub(order.price.stake))
-                    .ok_or("buyer budget exceeded")?;
+            if let Some((left, limit)) = allowance {
+                let available = limit.map_or(left, |cap| cap.saturating_sub(ledger.committed(&order.payer)));
+                remaining = Some(
+                    available
+                        .checked_sub(order.price.cost)
+                        .and_then(|n| n.checked_sub(order.price.stake))
+                        .ok_or("buyer budget exceeded")?,
+                );
             }
-            Ok(())
-        })?;
+            Ok::<_, String>(())
+        };
+        if let Some((ledger, needs, deals, binding)) = snapshot {
+            validate(ledger, Some(&binding))?;
+            if self.needs.read_versioned()?.1 != needs {
+                return Err("catalog changed, review approved sellers again".into());
+            }
+            self.deals.add_at(&statements, &deals)?;
+        } else {
+            self.deals.add_if(&statements, |ledger| validate(ledger, None))?;
+        }
+        if let (Some((left, _)), Some(after)) = (budget, remaining) {
+            *left = after;
+        }
         let deals = self.deals.read()?;
         let mut sellers = SellerChecks::new(deals);
         let said = |line: &String| match line.starts_with("offer ") {
@@ -959,13 +991,63 @@ impl Price {
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Approved {
+    pub max_cost: u64,
+    pub max_stake: u64,
+    pub sellers: Vec<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BuyGuard {
     pub cost: u64,
     pub stake: u64,
     pub reserve: u64,
     pub sellers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved: Option<Approved>,
+}
+
+impl BuyGuard {
+    pub(crate) fn binding(
+        &self,
+        need: &str,
+        payer: &str,
+        allowance: Option<(u64, Option<u64>)>,
+        needs: &str,
+        deals: &str,
+        pinned: bool,
+    ) -> String {
+        let connection = pinned.then(crate::mcp::pinned_review);
+        deals::hash(
+            &serde_json::to_vec(&("wtn-approved-v1", need, payer, allowance, needs, deals, connection, self)).unwrap(),
+        )
+    }
+}
+
+pub(crate) fn scoped_id(binding: &str, terms: &str) -> String {
+    deals::hash(&serde_json::to_vec(&("wtn-route-v1", binding, terms)).unwrap())
+}
+
+pub(crate) const INCOMPLETE: &str = "approved_search_incomplete";
+
+struct Search<'a> {
+    approved: &'a Approved,
+    checked: RefCell<SellerChecks<'a>>,
+    visits: std::cell::Cell<usize>,
+}
+
+impl Search<'_> {
+    const MAX: usize = 8192;
+    fn allows(&self, seller: &str) -> bool {
+        let tried = self.visits.get();
+        self.visits.set(tried + 1);
+        tried < Self::MAX
+            && self.approved.sellers.binary_search_by(|name| name.as_str().cmp(seller)).is_ok()
+            && self.checked.borrow_mut().warning(seller).is_empty()
+    }
 }
 
 struct Order {
@@ -976,15 +1058,23 @@ struct Order {
 }
 
 impl Order {
-    fn plan(document: &Document, deals: &Ledger, need: &str) -> Result<Self, String> {
+    fn plan(document: &Document, deals: &Ledger, need: &str, approved: Option<&Approved>) -> Result<Self, String> {
         let hint = |error: String| {
             let is_need =
                 !need.contains(' ') && !["not a need", "nothing is called"].iter().any(|why| error.contains(why));
             let more = "; first say `need NAME by WHO wants THING liked=N`, then buy NAME";
             error + if is_need { "" } else { more }
         };
-        let (offers, stable_from) =
-            open_offers_at(document, deals, need, &Known::default(), &HashSet::new(), 0).map_err(hint)?;
+        let search = approved.map(|approved| Search {
+            approved,
+            checked: RefCell::new(SellerChecks::new(deals)),
+            visits: Default::default(),
+        });
+        let planned = open_offers_at(document, deals, need, &Known::default(), &HashSet::new(), 0, search.as_ref());
+        if search.is_some_and(|s| s.visits.get() > Search::MAX) {
+            return Err(INCOMPLETE.into());
+        }
+        let (offers, stable_from) = planned.map_err(hint)?;
         let Some(payer) = offers.iter().find_map(|s| s.strip_prefix("offer ")?.split(' ').nth(1)) else {
             let free: String = offers.iter().map(|line| format!("; {line}")).collect();
             return Err(format!("nothing is left to buy for {need}: what it wants is there or on its way{free}"));
@@ -1116,12 +1206,17 @@ impl Quote {
 
     #[cfg(test)]
     pub(crate) fn plan(document: &Document, deals: &Ledger, need: &str) -> Result<Self, String> {
-        Self::plan_with(document, &mut SellerChecks::new(deals), need)
+        Self::plan_with(document, &mut SellerChecks::new(deals), need, None)
     }
 
-    pub(crate) fn plan_with(document: &Document, sellers: &mut SellerChecks<'_>, need: &str) -> Result<Self, String> {
+    pub(crate) fn plan_with(
+        document: &Document,
+        sellers: &mut SellerChecks<'_>,
+        need: &str,
+        approved: Option<&Approved>,
+    ) -> Result<Self, String> {
         let deals = sellers.ledger;
-        let Order { offers, payer, price, stable_from } = Order::plan(document, deals, need)?;
+        let Order { offers, payer, price, stable_from } = Order::plan(document, deals, need, approved)?;
         let purse = deals.purse(&deals::Place::Person(payer.as_str().into()));
         let balance = purse.sum();
         let refused = price.refused(deals, &offers, &payer, balance);
@@ -1225,7 +1320,7 @@ pub(crate) fn quote_with<'a>(
     sellers: &mut SellerChecks<'_>,
     need: &'a str,
 ) -> Result<QuoteAnswer<'a>, String> {
-    let quote = Quote::plan_with(document, sellers, need)?;
+    let quote = Quote::plan_with(document, sellers, need, None)?;
     let quote_id = match quote.offers.as_slice() {
         _ if quote.refused.is_some() => None,
         [line] => quote.quote_id(line),
@@ -1574,7 +1669,7 @@ fn open_offers(
     known: &Known,
     cancelled: &HashSet<(String, String)>,
 ) -> Result<Vec<String>, String> {
-    open_offers_at(document, deals, need, known, cancelled, 0).map(|o| o.0)
+    open_offers_at(document, deals, need, known, cancelled, 0, None).map(|o| o.0)
 }
 
 fn open_offers_at(
@@ -1584,6 +1679,7 @@ fn open_offers_at(
     known: &Known,
     cancelled: &HashSet<(String, String)>,
     minimum: u32,
+    search: Option<&Search<'_>>,
 ) -> Result<(Vec<String>, Option<u64>), String> {
     let (buyer, budget) = document.get(need, |need, _| (need.by.to_string(), need.budget)).unwrap_or_default();
     let offer = |product: &Statement| {
@@ -1625,6 +1721,9 @@ fn open_offers_at(
     let plan = |held: &Held, gone: &HashSet<String>| {
         let (failed, poor) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
         let can_take = |product: &Statement| {
+            if search.is_some_and(|s| !s.allows(product.by)) {
+                return false;
+            }
             let bond = deals::bond(product.cost.unwrap_or(0).max(deals::least()));
             let has = has(deals, product.by);
             if has < bond && proof(deals, product).is_none() {
@@ -1692,7 +1791,8 @@ fn open_offers_at(
         if total > u128::from(limit) {
             if minimum == 0
                 && deals::least() > 1
-                && let Ok(alternative) = open_offers_at(document, deals, need, known, cancelled, deals::least() as u32)
+                && let Ok(alternative) =
+                    open_offers_at(document, deals, need, known, cancelled, deals::least() as u32, search)
             {
                 return Ok(alternative);
             }

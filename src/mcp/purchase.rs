@@ -6,20 +6,22 @@ const MAX: usize = 32768;
 pub(super) fn schema() -> Value {
     json!({"type":"object","required":["v","quote_id","free","offers"],"additionalProperties":false,
         "description":"Original approved quote in a pinned market. Save before buy. Supply all distinct order IDs as an array. One latest receipt page. Payment does not verify content or a reorder.",
-        "properties":{"v":{"const":1},"quote_id":{"type":"string","pattern":"^[a-f0-9]{64}$"},"free":{"type":"integer","minimum":0},
+        "oneOf":[{"properties":{"v":{"const":1},"approval":false}},{"required":["approval"],"properties":{"v":{"const":2}}}],
+        "properties":{"v":{"enum":[1,2]},"approval":{"type":"string","pattern":"^[a-f0-9]{64}$"},"quote_id":{"type":"string","pattern":"^[a-f0-9]{64}$"},"free":{"type":"integer","minimum":0},
             "offers":{"type":"array","minItems":1,"maxItems":MAX,"items":{"type":"string","minLength":1}}}})
 }
 
 pub(super) fn accepts(args: &Value) -> bool {
     let p = &args["purchase"];
+    let digest = |s: &Value| {
+        s.as_str().is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
+    };
     args.as_object().is_some_and(|x| x.len() == 2)
         && args["ids"].is_array()
-        && p.as_object().is_some_and(|x| x.len() == 4)
-        && p["v"] == 1
+        && p.as_object()
+            .is_some_and(|x| (x.len() == 4 && p["v"] == 1) || (x.len() == 5 && p["v"] == 2 && digest(&p["approval"])))
         && p["free"].is_u64()
-        && p["quote_id"]
-            .as_str()
-            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
+        && digest(&p["quote_id"])
         && p["offers"].as_array().is_some_and(|rows| {
             (1..=MAX).contains(&rows.len())
                 && rows.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty() && !s.contains(['\n', '\r'])))
@@ -53,6 +55,11 @@ pub(super) fn link(slot: Option<usize>, quote: &Value, actor: &str, parent: &str
         json!({"ids":ids,"purchase":{"v":1,"quote_id":quote["quote_id"].as_str()?,"free":quote["spend"]["free"].as_u64()?}}),
         true,
     );
+    if let Some(binding) = quote.get("approval") {
+        let purchase = &mut result["params"]["arguments"]["purchase"];
+        purchase["v"] = 2.into();
+        purchase["approval"] = binding.clone();
+    }
     result["fields"] = json!([{"path":"/params/arguments/purchase/offers","from_result":format!("{parent}/offers"),"type":"array","required":true}]);
     result["save_before"] = "buy".into();
     result["retry_payment"] = false.into();
@@ -91,9 +98,13 @@ fn outcome(
     if approved.len() != ids.len() || ids.is_empty() {
         return Err("incomplete_approval");
     }
-    if market::reviewed_id(offers.iter().filter_map(Value::as_str), p["free"].as_u64().ok_or("missing_terms")?)
-        != p["quote_id"]
-    {
+    let terms =
+        market::reviewed_id(offers.iter().filter_map(Value::as_str), p["free"].as_u64().ok_or("missing_terms")?);
+    let quote = match p["approval"].as_str() {
+        Some(scope) => market::scoped_id(scope, &terms),
+        None => terms,
+    };
+    if quote != p["quote_id"] {
         return Err("changed_terms");
     }
     let rows = page["rows"].as_array().ok_or("missing_rows")?;
@@ -140,7 +151,7 @@ pub(super) fn verify(m: &mut Market, actor: Option<&str>, args: &mut Value) -> R
         (false, _) => Err("market_unverified"),
         _ => Err("identity_required"),
     };
-    let mut binding = json!({"v":1,"payment":result.unwrap_or("unknown"),"retry_payment":false,"content":"unchecked","submission":"unproven","funding":"unverified","orders":ids.len(),"quote_id":args["purchase"]["quote_id"]});
+    let mut binding = json!({"v":args["purchase"]["v"],"payment":result.unwrap_or("unknown"),"retry_payment":false,"content":"unchecked","submission":"unproven","funding":"unverified","orders":ids.len(),"quote_id":args["purchase"]["quote_id"]});
     if let Err(code) = result {
         binding["reason"] = code.into();
     }
