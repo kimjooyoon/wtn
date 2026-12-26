@@ -144,7 +144,7 @@ fn outcome(
 pub(super) fn verify(m: &mut Market, actor: Option<&str>, args: &mut Value) -> Result<Value, String> {
     let pinned = m.named.pin.is_some();
     let (ledger, revision) = m.deals.read_versioned()?;
-    let mut page = receipts(ledger, args, None, None)?;
+    let mut page = receipts::receipts(ledger, args, None, None)?;
     let ids = args["ids"].as_array().ok_or("invalid_ids")?;
     let result = match (pinned, actor) {
         (true, Some(who)) => outcome(ledger, who, ids, &args["purchase"], &page),
