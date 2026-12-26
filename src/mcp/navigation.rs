@@ -14,7 +14,7 @@ fn metadata(slot: Option<usize>) -> Value {
     meta
 }
 
-fn catalog(slot: Option<usize>, names: &[&str]) -> Value {
+pub(super) fn catalog(slot: Option<usize>, names: &[&str]) -> Value {
     let mut meta = metadata(slot);
     if !names.is_empty() {
         meta[NAMES] = json!(names);

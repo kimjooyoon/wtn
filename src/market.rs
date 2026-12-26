@@ -7,6 +7,7 @@ use lines::{Document as _, Store};
 use needs::{Document, Held, Known, Statement};
 
 pub(crate) mod grants;
+pub(crate) mod pin;
 
 const START: [(&str, &str); 5] = [
     ("wait WHO", "blocks until WHO has new lines to ask here"),

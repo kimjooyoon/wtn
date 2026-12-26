@@ -10896,7 +10896,13 @@ fn reward(
     };
     let route = session.slot.map(|slot| (slot, session.epoch));
     let terms = (id, &text, &pay, fee, free, &version, route);
-    let token = deals::hash(&serde_json::to_vec(&terms).map_err(|e| e.to_string())?);
+    let mut binding = serde_json::to_vec(&terms).map_err(|e| e.to_string())?;
+    if m.named.pin.is_some() {
+        use sha2::Digest;
+        static CONNECTION: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+        binding.extend_from_slice(CONNECTION.get_or_init(|| ticket_hash(b"wtn pinned review v1").finalize().into()));
+    }
+    let token = deals::hash(&binding);
     let mut result = json!({"id":id,"author":author,"sponsor":sponsor,"gross":amount,"fee":fee,"net":amount-fee,
         "spend":{"free":free,"earned":amount-free},"receipt":receipt});
     if let Some(expected) = review {
@@ -12527,6 +12533,24 @@ fn route(request: &Value, slots: usize) -> Result<Option<(usize, Revision)>, Val
         .ok_or_else(|| error(id, -32602, "Expected a valid params._meta[io.github.kimjooyoon/session] index"))
 }
 
+fn market_fault(code: &str, buyer: bool) -> Value {
+    let (role, tools, before) = if buyer {
+        ("buyer", &["receipts", "read"][..], "quote")
+    } else {
+        ("author", &["reward_status"][..], "review")
+    };
+    let mut then = navigation::catalog(None, tools);
+    then["role"] = json!(role);
+    json!({"error":code,"retry_payment":false,"outcome":"unknown",
+        "_links":{"reconnect":{"href":"wtn:market-fds","by":"host","sessions":1,"then":then,"before":before}}})
+}
+
+fn market_error(id: &Value, code: &str, buyer: bool) -> Response {
+    let mut refusal = error(id, -32031, code);
+    refusal["error"]["data"] = market_fault(code, buyer);
+    Response::Json(refusal)
+}
+
 fn dispatch(
     m: &mut Market,
     actor: Option<&str>,
@@ -12540,6 +12564,11 @@ fn dispatch(
         Ok(route) => route?,
         Err(refusal) => return Some(Response::Json(refusal)),
     };
+    if let Some(pin) = &m.named.pin
+        && let Err(code) = pin.current()
+    {
+        return Some(market_error(&request["id"], code, cache.buyer_remaining.is_some()));
+    }
     let stateless = revision.is_stateless();
     let error = |id: &Value, code, message: &str| Response::Json(error(id, code, message));
     let mut params = request.get_mut("params").map(Value::take).unwrap_or_default();
@@ -12632,6 +12661,10 @@ fn dispatch(
                 buyer.map(|left| (left, cache.ledger_limit)),
                 actor.map(|_| sponsor),
             );
+            if m.named.pin.is_some() {
+                result["capabilities"][group][navigation::KEY]["market"] =
+                    json!({"scope":"pinned_pair","review":"connection","retry_payment":false});
+            }
             result
         }
         "ping" => json!({}),
@@ -12970,7 +13003,17 @@ pub(super) fn recycle_input(line: &mut Vec<u8>, previous_large: &mut bool, limit
 }
 
 pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
-    const USAGE: &str = "wtn FOLDER mcp [--sessions 2..256] [--as WHO | --sponsor WHO | --buyer WHO POINTS | --ledger-buyer WHO POINTS]";
+    const USAGE: &str = "wtn FOLDER mcp [--market-fds NEEDS_FD DEALS_FD [--market-peer FOLDER]] [--sessions 2..256] [--as WHO | --sponsor WHO | --buyer WHO POINTS | --ledger-buyer WHO POINTS]";
+    let (pin, options) = match options {
+        [flag, needs, deals, rest @ ..] if flag == "--market-fds" => {
+            let (peer, rest) = match rest {
+                [option, peer, tail @ ..] if option == "--market-peer" => (Some(peer.as_str()), tail),
+                _ => (None, rest),
+            };
+            (Some((peer, needs, deals)), rest)
+        }
+        _ => (None, options),
+    };
     let (count, options) = match options {
         [flag, n, rest @ ..] if flag == "--sessions" => {
             let count = n.parse::<usize>().ok().filter(|v| (2..=256).contains(v)).ok_or(USAGE)?;
@@ -12993,7 +13036,12 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
         [flag, who] if (flag == "--as" || sponsor) && name(who) => Some(who.as_str()),
         _ => return Err(USAGE.into()),
     };
-    let mut m = if actor.is_some() { Market::open(folder)? } else { Market::connect(folder) };
+    let mut m = match pin {
+        Some((peer, needs, deals)) => market::pin::Pair::connect(folder, peer, needs, deals)
+            .map_err(|code| market_fault(code, buyer_remaining.is_some()).to_string())?,
+        None if actor.is_some() => Market::open(folder)?,
+        None => Market::connect(folder),
+    };
     m.deals = m.deals.with_sync().with_batched_snapshots().with_only_marks();
     m.needs = m.needs.with_sync().with_only_marks();
     let mut sessions: Vec<_> =
@@ -13027,7 +13075,17 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
             })?,
             Some(Err(refusal)) => vec![Response::Json(refusal)],
         };
+        let fault = m.named.pin.as_ref().and_then(|p| p.current().err());
         for response in responses {
+            let response = if let Some(code) = fault {
+                let id = match &response {
+                    Response::Json(value) => &value["id"],
+                    Response::Call { id, .. } | Response::List { id, .. } => id,
+                };
+                market_error(id, code, buyer_remaining.is_some())
+            } else {
+                response
+            };
             catalog.write(&mut io::stdout().lock(), response).map_err(|e| {
                 json!({"error":"reply_failed","because":e.to_string(),"outcome":"unknown","retry":false,"next":"reconcile"}).to_string()
             })?;

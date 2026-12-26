@@ -1,4 +1,6 @@
 use super::*;
+#[path = "pin.rs"]
+mod pin;
 
 const LINKS: &str = "io.github.kimjooyoon/links";
 const SLOT: &str = "io.github.kimjooyoon/session";
@@ -9,6 +11,7 @@ struct Peer {
     modern: bool,
     root: Value,
     counts: [usize; 3],
+    allowance: Option<u64>,
 }
 impl Drop for Peer {
     fn drop(&mut self) {
@@ -21,7 +24,7 @@ fn links(result: &Value) -> &Value {
 }
 impl Peer {
     fn open(dir: &Path, opts: &[&str], modern: bool, slot: Option<usize>) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_wtn"))
+        let child = Command::new(env!("CARGO_BIN_EXE_wtn"))
             .arg(dir)
             .arg("mcp")
             .args(opts)
@@ -31,14 +34,21 @@ impl Peer {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        Self::start(child, modern, slot, false)
+    }
+    fn start(mut child: std::process::Child, modern: bool, slot: Option<usize>, pinned: bool) -> Self {
         let output = BufReader::new(child.stdout.take().unwrap());
-        let mut peer = Self { child, output, modern, root: Value::Null, counts: [0; 3] };
+        let mut peer = Self { child, output, modern, root: Value::Null, counts: [0; 3], allowance: None };
         let (method, group) = if modern { ("server/discover", "extensions") } else { ("initialize", "experimental") };
         let mut meta = json!({LINKS:true});
         if let Some(n) = slot {
             meta[SLOT] = n.into();
         }
         let reply = peer.visit(&json!({"method":method,"params":{"_meta":meta}}), Value::Null);
+        if pinned {
+            assert_eq!(reply["capabilities"][group][LINKS]["market"]["scope"], "pinned_pair", "{reply}");
+        }
+        peer.allowance = reply["_meta"]["io.github.kimjooyoon/buyerRemaining"].as_u64();
         peer.root = reply["capabilities"][group][LINKS]["_links"].clone();
         assert!(peer.root["start"].is_object(), "{reply}");
         if !modern {

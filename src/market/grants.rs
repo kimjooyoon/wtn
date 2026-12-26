@@ -15,6 +15,7 @@ const LINE: usize = 4096;
 /// an open order or reserves one in a fund stands there like a named maker. Each line of the ledger is read for this
 /// once per process, and only after the first question that the state can't answer.
 pub(crate) struct Named {
+    pub(crate) pin: Option<std::sync::Arc<super::pin::Pair>>,
     file: String,
     seen: RefCell<Seen>,
 }
@@ -76,7 +77,7 @@ fn tail_of(open: &File, to: u64) -> Io<Vec<u8>> {
 
 impl Named {
     pub(crate) fn new(file: &str) -> Self {
-        Self { file: file.into(), seen: RefCell::default() }
+        Self { file: file.into(), seen: RefCell::default(), pin: None }
     }
 
     pub(crate) fn file(&self) -> &str {
@@ -84,12 +85,15 @@ impl Named {
     }
 
     fn failed(&self, error: Error) -> String {
-        format!("{}: {error}", self.file)
+        format!("{}: {error}", if self.pin.is_some() { "log" } else { &self.file })
     }
 
     /// Reads what the ledger has more than last time.
     fn follow(&self) -> Result<File, String> {
         let open = File::open(&self.file).map_err(|e| self.failed(e))?;
+        if let Some(pin) = &self.pin {
+            pin.check(1, &open)?;
+        }
         self.seen.borrow_mut().follow(&open).map_err(|e| self.failed(e))?;
         Ok(open)
     }
