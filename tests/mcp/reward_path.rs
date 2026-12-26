@@ -202,6 +202,99 @@ fn links_find_the_first_reward_and_quote_after_restart() {
 }
 
 #[test]
+fn sponsor_recovers_transfer_terms_without_repeating_approval() {
+    const NAMES: &str = "io.github.kimjooyoon/toolNames";
+    const ONLY: &str = "io.github.kimjooyoon/structuredOnly";
+    for modern in [false, true] {
+        for slot in [None, Some(1)] {
+            for structured in [false, true] {
+                for swapped in [false, true] {
+                    let dir = market("recover");
+                    let opts = ["--sessions", "3", "--sponsor", "pool"];
+                    let sponsor = || Peer::open(&dir.0, if slot.is_some() { &opts } else { &opts[2..] }, modern, slot);
+                    let mut author = Peer::open(&dir.0, &["--as", "mina"], modern, None);
+                    assert!(author.root.get("recover_reward").is_none());
+                    publish(&mut author, "q0", "Receipt tax");
+                    publish(&mut author, "q1", "Receipt date");
+                    let mut payer = sponsor();
+                    let files = || ["market.deals", "market.needs"].map(|p| fs::read(dir.0.join(p)).unwrap());
+                    let mut lookup = payer.root["catalog"].clone();
+                    lookup["params"]["_meta"][NAMES] = json!(["review_reward", "reward_demand"]);
+                    let tools = payer.visit(&lookup, Value::Null);
+                    let tools = tools["tools"].as_array().unwrap();
+                    assert_eq!(tools.len(), 2);
+                    for t in tools {
+                        assert_eq!(links(t)["reconcile"], payer.root["recover_reward"]);
+                    }
+                    let inspect = |peer: &mut Peer, id: &str, amount: u64| {
+                        let mut form =
+                            links(tools.iter().find(|t| t["name"] == "review_reward").unwrap())["form"].clone();
+                        if structured {
+                            form["params"]["_meta"][ONLY] = true.into();
+                        }
+                        peer.visit(&form, json!({"id":id,"reward":amount}))
+                    };
+                    let saved = inspect(&mut payer, "q0", 100);
+                    let link = &links(&saved)["transfer"];
+                    let receipt = &saved["structuredContent"]["receipt"];
+                    assert_eq!(link["params"]["name"], "claim", "{saved}");
+                    assert_eq!(link["params"]["arguments"], json!({"id":receipt}));
+                    assert_eq!(link["params"]["_meta"][ONLY], true);
+                    assert_eq!(link["params"]["_meta"][SLOT], json!(slot));
+                    assert_eq!(
+                        link["match"],
+                        json!({"claim":receipt,"phase":"given","payer":"pool","by":"mina","amount":100})
+                    );
+                    assert_eq!(link["scope"], "transfer");
+                    assert_eq!(link["requires_same_market"], true);
+                    assert_eq!(link["retry_payment"], false);
+                    assert!(!link.to_string().contains("Receipt tax"));
+                    let original = files();
+                    let missing = payer.visit(link, Value::Null);
+                    assert_eq!(missing["isError"], true, "{missing}");
+                    assert!(links(&missing).get("review").is_none());
+                    assert_eq!(files(), original);
+                    let amounts = if swapped { [200, 100] } else { [100, 200] };
+                    let mut ids = vec![];
+                    for (id, amount) in ["q0", "q1"].into_iter().zip(amounts) {
+                        let before = inspect(&mut payer, id, amount);
+                        let mut pay = links(&before)["review"].clone();
+                        assert_eq!(pay["requires_review"], true);
+                        if structured {
+                            pay["params"]["_meta"][ONLY] = true.into();
+                        }
+                        let done = payer.visit(&pay, Value::Null);
+                        assert_eq!(done["structuredContent"]["status"], "paid", "{done}");
+                        assert_eq!(links(&done)["transfer"], links(&before)["transfer"]);
+                        assert!(links(&done).get("review").is_none());
+                        ids.push(before["structuredContent"]["receipt"].clone());
+                    }
+                    drop(payer);
+                    let after = files();
+                    let mut resumed = sponsor();
+                    let item = resumed.visit(link, Value::Null);
+                    let row = &item["structuredContent"];
+                    assert_eq!(row["amount"], amounts[0], "{item}");
+                    assert_eq!(link["match"].as_object().unwrap().iter().all(|(k, v)| row.get(k) == Some(v)), !swapped);
+                    assert!(row.get("text").is_none());
+                    let catalog = resumed.visit(&resumed.root["recover_reward"].clone(), Value::Null);
+                    let tools = catalog["tools"].as_array().unwrap();
+                    assert_eq!(tools.len(), 2);
+                    let form = |name: &str| &links(tools.iter().find(|t| t["name"] == name).unwrap())["form"];
+                    assert_eq!(form("claim")["params"]["_meta"][SLOT], json!(slot));
+                    let many = resumed.visit(form("claims"), json!({"ids":ids,"revision":"latest"}));
+                    let rows = &many["structuredContent"]["items"];
+                    assert_eq!(rows[0], *row, "{many}");
+                    assert_eq!(rows[1]["claim"], ids[1]);
+                    assert_eq!(rows[1]["amount"], amounts[1]);
+                    assert_eq!(after, files());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn publication_requires_exact_consent_on_each_call() {
     for modern in [false, true] {
         for linked in [false, true] {

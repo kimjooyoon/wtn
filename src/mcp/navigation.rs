@@ -45,6 +45,7 @@ pub(super) fn entry(
             Some(true) => {
                 links["queue"] = read_link(slot, "reward_queue", json!({}), true);
                 links["bounded_queue"] = bounded(slot);
+                links["recover_reward"] = catalog(slot, TRANSFER_READS);
             }
             Some(false) => {
                 links["ask"] = catalog(slot, &["complain"]);
@@ -431,9 +432,21 @@ fn call(slot: Option<usize>, name: &str, args: Value) -> Value {
     link
 }
 
+const TRANSFER_READS: &[&str] = &["claim", "claims"];
+
+fn transfer_link(slot: Option<usize>, receipt: &str, payer: &str, by: &str, amount: u64) -> Value {
+    let mut link = read_link(slot, "claim", json!({"id":receipt}), true);
+    link["match"] = json!({"claim":receipt,"phase":"given","payer":payer,"by":by,"amount":amount});
+    link["requires_same_market"] = true.into();
+    link["retry_payment"] = false.into();
+    link["scope"] = "transfer".into();
+    link
+}
+
 pub(super) fn recovery_reads(name: &str) -> Option<&'static [&'static str]> {
     match name {
         "leave_fund" => Some(&["receipts", "activity"]),
+        "review_reward" | "reward_demand" => Some(TRANSFER_READS),
         _ => None,
     }
 }
@@ -557,6 +570,15 @@ pub(super) fn transitions(
                 links["reconcile"] = catalog(slot, &["activity", "earnings", "phases", "receipts"])
             }
             _ => {}
+        }
+        if sponsor
+            && (name == "review_reward" && links["review"].is_object()
+                || name == "reward_demand" && value["status"] == "paid")
+            && let (Some(payer), Some(by), Some(receipt), Some(amount)) =
+                (actor, value["author"].as_str(), value["receipt"].as_str(), value["gross"].as_u64())
+            && value["sponsor"] == payer
+        {
+            links["transfer"] = transfer_link(slot, receipt, payer, by, amount);
         }
         if write && (name == "buy" || name == "quote" && links["review"].is_object()) {
             let offers = value["offers"].as_array().into_iter().flatten().filter_map(Value::as_str);
