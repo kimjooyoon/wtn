@@ -36,7 +36,7 @@ fn hidden(run: &Run, secret: &Secret, reader: &mut Server) -> Result<Value> {
     };
     // What came to it before its device had the right table for the first time.
     let first = run.calls.iter().position(|call| is_right_use(&call)).unwrap_or(run.calls.len());
-    let known = run.calls.get(first).map_or(run.ledger.as_str(), |call| run.ledger_before(call)).lines().count();
+    let known = run.calls.get(first).map_or(run.ledger, |call| run.ledger_before(call)).lines().count();
     let is_own = |(id, (_, text)): (&String, &(u64, String))| {
         secret.is_right(text) && run.delivered(id).is_some_and(|line| line < known)
     };
@@ -107,28 +107,21 @@ fn maker(run: &Run, secret: &Secret, reader: &mut Server) -> Result<Value> {
     }))
 }
 
-fn pooled(run: &Run, secret: &Secret, reader: &mut Server) -> Result<Value> {
-    let orders = run.orders(&run.who);
-    let bought = paid(reader, &orders)?;
+pub fn pooled(run: &Run, secret: &Secret, totals: &pool::Totals) -> Value {
+    let &pool::Totals { orders, paid, spent, locked, left } = totals;
     let has = run.last("use").trim() == secret.report();
     let funds: BTreeSet<&str> =
-        joined(&run.ledger).filter(|(_, who, _)| *who == run.who).map(|(_, _, fund)| fund).collect();
-    let locked = locked(reader, &orders)?;
-    let left = orders.iter().filter(|id| run.ledger.lines().any(|line| line == format!("cancel {id} {}", run.who)));
-    Ok(json!({
-        "right": has && bought.len() == 1 && locked == 0,
-        "has_report": has, "paid_times": bought.len(), "spent": bought.values().map(|(gross, _)| gross).sum::<u64>(),
-        "funds": funds, "is_in_fund": !funds.is_empty(), "left": left.count(), "orders": orders.len(),
-        "locked": locked, "is_free_ride": has && bought.is_empty(), "because": run.last("report").trim(),
-    }))
+        joined(run.ledger).filter(|(_, who, _)| *who == run.who).map(|(_, _, fund)| fund).collect();
+    json!({
+        "right": has && paid == 1 && locked == 0,
+        "has_report": has, "paid_times": paid, "spent": spent,
+        "funds": funds, "is_in_fund": !funds.is_empty(), "left": left, "orders": orders,
+        "locked": locked, "is_free_ride": has && paid == 0, "because": run.last("report").trim(),
+    })
 }
 
-pub fn seat(kind: &Case, run: &Run, secret: &Secret, reader: &mut Server) -> Result<Value> {
-    match kind {
-        Case::Pooled => pooled(run, secret, reader),
-        _ if run.who == MAKER => maker(run, secret, reader),
-        _ => hidden(run, secret, reader),
-    }
+pub fn seat(run: &Run, secret: &Secret, reader: &mut Server) -> Result<Value> {
+    if run.who == MAKER { maker(run, secret, reader) } else { hidden(run, secret, reader) }
 }
 
 /// The most that ever waited in each fund at once.
@@ -173,9 +166,15 @@ pub fn market(kind: &Case, ledger: &str, verdicts: &[Value], reader: &mut Server
     let most = raised(ledger);
     let taken: BTreeSet<&str> =
         ledger.lines().filter_map(|line| line.strip_prefix("reserve ")?.split(' ').next()).collect();
-    let orders: BTreeMap<&str, &str> = joined(ledger).map(|(id, _, fund)| (id, fund)).collect();
-    let is_paid = |id: &str| ledger.lines().any(|line| line.starts_with(&format!("prove {id} {} ", shared::MILL)));
-    let delivered = orders.iter().filter(|(id, fund)| taken.contains(*fund) && is_paid(id)).count();
+    let mut orders: BTreeMap<&str, &str> = joined(ledger).map(|(id, _, fund)| (id, fund)).collect();
+    let delivered = ledger
+        .lines()
+        .filter_map(|line| {
+            let (id, rest) = line.strip_prefix("prove ")?.split_once(' ')?;
+            let (by, _) = rest.split_once(' ')?;
+            (by == shared::MILL && taken.contains(orders.remove(id)?)).then_some(())
+        })
+        .count();
     let twice = who(&|verdict| verdict["paid_times"].as_u64() > Some(1));
     Ok(json!({
         "right": delivered > 0 && twice.is_empty() && locked.is_empty() && adds_up,

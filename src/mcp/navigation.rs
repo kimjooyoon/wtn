@@ -22,7 +22,13 @@ fn catalog(slot: Option<usize>, names: &[&str]) -> Value {
     json!({"href":"wtn:tools","method":"tools/list","params":{"_meta":meta}})
 }
 
-pub(super) fn entry(slot: Option<usize>, choices: Value, linked: bool, buyer: Option<(u64, Option<u64>)>) -> Value {
+pub(super) fn entry(
+    slot: Option<usize>,
+    choices: Value,
+    linked: bool,
+    buyer: Option<(u64, Option<u64>)>,
+    sponsor: Option<bool>,
+) -> Value {
     let mut all = catalog(slot, &[]);
     all["fields"] = json!([{"path":"/params/_meta/io.github.kimjooyoon~1toolNames","type":"array","minItems":1,"uniqueItems":true,"items":choices}]);
     if let Some((remaining, limit)) = buyer {
@@ -31,6 +37,15 @@ pub(super) fn entry(slot: Option<usize>, choices: Value, linked: bool, buyer: Op
     }
     let mut links = json!({"start":catalog(slot,&["work","demand","quote","reuse_costs","ledger_head"]),"catalog":all});
     if linked {
+        match sponsor {
+            Some(true) => links["queue"] = read_link(slot, "reward_queue", json!({}), true),
+            Some(false) => {
+                links["ask"] = catalog(slot, &["complain"]);
+                links["status"] = catalog(slot, &["reward_status"]);
+                links["quote"] = catalog(slot, &["quote"]);
+            }
+            None => {}
+        }
         for name in ["ledger_head", "phase_totals", "audit", "offers", "phase_alerts"] {
             if name == "phase_alerts" && slot.is_none() {
                 continue;
@@ -379,9 +394,12 @@ fn call(slot: Option<usize>, name: &str, args: Value) -> Value {
 #[cfg(test)]
 pub(super) fn tool_meta(name: &str, read: bool, slot: Option<usize>) -> Value {
     let mut links = json!({"self":catalog(slot,&[name])});
-    if read {
+    if read || name == "complain" {
         let mut form = call(slot, name, json!({}));
         form["inputSchema"] = json!("#/inputSchema");
+        if name == "complain" {
+            form["requires_consent"] = true.into();
+        }
         links["form"] = form;
     }
     json!({(KEY):{"_links":links}})
@@ -409,6 +427,29 @@ pub(super) fn transitions(
         }
     } else {
         match name {
+            "complain" if write && value["status"] == "published" && value["author"].as_str() == actor => {
+                links["status"] = read_link(slot, "reward_status", json!({"id":value["id"]}), true);
+            }
+            "reward_status" if write && value["author"].as_str() == actor => {
+                if value["status"] == "received" {
+                    links["balance"] = read_link(slot, "balance", json!({"who":actor}), true);
+                    links["quote"] = catalog(slot, &["quote"]);
+                    links["order"] = catalog(slot, &["want"]);
+                    links["order"]["requires_review"] = true.into();
+                } else if value["status"] == "pending" || value["status"] == "unknown" {
+                    links["status"] = read_link(slot, "reward_status", json!({"id":value["id"]}), true);
+                }
+            }
+            "reward_queue" if sponsor && actor.is_some() => {
+                links["review"] = Value::Array(value["items"].as_array().into_iter().flatten().map(|item| {
+                    let mut link = read_link(slot, "review_reward", json!({"id":item["id"]}), true);
+                    link["fields"] = json!([{"path":"/params/arguments/reward","type":"integer","minimum":2,"maximum":1000000000}]);
+                    link
+                }).collect());
+                if let Some(cursor) = value["next_cursor"].as_str() {
+                    links["next"] = read_link(slot, name, json!({"cursor":cursor}), true);
+                }
+            }
             "phase_alerts" if value["windows"]["pending"].as_array().is_some_and(|v| v.len() > 1) => {
                 links["window_group"] = catalog(slot, &["window_group"]);
             }
@@ -446,12 +487,35 @@ pub(super) fn transitions(
                 );
             }
             "reuse_costs" if write => links["inspect"] = catalog(slot, &["reuse_exact"]),
-            "work" => links["inspect"] = catalog(slot, &["preview", "draft_plan", "match_work"]),
+            "work" => {
+                links["inspect"] = catalog(slot, &["preview", "draft_plan", "match_work"]);
+                if write && value["who"].as_str() == actor {
+                    links["fulfill"] = catalog(slot, &["give"]);
+                }
+            }
             "demand" => links["inspect"] = catalog(slot, &["plan_work", "draft_plan", "draft_plans"]),
             "buy" | "commit_exact" | "commit_group" | "give" | "give_many" | "reward_demand" => {
                 links["reconcile"] = catalog(slot, &["activity", "earnings", "phases", "receipts"])
             }
             _ => {}
+        }
+        if write && (name == "buy" || name == "quote" && links["review"].is_object()) {
+            let offers = value["offers"].as_array().into_iter().flatten().filter_map(Value::as_str);
+            let receipt = value["receipt"].as_str().into_iter().flat_map(str::lines);
+            let mut orders = offers.chain(receipt).filter_map(|line| {
+                let mut words =
+                    line.strip_prefix(if name == "buy" { "offered " } else { "offer " })?.split_whitespace();
+                let id = words.next()?;
+                (words.next() == actor && super::name(id)).then_some(id)
+            });
+            let reads: Vec<_> =
+                orders.by_ref().take(16).map(|id| read_link(slot, "read", json!({"id":id}), true)).collect();
+            if !reads.is_empty() {
+                links["delivery"] = Value::Array(reads);
+                if orders.next().is_some() {
+                    links["more_deliveries"] = catalog(slot, &["read"]);
+                }
+            }
         }
         if write && matches!(name, "reuse_exact" | "commit_exact") {
             let preview = if name == "commit_exact" { &value["next"] } else { value };
@@ -491,7 +555,7 @@ pub(super) fn transitions(
                 }
             }
         }
-        if let Some(review) = links.get_mut("review") {
+        if let Some(review) = links.get_mut("review").filter(|link| link.is_object()) {
             review["requires_review"] = true.into();
         }
     }
@@ -1138,7 +1202,7 @@ mod tests {
         assert!(std::rc::Rc::ptr_eq(plan(0), plan(1)));
         assert!(!std::rc::Rc::ptr_eq(plan(0), plan(3)));
         let links = &a["result"]["_meta"][KEY]["_links"];
-        let init = entry(Some(0), json!({}), true, None);
+        let init = entry(Some(0), json!({}), true, None, None);
         let alerts = &init["_links"]["phase_alerts"];
         assert!(links.get("alerts").is_none());
         assert_eq!(

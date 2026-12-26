@@ -10,6 +10,7 @@ mod lineage;
 mod navigation;
 mod rescan;
 mod revision;
+mod rewards;
 mod shared;
 mod simulate;
 mod subscribe;
@@ -893,9 +894,25 @@ const TOOLS: &[Tool] = &[
     ),
     Tool(
         "complain",
-        "Publish one public line describing a need. No secrets, quotes or leading tilde. No automatic payout.",
-        &[("id", Name), ("text", Text)],
+        "Ask whether a feature exists or publish an unmet need. One public line without secrets, quotes or leading tilde. Use quote first for a structured need. Independent review, no automatic payout.",
+        &[
+            ("id", Name),
+            ("text", Text),
+            ("public", Flag("Consent to publish this exact line. Linked requests require true. False writes nothing.")),
+        ],
         true,
+    ),
+    Tool(
+        "reward_status",
+        "Check a normalized text receipt against its actual recipient. Repeated ids can share one receipt. No record of a decision means unknown.",
+        &[("id", Name)],
+        false,
+    ),
+    Tool(
+        "reward_queue",
+        "Unpaid public requests for independent sponsor review. Compare paraphrases and aliases before review. No automatic decisions. Follow next_cursor.",
+        &[("cursor", Cursor)],
+        false,
     ),
     Tool(
         "review_reward",
@@ -2120,6 +2137,9 @@ impl Tool {
             "publish_many" | "publish_need" | "publish_product" => publish_listings(m, actor, args, session),
             "complain" => {
                 let who = actor.ok_or("read-only session")?;
+                if args["public"] == false {
+                    return Ok(json!({"id":first,"status":"private"}));
+                }
                 let text = arg("text").trim();
                 if text.is_empty() || text.starts_with('~') || text.contains('"') || text.chars().any(char::is_control)
                 {
@@ -2128,12 +2148,15 @@ impl Tool {
                 m.needs.add(&format!(r#"complaint {first} by {who} "{text}""#))?;
                 Ok(json!({"id":first,"author":who,"status":"published"}))
             }
+            "reward_queue" => rewards::queue(m, actor.ok_or("sponsor required")?, arg("cursor")),
+            "reward_status" => rewards::status(m, actor.ok_or("identity required")?, first),
             "review_reward" | "reward_demand" => reward(
                 m,
                 actor.ok_or("sponsor required")?,
                 first,
                 args["reward"].as_u64().unwrap(),
                 args["review_id"].as_str(),
+                session,
             ),
             "activity" => {
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
@@ -10841,41 +10864,54 @@ fn demand_receipt(text: &str) -> String {
     format!("demand-{}", deals::hash(normalized.as_bytes()))
 }
 
-fn reward(m: &mut Market, sponsor: &str, id: &str, amount: u64, review: Option<&str>) -> Result<Value, String> {
-    let (author, text) = m
-        .needs
-        .read()?
-        .get(id, |s, _| {
-            (matches!(s.kind, "complaint" | "need")
-                && !s.retracted
-                && !s.text.trim().is_empty()
-                && !s.text.starts_with('~'))
-            .then(|| (s.by.to_string(), s.text.to_string()))
-        })
-        .flatten()
-        .ok_or("expected an active public complaint or need with text")?;
+fn reward(
+    m: &mut Market,
+    sponsor: &str,
+    id: &str,
+    amount: u64,
+    review: Option<&str>,
+    session: &Session,
+) -> Result<Value, String> {
+    let (questions, question_version) = m.needs.read_versioned()?;
+    let (author, text, retracted) = rewards::question(questions, id)?;
+    if retracted {
+        return Err("question retracted".into());
+    }
     if sponsor == author {
         return Err("self reward refused".into());
     }
     let receipt = demand_receipt(&text);
     let pay = format!("pay {sponsor} {author} {amount} {receipt}");
     let fee = deals::fee(amount);
-    let funding = |ledger: &deals::Ledger| ledger.purse(&deals::Place::Person(sponsor.into())).free.min(amount);
-    let ledger = m.deals.read()?;
+    let payer = deals::Place::Person(sponsor.into());
+    let (ledger, version) = m.deals.read_versioned()?;
     ledger.check(&pay)?;
-    let free = funding(ledger);
-    let token = deals::hash(&serde_json::to_vec(&(id, &text, &pay, fee, free)).map_err(|e| e.to_string())?);
+    let funding = ledger.purse(&payer);
+    let free = funding.free.min(amount);
+    let mut current = || {
+        if m.needs.read_versioned()?.1 != question_version {
+            return Err("questions changed, refresh the queue".to_string());
+        }
+        Ok(())
+    };
+    let route = session.slot.map(|slot| (slot, session.epoch));
+    let terms = (id, &text, &pay, fee, free, &version, route);
+    let token = deals::hash(&serde_json::to_vec(&terms).map_err(|e| e.to_string())?);
     let mut result = json!({"id":id,"author":author,"sponsor":sponsor,"gross":amount,"fee":fee,"net":amount-fee,
         "spend":{"free":free,"earned":amount-free},"receipt":receipt});
     if let Some(expected) = review {
         if expected != token {
             return Err("reward changed, review again".into());
         }
-        m.deals.add_if(&pay, |current| {
-            if funding(current) == free { Ok(()) } else { Err("funding changed, review again".into()) }
+        m.deals.add_if(&pay, |ledger| {
+            if ledger.purse(&payer) != funding {
+                return Err("funding changed, review again".into());
+            }
+            current()
         })?;
         result["status"] = json!("paid");
     } else {
+        current()?;
         result["review_id"] = json!(token);
         result["text"] = json!(text);
     }
@@ -12538,7 +12574,8 @@ fn dispatch(
         ),
         "phase_alerts" | "window_group" | "earnings_group" | "earnings_fork" => multiplex,
         "prepare_group" | "commit_group" => multiplex && actor.is_some() && !sponsor,
-        "review_reward" | "reward_demand" | "approve_follow_up" => sponsor,
+        "reward_queue" | "review_reward" | "reward_demand" | "approve_follow_up" => sponsor,
+        "reward_status" => actor.is_some() && !sponsor,
         _ => !t.3 || (actor.is_some() && !sponsor),
     });
     let linked = params["_meta"][navigation::KEY] == true;
@@ -12593,6 +12630,7 @@ fn dispatch(
                 choices,
                 linked,
                 buyer.map(|left| (left, cache.ledger_limit)),
+                actor.map(|_| sponsor),
             );
             result
         }
@@ -12663,6 +12701,9 @@ fn dispatch(
                     session.open();
                     cache.ungreeted[slot / 64] |= 1 << (slot % 64);
                 }
+            }
+            if linked && tool.0 == "complain" && args.get("public").is_none() {
+                args["public"] = false.into();
             }
             if linked
                 && args.get("revision").is_none()
@@ -12768,6 +12809,10 @@ fn dispatch(
                             sponsor,
                         );
                         let route = multiplex.then_some(slot);
+                        if tool.0 == "want" && fields["receipt"].is_string() && actor.is_some() && !sponsor {
+                            meta[navigation::KEY]["_links"]["delivery"] =
+                                json!([navigation::read_link(route, "read", json!({"id":args["id"]}), true)]);
+                        }
                         if tool.0 == "prepare_group"
                             && fields["group_ticket"].is_string()
                             && let Some(who) = actor

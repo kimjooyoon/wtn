@@ -1,4 +1,6 @@
 use serde_json::{Value, json};
+#[path = "mcp/reward_path.rs"]
+mod reward_path;
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -43,8 +45,8 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
         tools.len(),
         match options.first() {
             None => 47,
-            Some(&"--sponsor") => 50,
-            _ => 65,
+            Some(&"--sponsor") => 51,
+            _ => 66,
         }
     );
     let replies = calls

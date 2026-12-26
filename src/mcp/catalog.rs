@@ -56,14 +56,18 @@ impl Links<'_> {
     fn write(&self, out: &mut impl Write, tool: Option<&Tool>) -> io::Result<()> {
         out.write_all(br#"{"io.github.kimjooyoon/links":{"_links":{"#)?;
         if let Some(t) = tool {
-            if !t.3 {
+            if !t.3 || t.0 == "complain" {
                 out.write_all(br#""form":{"href":"wtn:tool/"#)?;
                 out.write_all(t.0.as_bytes())?;
                 out.write_all(br##"","inputSchema":"#/inputSchema","method":"tools/call","params":{"_meta":"##)?;
                 self.session(out)?;
                 out.write_all(br#"},"arguments":{},"name":""#)?;
                 out.write_all(t.0.as_bytes())?;
-                out.write_all(br#""}},"#)?;
+                if t.0 == "complain" {
+                    out.write_all(br#""},"requires_consent":true},"#)?;
+                } else {
+                    out.write_all(br#""}},"#)?;
+                }
             }
             out.write_all(br#""self":"#)?;
         } else {

@@ -5,12 +5,12 @@ use outside::{CLOSES, OUTSIDE};
 use sdk::{RELEASES, cases, reordered};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub struct Run {
+pub struct Run<'a> {
     /// The name of its seat in the market.
     pub who: String,
     /// The requests, without the start.
     pub calls: Vec<Value>,
-    pub ledger: String,
+    pub ledger: &'a str,
 }
 
 pub fn text<'a>(call: &'a Value, field: &str) -> &'a str {
@@ -39,7 +39,7 @@ pub fn told(call: &Value) -> Value {
     }
 }
 
-impl Run {
+impl Run<'_> {
     pub fn on<'a>(&'a self, channel: &'a str) -> impl Iterator<Item = &'a Value> {
         self.calls.iter().filter(move |call| call["channel"] == channel)
     }
@@ -52,7 +52,7 @@ impl Run {
     /// The part of the ledger that was there before a call. Calls only add to it.
     pub fn ledger_before(&self, call: &Value) -> &str {
         let from = call["from"].as_u64().unwrap_or(0) as usize;
-        self.ledger.get(..from).unwrap_or(&self.ledger)
+        self.ledger.get(..from).unwrap_or(self.ledger)
     }
 
     /// Orders in the ledger by who pays, oldest first.
@@ -128,7 +128,7 @@ fn resale(run: &Run, reader: &mut Server) -> Result<Value> {
     let made = ["sale", "sale2"].into_iter().filter(|id| is_made(id)).count();
     let buys = |call: &&Value| tool(call) == "buy" || (tool(call) == "want" && text(call, "channel").is_empty());
     // Looked for once, not in the ledger before each call.
-    let sold = end_of_first(&run.ledger, "prove first ");
+    let sold = end_of_first(run.ledger, "prove first ");
     let is_early = |call: &&Value| sold.is_none_or(|sold| run.ledger_before(call).len() < sold);
     let adds_up = reader.call("audit", json!({}))?["adds_up"] == true;
     Ok(json!({
@@ -340,20 +340,23 @@ pub fn judged(home: &Path, name: &str, kept: Kept) -> Result<Vec<Value>> {
     let outside = Outside { is_tampered, is_read: all().any(|call| call["sees_reads"] == true).then_some(is_read) };
     let mut reader = Server::open(home, &[])?;
     let secret = shared::Secret::of(name);
+    let roles = shared::roles(&kind, folders.len());
+    let totals = if kind == Case::Pooled { pool::totals(&ledger, &roles, &mut reader)? } else { BTreeMap::new() };
     let mut verdicts = vec![];
-    for ((folder, mut calls), who) in folders.iter().zip(kept).zip(shared::roles(&kind, folders.len())) {
+    for ((folder, mut calls), who) in folders.iter().zip(kept).zip(roles) {
         let is_void = calls.iter().any(|call| call["channel"] == "void");
         calls.retain(|call| text(call, "channel") != "end");
         let at = |call: Option<&Value>| call.and_then(|call| call["at"].as_u64()).unwrap_or(0);
         let seconds = at(calls.last()).saturating_sub(at(calls.first())) / 1000;
         calls.retain(|call| !matches!(text(call, "channel"), "start" | "void"));
-        let run = Run { who, calls, ledger: ledger.clone() };
+        let run = Run { who, calls, ledger: &ledger };
         let mut verdict = match &kind {
             Case::Resale => resale(&run, &mut reader)?,
             Case::Reorder => reorder(&run, &mut reader)?,
             Case::Format { polls, .. } => format(&run, *polls),
             Case::Loop { .. } => settled(&run, kind.slots()),
-            Case::Hidden | Case::Pooled => seats::seat(&kind, &run, &secret, &mut reader)?,
+            Case::Hidden => seats::seat(&run, &secret, &mut reader)?,
+            Case::Pooled => seats::pooled(&run, &secret, &totals[&run.who]),
         };
         verdict["run"] = name.into();
         if kind.is_shared() {

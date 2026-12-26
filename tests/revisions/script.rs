@@ -134,7 +134,7 @@ fn maker() -> Vec<Step> {
         ask("publish_product", json!({"id":"product","gives":["that"],"cost":2})),
         Ask(0, "publish_many", json!({"items":listing}), &[("listed", "/commit_revision")]),
         ask("publish_many", json!({"items":listing,"commit_revision":"$listed"})),
-        ask("complain", json!({"id":"c","text":"no paper"})),
+        ask("complain", json!({"id":"c","text":"no paper","public":true})),
         ask("want", json!({"id":"w1","reward":5,"rules":RULE})),
         ask("cancel_want", json!({"id":"w1"})),
         ask("cancel_want", json!({"id":"src"})),
@@ -397,7 +397,12 @@ fn strip(name: &str, mut said: Value) -> Value {
 fn every_tool_answers_the_same_in_both_revisions() {
     let [old, new] = ["old", "new"].map(world);
     let (mut listed, mut answered) = (BTreeSet::new(), BTreeSet::new());
-    for (process, options, slots, steps) in day() {
+    for (process, options, slots, mut steps) in day() {
+        match process {
+            "maker" => steps.push(ask("reward_status", json!({"id":"c"}))),
+            "sponsor" => steps.insert(0, ask("reward_queue", json!({}))),
+            _ => {}
+        }
         let before = play(&old, &options, &steps, slots, false);
         let after = play(&new, &options, &steps, slots, true);
         let skipped = before.len() - steps.len();

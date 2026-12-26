@@ -4,6 +4,7 @@ mod cases;
 mod guard;
 mod judge;
 mod outside;
+mod pool;
 mod private;
 #[allow(dead_code)]
 #[path = "../../../tests/contributions/sdk.rs"]
@@ -113,7 +114,8 @@ impl Server {
         if self.output.read_line(&mut answer)? == 0 {
             return Err("the server ended".into());
         }
-        Ok(answer.trim_end().to_string())
+        answer.truncate(answer.trim_end().len());
+        Ok(answer)
     }
 
     fn call(&mut self, tool: &str, args: Value) -> Result<Value> {
@@ -124,17 +126,20 @@ impl Server {
         Ok(serde_json::from_str::<Value>(&said)?["result"]["structuredContent"].take())
     }
 
-    /// What was delivered for an order. MCP shows it to its payer and maker alone, and the kit has the ledger itself.
-    fn delivery(&self, id: &str) -> Result<String> {
+    fn snapshot(&self) -> Result<Child> {
         let market = self.run.join("market");
-        let mut child = Command::new(self.run.join("wtn"))
+        Ok(Command::new(self.run.join("wtn"))
             .arg(&market)
             .args(["snapshot", "-"])
             .env("LINES_CACHE", market.join("cache"))
             .env("LINES_KEYS", market.join("keys"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .spawn()?;
+            .spawn()?)
+    }
+
+    fn delivery(&self, id: &str) -> Result<String> {
+        let mut child = self.snapshot()?;
         writeln!(child.stdin.take().ok_or("no input")?, "read {id}")?;
         let said = child.wait_with_output()?;
         let text: Value = serde_json::from_slice(&said.stdout)?;
