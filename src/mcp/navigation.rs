@@ -73,15 +73,21 @@ pub(super) fn next(slot: Option<usize>, name: &str, args: &Value, page: &Value, 
         return Some(read_link(slot, "read", json!({"id":args["id"].as_str()?,"zlib":true}), structured));
     }
     let cursor = page["next_cursor"].as_str().filter(|s| !s.is_empty())?;
-    if name == "match_work" && super::work_texts(&args["text"]).is_some() {
-        let mut next = json!({"who":args["who"],"cursor":cursor,"revision":page["revision"].as_str()?});
+    if name == "match_work" {
+        let kind = match &args["text"] {
+            Value::String(s) if !s.is_empty() => "string",
+            Value::Array(_) => "array",
+            value if super::work_texts(value).is_some() => "object",
+            _ => return None,
+        };
+        let mut next = json!({"who":args["who"].as_str()?,"cursor":cursor,"revision":page["revision"].as_str()?});
         for key in ["limit", "min_earned"] {
             if let Some(v) = args.get(key) {
                 next[key] = v.clone();
             }
         }
         let mut link = read_link(slot, name, next, structured);
-        link["fields"] = json!([{"path":"/params/arguments/text","from_request":"/params/arguments/text","type":if args["text"].is_object(){"object"}else{"array"}}]);
+        link["fields"] = json!([{"path":"/params/arguments/text","from_request":"/params/arguments/text","type":kind}]);
         return Some(link);
     }
     if name == "prepare_group" {
@@ -1004,7 +1010,15 @@ mod tests {
         assert_eq!(object["fields"][0]["type"], "object");
         object["fields"][0]["type"] = "array".into();
         assert_eq!(object, link);
-        for name in ["match_work", "give", "commit_exact", "offer_changes"] {
+        let mut scalar = request.clone();
+        scalar["text"] = "private".into();
+        let mut single = next(Some(1), "match_work", &scalar, &page, true).unwrap();
+        assert_eq!(single["fields"][0]["type"], "string");
+        single["fields"][0]["type"] = "array".into();
+        assert_eq!(single, link);
+        assert!(next(None, "match_work", &json!({"text":"private"}), &page, false).is_none());
+        assert!(next(None, "match_work", &scalar, &json!({"next_cursor":"page2"}), false).is_none());
+        for name in ["give", "commit_exact", "offer_changes"] {
             assert!(next(None, name, &json!({"text":"private"}), &page, false).is_none());
         }
         for name in ["balance", "plan_work", "match_paid", "reuse_plan", "offers"] {

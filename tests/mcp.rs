@@ -537,7 +537,8 @@ fn draft_market_scan_pages_past_misses_and_estimates_real_settlement() {
     let page = &first[0]["result"]["structuredContent"];
     assert_eq!(page["scanned"], 256);
     assert_eq!(page["items"], json!([]));
-    assert!(page["next_cursor"].is_string());
+    assert!(page["next_cursor"].is_string() && page.get("revision").is_none());
+    let linked = reward_path::linked_draft(&dir.0, query(10, 0).1);
     assert!(first[1..4].iter().all(|r| r["error"]["code"] == -32602));
     assert_eq!(first[4]["result"]["isError"], true);
     let next = |cursor: &Value, limit, min| {
@@ -553,6 +554,7 @@ fn draft_market_scan_pages_past_misses_and_estimates_real_settlement() {
     let rest = run(vec![next(&get(0)["next_cursor"], 10, 0)]);
     assert_eq!(rest[0]["result"]["structuredContent"]["items"][0]["id"], "mixed");
     assert_eq!(get(1)["items"].as_array().unwrap().len(), 3);
+    assert_eq!(linked["items"], get(1)["items"]);
     assert!(get(1)["next_cursor"].is_null());
     assert_eq!(get(1)["net"], 57);
     assert_eq!(get(1)["earned"], 23);

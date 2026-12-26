@@ -102,6 +102,30 @@ impl Peer {
         links(&t[0])["form"].clone()
     }
 }
+pub(super) fn linked_draft(path: &Path, args: Value) -> Value {
+    let mut peer = Peer::open(path, &["--sessions", "2"], true, Some(1));
+    let request =
+        json!({"method":"tools/call","params":{"_meta":{LINKS:true,SLOT:1},"name":"match_work","arguments":args}});
+    let page = peer.visit(&request, Value::Null);
+    let first = &page["structuredContent"];
+    assert_eq!(first["scanned"], 256);
+    assert_eq!(first["items"], json!([]));
+    let mut next = links(&page)["next"].clone();
+    assert_eq!(next["params"]["arguments"]["revision"], first["revision"]);
+    assert!(first["revision"].is_string());
+    assert_eq!(next["fields"][0]["type"], "string");
+    assert!(next["params"]["arguments"].get("text").is_none());
+    let field = &next["fields"][0];
+    let input = request.pointer(field["from_request"].as_str().unwrap()).unwrap();
+    let key = field["path"].as_str().unwrap().to_owned();
+    next["params"]["arguments"]["text"] = input.clone();
+    assert_eq!(next.pointer(&key), Some(input));
+    let last = peer.visit(&next, Value::Null);
+    assert!(links(&last)["next"].is_null());
+    assert_eq!(last["structuredContent"]["revision"], first["revision"]);
+    last["structuredContent"].clone()
+}
+
 fn market(label: &str) -> Sandbox {
     let dir = Sandbox(std::env::temp_dir().join(format!("wtn-first-{label}-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();

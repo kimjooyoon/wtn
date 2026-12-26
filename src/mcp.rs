@@ -12834,8 +12834,7 @@ fn dispatch(
             }
             if linked
                 && args.get("revision").is_none()
-                && ((tool.0 == "draft_plans" && args["best_only"] == true)
-                    || (tool.0 == "match_work" && work_texts(&args["text"]).is_some()))
+                && ((tool.0 == "draft_plans" && args["best_only"] == true) || tool.0 == "match_work")
             {
                 args["revision"] = "latest".into();
             }
