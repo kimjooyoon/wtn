@@ -341,7 +341,7 @@ fn the_costs_of_build_profiles() {
     let mut copy = Command::new("cp");
     copy.arg("-R").args(copied.map(|name| here.join(name))).arg(&source);
     assert!(copy.status().unwrap().success());
-    let edited = source.join("src/mcp.rs");
+    let edited = source.join("src/mcp/tools/market.rs");
     let (code, text) = (fs::read_to_string(&edited).unwrap(), "Preview cost, funding split");
     assert!(code.contains(text));
     let profiles: [(&str, &[&str]); 9] = [
