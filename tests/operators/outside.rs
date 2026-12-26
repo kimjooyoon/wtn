@@ -428,6 +428,189 @@ fn the_table_counts_accepted_files_and_each_team_once() {
     assert_eq!(of(all("reorder", "outside")), json!([5, 4, 3, 2, 120, 3, 1, "fails"]));
 }
 
+fn alternatives(trials: &Trials) -> [PathBuf; 3] {
+    let (run, verdicts) = act(trials, "reorder", "acme-1");
+    assert_eq!(verdicts[0]["right"], true);
+    let a = trials.0.join("a.run");
+    let g = trials.0.join("g.run");
+    fs::copy(packed(trials, &run, &answers()), &a).unwrap();
+    fs::copy(&a, &g).unwrap();
+    let no = json!({"agrees_to_publication":true,"orders_again":false,"budget":"none","because":"declined"});
+    let b = packed(trials, &run, &no);
+    let body = |file: &Path| fs::read_to_string(file).unwrap().split_once('\n').unwrap().1.to_owned();
+    assert_eq!(body(&a), body(&b));
+    assert_ne!(fs::read(&a).unwrap(), fs::read(&b).unwrap());
+    [a, b, g]
+}
+
+fn assert_collision(row: &Value, source: &str, bytes: &str, next: &str) {
+    assert_eq!(row["refused"], "name_taken");
+    assert_eq!(row["collision"], json!({"v":1,"source":source,"bytes":bytes}));
+    assert_eq!(row["next"], next);
+    for key in ["accepted", "kept", "verdicts", "budget", "orders_again"] {
+        assert!(row.get(key).is_none(), "{key}");
+    }
+}
+
+#[test]
+fn intake_agrees_on_all_orders_of_conflicts_copies_and_distinct_runs() {
+    fn permutations(files: &mut [&Path], n: usize, check: &mut impl FnMut(&[&Path])) {
+        if n == files.len() {
+            check(files);
+        }
+        for i in n..files.len() {
+            files.swap(i, n);
+            permutations(files, n + 1, check);
+            files.swap(i, n);
+        }
+    }
+    let trials = Trials::new("intake");
+    let [a, b, g] = alternatives(&trials);
+    let make = |name| packed(&trials, &act(&trials, "reorder", name).0, &answers());
+    let (c, d) = (make("beta-1"), make("gamma-1"));
+    let mut count = 0;
+    for (other, no) in [(Some(&b), 2), (Some(&g), 1), (None, 0)] {
+        let mut files = vec![a.as_path(), &c, &d];
+        if let Some(other) = other {
+            files.push(other);
+        }
+        permutations(&mut files, 0, &mut |inputs| {
+            count += 1;
+            let shelf = trials.0.join(format!("shelf-{count}"));
+            let run = |op| {
+                let out = trials.command(&[op]).env("WTN_OUTSIDE", &shelf).args(inputs).output().unwrap();
+                assert_eq!(out.status.code(), Some(i32::from(no != 0)), "{op} {out:?}");
+                let mut rows = lines(&out);
+                assert_eq!(rows.pop(), Some(json!({"files":inputs.len(),"refused":no})));
+                assert_eq!(rows.len(), inputs.len());
+                rows
+            };
+            let check = run("check");
+            assert!(!shelf.exists());
+            let mut accept = run("accept");
+            for ((file, row), kept) in inputs.iter().zip(&check).zip(&mut accept) {
+                assert_eq!(row["file"], json!(file));
+                if no == 2 && (*file == a || *file == b) {
+                    assert_collision(row, "batch", "different", "review");
+                } else if *file == g {
+                    assert_collision(row, "batch", "same", "deduplicate");
+                } else {
+                    let name = if *file == a {
+                        "acme-1"
+                    } else if *file == c {
+                        "beta-1"
+                    } else {
+                        "gamma-1"
+                    };
+                    let path = shelf.join(format!("reorder/{name}.run"));
+                    assert_eq!(row["accepted"], format!("reorder/outside/{name}"));
+                    assert_eq!(kept.as_object_mut().unwrap().remove("kept"), Some(json!(path)));
+                    assert_eq!(fs::read(path).unwrap(), fs::read(file).unwrap());
+                }
+            }
+            assert_eq!(check, accept);
+            assert_eq!(fs::read_dir(shelf.join("reorder")).unwrap().count(), inputs.len() - no);
+            assert_eq!(shelf.join("reorder/acme-1.run").exists(), no != 2);
+        });
+    }
+    assert_eq!(count, 54);
+}
+
+#[test]
+fn lost_intake_reply_recovers_exact_custody_without_reordering() {
+    let trials = Trials::new("custody");
+    let [a, b, g] = alternatives(&trials);
+    let mut invalid = fs::read(&a).unwrap();
+    invalid.truncate(invalid.len() / 2);
+    let bad = trials.0.join("bad.run");
+    fs::write(&bad, invalid).unwrap();
+    let invoke = |word, file: &Path| trials.command(&[word]).arg(file).output().unwrap();
+    let first = trials.command(&["accept"]).args([&bad, &a]).output().unwrap();
+    assert_eq!(lines(&first)[2], json!({"files":2,"refused":1}));
+    let place = trials.0.join("taken/reorder/acme-1.run");
+    let original = fs::read(&a).unwrap();
+    assert_eq!(fs::read(&place).unwrap(), original);
+    for word in ["check", "accept"] {
+        for (file, relation, next) in [(&a, "same", "stop"), (&g, "same", "stop"), (&b, "different", "review")] {
+            let out = invoke(word, file);
+            assert_eq!(out.status.code(), Some(1));
+            assert_collision(&lines(&out)[0], "stored", relation, next);
+            assert_eq!(fs::read(&place).unwrap(), original);
+        }
+        assert!(invoke(word, &place).status.success());
+    }
+    assert_eq!(lines(&trials.run(&["check"]))[1], json!({"files":1,"refused":0}));
+    let safe = trials.0.join("retained.run");
+    fs::rename(&place, &safe).unwrap();
+    std::os::unix::fs::symlink(&safe, &place).unwrap();
+    for word in ["check", "accept"] {
+        assert_collision(&lines(&invoke(word, &a))[0], "stored", "unknown", "hold");
+    }
+    assert_eq!(fs::read(&safe).unwrap(), original);
+    assert!(place.is_symlink());
+}
+
+#[test]
+fn intake_meter_separates_files_runs_judgments_and_stored_reads() {
+    let trials = Trials::new("intake-meter");
+    let [a, b, g] = alternatives(&trials);
+    let mut long = answers();
+    long["because"] = "\"".repeat(200).into();
+    let (run, _) = act(&trials, "reorder", &format!("{}-1", "z".repeat(198)));
+    let path = packed(&trials, &run, &long);
+    let measure = |word, inputs: &[&PathBuf]| {
+        let out = trials.command(&[word]).env("WTN_INTAKE", "1").args(inputs).output().unwrap();
+        let summary = lines(&out).pop().unwrap();
+        assert_eq!(summary["files"], inputs.len());
+        summary["intake"].clone()
+    };
+    let size = |file| fs::metadata(file).unwrap().len();
+    for (word, created) in [("check", 0), ("accept", 2)] {
+        let meter = measure(word, &[&g, &path, &a]);
+        assert_eq!(
+            meter,
+            json!({"v":1,"judged":3,"runs":2,"created":created,
+            "input_bytes":2*size(&a)+size(&path),"route_bytes":3072,"stored_bytes":0})
+        );
+    }
+    assert_eq!(
+        measure("accept", &[&b, &a, &g]),
+        json!({"v":1,"judged":3,"runs":1,"created":0,
+        "input_bytes":2*size(&a)+size(&b),"route_bytes":3072,"stored_bytes":size(&a)})
+    );
+    assert_eq!(
+        measure("check", &[&g]),
+        json!({"v":1,"judged":1,"runs":1,"created":0,
+        "input_bytes":size(&g),"route_bytes":0,"stored_bytes":size(&a)})
+    );
+}
+
+#[test]
+fn concurrent_intake_has_one_complete_winner() {
+    let trials = Trials::new("intake-race");
+    let [a, b, g] = alternatives(&trials);
+    let files = [&a, &b, &g, &b];
+    let children: Vec<_> = files
+        .iter()
+        .map(|file| {
+            trials.command(&["accept"]).arg(file).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+        })
+        .collect();
+    let results: Vec<_> = children.into_iter().map(|child| child.wait_with_output().unwrap()).collect();
+    let kept = fs::read(trials.0.join("taken/reorder/acme-1.run")).unwrap();
+    assert_eq!(results.iter().filter(|out| out.status.success()).count(), 1);
+    for (file, out) in files.iter().zip(results) {
+        let same = fs::read(file).unwrap() == kept;
+        if out.status.success() {
+            assert!(same);
+        } else {
+            let (bytes, next) = if same { ("same", "stop") } else { ("different", "review") };
+            assert_collision(&lines(&out)[0], "stored", bytes, next);
+        }
+    }
+    assert_eq!(lines(&trials.run(&["check"]))[1], json!({"files":1,"refused":0}));
+}
+
 #[test]
 fn the_call_says_what_the_kit_does() {
     let call = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/trials/outside/README.md")).unwrap();

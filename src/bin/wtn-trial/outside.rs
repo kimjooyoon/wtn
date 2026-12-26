@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::AtomicUsize;
 
+mod intake;
+
 pub const OUTSIDE: &str = "outside";
 /// The last day on which a run is taken for the trial, as its call says.
 pub const CLOSES: &str = "2027-01-22";
@@ -38,7 +40,6 @@ impl Refused {
             "not_packed" => "hand in the file as `wtn-trial pack` wrote it, by `wtn-trial accept FILE`".into(),
             "other_kit" => "make a new run with a build of the current main".into(),
             "name" => "make a new run named NAME-N: small letters, digits and `-`, N a number".into(),
-            "name_taken" => "a file that was taken stays: make a new run with the next N".into(),
             "private" => "it can't be cut out: make a new run that names no path, account or host in the market".into(),
             _ => {
                 "make a new run under a new name, by its command alone, and look at nothing before it is judged".into()
@@ -441,6 +442,8 @@ struct Shelf {
 }
 
 fn all_files(folder: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    let directory = File::open(folder)?;
+    directory.lock_shared()?;
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
@@ -453,13 +456,13 @@ fn all_files(folder: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
 }
 
 impl Shelf {
-    fn open() -> Result<Self> {
+    fn open(scan: bool) -> Result<Self> {
         let home = match std::env::var_os("WTN_OUTSIDE") {
             Some(folder) => std::path::absolute(folder)?,
             None => PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/trials/outside")),
         };
         let mut files = vec![];
-        if home.is_dir() {
+        if scan && home.is_dir() {
             all_files(&home, &mut files)?;
         }
         files.retain(|file| *file != home.join(CALL));
@@ -472,74 +475,30 @@ impl Shelf {
     }
 
     /// Judges a file that is here or is to come here.
-    fn judge(&self, file: &Path) -> Result<(Handed, String)> {
-        let text = read(file)?;
-        let handed = Packed::read(&text)?.judged(&Private::default())?;
+    fn judge(&self, file: &Path, meter: &mut intake::Meter) -> Result<(Handed, String)> {
+        let text = intake::read(file, &mut meter.input_bytes)?;
+        let packed = Packed::read(&text)?;
+        meter.judged += 1;
+        let handed = packed.judged(&Private::default())?;
         let (file, place) = (std::path::absolute(file)?, self.place(&handed.head.run));
         if file != place && file.starts_with(&self.home) {
             return refused("not_packed", "it lies elsewhere than its run is named");
-        }
-        if file != place && place.exists() {
-            return refused("name_taken", format!("{} is there already", handed.head.run));
         }
         Ok((handed, text))
     }
 }
 
-/// A link could lead anywhere, so only files themselves are read.
-fn read(file: &Path) -> Result<String> {
-    if !fs::symlink_metadata(file).is_ok_and(|about| about.is_file()) {
-        return refused("not_packed", "no file");
-    }
-    match fs::read(file).map(String::from_utf8) {
-        Ok(Ok(text)) => Ok(text),
-        _ => refused("not_packed", "no text"),
-    }
-}
-
 /// One line for each file, and how many were refused. Without names it takes all that the repository has.
 pub fn take(files: &[&str], is_kept: bool) -> Result<(String, usize)> {
-    let shelf = Shelf::open()?;
-    let named: Vec<PathBuf> = match files {
-        [] => shelf.files.clone(),
-        _ => files.iter().map(std::path::absolute).collect::<std::io::Result<_>>()?,
-    };
-    let (mut lines, mut no) = (String::new(), 0);
-    for file in &named {
-        let told = file.strip_prefix(&shelf.home).unwrap_or(file).display().to_string();
-        let said = match shelf.judge(file) {
-            Ok((handed, text)) => {
-                let place = shelf.place(&handed.head.run);
-                if is_kept && place != *file {
-                    fs::create_dir_all(place.parent().ok_or("no folder")?)?;
-                    File::create_new(&place)?.write_all(text.as_bytes())?;
-                }
-                let mut said = json!({"file":told,"accepted":handed.head.run,"verdicts":handed.verdicts});
-                if is_kept {
-                    said["kept"] = json!(place);
-                }
-                said
-            }
-            Err(error) => {
-                // Anything else is a fault of this machine and says nothing of the file.
-                let why = error.downcast::<Refused>()?;
-                no += 1;
-                let mut said = why.told();
-                said["file"] = told.into();
-                said
-            }
-        };
-        lines += &format!("{said}\n");
-    }
-    Ok((lines + &format!("{}\n", json!({"files":named.len(),"refused":no})), no))
+    intake::batch(Shelf::open(files.is_empty())?, files, is_kept)
 }
 
 /// The accepted runs of a case, and how many of its files are none.
 pub fn accepted(case: &str) -> Result<(Vec<Handed>, usize)> {
-    let shelf = Shelf::open()?;
+    let shelf = Shelf::open(true)?;
     let (mut runs, mut no) = (vec![], 0);
     for file in shelf.files.iter().filter(|file| file.starts_with(shelf.home.join(case))) {
-        match shelf.judge(file) {
+        match shelf.judge(file, &mut intake::Meter::default()) {
             Ok((handed, _)) => runs.push(handed),
             Err(error) => {
                 error.downcast::<Refused>()?;
