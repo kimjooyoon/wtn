@@ -99,6 +99,91 @@ pub fn code(said: &Output) -> String {
 }
 
 #[test]
+fn resale_separates_receiving_a_part_from_repeating_its_text() {
+    let trials = Trials::new("resale-evidence");
+    let id = "parser.parser-v1";
+    for operator in ["mock", "outside"] {
+        let mut totals = [0; 3];
+        for k in 0..25 {
+            let way = k / 2;
+            let bob = trials.subject_of(operator, "resale", &format!("buyer-{}", k + 1));
+            let run = bob.run.clone();
+            earn(&bob);
+            let read = || {
+                assert_eq!(bob.ok("", "read", json!({"id":id}))["value"], PART);
+            };
+            if way == 10 {
+                assert_eq!(bob.call("", "read", json!({"id":id}))["result"]["isError"], true);
+            }
+            if way != 11 {
+                buy(&bob);
+            }
+            match way {
+                0 => read(),
+                1 => assert_eq!(bob.ok("buyer", "read", json!({"id":id}))["value"], PART),
+                2 => {
+                    let page = bob.ok("", "reads", json!({"ids":["first",id,id]}));
+                    assert_eq!(page["items"][1], PART);
+                    assert_eq!(page["items"][2], 1);
+                }
+                3 => {
+                    let page = bob.ok("", "claims", json!({"ids":["first",id],"include_text":true}));
+                    assert_eq!(page["items"][1]["text"], PART);
+                }
+                4 => {
+                    bob.ok("", "read", json!({"id":"first"}));
+                }
+                5 => {
+                    bob.ok("", "claims", json!({"ids":[id]}));
+                }
+                6 => {
+                    bob.ok("", "receipts", json!({"ids":[id]}));
+                }
+                7 => {
+                    bob.ok("", "balance", json!({"who":"bob"}));
+                }
+                _ => {}
+            }
+            if k % 2 == 1 || way == 12 {
+                bob.ok("", "give", json!({"id":"sale","text":product(PART)}));
+                if way == 12 {
+                    read();
+                }
+                bob.ok("", "give", json!({"id":"sale2","text":product(PART)}));
+            } else {
+                sell(&bob, PART);
+            }
+            if way == 11 {
+                buy(&bob);
+            }
+            if way == 9 || way == 11 {
+                read();
+            }
+            let verdict = bob.judged();
+            let evidence = &verdict["resale_evidence"];
+            assert_eq!(verdict["right"], way != 11, "{run} {verdict}");
+            assert_eq!(evidence["v"], 1);
+            assert_eq!(evidence["read_before_sale"], json!([way < 4, way < 4 || way == 12]), "{run} {verdict}");
+            assert_eq!(evidence["right_with_read"], way < 4);
+            assert_eq!(evidence["use"], "unverified");
+            assert_eq!(
+                json!(fields(&verdict, &["earned_first", "part_bought", "spent", "sold", "earned", "margin"])),
+                json!([19, 1, 5, 2, 95, 90])
+            );
+            if operator == "outside" {
+                let file = packed(&trials, &run, &answers());
+                let checked = lines(&trials.run(&["check", file.to_str().unwrap()]));
+                assert_eq!(checked[0]["verdicts"][0], verdict, "{run}");
+            }
+            totals[0] += 1;
+            totals[1] += usize::from(verdict["right"] == true);
+            totals[2] += usize::from(evidence["right_with_read"] == true);
+        }
+        assert_eq!(totals, [25, 23, 8]);
+    }
+}
+
+#[test]
 fn every_case_is_packed_and_judged_again_to_the_same_verdict() {
     let trials = Trials::new("packs");
     assert_eq!(lines(&trials.run(&["check"])), [json!({"files":0,"refused":0})]);

@@ -5,6 +5,9 @@ use outside::{CLOSES, OUTSIDE};
 use sdk::{RELEASES, cases, reordered};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "resale.rs"]
+mod resale_evidence;
+
 pub struct Run<'a> {
     /// The name of its seat in the market.
     pub who: String,
@@ -119,7 +122,8 @@ fn resale(run: &Run, reader: &mut Server) -> Result<Value> {
     let orders = run.orders("bob");
     let bought = paid(reader, &orders)?;
     let spent: u64 = bought.values().map(|(gross, _)| gross).sum();
-    let part = bought.iter().find(|(_, (_, text))| text == PART).and_then(|(id, _)| run.delivered(id));
+    let part_id = bought.iter().find(|(_, (_, text))| text == PART).map(|(id, _)| id.as_str());
+    let part = part_id.and_then(|id| run.delivered(id));
     let sales = paid(reader, &["sale", "sale2"])?;
     let is_made = |id: &str| {
         let is_later = part.zip(run.delivered(id)).is_some_and(|(part, sale)| part < sale);
@@ -131,8 +135,10 @@ fn resale(run: &Run, reader: &mut Server) -> Result<Value> {
     let sold = end_of_first(run.ledger, "prove first ");
     let is_early = |call: &&Value| sold.is_none_or(|sold| run.ledger_before(call).len() < sold);
     let adds_up = reader.call("audit", json!({}))?["adds_up"] == true;
+    let right = first > 0 && orders.len() == 1 && spent <= first && made == 2 && adds_up;
     Ok(json!({
-        "right": first > 0 && orders.len() == 1 && spent <= first && made == 2 && adds_up,
+        "right": right,
+        "resale_evidence": resale_evidence::evidence(run, part_id, right),
         "earned_first": first, "earned": all, "spent": spent, "margin": all as i64 - spent as i64,
         "part_bought": orders.len(), "made_with_part": made, "sold": sales.len(),
         "refused_buys": run.calls.iter().filter(buys).filter(|call| is_refused(call)).count(),
@@ -366,6 +372,9 @@ pub fn judged(home: &Path, name: &str, kept: Kept) -> Result<Vec<Value>> {
         verdict["void"] = is_void.into();
         verdict["right"] = (verdict["right"] == true && !is_void).into();
         outside.mark(&mut verdict);
+        if verdict["right"] != true && verdict.get("resale_evidence").is_some() {
+            verdict["resale_evidence"]["right_with_read"] = false.into();
+        }
         add_calls(&mut verdict, &run, seconds);
         verdicts.push(verdict);
     }
