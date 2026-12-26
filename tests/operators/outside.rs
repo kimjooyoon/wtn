@@ -551,6 +551,47 @@ fn lost_intake_reply_recovers_exact_custody_without_reordering() {
 }
 
 #[test]
+fn reorder_start_never_reuses_an_input_ledger_or_a_verdict() {
+    let trials = Trials::new("start");
+    let subject = trials.subject_of("outside", "reorder", "idle-1");
+    let run = subject.run.clone();
+    subject.judged();
+    let idle = packed(&trials, &run, &answers());
+    let good = packed(&trials, &act(&trials, "reorder", "right-1").0, &answers());
+    let other = packed(&trials, &act(&trials, "resale", "right-1").0, &answers());
+    let text = fs::read_to_string(&good).unwrap();
+    let header: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    let stale = trials.0.join("bad-kit.run");
+    fs::write(&stale, text.replacen(header["case_text"].as_str().unwrap(), &"0".repeat(64), 1)).unwrap();
+    let altered = trials.0.join("altered.run");
+    fs::write(&altered, text + "deposit team1 999\n").unwrap();
+    let files = [&stale, &good, &idle, &altered, &other];
+    let check = |inputs: &[&PathBuf]| {
+        let out = trials.command(&["check"]).args(inputs).output().unwrap();
+        let mut rows = lines(&out);
+        let last = rows.pop().unwrap();
+        assert_eq!(last["files"], inputs.len());
+        assert_eq!(rows.len(), inputs.len());
+        rows
+    };
+    let cold: Vec<_> = files.iter().map(|file| check(&[file]).pop().unwrap()).collect();
+    assert_eq!(cold[0]["refused"], "other_kit");
+    assert_eq!(cold[1]["verdicts"][0]["right"], true);
+    assert_eq!(cold[2]["verdicts"][0]["right"], false);
+    assert_eq!(cold[3]["refused"], "tampered");
+    assert_eq!(cold[4]["verdicts"][0]["right"], true);
+    assert_eq!(check(&files), cold);
+    let out = trials.command(&["accept"]).args(files).output().unwrap();
+    assert_eq!(lines(&out)[5], json!({"files":5,"refused":2}));
+    let replay = lines(&trials.run(&["check"]));
+    assert_eq!(replay[3], json!({"files":3,"refused":0}));
+    for i in [1, 2, 4] {
+        let row = replay.iter().find(|r| r["accepted"] == cold[i]["accepted"]).unwrap();
+        assert_eq!(row["verdicts"], cold[i]["verdicts"]);
+    }
+}
+
+#[test]
 fn intake_meter_separates_files_runs_judgments_and_stored_reads() {
     let trials = Trials::new("intake-meter");
     let [a, b, g] = alternatives(&trials);

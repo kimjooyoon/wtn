@@ -5,6 +5,7 @@ use super::private::Private;
 use super::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cell::OnceCell;
 use std::sync::atomic::AtomicUsize;
 
 mod intake;
@@ -265,11 +266,11 @@ impl Packed {
     }
 
     /// The verdict of this build, if nothing speaks against the file.
-    fn judged(self, private: &Private) -> Result<Handed> {
+    fn judged(self, private: &Private, reorder: Option<&OnceCell<ReorderStart>>) -> Result<Handed> {
         self.check_answers()?;
         let (name, seats) = (self.head.run.clone(), seats_of(&self.head.run)?);
         self.check_private(private)?;
-        let market = Market::new(&name)?;
+        let market = Market::new(&name, reorder)?;
         if self.head.case_text != market.case_text {
             return refused("other_kit", "its case has another text than in this build");
         }
@@ -335,6 +336,12 @@ fn case_text(texts: &[String], folders: &[PathBuf]) -> String {
     texts.iter().zip(folders).map(plain).collect::<Vec<_>>().join("\n")
 }
 
+struct ReorderStart {
+    case_text: String,
+    ledger: String,
+    needs: Vec<u8>,
+}
+
 /// The market that this build makes for a run, in a folder of its own that goes with it.
 struct Market {
     scratch: PathBuf,
@@ -345,7 +352,7 @@ struct Market {
 }
 
 impl Market {
-    fn new(run: &str) -> Result<Self> {
+    fn new(run: &str, reorder: Option<&OnceCell<ReorderStart>>) -> Result<Self> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let at = NEXT.fetch_add(1, Ordering::Relaxed);
         let scratch = std::env::temp_dir().join(format!("wtn-outside-{}-{at}.noindex", std::process::id()));
@@ -359,11 +366,26 @@ impl Market {
         };
         let folders = lay(&market.home, &market.kind, case)?;
         std::os::unix::fs::symlink(server()?, market.home.join("wtn"))?;
+        let seed = reorder.filter(|_| market.kind == Case::Reorder);
+        if let Some(start) = seed.and_then(OnceCell::get) {
+            fs::write(market.home.join(NEEDS), &start.needs)?;
+            market.case_text.clone_from(&start.case_text);
+            market.ledger.clone_from(&start.ledger);
+            return Ok(market);
+        }
         let (keeper, texts) = open(market.home.clone())?;
         market.ledger = keeper.ledger.clone();
         market.case_text = deals::hash(case_text(&texts, &folders).as_bytes());
         drop(keeper);
         let _ = fs::remove_dir_all(market.home.join("market/cache"));
+        if let Some(slot) = seed {
+            let start = ReorderStart {
+                case_text: market.case_text.clone(),
+                ledger: market.ledger.clone(),
+                needs: fs::read(market.home.join(NEEDS))?,
+            };
+            slot.set(start).map_err(|_| "reorder already initialized")?;
+        }
         Ok(market)
     }
 }
@@ -428,7 +450,7 @@ pub fn pack(root: &Path, run: &str, answers: &str) -> Result<String> {
     };
     let packed = Packed { head, lines, ledger };
     let text = packed.text()?;
-    Packed::read(&text)?.judged(&private)?;
+    Packed::read(&text)?.judged(&private, None)?;
     let file = home.join(run.rsplit('/').next().unwrap_or_default().to_string() + END);
     fs::write(&file, &text)?;
     Ok(json!({"packed":file,"bytes":text.len(),"next":[std::env::current_exe()?,"accept",file]}).to_string())
@@ -437,6 +459,7 @@ pub fn pack(root: &Path, run: &str, answers: &str) -> Result<String> {
 /// The runs that the repository has taken, each at CASE/SUBJECT.run.
 struct Shelf {
     home: PathBuf,
+    reorder: OnceCell<ReorderStart>,
     /// Everything there but the call itself.
     files: Vec<PathBuf>,
 }
@@ -467,7 +490,7 @@ impl Shelf {
         }
         files.retain(|file| *file != home.join(CALL));
         files.sort();
-        Ok(Self { home, files })
+        Ok(Self { home, files, reorder: OnceCell::new() })
     }
 
     fn place(&self, run: &str) -> PathBuf {
@@ -479,7 +502,7 @@ impl Shelf {
         let text = intake::read(file, &mut meter.input_bytes)?;
         let packed = Packed::read(&text)?;
         meter.judged += 1;
-        let handed = packed.judged(&Private::default())?;
+        let handed = packed.judged(&Private::default(), Some(&self.reorder))?;
         let (file, place) = (std::path::absolute(file)?, self.place(&handed.head.run));
         if file != place && file.starts_with(&self.home) {
             return refused("not_packed", "it lies elsewhere than its run is named");
