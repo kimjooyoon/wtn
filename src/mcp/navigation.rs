@@ -69,6 +69,18 @@ pub(super) fn entry(
 }
 
 pub(super) fn next(slot: Option<usize>, name: &str, args: &Value, page: &Value, structured: bool) -> Option<Value> {
+    if name == "reads" && args.get("revision").is_none() {
+        let cut = usize::try_from(page["next_index"].as_u64()?).ok()?;
+        let ids = args["ids"].as_array()?;
+        if cut == 0 || cut >= ids.len() {
+            return None;
+        }
+        let mut suffix = json!({"ids":&ids[cut..],"max_bytes":args["max_bytes"]});
+        if args["same_text"] == true {
+            suffix["same_text"] = true.into();
+        }
+        return Some(read_link(slot, name, suffix, structured));
+    }
     if matches!(name, "give" | "read") && page["encoding"] == "wtn-z1" {
         return Some(read_link(slot, "read", json!({"id":args["id"].as_str()?,"zlib":true}), structured));
     }
@@ -170,6 +182,21 @@ pub(super) fn poll(slot: Option<usize>, name: &str, args: &Value, page: &Value, 
     };
     options["watch"] = page["watch"].as_str()?.into();
     Some(read_link(slot, tool, options, structured))
+}
+
+pub(super) fn batch<'a>(slot: Option<usize>, ids: impl Iterator<Item = &'a str>, links: &mut Value) {
+    let mut ids: Vec<_> = ids.take(super::MAX_ORDERS + 1).collect();
+    if ids.len() < 2 {
+        return;
+    }
+    let more = ids.len() > super::MAX_ORDERS;
+    ids.truncate(super::MAX_ORDERS);
+    let mut link = read_link(slot, "reads", json!({"ids":ids,"max_bytes":super::LIMIT}), true);
+    link["retry_payment"] = false.into();
+    if more {
+        link["next_batch_index"] = ids.len().into();
+    }
+    links["delivery_batch"] = link;
 }
 
 pub(super) fn read_link(slot: Option<usize>, name: &str, args: Value, structured: bool) -> Value {
@@ -540,6 +567,7 @@ pub(super) fn transitions(
                 let id = words.next()?;
                 (words.next() == actor && super::name(id)).then_some(id)
             });
+            batch(slot, orders.clone(), &mut links);
             let reads: Vec<_> =
                 orders.by_ref().take(16).map(|id| read_link(slot, "read", json!({"id":id}), true)).collect();
             if !reads.is_empty() {

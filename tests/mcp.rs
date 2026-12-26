@@ -46,6 +46,7 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
         match options.first() {
             None => 47,
             Some(&"--sponsor") => 51,
+            Some(&"--buyer" | &"--ledger-buyer") => 12,
             _ => 66,
         }
     );
@@ -7248,6 +7249,18 @@ fn zlib_delivery_requires_judged_work_and_explicit_read() {
     assert_eq!(received[3]["result"]["structuredContent"]["value"], "hello");
     assert_eq!(received[4]["result"]["isError"], true);
     assert_eq!(received[5]["result"]["structuredContent"]["value"], "wtn-z1:1:invalid");
+    for role in ["--buyer", "--ledger-buyer"] {
+        let batch = session(
+            &dir.0,
+            &[role, "p", "0"],
+            vec![("reads", json!({"ids":["z","z","plain"]})), ("read", json!({"id":"z","zlib":true}))],
+        );
+        assert_eq!(
+            batch[0]["result"]["structuredContent"]["items"],
+            json!([received[0]["result"]["structuredContent"]["value"], 0, "wtn-z1:1:invalid"])
+        );
+        assert_eq!(batch[1]["result"]["structuredContent"]["value"], text);
+    }
 }
 
 #[test]
@@ -7332,7 +7345,9 @@ fn buyer_limit_is_shared_across_slots_and_checked_again_on_append() {
     }
     let list = send(0, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
+    let reads = tools.iter().find(|t| t["name"] == "reads").unwrap();
+    assert!(reads["inputSchema"]["properties"].get("revision").is_none());
     assert!(tools.iter().any(|t| t["name"] == "buy"));
     for op in ["want_many", "publish", "reward_demand", "give", "prepare_group", "commit_group", "reuse_exact"] {
         assert_eq!(send(0, op, json!({}))["error"]["message"], "Tool unavailable in this session. Use tools/list");

@@ -7,6 +7,91 @@ fn call(peer: &mut Peer, tool: &str, args: Value) -> Value {
 }
 
 #[test]
+fn buyer_pages_use_original_order_ids_and_only_visible_current_text() {
+    let dir = market("buyer-pages");
+    let path = &dir.0;
+    let mut data = String::from("deposit ann 10000\ndeposit bob 10000\ndeposit cy 500\n");
+    let ids: Vec<_> = (0..256).map(|i| format!("o{i:03}")).collect();
+    let texts: Vec<_> = (0..256).map(|i| format!("out-{i:03}")).collect();
+    for (id, text) in ids.iter().zip(&texts) {
+        data.push_str(&format!(
+            "offer {id} ann 5 bob\nclaim {id} bob {}\naccept {id} ann\n",
+            lines::to_hex(text.as_bytes())
+        ));
+    }
+    data.push_str("offer wait ann 5 bob\noffer private cy 5 bob\nclaim private bob 736563726574\naccept private cy\n");
+    for (id, who) in [("copy", "ann"), ("hidden", "cy")] {
+        data.push_str(&format!("offer {id} {who} 5 bob\nclaim {id} bob 6f75742d303030\naccept {id} {who}\n"));
+    }
+    fs::write(path.join(FILES[0]), "").unwrap();
+    fs::write(path.join(FILES[1]), data).unwrap();
+    let before = snapshot(path);
+    for modern in [false, true] {
+        for role in ["--buyer", "--ledger-buyer"] {
+            let mut p = Peer::open(path, &[role, "ann", "0"], modern, None);
+            assert_eq!(p.allowance, Some(0));
+            let mut select = p.root["start"].clone();
+            select["params"]["_meta"]["io.github.kimjooyoon/toolNames"] = json!(["reads"]);
+            let catalog = p.visit(&select, Value::Null);
+            let schema = &catalog["tools"][0]["inputSchema"]["properties"];
+            assert_eq!(schema["ids"]["maxItems"], 256);
+            assert!(schema.get("revision").is_none());
+            for invalid in [
+                json!({"ids":["o000"],"revision":"snapshot"}),
+                json!({"ids":["o000"],"revision":"latest"}),
+                json!({"ids":["o000"],"zlib":true}),
+                json!({"ids":vec!["o000";257]}),
+            ] {
+                let refusal = call(&mut p, "reads", invalid);
+                if modern {
+                    assert_eq!(refusal["isError"], true);
+                    assert!(refusal["structuredContent"].is_null());
+                } else {
+                    assert_eq!(refusal["error"]["code"], -32602);
+                }
+            }
+            let receipts = call(&mut p, "receipts", json!({"ids":ids}));
+            assert_eq!(receipts["structuredContent"]["positions"], json!(vec![0; 256]));
+            drop(p);
+            let mut p = Peer::open(path, &[role, "ann", "0"], modern, None);
+            let page = call(&mut p, "reads", json!({"ids":ids,"same_text":true,"max_bytes":1048576}));
+            assert_eq!(page["structuredContent"]["items"], json!(texts));
+            assert_eq!(p.allowance, Some(0));
+            assert!(links(&page)["next"].is_null());
+            let mixed = call(
+                &mut p,
+                "reads",
+                json!({"ids":["o001","o000","o001","private","wait","unknown","hidden","copy","private"],"same_text":true}),
+            );
+            let rows = &mixed["structuredContent"]["items"];
+            assert_eq!(rows[0], "out-001");
+            assert_eq!(rows[1], "out-000");
+            assert_eq!(rows[2], 0);
+            for i in [3, 6, 8] {
+                assert_eq!(rows[i]["withheld"], "not_paid");
+            }
+            for i in [4, 5] {
+                assert!(rows[i]["error"].is_string());
+            }
+            assert_eq!(rows[7], 1);
+            assert!(!mixed.to_string().contains("secret"));
+            let page =
+                call(&mut p, "reads", json!({"ids":["o000","o001","o000","copy"],"max_bytes":21,"same_text":true}));
+            assert_eq!(page["structuredContent"], json!({"items":["out-000","out-001"],"next_index":2}));
+            let next = &links(&page)["next"];
+            assert_eq!(next["params"]["arguments"], json!({"ids":["o000","copy"],"max_bytes":21,"same_text":true}));
+            let suffix = p.visit(next, Value::Null);
+            assert_eq!(suffix["structuredContent"], json!({"items":["out-000",0],"next_index":null}));
+            let missing = call(&mut p, "read", json!({"id":"unknown"}));
+            assert_eq!(missing["isError"], true);
+            assert_eq!(missing["_meta"]["io.github.kimjooyoon/buyerRemaining"], 0);
+            assert_eq!(call(&mut p, "read", json!({"id":"copy"}))["structuredContent"]["value"], "out-000");
+            assert_eq!(snapshot(path), before);
+        }
+    }
+}
+
+#[test]
 fn a_stranded_input_never_reorders_an_independent_paid_delivery() {
     let dir = market("paid-replan");
     let path = &dir.0;
@@ -120,6 +205,7 @@ fn recover(n: usize, mode: &str, modern: bool, slot: Option<usize>) {
         link["params"]["arguments"]["ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     assert_eq!(ids.len(), n);
     assert_eq!(links(&q)["delivery"].as_array().unwrap().len(), n.min(16));
+    assert_eq!(links(&q)["delivery_batch"]["params"]["arguments"]["ids"], json!(ids));
     assert_eq!(links(&q)["more_deliveries"].is_object(), n > 16);
     assert_eq!(check(&mut b, &link, "unknown")["purchase"]["reason"], "order_unconfirmed");
     let purchase = &links(&q)["review"];
@@ -147,6 +233,16 @@ fn recover(n: usize, mode: &str, modern: bool, slot: Option<usize>) {
         if status == "paid" {
             assert_eq!(page["positions"], json!(vec![0; n]));
             assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+            let confirmation = reader.visit(&link, Value::Null);
+            let batch = &links(&confirmation)["delivery_batch"];
+            assert_eq!(batch["params"]["name"], "reads");
+            assert_eq!(batch["params"]["arguments"]["ids"], json!(ids));
+            assert_eq!(batch["retry_payment"], false);
+            let received = reader.visit(batch, Value::Null);
+            let expected = ids.iter().map(|id| id.strip_prefix("kit.").unwrap()).collect::<Vec<_>>();
+            assert_eq!(received["structuredContent"]["items"], json!(expected));
+        } else {
+            assert!(links(&reader.visit(&link, Value::Null))["delivery_batch"].is_null());
         }
         let mut reversed = link.clone();
         reversed["params"]["arguments"]["ids"].as_array_mut().unwrap().reverse();
