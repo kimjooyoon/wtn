@@ -1539,7 +1539,7 @@ impl Tool {
                 let range = forms.last().unwrap().clone();
                 forms.push(json!({"type":"object","required":["ranges"],"additionalProperties":false,
                     "properties":{"ranges":{"type":"array","minItems":1,"maxItems":256,"items":range}},
-                    "description":"One range per cost batch, in order. Same prefix, matching counts, at most 32768 IDs total. Use disjoint numeric bounds or one common step with no shared numbers."}));
+                    "description":"One range per cost batch, matching counts in order, up to 32768 IDs total. Use distinct prefix-free prefixes, or one prefix with disjoint bounds or one common step without shared numbers."}));
             }
             forms.push(json!({
                 "type":"object","required":["prefix","first","gaps"],"additionalProperties":false,
@@ -3841,18 +3841,14 @@ fn prepare_group(
         reply["columns"] = columns().map(Value::from).collect();
     }
     let field = if compact { "rows" } else { "results" };
-    let key = group.as_ref().map(|group| group.key.clone());
     let mut parts = None;
     // Before any slot changes: a limit too small for a part refuses the whole preview.
     if let Some(max) = args["max_bytes"].as_u64() {
-        let tickets = staged.iter().map(|(slot, batch)| (*slot as u8, batch.ticket.clone())).collect();
-        let held = GroupPages::new(reply, field, results, key, tickets);
-        reply = held.part(0, max as usize)?;
-        parts = Some(Box::new(held));
+        (reply, parts) = GroupPages::new(reply, field, results, group.clone(), &staged).first(max as usize)?;
     } else {
         reply[field] = Value::Array(results);
-        if let Some(key) = key {
-            reply["group_ticket"] = key.into();
+        if let Some(group) = &group {
+            reply["group_ticket"] = group.key.as_str().into();
         }
     }
     if let Some(group) = group {
@@ -3890,6 +3886,17 @@ impl GroupTicket {
         Rc::new(Self { key: lines::to_hex(&hash.finalize()), slots })
     }
 
+    fn holds(self: &Rc<Self>, sessions: &[Session]) -> bool {
+        self.slots.iter().all(|&slot| {
+            sessions
+                .get(usize::from(slot))
+                .and_then(|s| s.pending.as_ref())
+                .filter(|b| b.groupable)
+                .and_then(|b| b.group.as_ref())
+                .is_some_and(|g| Rc::ptr_eq(g, self))
+        })
+    }
+
     fn resolve<'a>(sessions: &'a [Session], tickets: &Value) -> Result<Cow<'a, [u8]>, String> {
         let expired = "preview_expired: expected a pending groupable ticket";
         if let Some(key) = tickets.as_str() {
@@ -3898,11 +3905,8 @@ impl GroupTicket {
                 .filter_map(|s| s.pending.as_ref()?.group.as_ref())
                 .find(|g| g.key == key)
                 .ok_or(expired)?;
-            for &slot in &group.slots {
-                let batch = sessions[usize::from(slot)].pending.as_ref().filter(|b| b.groupable).ok_or(expired)?;
-                if !batch.group.as_ref().is_some_and(|g| Rc::ptr_eq(g, group)) {
-                    return Err(expired.into());
-                }
+            if !group.holds(sessions) {
+                return Err(expired.into());
             }
             return Ok(Cow::Borrowed(&group.slots));
         }
@@ -4219,13 +4223,17 @@ fn verification_ids(parts: &[&str], range_ids: bool) -> Value {
 
 fn joined_ids<'a>(names: impl Iterator<Item = &'a str>) -> Value {
     let mut ids = String::new();
+    append_ids(&mut ids, names);
+    Value::String(ids)
+}
+
+fn append_ids<'a>(ids: &mut String, names: impl Iterator<Item = &'a str>) {
     for id in names {
         if !ids.is_empty() {
             ids.push(' ');
         }
         ids.push_str(id);
     }
-    Value::String(ids)
 }
 
 fn attach_earnings(result: &mut Value, next: &str, events: &str, summary: bool, receipt: Result<Value, String>) {
@@ -4657,6 +4665,19 @@ impl Earnings {
     }
 }
 
+fn receipt_ranges(ranges: &[Value]) -> bool {
+    if disjoint_ranges(ranges.iter()) {
+        return true;
+    }
+    let mut prefixes = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let Some((prefix, _, JobNumbers::Range(_))) = job_range(range) else { return false };
+        prefixes.push(prefix);
+    }
+    prefixes.sort_unstable();
+    prefixes.windows(2).all(|pair| !pair[1].starts_with(pair[0]))
+}
+
 fn batch_earnings(
     ledger: &deals::Ledger,
     who: &str,
@@ -4669,11 +4690,11 @@ fn batch_earnings(
         if ranges.len() != batches.len()
             || ranges.is_empty()
             || ranges.len() > 256
-            || !disjoint_ranges(ranges.iter())
+            || !receipt_ranges(ranges)
             || ranges.iter().zip(&batches).any(|(r, b)| r["count"] != b["count"])
             || ranges.iter().map(|r| r["count"].as_u64().unwrap()).sum::<u64>() > 32768
         {
-            return Err("Expected disjoint ranges with one prefix and matching batch counts, up to 32768 IDs".into());
+            return Err("Expected disjoint ranges with matching batch counts, up to 32768 IDs".into());
         }
         compact_jobs(&ranges[0]).unwrap()
     } else {
@@ -12739,6 +12760,19 @@ fn dispatch(
                             sponsor,
                         );
                         let route = multiplex.then_some(slot);
+                        if tool.0 == "prepare_group"
+                            && fields["group_ticket"].is_string()
+                            && let Some(who) = actor
+                        {
+                            navigation::group_links(
+                                route,
+                                sessions,
+                                &fields["group_ticket"],
+                                who,
+                                structured_only,
+                                &mut meta[navigation::KEY]["_links"],
+                            );
+                        }
                         if matches!(tool.0, "want" | "want_many") && actor.is_some() && !sponsor {
                             navigation::order_links(
                                 route,
@@ -12936,7 +12970,9 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
             Some(Err(refusal)) => vec![Response::Json(refusal)],
         };
         for response in responses {
-            catalog.write(&mut io::stdout().lock(), response).map_err(|e| e.to_string())?;
+            catalog.write(&mut io::stdout().lock(), response).map_err(|e| {
+                json!({"error":"reply_failed","because":e.to_string(),"outcome":"unknown","retry":false,"next":"reconcile"}).to_string()
+            })?;
         }
     }
 }
@@ -16007,6 +16043,32 @@ fn reconciliation_ranges_match_flat_rows_and_reject_misaligned_batches() {
         batch_earnings(&ledger, "m", &large, vec![json!({"count":32768,"cost":1}), json!({"count":1,"cost":1})], true)
             .is_err()
     );
+}
+
+#[test]
+fn distinct_receipt_prefixes_preserve_order_and_reject_aliases() {
+    let mut ledger = deals::Ledger::default();
+    let proof = format!("sha256-{}", deals::hash(b"x"));
+    for event in
+        ["deposit p 500", &format!("offer 서울9 p 20 {proof}"), "prove 서울9 m 78", &format!("offer b1 p 30 {proof}")]
+    {
+        ledger.add(0, event).unwrap();
+    }
+    let query = |ids: Value, summary| {
+        batch_earnings(&ledger, "m", &ids, vec![json!({"count":2,"cost":7}), json!({"count":2,"cost":1})], summary)
+    };
+    let range = |prefix: &str, first: &str| json!({"prefix":prefix,"first":first,"count":2,"grow":true});
+    let ids = |a: &str, b: &str| json!({"ranges":[range(a,"9"),range(b,"0")]});
+    for summary in [true, false] {
+        let rows = query(ids("서울", "b"), summary).unwrap();
+        assert_eq!(rows, query(json!("서울9 서울10 b0 b1"), summary).unwrap());
+        assert_eq!(rows["rows"][0][0], 20);
+        assert_eq!(rows["rows"][1][0], 0);
+        assert!(query(ids("j", "j1"), summary).is_err());
+        assert!(query(ids("", "1"), summary).is_err());
+        assert!(query(json!({"ranges":[range("j","9"),range("j","9")]}), summary).is_err());
+        assert!(query(json!({"ranges":[range("a","9"),range("b","not-a-number")]}), summary).is_err());
+    }
 }
 
 #[test]

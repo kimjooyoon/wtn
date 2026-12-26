@@ -610,6 +610,57 @@ fn a_maker_name_never_becomes_a_proof() {
 }
 
 #[test]
+fn quotes_repeat_only_after_validation_within_one_open_ledger() {
+    let folder = Folder::new("quote-reuse");
+    let needs = "need n by ann wants x y\nneed N by ann wants x\nneed 서울 by ann wants y\nproduct p by bob gives x cost=5\nproduct q by bob gives y cost=5";
+    let mut market = folder.market(needs, "deposit ann 16\ndeposit bob 20");
+    let input = "n\nn extra\nn # same\r\nN\nN\n서울\n서울\nmissing\nmissing\nn";
+    let render = |market: &mut Market| {
+        let mut out = Vec::new();
+        crate::stream(market.deals.read().unwrap(), Some(market.needs.read().unwrap()), input.as_bytes(), &mut out)
+            .unwrap();
+        let rows: Vec<lines::Value> = std::str::from_utf8(&out).unwrap().lines().map(|s| s.parse().unwrap()).collect();
+        assert_eq!(rows.len(), 10);
+        assert_eq!(rows[0], rows[2]);
+        assert_eq!(rows[0], rows[9]);
+        assert_eq!(rows[1]["error"], "one_name_per_line");
+        assert_eq!(rows[3]["need"], "N");
+        assert_eq!(rows[3], rows[4]);
+        assert_eq!(rows[5]["need"], "서울");
+        assert_eq!(rows[5], rows[6]);
+        assert!(rows[7]["error"].is_string());
+        assert_eq!(rows[7], rows[8]);
+        rows[0].clone()
+    };
+    let before = render(&mut market);
+    assert_eq!(before["shortfall"], 4);
+    assert!(before["buy"].is_null());
+    let mut changed = folder.market(needs, "deposit ann 16\ndeposit bob 20\ngrant ann 6");
+    let after = render(&mut changed);
+    assert_eq!(after["balance"], 22);
+    assert_eq!(after["spend"]["free"], 6);
+    assert_eq!(after["spend"]["earned"], 4);
+    assert!(after["buy"].is_string());
+}
+
+#[test]
+fn quotes_cache_only_complete_lines_and_preserve_write_errors() {
+    let mut cached = Vec::new();
+    for len in [crate::QUOTE_LIMIT - 1, crate::QUOTE_LIMIT, crate::QUOTE_LIMIT + 1, crate::QUOTE_LIMIT * 4] {
+        cached.clear();
+        let value = "x".repeat(len - 3);
+        let mut output = Vec::new();
+        crate::write_answer(&mut crate::QuoteLine { output: &mut output, line: Some(&mut cached) }, &value).unwrap();
+        assert_eq!(cached.len(), if len <= crate::QUOTE_LIMIT { len } else { 0 });
+        output.extend_from_slice(&cached);
+        assert_eq!(output, format!("{}\n", lines::json!(value)).as_bytes());
+    }
+    let mut empty = &mut [][..];
+    let mut writer = crate::QuoteLine { output: &mut empty, line: Some(&mut cached) };
+    assert!(crate::write_answer(&mut writer, &"x".repeat(crate::QUOTE_LIMIT)).is_err());
+}
+
+#[test]
 fn quotes_handle_shortfalls_proofs_and_bad_lines_independently() {
     let folder = Folder::new("stream-quotes");
     let proof = format!("sha256-{}", deals::hash(b"abc"));

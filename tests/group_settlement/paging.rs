@@ -143,6 +143,37 @@ fn a_ticket_replaced_between_parts_ends_the_preview() {
 }
 
 #[test]
+fn identical_member_terms_cannot_restore_a_paged_group() {
+    let mut group = Group::new("paging-identity", 1);
+    let (first, _) = group.prepare(group.all(json!({"max_bytes":4000}))).unwrap();
+    let cursor = json!({"cursor":first["next_cursor"]});
+    let before = fs::read(group.dir.0.join("market.deals")).unwrap();
+    let mut single = group.plans[0].clone();
+    single.as_object_mut().unwrap().remove("slot");
+    single["prepare"] = true.into();
+    single["groupable"] = true.into();
+    let changed = group.agent.data(0, "reuse_exact", single);
+    assert_eq!(first["results"][0]["ticket"], changed["ticket"]);
+    assert!(group.prepare(cursor).unwrap_err().starts_with("preview_expired"));
+    assert_eq!(fs::read(group.dir.0.join("market.deals")).unwrap(), before);
+}
+
+#[test]
+fn individual_tickets_survive_paging_without_group_authority() {
+    let mut group = Group::new("paging-individual", 1);
+    let (first, _) = group.prepare(json!({"plans":group.plans,"max_bytes":4000})).unwrap();
+    let next = json!({"cursor":first["next_cursor"]});
+    let (last, _) = group.prepare(next.clone()).unwrap();
+    assert!(last.get("group_ticket").is_none());
+    let a = first["results"].as_array().unwrap();
+    let b = last["results"].as_array().unwrap();
+    assert_eq!(a.len() + b.len(), SLOTS);
+    let tickets = json!([a[0]["ticket"], b[0]["ticket"]]);
+    assert_eq!(group.agent.data(0, "commit_group", json!({"tickets":tickets}))["status"], "paid");
+    assert!(group.prepare(next).unwrap_err().starts_with("ledger_changed"));
+}
+
+#[test]
 fn a_limit_too_small_for_a_row_changes_nothing() {
     let mut group = Group::new("paging-small", 1);
     let (first, _) = group.prepare(group.all(json!({"max_bytes":4000}))).unwrap();
@@ -212,4 +243,76 @@ fn a_cursor_takes_nothing_of_the_first_request() {
     assert!(refused.contains("-32602"), "{refused}");
     let told = group.prepare(json!({"cursor":"0:0"})).unwrap_err();
     assert!(told.starts_with("preview_expired"), "{told}");
+}
+
+#[test]
+fn final_page_recovers_a_group_after_the_reply_pipe_closes() {
+    use crate::common::Process;
+    use std::io::{BufRead, BufReader};
+    let dir = Directory::new("lost-group-pipe");
+    let path = dir.0.join("market.deals");
+    let hash = proof();
+    let mut ledger = format!("deposit p 5000\noffer src p 10 {hash}\nprove src m 78\n");
+    for i in 0..8 {
+        ledger += &format!("offer j{i} p 20 {hash}\n");
+    }
+    fs::write(&path, &ledger).unwrap();
+    let errors = dir.0.join("errors");
+    let mut program = Command::new(env!("CARGO_BIN_EXE_wtn"));
+    program.stderr(fs::File::create(&errors).unwrap());
+    let mut child = Process::of(program, &dir.0, &["mcp", "--sessions", "8", "--as", "m"]);
+    let mut output = BufReader::new(child.0.stdout.take().unwrap()).lines();
+    let mut send = |method: &str, params: &Value| {
+        let req = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        writeln!(child.0.stdin.as_mut().unwrap(), "{req}").unwrap();
+    };
+    let meta = json!({"io.github.kimjooyoon/session":3,"io.github.kimjooyoon/links":true,"io.github.kimjooyoon/structuredOnly":true});
+    send("initialize", &json!({"_meta":{"io.github.kimjooyoon/session":0,"io.github.kimjooyoon/initializeSlots":8}}));
+    output.next().unwrap().unwrap();
+    let plans: Vec<_> =
+        (0..8).rev().map(|i| json!({"slot":i,"candidates":[format!("j{i}")],"unit_cost":i+1,"min_margin":1})).collect();
+    let mut params =
+        json!({"name":"prepare_group","arguments":{"plans":plans,"group_ticket":true,"max_bytes":1024},"_meta":meta});
+    let mut seen = 0;
+    let links = loop {
+        send("tools/call", &params);
+        let response: Value = serde_json::from_str(&output.next().unwrap().unwrap()).unwrap();
+        let page = &response["result"]["structuredContent"];
+        let links = &response["result"]["_meta"]["io.github.kimjooyoon/links"]["_links"];
+        let count = page["results"].as_array().unwrap_or_else(|| panic!("{response}")).len();
+        if page["group_ticket"].is_string() {
+            assert!(seen > 0);
+            assert_eq!(seen + count, 8);
+            break links.clone();
+        }
+        assert!(count > 0 && seen + count < 8);
+        seen += count;
+        assert!(links.get("review").is_none() && links.get("reconcile").is_none());
+        params = links["next"]["params"].clone();
+    };
+    assert_eq!(fs::read_to_string(&path).unwrap(), ledger);
+    assert_eq!(links["review"]["requires_review"], true);
+    let read = &links["reconcile"]["params"];
+    assert_eq!(read["name"], "earnings");
+    assert_eq!(read["_meta"], meta);
+    assert_eq!(read["arguments"]["ids"], "j7 j6 j5 j4 j3 j2 j1 j0");
+    drop(output);
+    send("tools/call", &links["review"]["params"]);
+    assert!(!child.finish());
+    let error: Value = serde_json::from_slice(&fs::read(errors).unwrap()).unwrap();
+    assert_eq!(error["error"], "reply_failed");
+    assert_eq!(error["outcome"], "unknown");
+    assert_eq!(error["retry"], false);
+    assert_eq!(error["next"], "reconcile");
+    let paid = fs::read(&path).unwrap();
+    let mut fresh = Agent::router(Command::new(env!("CARGO_BIN_EXE_wtn")), &dir.0, 8);
+    let answer = fresh.send(3, "tools/call", read.clone()).unwrap();
+    let rows = answer["structuredContent"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 8);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row[5], 8 - i);
+        assert_eq!(row[8]["paid"], 1);
+    }
+    assert_eq!(fs::read(&path).unwrap(), paid);
+    assert_eq!(String::from_utf8(paid).unwrap().matches("reuse ").count(), 8);
 }

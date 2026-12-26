@@ -1,57 +1,79 @@
-use super::{Market, Session, Value, json_bytes, ticket_hash};
+use super::{GroupTicket, Market, Prepared, Session, Value, json_bytes, ticket_hash};
 use sha2::Digest as _;
+use std::rc::Rc;
 
-/// A group preview that is handed out in parts: the rows of one `prepare_group`, at one revision.
+enum Members {
+    Group(Rc<GroupTicket>),
+    Individual(Vec<(u8, Box<str>)>),
+}
+
 pub(super) struct GroupPages {
     token: String,
-    revision: String,
-    // The fields that every part repeats.
     head: Value,
     field: &'static str,
     rows: Vec<Value>,
-    // Comes with the last part only, so that whoever settles with it was given every row.
-    group_ticket: Option<String>,
-    // What each slot holds as long as the preview stands.
-    tickets: Vec<(u8, Box<str>)>,
+    sizes: Box<[usize]>,
+    empty: usize,
+    longest: usize,
+    members: Members,
 }
 
 impl GroupPages {
     pub(super) fn new(
-        head: Value,
+        mut head: Value,
         field: &'static str,
         rows: Vec<Value>,
-        group_ticket: Option<String>,
-        tickets: Vec<(u8, Box<str>)>,
+        group: Option<Rc<GroupTicket>>,
+        staged: &[(usize, Box<Prepared>)],
     ) -> Self {
-        let revision = head["revision"].as_str().unwrap_or_default().to_owned();
-        // Of this preview alone: a new one ends the cursors of the one before, also if it reads the same.
+        let members = match group {
+            Some(group) => Members::Group(group),
+            None => Members::Individual(staged.iter().map(|(slot, b)| (*slot as u8, b.ticket.clone())).collect()),
+        };
         let mut token = lines::to_hex(&ticket_hash(b"wtn group parts v1").finalize());
         token.truncate(32);
-        Self { token, revision, head, field, rows, group_ticket, tickets }
+        let sizes: Box<[usize]> = rows.iter().map(json_bytes).collect();
+        let longest = sizes.iter().copied().max().unwrap_or_default();
+        head[field] = Value::Array(Vec::new());
+        head["next_cursor"] = Value::Null;
+        let empty = json_bytes(&head);
+        Self { token, head, field, rows, sizes, empty, longest, members }
     }
 
-    /// The part that begins at `start` and has no more than `max_bytes` of compact JSON.
-    pub(super) fn part(&self, start: usize, max_bytes: usize) -> Result<Value, String> {
-        let mut part = self.head.clone();
-        part[self.field] = Value::Array(Vec::new());
-        part["next_cursor"] = Value::Null;
-        let empty = json_bytes(&part);
-        // What the end of a part adds: the cursor of the next one, or the ticket after the last row.
-        let cursor = |at: usize| format!("{}:{at}", self.token);
-        let ticket = self.group_ticket.as_ref().map_or(0, |key| r#","group_ticket":"""#.len() + key.len());
+    pub(super) fn first(self, max_bytes: usize) -> Result<(Value, Option<Box<Self>>), String> {
+        let (mut part, end) = self.frame(0, max_bytes)?;
+        if end == self.rows.len() {
+            part[self.field] = Value::Array(self.rows);
+            Ok((part, None))
+        } else {
+            part[self.field] = self.rows[..end].into();
+            Ok((part, Some(Box::new(self))))
+        }
+    }
+
+    fn part(&self, start: usize, max_bytes: usize) -> Result<Value, String> {
+        let (mut part, end) = self.frame(start, max_bytes)?;
+        part[self.field] = self.rows[start..end].into();
+        Ok(part)
+    }
+
+    fn frame(&self, start: usize, max_bytes: usize) -> Result<(Value, usize), String> {
+        let ticket = match &self.members {
+            Members::Group(g) => r#","group_ticket":"""#.len() + g.key.len(),
+            Members::Individual(_) => 0,
+        };
+        let cursor_len = |at: usize| self.token.len() + 2 + at.max(1).ilog10() as usize;
         let more = |end: usize| match end < self.rows.len() {
-            true => cursor(end).len() + 2 - "null".len(),
+            true => cursor_len(end) + 2 - "null".len(),
             false => ticket,
         };
-        // Every row has to fit a part of its own, so that no later part gets stuck.
-        let longest = self.rows.iter().map(json_bytes).max().unwrap_or(0);
-        let needed = empty + longest + ticket.max(cursor(self.rows.len()).len());
+        let needed = self.empty + self.longest + ticket.max(cursor_len(self.rows.len()));
         if needed > max_bytes {
             return Err(format!("A part needs {needed} bytes. Increase max_bytes."));
         }
-        let (mut bytes, mut end) = (empty, start);
-        for (at, row) in self.rows.iter().enumerate().skip(start) {
-            bytes += json_bytes(row) + usize::from(at > start);
+        let (mut bytes, mut end) = (self.empty, start);
+        for (at, size) in self.sizes.iter().enumerate().skip(start) {
+            bytes += size + usize::from(at > start);
             if bytes > max_bytes {
                 break;
             }
@@ -59,13 +81,13 @@ impl GroupPages {
                 end = at + 1;
             }
         }
-        part[self.field] = self.rows[start..end].into();
+        let mut part = self.head.clone();
         if end < self.rows.len() {
-            part["next_cursor"] = cursor(end).into();
-        } else if let Some(key) = &self.group_ticket {
-            part["group_ticket"] = key.as_str().into();
+            part["next_cursor"] = format!("{}:{end}", self.token).into();
+        } else if let Members::Group(g) = &self.members {
+            part["group_ticket"] = g.key.as_str().into();
         }
-        Ok(part)
+        Ok((part, end))
     }
 }
 
@@ -80,14 +102,17 @@ pub(super) fn go_on(
     let (token, start) = args["cursor"].as_str().and_then(|cursor| cursor.split_once(':')).ok_or(expired)?;
     let pages = pages.filter(|pages| pages.token == token).ok_or(expired)?;
     let start = start.parse().ok().filter(|&start| start < pages.rows.len()).ok_or(expired)?;
-    if m.deals.read_versioned()?.1 != pages.revision {
+    if pages.head["revision"] != m.deals.read_versioned()?.1 {
         return Err("ledger_changed: discard all parts and prepare_group again".into());
     }
-    let holds = |(slot, ticket): &(u8, Box<str>)| {
-        let pending = sessions.get(usize::from(*slot)).and_then(|session| session.pending.as_ref());
-        pending.is_some_and(|batch| batch.ticket == *ticket)
+    let holds = match &pages.members {
+        Members::Group(group) => group.holds(sessions),
+        Members::Individual(tickets) => tickets.iter().all(|(slot, ticket)| {
+            let pending = sessions.get(usize::from(*slot)).and_then(|session| session.pending.as_ref());
+            pending.is_some_and(|batch| batch.ticket == *ticket)
+        }),
     };
-    if !pages.tickets.iter().all(holds) {
+    if !holds {
         return Err(expired.into());
     }
     pages.part(start, args["max_bytes"].as_u64().map_or(usize::MAX, |n| n as usize))
@@ -102,8 +127,8 @@ mod tests {
     fn parts_hold_every_row_once_and_no_part_exceeds_its_limit() {
         let rows: Vec<Value> = (0..40).map(|i| json!(["x".repeat(1 + i * 7 % 90), i])).collect();
         let head = json!({"revision":"r","columns":["a","b"]});
-        let tickets = vec![(0, "t".into())];
-        let pages = GroupPages::new(head, "rows", rows.clone(), Some("k".repeat(64)), tickets);
+        let group = Rc::new(GroupTicket { key: "k".repeat(64), slots: Box::default() });
+        let pages = GroupPages::new(head, "rows", rows.clone(), Some(group), &[]);
         let needed: usize =
             pages.part(0, 1).unwrap_err().split(' ').find_map(|word| word.parse().ok()).expect("a size");
         for max in needed..needed + 600 {
@@ -123,5 +148,11 @@ mod tests {
             }
             assert_eq!(seen, rows);
         }
+        let whole = pages.part(0, usize::MAX).unwrap();
+        let original = pages.rows.as_ptr();
+        let (single, held) = pages.first(json_bytes(&whole)).unwrap();
+        assert_eq!(single, whole);
+        assert!(held.is_none());
+        assert_eq!(single["rows"].as_array().unwrap().as_ptr(), original);
     }
 }

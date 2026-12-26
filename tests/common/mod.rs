@@ -32,7 +32,7 @@ impl Process {
     pub fn start(dir: &Path, args: &[&str]) -> Self {
         Self::of(Command::new(env!("CARGO_BIN_EXE_wtn")), dir, args)
     }
-    fn of(mut program: Command, dir: &Path, args: &[&str]) -> Self {
+    pub(crate) fn of(mut program: Command, dir: &Path, args: &[&str]) -> Self {
         Self(
             program
                 .arg(dir)

@@ -158,6 +158,60 @@ fn text_form(slot: Option<usize>, name: &str, args: Value, structured: bool) -> 
     form
 }
 
+pub(super) fn group_links(
+    slot: Option<usize>,
+    sessions: &[Session],
+    ticket: &Value,
+    who: &str,
+    structured: bool,
+    links: &mut Value,
+) -> Option<()> {
+    let order = super::GroupTicket::resolve(sessions, ticket).ok()?;
+    let batches = order.iter().map(|&i| sessions[usize::from(i)].pending.as_deref().unwrap());
+    let ranges = batches
+        .clone()
+        .map(|b| {
+            if let Some(range) = &b.events.range {
+                Some(range.ids.clone())
+            } else {
+                super::ordered_range(super::published_ids(&b.events.text[..b.end]))
+            }
+        })
+        .collect::<Option<Vec<_>>>();
+    let ids = if let Some(ranges) = ranges.filter(|v| super::receipt_ranges(v)) {
+        let mut ids = json!({});
+        ids["ranges"] = Value::Array(ranges);
+        ids
+    } else {
+        let mut ids = String::new();
+        for batch in batches.clone() {
+            let events = batch.events.materialize(batch.end, who).ok()?;
+            super::append_ids(&mut ids, super::published_ids(&events));
+            if ids.len() > super::LIMIT {
+                links["reconcile"] = catalog(slot, &["earnings", "receipts"]);
+                return None;
+            }
+        }
+        Value::String(ids)
+    };
+    let mut args = json!({"who":who,"summary":true,"revision":"latest"});
+    args["ids"] = ids;
+    args["cost"] = Value::Array(batches.map(|b| json!({"count":b.count,"cost":b.cost})).collect());
+    let reconcile = read_link(slot, "earnings", args, structured);
+    if super::json_bytes(&reconcile) + 128 > super::LIMIT {
+        links["reconcile"] = catalog(slot, &["earnings", "receipts"]);
+        return None;
+    }
+    links["reconcile"] = reconcile;
+    let mut review = call(slot, "commit_group", json!({"tickets":ticket}));
+    if structured {
+        review["params"]["_meta"][STRUCTURED] = true.into();
+    }
+    review["requires_review"] = true.into();
+    links["review"] = review;
+    Some(())
+}
+
 pub(super) fn order_links(slot: Option<usize>, args: &Value, page: &Value, structured: bool, links: &mut Value) {
     let preview = page["status"] == "preview";
     if !preview && page.get("receipt").is_none() {
@@ -316,7 +370,10 @@ pub(super) fn delivery(slot: Option<usize>, page: &Value, args: &Value, structur
 }
 
 fn call(slot: Option<usize>, name: &str, args: Value) -> Value {
-    json!({"href":format!("wtn:tool/{name}"),"method":"tools/call","params":{"name":name,"arguments":args,"_meta":metadata(slot)}})
+    let mut link =
+        json!({"href":format!("wtn:tool/{name}"),"method":"tools/call","params":{"name":name,"_meta":metadata(slot)}});
+    link["params"]["arguments"] = args;
+    link
 }
 
 #[cfg(test)]

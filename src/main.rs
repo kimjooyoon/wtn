@@ -75,6 +75,35 @@ fn refused(code: &str, name: &str) -> String {
 }
 
 const STREAM_LIMIT: usize = mcp::LIMIT + b"phase_counts ".len() + 2;
+const QUOTE_LIMIT: usize = 8192;
+
+struct QuoteLine<'a, W> {
+    output: &'a mut W,
+    line: Option<&'a mut Vec<u8>>,
+}
+
+impl<W: Write> Write for QuoteLine<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some(line) = self.line.take() {
+            if bytes.len() <= QUOTE_LIMIT - line.len() {
+                line.extend_from_slice(bytes);
+                self.line = Some(line);
+                return Ok(bytes.len());
+            }
+            self.output.write_all(line)?;
+            line.clear();
+        }
+        self.output.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(line) = self.line.take() {
+            self.output.write_all(line)?;
+            line.clear();
+        }
+        self.output.flush()
+    }
+}
 
 fn read_frame(input: &mut impl BufRead, line: &mut Vec<u8>, limit: usize) -> io::Result<usize> {
     use io::Read;
@@ -109,6 +138,8 @@ fn stream(
     let mut claims = ledger.claim_views();
     let mut phases = ledger.phase_labels();
     let mut sellers = market::SellerChecks::new(ledger);
+    let mut previous = String::new();
+    let mut encoded = Vec::new();
     let mut line = Vec::new();
     let mut previous_large = false;
     loop {
@@ -159,6 +190,9 @@ fn stream(
             let answer = if let Some(document) = quotes {
                 if !argument.is_empty() && !argument.trim_start().starts_with('#') {
                     Err(refused("one_name_per_line", name))
+                } else if !encoded.is_empty() && name == previous {
+                    output.write_all(&encoded)?;
+                    continue;
                 } else {
                     market::quote_with(document, &mut sellers, name)
                 }
@@ -192,6 +226,22 @@ fn stream(
                     Some(q) => (q.answer)(ledger, argument.trim()),
                 }
             };
+            if quotes.is_some()
+                && name.len() <= lines::events::NAME
+                && let Ok(value) = &answer
+            {
+                encoded.clear();
+                if encoded.capacity() == 0 {
+                    encoded.reserve_exact(QUOTE_LIMIT);
+                }
+                write_answer(&mut QuoteLine { output: &mut output, line: Some(&mut encoded) }, value)?;
+                if !encoded.is_empty() {
+                    output.write_all(&encoded)?;
+                    previous.clear();
+                    previous.push_str(name);
+                }
+                continue;
+            }
             let value = answer.unwrap_or_else(|error| lines::fault(&error));
             write_answer(&mut output, &value)?;
         }
