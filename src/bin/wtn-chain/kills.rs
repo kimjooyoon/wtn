@@ -317,3 +317,90 @@ fn held_no_damage_lets_it_sign_against_itself() {
     }
     println!("{kinds:?}");
 }
+
+/// The real program (BREAK_EXE), killed from outside after some microseconds, twice in a row, on a real disk.
+#[test]
+#[ignore = "long"]
+fn held_killed_processes_never_sign_against_themselves() {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let exe = std::env::var("BREAK_EXE").unwrap();
+    let script = Script::new("really");
+    let lab = &script.lab;
+    let r = if script.by[1] == 0 { 2 } else { 1 };
+    let commands = [
+        (format!("round {r}"), json!(0)),
+        script.propose(0),
+        script.prepare((0, 0, None)),
+        script.prepare((r, 1, None)),
+        script.prepare((r, 0, Some(0))),
+        script.vote((0, 0, None)),
+        script.vote((r, 1, None)),
+        ("learn".into(), script.sheet((r, 0, Some(0)), &[1, 2, 3], &[])),
+        ("commit".to_string(), script.sheet((r, 0, Some(0)), &[1, 2, 3], &[1, 2, 3])),
+    ];
+    let seconds = std::env::var("BREAK_SECONDS").map_or(60, |n| n.parse::<u64>().unwrap());
+    let (start, mut n, mut killed, mut signed, mut both) = (Instant::now(), 0u64, 0, 0, 0);
+    while start.elapsed().as_secs() < seconds {
+        let mut dice = lines::dice::Dice::for_round(n);
+        n += 1;
+        let mut site = Site::new(lab, &lab.net.nodes[0], &Signed::default());
+        site.had_folder = true;
+        let mut kills = 0;
+        for _ in 0..3 {
+            let (words, given) = &commands[dice.roll(commands.len() as u64) as usize];
+            let mut child = Command::new(&exe)
+                .arg(&site.node)
+                .args(words.split(' '))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let _ = child.stdin.take().unwrap().write_all(given.to_string().as_bytes());
+            std::thread::sleep(Duration::from_micros(dice.roll(30_000)));
+            let _ = child.kill();
+            let mut said = String::new();
+            child.stdout.take().unwrap().read_to_string(&mut said).unwrap();
+            kills += usize::from(child.wait().unwrap().code().is_none());
+            if ["prepare", "vote", "propose"].iter().any(|word| words.starts_with(word))
+                && let Ok(said) = said.parse::<Value>()
+            {
+                // Whether it was put on the disk isn't seen from here, only what it says.
+                let round = said["round"].as_u64().unwrap() as u32;
+                let block = lab.blocks.iter().position(|it| it["events"] == said["block"]["events"]).unwrap();
+                match words.as_str() {
+                    "vote" => site.signed.voted.push((round, block)),
+                    _ => site.signed.prepared.push((round, block, said["since"].as_u64().map(|it| it as u32))),
+                }
+                signed += 1;
+            }
+        }
+        killed += kills;
+        both += usize::from(kills > 1);
+        let what = format!("play {n}");
+        site.signed.check(&what);
+        IN_MEMORY.set(true);
+        SYNCED.take();
+        let status = call(&site.node, "status", "");
+        assert!(status.is_ok(), "{what}: {status:?}");
+        for (round, asked) in [(0, script.prepare((0, 1, None))), (r, script.prepare((r, 1, None))), (r, script.prepare((r, 0, None)))] {
+            let _ = call(&site.node, &format!("round {round}"), "");
+            if let Ok(said) = call(&site.node, &asked.0, &asked.1.to_string()) {
+                let said: Value = said.parse().unwrap();
+                let block = lab.blocks.iter().position(|it| it["events"] == said["block"]["events"]).unwrap();
+                site.signed.prepared.push((round, block, None));
+                site.signed.check(&what);
+            }
+        }
+        for asked in [script.vote((0, 0, None)), script.vote((r, 1, None))] {
+            if call(&site.node, "vote", &asked.1.to_string()).is_ok() {
+                site.signed.voted.push(if asked.1["round"] == 0 { (0, 0) } else { (r, 1) });
+                site.signed.check(&what);
+            }
+        }
+        IN_MEMORY.set(false);
+    }
+    println!("{n} plays, {killed} killed, {both} with more than one kill, {signed} signatures came out before");
+}

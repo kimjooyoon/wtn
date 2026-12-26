@@ -419,3 +419,50 @@ fn seen_what_long_evidence_costs() {
     call(&lab.net.nodes[0], "status", "").unwrap();
     println!("{} certificates, {} bytes, {} named: accuse {accused:?}, then status {:?}, before {usual:?}", many.len(), fork.len(), named(&said), start.elapsed());
 }
+
+/// Two at once, with one block each.
+#[test]
+#[ignore = "long"]
+fn held_two_at_once_sign_one_block() {
+    let lab = Lab::new("once", 4, 2);
+    let node = &lab.net.nodes[0];
+    let mut both = 0;
+    for round in (0..200).filter(|round| lab.proposer(2, *round) != 0) {
+        call(node, &format!("round {round}"), "").unwrap();
+        let by = lab.proposer(2, round);
+        let given = [0, 1].map(|x| lab.sheet((round as u32, x, None), &[by], &[], None).to_string());
+        let said: Vec<_> = std::thread::scope(|scope| {
+            let all = given.each_ref().map(|given| {
+                scope.spawn(move || {
+                    IN_MEMORY.set(true);
+                    call(node, "prepare", given).is_ok()
+                })
+            });
+            all.into_iter().map(|it| it.join().unwrap()).collect()
+        });
+        assert_eq!(said.iter().filter(|it| **it).count(), 1, "{round}");
+        both += 1;
+    }
+    println!("{both} times");
+}
+
+/// The last number is a round from which nobody goes on, and a cut proposal is never written again.
+#[test]
+#[ignore = "long"]
+fn seen_what_ends_a_height_for_a_node() {
+    let lab = Lab::new("ends", 4, 2);
+    let node = &lab.net.nodes[0];
+    let known = lab.sheet((0, 0, None), &[1, 2, 3], &[], None);
+    lab.call(0, "learn", &known).unwrap();
+    let path = node.join(format!("2.rounds/{}.proposed", lab.ids[0]));
+    let whole = fs::read(&path).unwrap();
+    fs::write(&path, &whole[..9]).unwrap();
+    println!("status ok: {}", call(node, "status", "").is_ok());
+    println!("highest: {:?}", call(node, "highest", ""));
+    println!("learn again ok: {}, then highest: {:?}", lab.call(0, "learn", &known).is_ok(), call(node, "highest", ""));
+    let round = (1..5).find(|round| lab.proposer(2, *round) == 0).unwrap();
+    call(node, &format!("round {round}"), "").unwrap();
+    println!("propose: {:?}", call(node, &format!("propose {}", lab.net.dir.join("m0").display()), ""));
+    call(node, "round 4294967295", "").unwrap();
+    println!("after the last round: {:?}, and next is {}", call(node, "round", ""), value(call(node, "status", ""))["next"]);
+}
