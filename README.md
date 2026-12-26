@@ -3,5 +3,5 @@
 # wtn
 
 ```json
-{"_links":{"entry":{"argv":["cargo","formal"],"href":"formal:graph"}}}
+{"_links":{"entry":{"argv":["cargo","formal"],"href":"formal:graph"},"read_one":{"bytes":1771,"guard":["operator_only","sha256_required","unknown_hold","no_execution","no_submission","no_authority"],"href":"trials/handoff.json","node":"handoff","sha256":"a25a3b5cdc6a74263e95603404313c54a4a074da9c6fa62b7c90fe86dc71dde3","v":"wtn.handoff.1"},"source":{"href":"spec/graph.json"}}}
 ```
