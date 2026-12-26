@@ -353,11 +353,11 @@ attack src/bin/wtn-chain.rs: count the bytes of a line and not of its JSON
 + left.0.checked_sub(line.len())
 
 attack src/bin/wtn-chain.rs: leave no room for deals
-- room - json_length(&needs)?.min(room / 2), [LINES, CHECKS])?;
-+ room - json_length(&needs)?.min(room), [LINES, CHECKS])?;
+- room - needed.min(room / 2), [LINES, CHECKS])?;
++ room - needed.min(room), [LINES, CHECKS])?;
 
 attack src/bin/wtn-chain.rs: leave no room for needs
-- room - json_length(&needs)?.min(room / 2), [LINES, CHECKS])?;
+- room - needed.min(room / 2), [LINES, CHECKS])?;
 + room, [LINES, CHECKS])?;
 
 attack src/bin/wtn-chain.rs: pin a part of what was allocated
