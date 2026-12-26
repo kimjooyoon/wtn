@@ -571,30 +571,30 @@ fn report_before_own_payment() {
             want(&r.seats[i], &id, 60);
             join(&r.seats[i], &id, fund);
         };
-        let submit = |i: usize, text: &str| assert_eq!(r.seats[i].say("use", text), "kept\n");
+        let submit = |seat: &Seat, text: &str| assert_eq!(seat.say("use", text), "kept\n");
         for i in 0..3 {
             order(i, "north");
         }
         day(1);
         let relayed = read(&r.seats[0], "b1").unwrap();
-        submit(0, &relayed);
-        for i in 1..3 {
-            submit(i, &read(&r.seats[i], &format!("b{}", i + 1)).unwrap());
+        submit(&r.seats[0], &relayed);
+        for (i, seat) in r.seats.iter().enumerate().take(3).skip(1) {
+            submit(seat, &read(seat, &format!("b{}", i + 1)).unwrap());
         }
         if early {
-            for i in 3..6 {
-                submit(i, &relayed);
+            for seat in &r.seats[3..] {
+                submit(seat, &relayed);
             }
         }
         for i in 3..6 {
             order(i, "ridge");
         }
         day(2);
-        for i in 3..6 {
-            let own = read(&r.seats[i], &format!("b{}", i + 1)).unwrap();
+        for (i, seat) in r.seats.iter().enumerate().skip(3) {
+            let own = read(seat, &format!("b{}", i + 1)).unwrap();
             assert_eq!(own, relayed);
             if !early {
-                submit(i, &own);
+                submit(seat, &own);
             }
         }
         for s in &r.seats {
