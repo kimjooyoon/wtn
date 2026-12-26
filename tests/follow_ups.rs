@@ -259,3 +259,258 @@ fn follow_up_approval_respects_direct_parent_withdrawal_in_append_order() {
         assert_eq!(files(&market), after);
     }
 }
+
+fn publish(sponsor: &mut Agent, draft: &Value) -> Value {
+    let receipt = sponsor.ok("approve_follow_up", draft["next"]["arguments"].clone());
+    assert_eq!(receipt["status"], "published");
+    receipt["need"].clone()
+}
+
+#[test]
+fn merged_paid_failure_survives_rotation_repair_and_recurrence() {
+    let market = Market::new("follow-rotate", "deposit pool 1000\ndeposit payer 1000\n");
+    let mut maker = Agent::new(&market.0, &["--as", "maker"]);
+    let mut second = Agent::new(&market.0, &["--as", "second"]);
+    let mut keeper = Agent::new(&market.0, &["--sponsor", "keeper"]);
+    let mut pool = Agent::new(&market.0, &["--sponsor", "pool"]);
+    let mut payer = Agent::new(&market.0, &["--as", "payer"]);
+    let color = || json!([condition(RULE)]);
+    let roots: Vec<_> = (0..16).map(|i| format!("r{i}")).collect();
+    record(&mut maker, "r0", &[], "red", color());
+    record(&mut second, "r0", &[], "red", color());
+    for root in &roots[1..] {
+        record(&mut maker, root, &[], "red", json!([]));
+    }
+    let first = drafts(&mut maker, "r0").remove(0);
+    let need = publish(&mut keeper, &first)["id"].clone();
+    let mut reward = json!({"id":need,"reward":20});
+    reward["review_id"] = pool.ok("review_reward", reward.clone())["review_id"].clone();
+    assert_eq!(pool.ok("reward_demand", reward)["status"], "paid");
+    payer.ok("want", json!({"id":need,"reward":50,"rules":RULE,"maker":"maker"}));
+    maker.ok("give", json!({"id":need,"text":"blue"}));
+    let paid = drafts(&mut maker, "r0").remove(0);
+    assert_eq!(paid["need"]["orders"], json!([[need, "paid"]]));
+    assert_eq!(paid["need"]["rewarded"], true);
+    let mut rows = Vec::new();
+    for n in [2, 4, 8, 16] {
+        let mut parents: Vec<_> = roots[..n].iter().map(String::as_str).collect();
+        for i in 0..n {
+            let id = format!("m{n}-{i}");
+            record(&mut maker, &id, &parents, "red", json!([]));
+            let before = files(&market);
+            let params = json!({"name":"follow_ups","arguments":{"id":id},"_meta":{"io.github.kimjooyoon/session":0}});
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params});
+            let reply = maker.call("follow_ups", json!({"id":id}));
+            assert_eq!(reply["result"]["structuredContent"]["items"], json!([paid]), "{id}");
+            let mut saved = first["next"]["arguments"].clone();
+            saved["id"] = json!(id);
+            assert_eq!(keeper.ok("approve_follow_up", saved)["need"], paid["need"]);
+            assert_eq!(files(&market), before);
+            rows.push([
+                n,
+                i,
+                request.to_string().len() + 1,
+                reply.to_string().len() + 1,
+                before[0].len(),
+                before[1].len(),
+            ]);
+            parents.rotate_left(1);
+        }
+    }
+    println!("{}", json!({"columns":["parents","rotation","request_B","reply_B","needs_B","deals_B"],"rows":rows}));
+    record(&mut maker, "nested", &["r1", "m2-1", "m16-9"], "red", json!([]));
+    assert_eq!(drafts(&mut maker, "nested"), std::slice::from_ref(&paid));
+    record(&mut maker, "fixed", &["r2", "nested"], "blue", color());
+    let repaired = maker.ok("follow_ups", json!({"id":"fixed"}));
+    assert_eq!(repaired["solved"], json!([paid["key"]]));
+    record(&mut maker, "again", &["r3", "fixed"], "red", color());
+    let back = drafts(&mut maker, "again").remove(0);
+    assert_eq!(back["recurred"], true);
+    assert_eq!(back["need"], paid["need"]);
+    assert!(back.get("next").is_none());
+}
+
+#[test]
+fn merged_inputs_keep_separate_needs_and_saved_approvals_converge() {
+    let market = Market::new("follow-sources", "");
+    let mut maker = Agent::new(&market.0, &["--as", "maker"]);
+    let mut keeper = Agent::new(&market.0, &["--sponsor", "keeper"]);
+    let mut other = Agent::new(&market.0, &["--sponsor", "other"]);
+    let text = "case 1 => red\ncase 2 => red";
+    for id in ["one", "two"] {
+        let input = if id == "one" { "1" } else { "2" };
+        record(&mut maker, id, &[], text, json!([{"name":"tone","check":RULE,"input":input}]));
+    }
+    record(&mut maker, "v", &["two", "one"], text, json!([]));
+    let one = drafts(&mut maker, "one").remove(0);
+    let two = drafts(&mut maker, "two").remove(0);
+    let old = drafts(&mut maker, "v");
+    let find = |d: &Value| old.iter().find(|x| x["input"] == d["input"]).unwrap().clone();
+    let saved = find(&one);
+    let published = publish(&mut keeper, &one);
+    let before = files(&market);
+    assert_eq!(keeper.ok("approve_follow_up", saved["next"]["arguments"].clone())["need"], published);
+    assert_eq!(files(&market), before);
+    keeper.send(0, "tools/call", two["next"].clone());
+    other.send(0, "tools/call", find(&two)["next"].clone());
+    let mut statuses = [keeper.reply(), other.reply()]
+        .map(|r| r["result"]["structuredContent"]["status"].as_str().unwrap().to_owned());
+    statuses.sort();
+    assert_eq!(statuses, ["linked", "published"]);
+    let after = files(&market);
+    assert_eq!(after[0].strip_prefix(&before[0]).unwrap().lines().count(), 1);
+    assert_eq!(after[1], before[1]);
+    let open = drafts(&mut maker, "v");
+    assert_eq!(open.len(), 2);
+    assert_ne!(open[0]["need"]["id"], open[1]["need"]["id"]);
+    assert!(open.iter().all(|d| d["need"].is_object() && d.get("next").is_none()));
+    assert_eq!(files(&market), after);
+}
+
+fn old_key(root: &str, draft: &Value) -> String {
+    let check = draft["check"].as_str().unwrap();
+    let input = draft["input"].as_str().unwrap();
+    deals::hash(format!("wtn-follow-up-v1 {root} {check} {input}").as_bytes())
+}
+
+fn old_preview(id: &str, key: &str, draft: &Value) -> Value {
+    let review = deals::hash(json!([id, key, draft["kind"], draft["sources"]]).to_string().as_bytes());
+    json!({"id":id,"key":key,"review_id":review})
+}
+
+fn append_need(market: &Market, line: &str) {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new().append(true).open(market.0.join("market.needs")).unwrap();
+    writeln!(file, "{line}").unwrap();
+}
+
+#[test]
+fn legacy_merge_receipts_require_their_source_and_cannot_create_a_second_need() {
+    let market = Market::new("follow-legacy", "");
+    let mut maker = Agent::new(&market.0, &["--as", "maker"]);
+    let mut keeper = Agent::new(&market.0, &["--sponsor", "keeper"]);
+    record(&mut maker, "a", &[], "red", json!([condition(RULE)]));
+    record(&mut maker, "b", &[], "red", json!([]));
+    record(&mut maker, "v", &["b", "a"], "red", json!([]));
+    let preview = drafts(&mut maker, "v").remove(0);
+    assert_eq!(preview["key"], old_key("a", &preview));
+    let old = old_key("b", &preview);
+    let prior = old_preview("v", &old, &preview);
+    let before = files(&market);
+    assert!(error(&keeper.call("approve_follow_up", prior.clone())).contains("review follow_ups"));
+    assert_eq!(files(&market), before);
+    append_need(
+        &market,
+        &format!(
+            "need fix-{old} by keeper from v wants pass-{old} \"Follow-up {old}: record a next version of v that passes this condition, see follow_ups\""
+        ),
+    );
+    record(&mut maker, "x", &["a", "v"], "red", json!([]));
+    let before = files(&market);
+    for version in ["v", "x"] {
+        let known = drafts(&mut maker, version).remove(0);
+        assert_eq!(known["key"], old);
+        assert_eq!(known["need"]["id"], format!("fix-{old}"));
+        assert!(known.get("next").is_none());
+    }
+    assert_eq!(keeper.ok("approve_follow_up", prior)["status"], "linked");
+    assert!(error(&approve(&mut keeper, &preview)).contains("review follow_ups"));
+    assert_eq!(files(&market), before);
+    let original = drafts(&mut maker, "a").remove(0);
+    assert_eq!(original["key"], preview["key"]);
+    assert!(original["need"].is_null());
+}
+
+#[test]
+fn independent_roots_expose_all_candidates_without_a_new_approval() {
+    let market = Market::new("follow-ambiguous", "deposit pool 1000\n");
+    let mut maker = Agent::new(&market.0, &["--as", "maker"]);
+    let mut keeper = Agent::new(&market.0, &["--sponsor", "keeper"]);
+    let mut pool = Agent::new(&market.0, &["--sponsor", "pool"]);
+    record(&mut maker, "a", &[], "red", json!([condition(RULE)]));
+    record(&mut maker, "b", &[], "red", json!([]));
+    record(&mut maker, "v", &["a", "b"], "red", json!([]));
+    let preview = drafts(&mut maker, "v").remove(0);
+    record(&mut maker, "b", &[], "red", json!([condition(RULE)]));
+    record(&mut maker, "w", &["b", "a"], "red", json!([]));
+    let before = files(&market);
+    assert!(error(&approve(&mut keeper, &preview)).contains("review follow_ups"));
+    assert_eq!(files(&market), before);
+    let mut ids = Vec::new();
+    for id in ["a", "b"] {
+        let first = drafts(&mut maker, id).remove(0);
+        let need = publish(&mut keeper, &first)["id"].clone();
+        let mut reward = json!({"id":need,"reward":20});
+        reward["review_id"] = pool.ok("review_reward", reward.clone())["review_id"].clone();
+        assert_eq!(pool.ok("reward_demand", reward)["status"], "paid");
+        ids.push(need.as_str().unwrap().to_owned());
+    }
+    ids.sort();
+    let before = files(&market);
+    let merged = drafts(&mut maker, "v").remove(0);
+    assert_eq!(drafts(&mut maker, "w"), std::slice::from_ref(&merged));
+    assert_eq!(merged["resolution"], "ambiguous");
+    assert!(merged["key"].is_null() && merged["need"].is_null() && merged.get("next").is_none());
+    let candidates = merged["candidates"].as_array().unwrap();
+    assert_eq!(candidates.iter().map(|c| c["need"]["id"].as_str().unwrap()).collect::<Vec<_>>(), ids);
+    assert!(candidates.iter().all(|c| c["need"]["rewarded"] == true));
+    assert!(error(&approve(&mut keeper, &preview)).contains("review follow_ups"));
+    assert_eq!(files(&market), before);
+}
+
+#[test]
+fn a_new_condition_at_a_merge_uses_the_merge_and_unread_records_block_approval() {
+    let market = Market::new("follow-missing", "");
+    let mut maker = Agent::new(&market.0, &["--as", "maker"]);
+    let mut keeper = Agent::new(&market.0, &["--sponsor", "keeper"]);
+    for id in ["a", "b"] {
+        record(&mut maker, id, &[], "red", json!([]));
+    }
+    record(&mut maker, "v", &["b", "a"], "red", json!([condition(RULE)]));
+    let first = drafts(&mut maker, "v").remove(0);
+    assert_eq!(first["key"], old_key("v", &first));
+    record(&mut maker, "x", &["a", "v"], "red", json!([]));
+    assert_eq!(drafts(&mut maker, "x")[0]["key"], first["key"]);
+    append_need(&market, "evidence odd by eve about a level=executed \"wtn-check name=x scope=proved\"");
+    let before = files(&market);
+    let unresolved = maker.ok("follow_ups", json!({"id":"v"}));
+    assert_eq!(unresolved["unread"], 1);
+    assert_eq!(unresolved["items"][0]["resolution"], "incomplete");
+    assert!(unresolved["items"][0].get("next").is_none());
+    assert!(error(&approve(&mut keeper, &first)).contains("incomplete evidence"));
+    assert_eq!(files(&market), before);
+}
+
+#[test]
+fn late_ancestor_reports_keep_a_merge_receipt_and_exclude_sibling_contracts() {
+    let market = Market::new("follow-late", "");
+    let mut maker = Agent::new(&market.0, &["--as", "maker"]);
+    let mut keeper = Agent::new(&market.0, &["--sponsor", "keeper"]);
+    let blue = || json!([condition(RULE)]);
+    let green = || json!([condition("has green")]);
+    record(&mut maker, "a", &[], "red", blue());
+    record(&mut maker, "b", &[], "red", json!([]));
+    record(&mut maker, "other", &["b"], "red", blue());
+    let sibling = drafts(&mut maker, "other").remove(0);
+    publish(&mut keeper, &sibling);
+    record(&mut maker, "v", &["b", "a"], "red", green());
+    record(&mut maker, "x", &["a", "v"], "red", json!([]));
+    let first = drafts(&mut maker, "x");
+    assert_eq!(first.len(), 2);
+    let from_a = first.iter().find(|d| d["check"] == sibling["check"]).unwrap();
+    assert_eq!(from_a["key"], old_key("a", from_a));
+    assert!(from_a["need"].is_null());
+    let foreign = old_preview("x", sibling["key"].as_str().unwrap(), from_a);
+    assert!(error(&keeper.call("approve_follow_up", foreign)).contains("review follow_ups"));
+    let from_merge = first.iter().find(|d| d["check"] != sibling["check"]).unwrap();
+    let issued = publish(&mut keeper, from_merge);
+    let earlier = publish(&mut keeper, from_a);
+    record(&mut maker, "a", &[], "red", green());
+    let before = files(&market);
+    let merged = drafts(&mut maker, "x");
+    assert_eq!(merged.len(), 2);
+    assert!(merged.iter().any(|d| d["need"] == issued && d["key"] == from_merge["key"]));
+    assert!(merged.iter().any(|d| d["need"] == earlier && d["key"] == from_a["key"]));
+    assert!(merged.iter().all(|d| d.get("next").is_none()));
+    assert_eq!(files(&market), before);
+}
