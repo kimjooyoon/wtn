@@ -804,6 +804,36 @@ fn kept() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("target/group-mutants")
 }
 
+const GROUP_SOURCES: [&str; 3] = ["src/mcp/groups/ranges.rs", "src/mcp/groups.rs", "src/mcp/groups/review.rs"];
+
+fn group_source() -> String {
+    GROUP_SOURCES.map(|path| fs::read_to_string(path).unwrap()).join("\n")
+}
+
+fn function_name(line: &str) -> Option<&str> {
+    let (_, head) = line.split_once("fn ")?;
+    head.split(['(', '<']).next()
+}
+
+#[test]
+fn mutation_inputs_cover_group_reviews_and_commits() {
+    let source = group_source();
+    for name in [
+        "disjoint_candidates",
+        "prepare_group",
+        "issue",
+        "resolve",
+        "commit_group",
+        "review",
+        "delta",
+        "receipt",
+        "exact_ticket",
+    ] {
+        let matches = source.lines().filter_map(function_name).filter(|&found| found == name);
+        assert_eq!(matches.count(), 1, "{name}");
+    }
+}
+
 struct Mutant {
     number: usize,
     function: String,
@@ -833,8 +863,7 @@ fn mutants(text: &str) -> Vec<Mutant> {
             at += 1;
             continue;
         }
-        let head = lines[..at].iter().rev().find_map(|line| line.trim_start().split_once("fn ")).unwrap().1;
-        let function = head.split(['(', '<']).next().unwrap();
+        let function = lines[..at].iter().rev().find_map(|line| function_name(line)).unwrap();
         let mut bodies = Vec::new();
         while let Some(number) = number(lines[at]) {
             let end = at + lines[at..].iter().position(|line| *line == "} else").unwrap();
@@ -858,7 +887,7 @@ fn mutants(text: &str) -> Vec<Mutant> {
 #[ignore = "started by group_mutants"]
 fn keep_mutants() {
     let Some(to) = std::env::var_os("WTN_KEEP_MUTANTS").map(PathBuf::from) else { return };
-    let text = fs::read_to_string("src/mcp.rs").unwrap();
+    let text = group_source();
     if text.contains("crate::formal_mistake(") && !to.join("wtn").exists() {
         let test = std::env::args().skip(1).map(PathBuf::from).find(|arg| arg.is_file()).unwrap();
         fs::write(to.join("mcp.rs"), text).unwrap();
@@ -869,29 +898,13 @@ fn keep_mutants() {
 
 fn group_mutants() -> (PathBuf, Vec<Mutant>) {
     let to = kept();
-    let source = fs::read_to_string("src/mcp.rs").unwrap();
+    let source = group_source();
     let state = deals::hash(source.as_bytes());
     if fs::read_to_string(to.join("state")).ok().as_deref() != Some(&state) {
         let _ = fs::remove_dir_all(&to);
         fs::create_dir_all(&to).unwrap();
         // Weaken what changed since a commit that lacks only the group's code.
-        let region = |from: &str, to: &str| {
-            let start = source.find(from).unwrap();
-            start..start + source[start..].find(to).unwrap()
-        };
-        let regions = [
-            region("\nfn disjoint_candidates(", "\nfn publish_exact("),
-            region("\nimpl Settlement {", "\nstruct Prepared {"),
-            region("\nfn exact_ticket(", "\nfn keep_arrivals("),
-        ];
-        let (mut lacking, mut from) = (String::new(), 0);
-        for region in regions {
-            lacking += &source[from..region.start];
-            lacking += &"\n".repeat(source[region.clone()].matches('\n').count());
-            from = region.end;
-        }
-        lacking += &source[from..];
-        fs::write(to.join("lacking.rs"), lacking).unwrap();
+        fs::write(to.join("lacking.rs"), "").unwrap();
         let git = |args: &[&str]| {
             let done = Command::new("git").args(args).env("GIT_INDEX_FILE", to.join("index")).output().unwrap();
             assert!(done.status.success(), "{args:?} {}", String::from_utf8_lossy(&done.stderr));
@@ -899,7 +912,9 @@ fn group_mutants() -> (PathBuf, Vec<Mutant>) {
         };
         git(&["read-tree", "HEAD"]);
         let blob = git(&["hash-object", "-w", to.join("lacking.rs").to_str().unwrap()]);
-        git(&["update-index", "--cacheinfo", &format!("100644,{blob},src/mcp.rs")]);
+        for path in GROUP_SOURCES {
+            git(&["update-index", "--cacheinfo", &format!("100644,{blob},{path}")]);
+        }
         let tree = git(&["write-tree"]);
         let commit = git(&["commit-tree", &tree, "-p", "HEAD", "-m", "without the group's code"]);
         let runner = format!(
