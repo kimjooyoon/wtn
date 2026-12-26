@@ -577,9 +577,10 @@ fn a_reused_slot_keeps_only_its_number_and_generation() {
         policy: None,
         window_poll: None,
         receipt_ids: None,
+        queue_pass: None,
         subscription: None,
         demand_policy: None,
-        draft: _,
+        draft: None,
     } = &router.sessions[1]
     else {
         panic!("the last session left something")

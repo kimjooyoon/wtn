@@ -1,4 +1,6 @@
 use super::*;
+#[path = "payment.rs"]
+mod payment;
 use std::fs::File;
 use std::os::{
     fd::AsRawFd,

@@ -908,18 +908,25 @@ struct Price {
     stake: u64,
 }
 
+pub(crate) fn reviewed_id<'a>(offers: impl IntoIterator<Item = &'a str>, spent: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new()
+        .chain_update(b"wtn quote v2\n")
+        .chain_update(itoa::Buffer::new().format(spent))
+        .chain_update(b"\n");
+    for (i, line) in offers.into_iter().enumerate() {
+        if i != 0 {
+            digest.update(b"\n");
+        }
+        digest.update(line);
+    }
+    lines::to_hex(&digest.finalize())
+}
+
 impl Price {
     fn id(&self, offers: &str, free: u64) -> String {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::new()
-            .chain_update(b"wtn quote v2\n")
-            .chain_update(itoa::Buffer::new().format(free.min(self.cost)))
-            .chain_update(b"\n")
-            .chain_update(offers)
-            .finalize();
-        lines::to_hex(&digest)
+        reviewed_id([offers], free.min(self.cost))
     }
-
     fn of(offers: &[String]) -> Self {
         let mut price = Self::default();
         for offer in offers.iter().filter_map(|s| s.strip_prefix("offer ")) {

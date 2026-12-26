@@ -22,6 +22,10 @@ pub(super) fn catalog(slot: Option<usize>, names: &[&str]) -> Value {
     json!({"href":"wtn:tools","method":"tools/list","params":{"_meta":meta}})
 }
 
+fn bounded(slot: Option<usize>) -> Value {
+    read_link(slot, "reward_queue", json!({"scan":"bounded"}), true)
+}
+
 pub(super) fn entry(
     slot: Option<usize>,
     choices: Value,
@@ -38,7 +42,10 @@ pub(super) fn entry(
     let mut links = json!({"start":catalog(slot,&["work","demand","quote","reuse_costs","ledger_head"]),"catalog":all});
     if linked {
         match sponsor {
-            Some(true) => links["queue"] = read_link(slot, "reward_queue", json!({}), true),
+            Some(true) => {
+                links["queue"] = read_link(slot, "reward_queue", json!({}), true);
+                links["bounded_queue"] = bounded(slot);
+            }
             Some(false) => {
                 links["ask"] = catalog(slot, &["complain"]);
                 links["status"] = catalog(slot, &["reward_status"]);
@@ -422,6 +429,9 @@ pub(super) fn transitions(
     let write = actor.is_some() && !sponsor;
     let mut links = json!({"catalog":catalog(slot,&[])});
     if failed {
+        if sponsor && name == "reward_queue" && value["error"] == super::rewards::RESTART {
+            links["restart"] = bounded(slot);
+        }
         if value["verify_ids"].is_string() || value["verify_ids"].is_object() {
             links["reconcile"] = catalog(slot, &["earnings", "phases", "receipts"]);
         }
@@ -447,7 +457,13 @@ pub(super) fn transitions(
                     link
                 }).collect());
                 if let Some(cursor) = value["next_cursor"].as_str() {
-                    links["next"] = read_link(slot, name, json!({"cursor":cursor}), true);
+                    let mut fields = json!({"cursor":cursor});
+                    if value["scan"] == "bounded" {
+                        fields["scan"] = "bounded".into();
+                    }
+                    links["next"] = read_link(slot, name, fields, true);
+                } else if value["scan"] == "bounded" {
+                    links["restart"] = bounded(slot);
                 }
             }
             "phase_alerts" if value["windows"]["pending"].as_array().is_some_and(|v| v.len() > 1) => {

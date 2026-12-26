@@ -1,6 +1,10 @@
 use super::*;
+#[path = "admission.rs"]
+mod admission;
 #[path = "pin.rs"]
 mod pin;
+#[path = "scan.rs"]
+mod scan;
 
 const LINKS: &str = "io.github.kimjooyoon/links";
 const SLOT: &str = "io.github.kimjooyoon/session";

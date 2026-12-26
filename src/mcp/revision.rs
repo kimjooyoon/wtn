@@ -86,6 +86,9 @@ impl Revision {
         }
         let text = refusal["error"]["message"].take();
         let mut result = json!({"isError":true,"content":[{"type":"text","text":text}]});
+        if let Some(data) = refusal["error"].get_mut("data").filter(|v| v["code"] == super::names::INVALID) {
+            result["structuredContent"] = data.take();
+        }
         self.complete(&mut result);
         json!({"jsonrpc":"2.0","id":refusal["id"],"result":result})
     }

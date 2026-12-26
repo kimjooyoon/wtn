@@ -8,7 +8,7 @@ const MISMATCH: &str = "market_mismatch";
 type Id = (u64, u64);
 
 pub(crate) struct Pair {
-    _trusted: [File; 2],
+    pub(crate) trusted: [File; 2],
     ids: [Id; 2],
     paths: Vec<[String; 2]>,
     failure: OnceLock<&'static str>,
@@ -40,6 +40,15 @@ impl Pair {
 
     fn open(folder: &str, peer: Option<&str>, needs: &str, deals: &str) -> Result<Arc<Self>, &'static str> {
         let trusted = [inherited(needs)?, inherited(deals)?];
+        Self::from_files(folder, peer, trusted)
+    }
+    pub(crate) fn observe(deals: &str) -> Result<Arc<Self>, &'static str> {
+        let folder = deals.strip_suffix("/market.deals").ok_or(MISMATCH)?;
+        let needs = File::open(format!("{folder}/market.needs")).map_err(|_| MISSING)?;
+        let deals = File::open(deals).map_err(|_| MISSING)?;
+        Self::from_files(folder, None, [needs, deals])
+    }
+    fn from_files(folder: &str, peer: Option<&str>, trusted: [File; 2]) -> Result<Arc<Self>, &'static str> {
         let ids = [identity(trusted[0].metadata())?, identity(trusted[1].metadata())?];
         if ids[0] == ids[1] {
             return Err(MISMATCH);
@@ -48,7 +57,7 @@ impl Pair {
             .chain(peer)
             .map(|root| ["needs", "deals"].map(|kind| format!("{root}/market.{kind}")))
             .collect();
-        let pin = Arc::new(Self { _trusted: trusted, ids, paths, failure: OnceLock::new() });
+        let pin = Arc::new(Self { trusted, ids, paths, failure: OnceLock::new() });
         pin.current()?;
         Ok(pin)
     }

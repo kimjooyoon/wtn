@@ -7,7 +7,9 @@ mod draft_sharing;
 mod fund;
 mod group_pages;
 mod lineage;
+mod names;
 mod navigation;
+mod purchase;
 mod rescan;
 mod revision;
 mod rewards;
@@ -66,6 +68,8 @@ enum Kind {
     GapLimit(u64),
     Policy,
     Scan,
+    QueueScan,
+    Purchase,
     ItemBytes,
     EventBytes,
     Revision,
@@ -727,6 +731,7 @@ const TOOLS: &[Tool] = &[
         "Historical payouts for 1–32768 IDs in order. Each positions[i] is a zero-based index into rows for a paid claim, its phase string otherwise, or null if missing. Zip columns with rows[index] for claims.paid. Repeated IDs repeat positions. Use claims for identities and delivery.",
         &[
             ("ids", CompactIds(32768)),
+            ("purchase", Purchase),
             ("revision", Revision),
             ("max_bytes", ItemBytes),
             (
@@ -911,7 +916,7 @@ const TOOLS: &[Tool] = &[
     Tool(
         "reward_queue",
         "Unpaid public requests for independent sponsor review. Compare paraphrases and aliases before review. No automatic decisions. Follow next_cursor.",
-        &[("cursor", Cursor)],
+        &[("cursor", Cursor), ("scan", QueueScan)],
         false,
     ),
     Tool(
@@ -1380,6 +1385,10 @@ impl Tool {
                 PolicySize => {
                     json!({"type":"integer","minimum":1,"maximum":256,"description":"With winner_only, split costs into equal consecutive policies of this size. Return winners in policy order, null or [zero-based index in costs, count, margin]. First positive maximum wins. Alternatives may share orders. Do not sum. Excludes include_ids."})
                 }
+                Purchase => purchase::schema(),
+                QueueScan => {
+                    json!({"type":"string","const":"bounded","description":"Review only the initial rows. Follow next_cursor in the same session, then start a new pass. Recheck eligibility before payment."})
+                }
                 Scan => json!({"type":"integer","minimum":1,"maximum":256,"default":256}),
                 MinEarned(max) => json!({"type":"integer","minimum":0,"maximum":max,"default":0}),
                 Limit(max) => json!({"type":"integer","minimum":1,"maximum":max,"default":10}),
@@ -1561,7 +1570,7 @@ impl Tool {
         let description =
             if self.3 { format!("Act as {}. {}", actor.unwrap_or_default(), self.1) } else { self.1.to_string() };
         let mut schema = json!({"name":self.0,"description":description,"annotations":{"readOnlyHint":!self.3},
-            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Goods(0)|Pick|BuyGuard|DeliveryReview|Cursor|Candidates|OptionalName|SomeNames(_)|Limit(_)|MinEarned(_)|Scan|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|HeadSince|NeedsRevision|DemandSince|GapLimit(_)|Policy|PolicySize|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
+            "inputSchema":{"type":"object","required":self.2.iter().filter(|p| !matches!(p.1,Goods(0)|Pick|BuyGuard|DeliveryReview|Cursor|Candidates|OptionalName|SomeNames(_)|Limit(_)|MinEarned(_)|Scan|QueueScan|Purchase|Repeat|Windows|WindowDelta|ItemBytes|EventBytes|Revision|CommitRevision|IfRevision|HeadSince|NeedsRevision|DemandSince|GapLimit(_)|Policy|PolicySize|CompareCosts|Flag(_))).map(|p|p.0).collect::<Vec<_>>(),"additionalProperties":false}});
         schema["inputSchema"]["properties"] = props;
         if self.0 == "publish_many" {
             let input = &mut schema["inputSchema"];
@@ -2021,6 +2030,8 @@ impl Tool {
                                             .is_some_and(|costs| costs.len().is_multiple_of(n as usize))
                                 }))
                     }
+                    Purchase => args.get(field).is_none() || purchase::accepts(args),
+                    QueueScan => args.get(field).is_none() || v == "bounded",
                     Scan => args.get(field).is_none() || v.as_u64().is_some_and(|n| (1..=256).contains(&n)),
                     MinEarned(max) | Limit(max)
                         if v.is_array()
@@ -2147,6 +2158,9 @@ impl Tool {
                 }
                 m.needs.add(&format!(r#"complaint {first} by {who} "{text}""#))?;
                 Ok(json!({"id":first,"author":who,"status":"published"}))
+            }
+            "reward_queue" if arg("scan") == "bounded" => {
+                rewards::bounded(m, actor.ok_or("sponsor required")?, arg("cursor"), session, cache)
             }
             "reward_queue" => rewards::queue(m, actor.ok_or("sponsor required")?, arg("cursor")),
             "reward_status" => rewards::status(m, actor.ok_or("identity required")?, first),
@@ -2314,6 +2328,7 @@ impl Tool {
                 page["ids"] = Value::String(ids);
                 Ok(page)
             }
+            "receipts" if args.get("purchase").is_some() => purchase::verify(m, actor, args),
             "receipts" => {
                 let budget = args["max_bytes"].as_u64();
                 let expected =
@@ -3453,7 +3468,7 @@ fn receipts(
     let mut page =
         json!({"day":ledger.day,"columns":["gross","fee","net","free","earned","day"],"rows":[],"positions":[]});
     let runs = args["runs"] == true;
-    if !runs && options.is_none() && args["ids"].is_array() {
+    if !runs && options.is_none() && args["ids"].is_array() && args.get("purchase").is_none() {
         let mut ids = args["ids"].take();
         for item in ids.as_array_mut().unwrap() {
             *item = position(item.as_str().unwrap(), &mut rows);
@@ -7060,7 +7075,7 @@ fn shared_drafts(
         .draft_parts_within(prefix, &drafts, suffix, cache.work.as_ref())
         .map_err(|(i, e)| format!("plans.texts[{i}]: {e}"))?;
     const { assert!(DEMAND_LIMIT <= u8::MAX as usize) }
-    let first = usize::from(session.draft.preferred);
+    let first = usize::from(session.drafts().preferred);
     let matches: Vec<_> = std::iter::once(first)
         .chain((0..proofs.len()).filter(|&j| j != first))
         .filter_map(|j| first_match(proofs.get(j)?.as_str()?).map(|i| (j, i)))
@@ -7072,9 +7087,9 @@ fn shared_drafts(
     for ((j, i), policy) in matches.into_iter().zip(&rows) {
         let text = draft_text(plans, drafts[i]);
         let draft = Draft { policy, text: &text, cost: cost as i64 };
-        let threshold = if margin > 0 && j < usize::from(session.draft.preferred) { margin - 1 } else { margin };
+        let threshold = if margin > 0 && j < usize::from(session.drafts().preferred) { margin - 1 } else { margin };
         if let Some(item) = draft_above(ledger, who, draft, (session, cache), threshold, &mut batch, None)? {
-            session.draft.preferred = j as u8;
+            session.drafts().preferred = j as u8;
             margin = item["margin"].as_i64().unwrap();
             result["index"] = i.into();
             result["proof_index"] = j.into();
@@ -7226,7 +7241,8 @@ fn draft_above(
     let orders: &[DraftEntry] = if let Some(proof) = input["proof"].as_str() {
         let scope = input["scope"].as_str().unwrap();
         let marker = ledger.demand_marker(who);
-        if let Some(g) = session.draft.select(proof, scope)
+        let drafts = session.drafts();
+        if let Some(g) = drafts.select(proof, scope)
             && let Some(arrivals) = g.refresh(ledger, who, &marker, max_per_payer, limit)
         {
             if !arrivals.is_empty() {
@@ -7241,13 +7257,13 @@ fn draft_above(
             }
         } else if !batch
             .take_if(|_| {
-                !session.draft.active.as_ref().is_some_and(|g| {
+                !drafts.active.as_ref().is_some_and(|g| {
                     ledger.demand_edits_since(&g.marker, &marker).is_some_and(|mut edits| {
                         edits.next().is_some_and(|(_, e)| !e.added && e.proof == proof) && edits.next().is_none()
                     })
                 })
             })
-            .is_some_and(|plans| session.draft.prepare(ledger, who, plans, proof))
+            .is_some_and(|plans| drafts.prepare(ledger, who, plans, proof))
         {
             let cached = cache
                 .demand
@@ -7270,11 +7286,10 @@ fn draft_above(
             let matches = counts.map(|n| (0..2).filter(|&i| sides[i]).map(|i| n[i]).sum());
             let mut payer_bound = usize::MAX;
             if let Some(rows) = ledger.dense_offers(who, public, assigned, matches) {
-                let track_payers = compare || max_per_payer < 64 || !session.draft.recent.is_empty();
+                let track_payers = compare || max_per_payer < 64 || !drafts.recent.is_empty();
                 let mut sweep = (max_per_payer == 64
-                    && session.draft.recent.len() == 2
-                    && session
-                        .draft
+                    && drafts.recent.len() == 2
+                    && drafts
                         .recent
                         .iter()
                         .all(|(_, g)| g.scope == scope && marker.skipped_since(&g.marker).is_some()))
@@ -7288,7 +7303,7 @@ fn draft_above(
                             return true;
                         }
                         if let Some(batch) = &mut sweep {
-                            batch.add(id, c, if compare { 128 } else { limit }, &session.draft);
+                            batch.add(id, c, if compare { 128 } else { limit }, drafts);
                         }
                         false
                     })
@@ -7334,7 +7349,7 @@ fn draft_above(
                     }
                 }
                 if let Some(batch) = sweep {
-                    batch.save(&mut session.draft, &marker, who, scope, None);
+                    batch.save(drafts, &marker, who, scope, None);
                 }
                 if track_payers && samples.len() <= 64 && cutoff.is_none() {
                     payer_bound = samples.len();
@@ -7359,7 +7374,7 @@ fn draft_above(
             }
             let prefix = prefix.sorted();
             let orders = if max_per_payer < 64 { rank.sorted() } else { Vec::new() };
-            session.draft.active = Some(Box::new(DraftGroup {
+            drafts.active = Some(Box::new(DraftGroup {
                 maker_bytes: who.len(),
                 marker,
                 proof: proof.into(),
@@ -7373,7 +7388,7 @@ fn draft_above(
                 alternatives: Default::default(),
             }));
         }
-        let group = session.draft.active.as_deref().unwrap();
+        let group = drafts.active.as_deref().unwrap();
         if above >= 0
             && let Some(ceiling) = group.earnings_ceiling(limit)
             && (ceiling as i64 - cost <= above || ceiling < minimum.unwrap_or(0) || ceiling < remaining.unwrap_or(0))
@@ -10938,6 +10953,8 @@ struct PhaseBaseline {
 
 #[derive(Default)]
 struct RouterCache {
+    new_names: bool,
+    queue_files: std::sync::Weak<market::pin::Pair>,
     demand: [Option<Box<Demand>>; 2],
     recent_demand: std::collections::VecDeque<(usize, Box<Demand>)>,
     demand_admissions: u8,
@@ -12303,6 +12320,7 @@ impl Quotes {
 
 #[derive(Default)]
 struct Session {
+    queue_pass: Option<Box<rewards::Pass>>,
     epoch: u32,
     ready: bool,
     slot: Option<u8>,
@@ -12316,10 +12334,14 @@ struct Session {
     receipt_ids: Option<Box<ReceiptIds>>,
     demand_policy: Option<Rc<DemandPolicy>>,
     subscription: Option<Box<subscribe::Subscription>>,
-    draft: DraftCache,
+    draft: Option<Box<DraftCache>>,
 }
 
 impl Session {
+    fn drafts(&mut self) -> &mut DraftCache {
+        self.draft.get_or_insert_with(Default::default)
+    }
+
     fn open(&mut self) {
         (self.epoch, self.ready, self.reset_watches) = (1, true, true);
     }
@@ -12661,6 +12683,9 @@ fn dispatch(
                 buyer.map(|left| (left, cache.ledger_limit)),
                 actor.map(|_| sponsor),
             );
+            if cache.new_names {
+                result["capabilities"][group][navigation::KEY]["new_names"] = names::contract();
+            }
             if m.named.pin.is_some() {
                 result["capabilities"][group][navigation::KEY]["market"] =
                     json!({"scope":"pinned_pair","review":"connection","retry_payment":false});
@@ -12704,6 +12729,13 @@ fn dispatch(
             };
             let mut empty = json!({});
             let args = params.get_mut("arguments").unwrap_or(&mut empty);
+            if cache.new_names
+                && let Some((path, limit)) = names::violation(m, tool.0, args, actor)
+            {
+                let mut refusal = self::error(id, -32602, names::INVALID);
+                refusal["error"]["data"] = json!({"code":names::INVALID,"path":path,"max_bytes":limit,"v":lines::events::NEW_NAME_V1,"_links":{"schema":navigation::catalog(multiplex.then_some(slot),&[tool.0])}});
+                return Some(Response::Json(revision.wrong_arguments(refusal)));
+            }
             if !tool.accepts(args) {
                 if tool.0 == "draft_plans"
                     && let Some(plans) = args["plans"].as_array()
@@ -12842,6 +12874,20 @@ fn dispatch(
                             sponsor,
                         );
                         let route = multiplex.then_some(slot);
+                        if m.named.pin.is_some()
+                            && matches!(tool.0, "quote" | "quotes")
+                            && meta[navigation::KEY]["_links"]["review"].is_object()
+                            && let Some(who) = actor
+                        {
+                            let (quote, parent) = if tool.0 == "quote" {
+                                (fields, "/structuredContent")
+                            } else {
+                                (&fields["winner"], "/structuredContent/winner")
+                            };
+                            if let Some(check) = purchase::link(route, quote, who, parent) {
+                                meta[navigation::KEY]["_links"]["verify_purchase"] = check;
+                            }
+                        }
                         if tool.0 == "want" && fields["receipt"].is_string() && actor.is_some() && !sponsor {
                             meta[navigation::KEY]["_links"]["delivery"] =
                                 json!([navigation::read_link(route, "read", json!({"id":args["id"]}), true)]);
@@ -12933,6 +12979,9 @@ fn dispatch(
                     });
                     return Some(Response::Call { id: id.clone(), value, meta, structured_only, revision });
                 }
+                Err(message) if tool.0 == "reward_queue" && message == rewards::RESTART => {
+                    json!({"isError":true,"structuredContent":{"error":rewards::RESTART,"scan":"bounded"},"content":[{"type":"text","text":message}]})
+                }
                 Err(message) => json!({"isError":true,"content":[{"type":"text","text":message}]}),
             }
         }
@@ -13003,7 +13052,7 @@ pub(super) fn recycle_input(line: &mut Vec<u8>, previous_large: &mut bool, limit
 }
 
 pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
-    const USAGE: &str = "wtn FOLDER mcp [--market-fds NEEDS_FD DEALS_FD [--market-peer FOLDER]] [--sessions 2..256] [--as WHO | --sponsor WHO | --buyer WHO POINTS | --ledger-buyer WHO POINTS]";
+    const USAGE: &str = "wtn FOLDER mcp [--market-fds NEEDS_FD DEALS_FD [--market-peer FOLDER]] [--new-names 1] [--sessions 2..256] [--as WHO | --sponsor WHO | --buyer WHO POINTS | --ledger-buyer WHO POINTS]";
     let (pin, options) = match options {
         [flag, needs, deals, rest @ ..] if flag == "--market-fds" => {
             let (peer, rest) = match rest {
@@ -13013,6 +13062,10 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
             (Some((peer, needs, deals)), rest)
         }
         _ => (None, options),
+    };
+    let (new_names, options) = match options {
+        [flag, v, rest @ ..] if flag == "--new-names" && v == "1" => (true, rest),
+        _ => (false, options),
     };
     let (count, options) = match options {
         [flag, n, rest @ ..] if flag == "--sessions" => {
@@ -13048,7 +13101,8 @@ pub fn serve(folder: &str, options: &[String]) -> Result<(), String> {
         (0..count).map(|i| Session { slot: (count > 1).then_some(i as u8), ..Session::default() }).collect();
     let inbox = (count > 1).then(|| turns::Inbox::open(count));
     let mut frames = if inbox.is_none() { Some(turns::Frames::stdin()) } else { None };
-    let mut cache = RouterCache { inbox: inbox.clone(), buyer_remaining, ledger_limit, ..RouterCache::default() };
+    let mut cache =
+        RouterCache { new_names, inbox: inbox.clone(), buyer_remaining, ledger_limit, ..RouterCache::default() };
     let mut catalog = Catalog::new(actor);
     loop {
         let frame = if let Some(frames) = &mut frames {
@@ -13208,6 +13262,7 @@ fn oversized_group_returns_an_error_instead_of_partial_results() {
 #[test]
 fn initialize_slots_checks_every_slot_before_changing_any() {
     assert!(std::mem::size_of::<Session>() <= 128);
+    assert!(Session::default().draft.is_none());
     assert!(std::mem::size_of::<Option<RetainedBatch>>() <= 24);
     let mut market = Market::connect(".");
     let mut cache = RouterCache::default();
@@ -14250,7 +14305,7 @@ fn alternating_drafts_refresh_before_reusing_candidates() {
     assert_eq!(check("m", &x, "x", 1)["ids"], json!(["better"]));
     check("m", &y, "y", 64);
     assert_eq!(check("other", &x, "x", 64)["eligible"], 0);
-    assert_eq!(session.draft.recent.len(), 1);
+    assert_eq!(session.draft.as_deref().unwrap().recent.len(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -14320,7 +14375,7 @@ fn swept_groups_match_fresh_drafts_and_never_keep_partial_long_ids() {
     for i in 0..3 {
         check(&mut market, &mut session, i, 64);
     }
-    let kept = |i: usize| session.draft.recent.iter().any(|(_, g)| g.proof == proofs[i]);
+    let kept = |i: usize| session.draft.as_deref().unwrap().recent.iter().any(|(_, g)| g.proof == proofs[i]);
     assert!(kept(3) && !kept(4) && kept(5));
     let mut out = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
     writeln!(out, "cancel j3 q\noffer best p 200 m {}", proofs[3]).unwrap();
@@ -14359,14 +14414,24 @@ fn short_draft_pages_survive_edits_and_expand_without_missing_winners() {
     for i in 0..3 {
         check(&mut session, i, 1, 64);
     }
-    assert_eq!(session.draft.recent.iter().filter(|(_, g)| g.prefix.len() == 1 && g.orders.is_empty()).count(), 5);
+    assert_eq!(
+        session
+            .draft
+            .as_deref()
+            .unwrap()
+            .recent
+            .iter()
+            .filter(|(_, g)| g.prefix.len() == 1 && g.orders.is_empty())
+            .count(),
+        5
+    );
     check(&mut session, 3, 1, 64);
-    assert!(session.draft.active.as_ref().unwrap().orders.is_empty());
+    assert!(session.draft.as_deref().unwrap().active.as_ref().unwrap().orders.is_empty());
     let mut out = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
     writeln!(out, "offer best q 50 m {}", proofs[3]).unwrap();
     assert_eq!(check(&mut session, 3, 1, 64)["ids"], json!(["best"]));
     check(&mut session, 4, 1, 64);
-    assert_eq!(session.draft.active.as_ref().unwrap().prefix.len(), 1);
+    assert_eq!(session.draft.as_deref().unwrap().active.as_ref().unwrap().prefix.len(), 1);
     writeln!(out, "cancel best q").unwrap();
     check(&mut session, 3, 1, 64);
     assert_eq!(check(&mut session, 4, 64, 64)["ids"].as_array().unwrap().len(), 64);
@@ -14403,7 +14468,7 @@ fn full_sweep_covers_page_boundaries_and_respects_the_cache_budget() {
             let expected: Vec<_> = (0..limit).map(|j| format!("j{i}-{j:02}")).collect();
             assert_eq!(got["ids"], json!(expected));
             if i == 2 {
-                let cached = &session.draft.recent;
+                let cached = &session.draft.as_deref().unwrap().recent;
                 assert_eq!(cached.len(), DRAFT_GROUPS - 1);
                 assert!(cached.iter().map(|x| x.0).sum::<usize>() <= LIMIT);
             }
@@ -14490,8 +14555,10 @@ fn shared_drafts_keep_only_matches_and_expand_for_unseen_payers() {
     assert_eq!(result["proof_index"], 1);
     assert_eq!(result["index"], 1);
     assert_eq!(result["item"]["earned"], 1216);
-    assert_eq!(s.draft.recent.len(), 2);
-    for group in s.draft.recent.iter().map(|(_, g)| g).chain(s.draft.active.iter()) {
+    assert_eq!(s.draft.as_deref().unwrap().recent.len(), 2);
+    for group in
+        s.draft.as_deref().unwrap().recent.iter().map(|(_, g)| g).chain(s.draft.as_deref().unwrap().active.iter())
+    {
         assert!([1, 3, 5].iter().any(|&i| proofs[i] == group.proof));
         assert!(group.alternatives.get().is_none());
     }
@@ -14502,7 +14569,7 @@ fn shared_drafts_keep_only_matches_and_expand_for_unseen_payers() {
         assert_eq!(got["payer_comparison"]["counts"][0], count);
         assert_eq!(got, draft_plan(ledger, "m", &plan, &mut Session::default(), &cache).unwrap());
     }
-    assert!(s.draft.active.as_ref().unwrap().alternatives.get().is_some());
+    assert!(s.draft.as_deref().unwrap().active.as_ref().unwrap().alternatives.get().is_some());
     for (edit, expected) in [(format!("offer higher c 100 m {}", proofs[5]), 5), ("cancel higher c".into(), 1)] {
         market.deals.add(&edit).unwrap();
         let ledger = market.deals.read().unwrap();
@@ -14511,11 +14578,11 @@ fn shared_drafts_keep_only_matches_and_expand_for_unseen_payers() {
         assert_eq!(warm, shared_drafts(ledger, "m", &plans, &mut Session::default(), &cache).unwrap());
     }
     for preferred in [0, 1, 3, 5, 7, 49] {
-        s.draft.preferred = preferred;
+        s.drafts().preferred = preferred;
         assert_eq!(shared_drafts(market.deals.read().unwrap(), "m", &plans, &mut s, &cache).unwrap(), result);
-        assert_eq!(s.draft.preferred, 1);
+        assert_eq!(s.draft.as_deref().unwrap().preferred, 1);
     }
-    let group = s.draft.active.as_deref_mut().unwrap();
+    let group = s.drafts().active.as_deref_mut().unwrap();
     assert_eq!(group.earnings_ceiling(64), Some(1216));
     group.prefix.truncate(63);
     assert_eq!(group.earnings_ceiling(64), None);
@@ -14549,10 +14616,10 @@ fn cold_batch_only_seeds_requested_proofs_at_their_largest_page() {
     let mut market = Market::connect(dir.to_str().unwrap());
     let ledger = market.deals.read().unwrap();
     let mut s = Session::default();
-    assert!(s.draft.prepare(ledger, "m", &plans, plans[0]["ids"]["proof"].as_str().unwrap()));
-    assert_eq!(s.draft.active.as_ref().unwrap().prefix.len(), 17);
-    assert_eq!(s.draft.recent.len(), 79);
-    assert_eq!(s.draft.recent.iter().map(|(_, g)| g.prefix.len()).sum::<usize>(), 78);
+    assert!(s.drafts().prepare(ledger, "m", &plans, plans[0]["ids"]["proof"].as_str().unwrap()));
+    assert_eq!(s.draft.as_deref().unwrap().active.as_ref().unwrap().prefix.len(), 17);
+    assert_eq!(s.draft.as_deref().unwrap().recent.len(), 79);
+    assert_eq!(s.draft.as_deref().unwrap().recent.iter().map(|(_, g)| g.prefix.len()).sum::<usize>(), 78);
     for plan in &plans {
         let got = draft_plan(ledger, "m", plan, &mut s, &RouterCache::default()).unwrap();
         assert_eq!(got, draft_plan(ledger, "m", plan, &mut Session::default(), &RouterCache::default()).unwrap());
@@ -14607,7 +14674,7 @@ fn warm_batches_reuse_disjoint_pages_and_rebuild_after_cancellations() {
                 assert_eq!(r["items"][i - start]["ids"], json!([format!("j{i}-{j:02}")]));
             }
         }
-        let cache = &session.draft;
+        let cache = session.draft.as_deref().unwrap();
         let mut seen = std::collections::HashSet::new();
         for g in cache.recent.iter().map(|(_, g)| g).chain(cache.active.iter()) {
             assert!(seen.insert(&g.proof));
@@ -14688,7 +14755,7 @@ fn draft_refill_restores_the_next_page_across_successive_departures() {
         let page = draft_plan(ledger, "m", &args, &mut session, &RouterCache::default()).unwrap();
         assert_eq!(page["ids"][0], format!("j{i:03}"));
         assert_eq!(page["payer_comparison"]["earned"][0], 247);
-        let prefix = &session.draft.active.as_ref().unwrap().prefix;
+        let prefix = &session.draft.as_deref().unwrap().active.as_ref().unwrap().prefix;
         assert!(prefix.len() >= 64, "step {i}");
         if i % 65 <= 1 || i % 65 == 64 {
             assert_eq!(page, draft_plan(ledger, "m", &args, &mut Session::default(), &RouterCache::default()).unwrap());

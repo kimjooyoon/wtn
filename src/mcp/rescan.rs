@@ -338,7 +338,7 @@ mod tests {
             let mut recovery = 0.0;
             for &(group, cap) in &requests {
                 if policy == "single" {
-                    session.draft.recent.clear();
+                    session.drafts().recent.clear();
                 }
                 let group = format!("g{group}");
                 let start = Instant::now();
@@ -349,15 +349,15 @@ mod tests {
                 cost.times.push(time);
                 recovery += if visits > 0 { time } else { 0.0 };
                 if policy == "sorted" {
-                    session.draft.recent.clear();
+                    session.drafts().recent.clear();
                 }
-                cost.bytes = cost.bytes.max(session.draft.recent.iter().map(|g| g.0).sum());
+                cost.bytes = cost.bytes.max(session.drafts().recent.iter().map(|g| g.0).sum());
             }
             if burst {
                 cost.recovery.push(recovery);
             }
         }
-        cost.bytes += session.draft.active.as_mut().unwrap().park();
+        cost.bytes += session.drafts().active.as_mut().unwrap().park();
         cost.times.sort_by(f64::total_cmp);
         cost.recovery.sort_by(f64::total_cmp);
         cost
