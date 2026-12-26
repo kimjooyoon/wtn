@@ -1,4 +1,5 @@
-use super::{Market, Value, demand_receipt, json};
+use super::{Market, Session, Value, json, ticket_hash};
+use lines::Document as _;
 
 fn public(s: &needs::Statement) -> bool {
     matches!(s.kind, "complaint" | "need") && !s.text.trim().is_empty() && !s.text.starts_with('~')
@@ -239,4 +240,74 @@ pub(super) fn bounded(
         })
     });
     Ok(json!({"scan":"bounded","items":items,"next_cursor":cursor}))
+}
+
+/// The ledger takes this ID once, so a text is rewarded once.
+pub(crate) fn pinned_review() -> &'static [u8; 32] {
+    use sha2::Digest;
+    static CONNECTION: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    CONNECTION.get_or_init(|| ticket_hash(b"wtn pinned review v1").finalize().into())
+}
+
+pub(super) fn demand_receipt(text: &str) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    format!("demand-{}", deals::hash(normalized.as_bytes()))
+}
+
+pub(super) fn reward(
+    m: &mut Market,
+    sponsor: &str,
+    id: &str,
+    amount: u64,
+    review: Option<&str>,
+    session: &Session,
+) -> Result<Value, String> {
+    let (questions, question_version) = m.needs.read_versioned()?;
+    let (author, text, retracted) = question(questions, id)?;
+    if retracted {
+        return Err("question retracted".into());
+    }
+    if sponsor == author {
+        return Err("self reward refused".into());
+    }
+    let receipt = demand_receipt(&text);
+    let pay = format!("pay {sponsor} {author} {amount} {receipt}");
+    let fee = deals::fee(amount);
+    let payer = deals::Place::Person(sponsor.into());
+    let (ledger, version) = m.deals.read_versioned()?;
+    ledger.check(&pay)?;
+    let funding = ledger.purse(&payer);
+    let free = funding.free.min(amount);
+    let mut current = || {
+        if m.needs.read_versioned()?.1 != question_version {
+            return Err("questions changed, refresh the queue".to_string());
+        }
+        Ok(())
+    };
+    let route = session.slot.map(|slot| (slot, session.epoch));
+    let terms = (id, &text, &pay, fee, free, &version, route);
+    let mut binding = serde_json::to_vec(&terms).map_err(|e| e.to_string())?;
+    if m.named.pin.is_some() {
+        binding.extend_from_slice(pinned_review());
+    }
+    let token = deals::hash(&binding);
+    let mut result = json!({"id":id,"author":author,"sponsor":sponsor,"gross":amount,"fee":fee,"net":amount-fee,
+        "spend":{"free":free,"earned":amount-free},"receipt":receipt});
+    if let Some(expected) = review {
+        if expected != token {
+            return Err("reward changed, review again".into());
+        }
+        m.deals.add_if(&pay, |ledger| {
+            if ledger.purse(&payer) != funding {
+                return Err("funding changed, review again".into());
+            }
+            current()
+        })?;
+        result["status"] = json!("paid");
+    } else {
+        current()?;
+        result["review_id"] = json!(token);
+        result["text"] = json!(text);
+    }
+    Ok(result)
 }

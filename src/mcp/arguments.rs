@@ -1,3 +1,5 @@
+#[cfg(test)]
+use super::offers::ArrivalId;
 use super::*;
 
 fn normalize_candidates(value: &mut Value, retain: bool) -> bool {
