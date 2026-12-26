@@ -2,6 +2,9 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+#[path = "outside/reviewed.rs"]
+mod reviewed;
+
 const CASES: [&str; 12] = [
     "resale",
     "reorder",
@@ -83,7 +86,10 @@ fn lines(said: &Output) -> Vec<Value> {
 pub fn packed(trials: &Trials, run: &str, answers: &Value) -> PathBuf {
     let said: Value = serde_json::from_str(&trials.say(&["pack", run, &answers.to_string()])).unwrap();
     let file = PathBuf::from(said["packed"].as_str().unwrap());
-    assert_eq!(said["next"], json!([env!("CARGO_BIN_EXE_wtn-trial"), "accept", file]));
+    assert_eq!(said["next"], json!([env!("CARGO_BIN_EXE_wtn-trial"), "accept-reviewed", said["review"]["id"], file]));
+    assert_eq!(said["review"]["id"].as_str().unwrap().len(), 64);
+    assert_eq!(said["run"], run);
+    assert_eq!(said["destination"], json!(trials.0.join("taken").join(run.replace("/outside/", "/") + ".run")));
     assert_eq!(said["bytes"], fs::metadata(&file).unwrap().len());
     file
 }
@@ -658,11 +664,28 @@ fn the_call_says_what_the_kit_does() {
     for case in CASES {
         assert!(call.contains(&format!("`{case}`")), "{case}");
     }
-    for said in ["2027-01-22", "2026-12-23", "sample too small", "target/debug/wtn-trial pack ", "wtn-trial accept "] {
+    for said in
+        ["2027-01-22", "2026-12-23", "sample too small", "target/debug/wtn-trial pack ", "wtn-trial accept-reviewed "]
+    {
         assert!(call.contains(said), "{said}");
     }
-    // The answers in it are the ones that are taken.
     let asked = call.lines().find_map(|line| line.split_once(" pack ")?.1.split('\'').nth(1)).unwrap();
+    let template: Value = serde_json::from_str(asked).unwrap();
+    assert!(template.as_object().unwrap().values().all(Value::is_null));
+    let graph: Value =
+        serde_json::from_reader(fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/spec/graph.json")).unwrap())
+            .unwrap();
+    let node = graph["nodes"].as_array().unwrap().iter().find(|n| n["id"] == "outside").unwrap();
+    assert_eq!(node["example"], template);
+    let trials = Trials::new("neutral");
+    let run = "reorder/outside/neutral-1";
+    trials.say(&["new", "reorder", "outside", "neutral-1"]);
+    trials.say(&["judge", run]);
+    let empty = trials.run(&["pack", run, asked]);
+    assert_eq!(code(&empty), "answers");
+    let hint: Value = serde_json::from_slice(&empty.stderr).unwrap();
+    assert!(hint["next"].as_str().unwrap().contains(asked));
+    assert!(!trials.0.join(run).join("neutral-1.run").exists());
     let mut names: Vec<String> =
         serde_json::from_str::<serde_json::Map<_, _>>(asked).unwrap().into_iter().map(|(name, _)| name).collect();
     names.sort();

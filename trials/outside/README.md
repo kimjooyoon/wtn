@@ -25,9 +25,8 @@ cargo build --locked --bins
 target/debug/wtn-trial new reorder outside NAME-1
 # Give the printed request, and nothing else, to a fresh agent. Wait until it is done.
 target/debug/wtn-trial judge reorder/outside/NAME-1
-target/debug/wtn-trial pack reorder/outside/NAME-1 '{"agrees_to_publication":true,"orders_again":true,"budget":60,"because":"one line: why adopted or left"}'
-# It prints FILE and the next command:
-target/debug/wtn-trial accept FILE
+target/debug/wtn-trial pack reorder/outside/NAME-1 '{"agrees_to_publication":null,"orders_again":null,"budget":null,"because":null}'
+target/debug/wtn-trial accept-reviewed ID FILE
 git switch -c outside-NAME-1 && git add trials/outside
 git -c user.name=NAME -c user.email=NAME@example.invalid commit -m "Outside run reorder NAME-1"
 gh repo fork --remote && git push -u origin outside-NAME-1

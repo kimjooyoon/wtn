@@ -23,7 +23,7 @@ const MOST_BYTES: usize = 8 << 20;
 const MOST_BUDGET: u64 = 1_000_000_000;
 const MOST_NAME: usize = 200;
 const MOST_LINE: usize = 200;
-const ANSWERS: &str = r#"{"agrees_to_publication":true,"orders_again":true|false,"budget":POINTS|"none","because":"one line, at most 200 bytes: why adopted or left"}"#;
+const ANSWERS: &str = r#"{"agrees_to_publication":null,"orders_again":null,"budget":null,"because":null}"#;
 
 /// Why a file is not taken. `next` says what an agent can do about it.
 #[derive(Debug)]
@@ -38,7 +38,7 @@ impl Refused {
             "no_agreement" => format!("ask your team, then: wtn-trial pack RUN '{ANSWERS}'"),
             "answers" => format!("wtn-trial pack RUN '{ANSWERS}'"),
             "not_judged" => "wtn-trial judge RUN, then pack it".into(),
-            "not_packed" => "hand in the file as `wtn-trial pack` wrote it, by `wtn-trial accept FILE`".into(),
+            "not_packed" | "review_changed" => "wtn-trial check FILE".into(),
             "other_kit" => "make a new run with a build of the current main".into(),
             "name" => "make a new run named NAME-N: small letters, digits and `-`, N a number".into(),
             "private" => "it can't be cut out: make a new run that names no path, account or host in the market".into(),
@@ -452,8 +452,12 @@ pub fn pack(root: &Path, run: &str, answers: &str) -> Result<String> {
     let text = packed.text()?;
     Packed::read(&text)?.judged(&private, None)?;
     let file = home.join(run.rsplit('/').next().unwrap_or_default().to_string() + END);
-    fs::write(&file, &text)?;
-    Ok(json!({"packed":file,"bytes":text.len(),"next":[std::env::current_exe()?,"accept",file]}).to_string())
+    let shelf = Shelf::open(false)?;
+    let place = shelf.place(run);
+    let review = intake::Review::bind(&packed.head, &place, &intake::resolved(&shelf.home)?, &text);
+    let next = json!([std::env::current_exe()?, "accept-reviewed", review.id, file]);
+    intake::replace(&file, &text)?;
+    Ok(json!({"packed":file,"bytes":text.len(),"run":run,"destination":place,"review":review,"next":next}).to_string())
 }
 
 /// The runs that the repository has taken, each at CASE/SUBJECT.run.
@@ -512,8 +516,13 @@ impl Shelf {
 }
 
 /// One line for each file, and how many were refused. Without names it takes all that the repository has.
-pub fn take(files: &[&str], is_kept: bool) -> Result<(String, usize)> {
-    intake::batch(Shelf::open(files.is_empty())?, files, is_kept)
+pub fn take(files: &[&str], word: &str) -> Result<(String, usize)> {
+    let shelf = Shelf::open(files.is_empty() && word == "check")?;
+    match word {
+        "accept-reviewed" => intake::reviewed(shelf, files),
+        "check" | "accept" => intake::batch(shelf, files, word == "accept", None),
+        _ => refused("not_packed", "unknown intake"),
+    }
 }
 
 /// The accepted runs of a case, and how many of its files are none.

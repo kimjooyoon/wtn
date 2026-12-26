@@ -33,6 +33,7 @@ wtn-trial judge CASE/OPERATOR/SUBJECT[+SUBJECT..]..: ends each run and prints on
 wtn-trial sum CASE: what was judged, by operator and model; of outside runs only the accepted files
 wtn-trial pack CASE/outside/NAME-N[+NAME-N..] ANSWERS: writes one file of a judged run for its publication; without ANSWERS it says which are asked
 wtn-trial accept FILE..: judges packed runs again and keeps them in the repository
+wtn-trial accept-reviewed ID FILE [ID FILE..]: accepts only matching reviews
 wtn-trial check [FILE..]: the same and keeps nothing; without FILE all that the repository has
 cases: resale reorder format-0 format-1 format-3 format-unrelated settle-free settle-ruled settle-tight-free settle-tight-ruled; with seats: hidden (1-8, from 3 on the first makes the tables) pooled (3-8)
 WTN_TRIALS=FOLDER: where the runs are; WTN_OUTSIDE=FOLDER: where accepted files are, else trials/outside of the repository";
@@ -646,8 +647,8 @@ fn run() -> Result<()> {
         ["sum", case] => print!("{}", judge::sum(&root()?, case)?),
         ["pack", run] => println!("{}", outside::pack(&root()?, run, "")?),
         ["pack", run, answers] => println!("{}", outside::pack(&root()?, run, answers)?),
-        [word @ ("accept" | "check"), ref files @ ..] if word == "check" || !files.is_empty() => {
-            let (lines, refused) = outside::take(files, word == "accept")?;
+        [word @ ("accept" | "accept-reviewed" | "check"), ref files @ ..] if word == "check" || !files.is_empty() => {
+            let (lines, refused) = outside::take(files, word)?;
             print!("{lines}");
             if refused > 0 {
                 return Err(format!("{refused} refused").into());

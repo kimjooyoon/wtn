@@ -4,6 +4,50 @@ use std::os::unix::fs::OpenOptionsExt;
 
 const ROUTE_BYTES: usize = 1024;
 
+pub(super) fn replace(file: &Path, text: &str) -> Result<()> {
+    let tmp = file.with_file_name(format!(".pack-{}", std::process::id()));
+    let mut writer = File::options().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    if let Err(error) = writer.write_all(text.as_bytes()).and_then(|()| fs::rename(&tmp, file)) {
+        let _ = fs::remove_file(tmp);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+pub(super) fn resolved(home: &Path) -> std::io::Result<PathBuf> {
+    for ancestor in home.ancestors() {
+        match fs::canonicalize(ancestor) {
+            Ok(root) => {
+                return Ok(if ancestor == home { root } else { root.join(home.strip_prefix(ancestor).unwrap()) });
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(ErrorKind::NotFound.into())
+}
+
+#[derive(Serialize)]
+pub(super) struct Review {
+    v: u8,
+    pub(super) id: String,
+    orders_again: bool,
+    budget: Value,
+}
+
+impl Review {
+    pub(super) fn bind(head: &Head, place: &Path, root: &Path, text: &str) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(b"wtn.trial.review.1\0");
+        for field in [head.run.as_bytes(), place.as_os_str().as_encoded_bytes(), root.as_os_str().as_encoded_bytes()] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field);
+        }
+        hash.update(text.as_bytes());
+        Self { v: 1, id: lines::to_hex(&hash.finalize()), orders_again: head.orders_again, budget: head.budget.clone() }
+    }
+}
+
 #[derive(Default, Serialize)]
 pub(super) struct Meter {
     pub(super) judged: usize,
@@ -111,8 +155,8 @@ fn publish(place: &Path, text: &str, meter: &mut Meter) -> Result<Option<Stored>
     }
 }
 
-fn accepted(handed: Handed, place: &Path, keep: bool) -> Value {
-    let mut row = json!({"accepted":handed.head.run,"verdicts":handed.verdicts});
+fn accepted(handed: Handed, place: &Path, keep: bool, review: Review) -> Value {
+    let mut row = json!({"accepted":handed.head.run,"verdicts":handed.verdicts,"review":review});
     if keep {
         row["kept"] = json!(place);
     }
@@ -122,6 +166,8 @@ fn accepted(handed: Handed, place: &Path, keep: bool) -> Value {
 struct Batch<'a> {
     shelf: &'a Shelf,
     files: &'a [PathBuf],
+    reviews: Option<&'a [&'a str]>,
+    root: PathBuf,
     keep: bool,
     rows: Vec<Value>,
     meter: Meter,
@@ -132,6 +178,7 @@ impl Batch<'_> {
         ids.sort_unstable_by_key(|&i| (&self.files[i], i));
         let mut first = None;
         let mut distinct = false;
+        let mut changed = false;
         let mut incoming = Vec::new();
         let mut stored = None;
         let mut valid = false;
@@ -141,17 +188,25 @@ impl Batch<'_> {
                 Ok(pair) => pair,
                 Err(error) => {
                     self.rows[i] = error.downcast::<Refused>()?.told();
+                    changed |= self.reviews.is_some();
                     continue;
                 }
             };
             if route.is_some_and(|name| name != handed.head.run) {
                 self.rows[i] = Refused { code: "not_packed", because: "run changed during check".into() }.told();
+                changed |= self.reviews.is_some();
                 continue;
             }
             valid = true;
             let place = self.shelf.place(&handed.head.run);
-            if path == &place {
-                self.rows[i] = accepted(handed, &place, self.keep);
+            let review = Review::bind(&handed.head, &place, &self.root, &text);
+            if self.reviews.is_some_and(|ids| ids[i] != review.id) {
+                changed = true;
+                self.rows[i] = changed_review();
+                continue;
+            }
+            if path == &place && self.reviews.is_none() {
+                self.rows[i] = accepted(handed, &place, self.keep, review);
                 continue;
             }
             if let Some(old) = stored.get_or_insert_with(|| Stored::at(&place, &mut self.meter)) {
@@ -159,15 +214,19 @@ impl Batch<'_> {
                 continue;
             }
             incoming.push(i);
-            if let Some((_, _, prior)) = &first {
+            if let Some((_, _, prior, _)) = &first {
                 distinct |= prior != &text;
             } else {
-                first = Some((handed, place, text));
+                first = Some((handed, place, text, review));
             }
         }
         self.meter.runs += usize::from(valid);
-        let Some((handed, place, text)) = first else { return Ok(()) };
-        if distinct {
+        let Some((handed, place, text, review)) = first else { return Ok(()) };
+        if changed {
+            for i in incoming {
+                self.rows[i] = changed_review();
+            }
+        } else if distinct {
             for i in incoming {
                 self.rows[i] = collision("batch", "different", "review");
             }
@@ -178,7 +237,7 @@ impl Batch<'_> {
                 self.rows[i] = old.compare(&text);
             }
         } else {
-            self.rows[incoming[0]] = accepted(handed, &place, self.keep);
+            self.rows[incoming[0]] = accepted(handed, &place, self.keep, review);
             for &i in &incoming[1..] {
                 self.rows[i] = collision("batch", "same", "deduplicate");
             }
@@ -187,13 +246,42 @@ impl Batch<'_> {
     }
 }
 
-pub(super) fn batch(mut shelf: Shelf, files: &[&str], keep: bool) -> Result<(String, usize)> {
+fn changed_review() -> Value {
+    Refused { code: "review_changed", because: "review no longer matches run, destination or bytes".into() }.told()
+}
+
+pub(super) fn reviewed(shelf: Shelf, args: &[&str]) -> Result<(String, usize)> {
+    let (pairs, rest) = args.as_chunks::<2>();
+    if pairs.is_empty() || !rest.is_empty() {
+        return refused("review_changed", "expected ID FILE pairs");
+    }
+    let mut files = Vec::with_capacity(pairs.len());
+    let mut ids = Vec::with_capacity(pairs.len());
+    for &[id, file] in pairs {
+        if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
+            return refused("review_changed", "invalid review id");
+        }
+        ids.push(id);
+        files.push(file);
+    }
+    batch(shelf, &files, true, Some(&ids))
+}
+
+pub(super) fn batch(mut shelf: Shelf, files: &[&str], keep: bool, reviews: Option<&[&str]>) -> Result<(String, usize)> {
     let named = match files {
         [] => std::mem::take(&mut shelf.files),
         _ => files.iter().map(std::path::absolute).collect::<std::io::Result<_>>()?,
     };
-    let mut batch =
-        Batch { shelf: &shelf, files: &named, keep, rows: vec![Value::Null; named.len()], meter: Meter::default() };
+    let root = resolved(&shelf.home)?;
+    let mut batch = Batch {
+        shelf: &shelf,
+        files: &named,
+        reviews,
+        root,
+        keep,
+        rows: vec![Value::Null; named.len()],
+        meter: Meter::default(),
+    };
     if files.len() <= 1 {
         for i in 0..named.len() {
             batch.group(None, &mut [i])?;
