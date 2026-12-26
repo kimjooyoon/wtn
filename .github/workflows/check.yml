@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: kimjooyoon/formal@719dddf1d3d3c6c9be6d2ee43d5680e15716915d
+      - uses: kimjooyoon/formal@1aec18997497b7219adc7dbaad5f9aed2c51c1fd
         with:
           sha256: 5e0beca2800696187efde384263d75a8d1faa3b6dbd906b5c54b70ebb7c66201
           part: lint
@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: kimjooyoon/formal@719dddf1d3d3c6c9be6d2ee43d5680e15716915d
+      - uses: kimjooyoon/formal@1aec18997497b7219adc7dbaad5f9aed2c51c1fd
         with:
           sha256: 5e0beca2800696187efde384263d75a8d1faa3b6dbd906b5c54b70ebb7c66201
           part: ${{ strategy.job-index }}/${{ strategy.job-total }}
@@ -48,7 +48,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: kimjooyoon/formal@719dddf1d3d3c6c9be6d2ee43d5680e15716915d
+      - uses: kimjooyoon/formal@1aec18997497b7219adc7dbaad5f9aed2c51c1fd
         with:
           sha256: 5e0beca2800696187efde384263d75a8d1faa3b6dbd906b5c54b70ebb7c66201
           run: |
