@@ -269,7 +269,7 @@ const PICK: Tool = Tool(
         (
             "search_approved",
             Flag(
-                "Search approved sellers on each paid step. Keep the returned guard and quote_id together. A new pinned connection needs a fresh review. No winner on incomplete.",
+                "Search approved sellers on each paid step. On funding failure try up to 64 alternatives within 8192 paid checks per need. No winner on incomplete. Keep guard and quote_id together. Review again on reconnect.",
             ),
         ),
     ],
@@ -12127,6 +12127,11 @@ impl Quotes {
                 max_stake: p["max_stake"].as_u64().unwrap(),
             }
         });
+        let funding = approved.as_ref().map(|approved| market::Funding {
+            approved,
+            reserve: args["pick"]["reserve"].as_u64().unwrap(),
+            allowance: buyer.map(|(_, left)| left),
+        });
         let pinned = m.named.pin.is_some();
         let scope = approved.as_ref().map(|_| {
             deals::hash(&serde_json::to_vec(&(buyer, limit, pick, pinned.then(pinned_review))).unwrap())
@@ -12153,7 +12158,7 @@ impl Quotes {
             let version = if args["factor"] == true { "factored-quotes-v1" } else { "quotes-v1" };
             let key = (version, &self.needs, &self.deals, buyer, &args["needs"], args["compact"] == true);
             let revision = if let Some(scope) = &self.scope {
-                deals::hash(&serde_json::to_vec(&("approved-v1", key, scope)).unwrap())
+                deals::hash(&serde_json::to_vec(&("approved-v2", key, scope)).unwrap())
             } else if let Some(pick) = pick {
                 deals::hash(&serde_json::to_vec(&("pick-v1", key, pick)).unwrap())
             } else {
@@ -12272,7 +12277,7 @@ impl Quotes {
                 }
                 return Ok(q);
             }
-            let reply = market::Quote::plan_with(doc, &mut sellers, id, approved.as_ref());
+            let reply = market::Quote::plan_with(doc, &mut sellers, id, funding);
             let packed = reply
                 .as_ref()
                 .map(|q| {

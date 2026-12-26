@@ -306,3 +306,121 @@ fn exceeding_approved_checks_never_recommends_a_partial_winner() {
     assert!(reply["structuredContent"]["winner"].is_null() && links(&reply)["review"].is_null());
     assert_eq!(snapshot(path), saved);
 }
+
+fn mixed_products(takes: &str) -> (String, String, String) {
+    let x = format!("sha256-{}", deals::hash(b"x"));
+    let y = format!("sha256-{}", deals::hash(b"y"));
+    let products = format!(
+        "product jx by bob {takes}gives {x} auxx cost=3\nproduct ex by bob {takes}gives {x} cost=4\nproduct jy by bob {takes}gives {y} auxy cost=4\nproduct ey by bob {takes}gives {y} cost=6\n"
+    );
+    (products, x, y)
+}
+
+#[test]
+fn approved_mixed_routes_recheck_each_funding_constraint_before_append() {
+    let dir = market("funded");
+    let path = &dir.0;
+    let (goods, x, y) = mixed_products("");
+    let catalog = format!("{goods}need n by ann wants {x} {y} cost<=10\nneed m by ann wants {x} {y} cost<=8\n");
+    fs::write(path.join(FILES[0]), &catalog).unwrap();
+    fs::write(path.join(FILES[1]), "deposit ann 13\ndeposit bob 120\n").unwrap();
+    let host = Host::open(path);
+    let mut buyer = host.client(path, None, &["--ledger-buyer", "ann", "12"], true, Some(1));
+    let pick = json!({"needs":["n","m","n"],"pick":{"payer":"ann","sellers":["bob"],"reserve":1,"max_cost":9,"max_stake":3,"search_approved":true},"since":"start"});
+    let saved = snapshot(path);
+    let first = call(&mut buyer, "quotes", pick.clone());
+    let answer = &first["structuredContent"];
+    assert_eq!(answer["eligible"], 1, "{first}");
+    let reviewed: Vec<String> = serde_json::from_value(answer["winner"]["offers"].clone()).unwrap();
+    let mut sorted = reviewed.clone();
+    sorted.sort();
+    assert_eq!(sorted, [format!("offer n.ey ann 6 bob {y}"), "offer n.jx ann 3 bob".into()]);
+    assert_eq!(answer["guard"]["stake"], 3);
+    assert_eq!(answer["guard"]["cost"], 9);
+    for (key, value) in [("max_cost", 8), ("max_stake", 2), ("reserve", 2)] {
+        let mut tight = pick.clone();
+        tight["pick"][key] = value.into();
+        tight["since"] = answer["revision"].clone();
+        let miss = call(&mut buyer, "quotes", tight);
+        assert_eq!(miss["structuredContent"]["eligible"], 0, "{miss}");
+        assert!(links(&miss)["review"].is_null());
+    }
+    let mut wide = pick.clone();
+    wide["pick"]["max_stake"] = 4.into();
+    let next = call(&mut buyer, "quotes", wide);
+    assert_eq!(next["structuredContent"]["eligible"], 2);
+    assert_eq!(next["structuredContent"]["winner"]["cost"], 8);
+    assert_eq!(next["structuredContent"]["winner"]["stake"], 4);
+    let review = &links(&first)["review"];
+    let mut other = Peer::open(path, &["--buyer", "ann", "11"], false, None);
+    assert_eq!(call(&mut other, "quotes", pick.clone())["structuredContent"]["eligible"], 0);
+    assert_eq!(call(&mut buyer, "quotes", pick.clone())["structuredContent"], *answer);
+    assert_eq!(snapshot(path), saved);
+    fs::write(path.join(FILES[0]), format!("{catalog}retract ey by bob\n")).unwrap();
+    let saved = snapshot(path);
+    assert_eq!(buyer.visit(review, Value::Null)["isError"], true);
+    assert_eq!(call(&mut buyer, "quotes", pick.clone())["structuredContent"]["eligible"], 0);
+    assert_eq!(snapshot(path), saved);
+    fs::write(path.join(FILES[0]), &catalog).unwrap();
+    let fresh = call(&mut buyer, "quotes", pick);
+    assert_eq!(fresh["structuredContent"]["winner"]["offers"], answer["winner"]["offers"]);
+    let review = &links(&fresh)["review"];
+    let paid = buyer.visit(review, Value::Null);
+    assert_eq!(paid["structuredContent"]["buyer_remaining"], 0, "{paid}");
+    let saved = snapshot(path);
+    assert_eq!(buyer.visit(review, Value::Null)["isError"], true);
+    assert_eq!(snapshot(path), saved);
+    assert_eq!(
+        fs::read_to_string(path.join(FILES[1])).unwrap(),
+        format!("deposit ann 13\ndeposit bob 120\n{}\n", reviewed.join("\n"))
+    );
+}
+
+#[test]
+fn approved_funding_counts_shared_inputs_once_and_honors_holdings() {
+    let dir = market("funded-shared");
+    let path = &dir.0;
+    let (goods, x, y) = mixed_products("takes start ");
+    fs::write(
+        path.join(FILES[0]),
+        format!("product s by cal gives start cost=3\n{goods}need n by ann wants {x} {y} cost<=13\n"),
+    )
+    .unwrap();
+    let ledger = "deposit ann 100\ndeposit cal 120\ndeposit bob 120\n";
+    for held in [false, true] {
+        let extra = if held { "offer n.s ann 3 cal\n" } else { "" };
+        fs::write(path.join(FILES[1]), format!("{ledger}{extra}")).unwrap();
+        let left = if held { "12" } else { "18" };
+        let mut buyer = Peer::open(path, &["--buyer", "ann", left], false, None);
+        let pick = json!({"needs":["n"],"pick":{"payer":"ann","sellers":["bob","cal"],"reserve":1,"max_cost":12,"max_stake":7,"search_approved":true}});
+        let saved = snapshot(path);
+        let reply = call(&mut buyer, "quotes", pick);
+        let winner = &reply["structuredContent"]["winner"];
+        assert_eq!(winner["cost"], if held { 8 } else { 11 }, "{reply}");
+        assert_eq!(winner["stake"], if held { 4 } else { 7 });
+        assert_eq!(winner["offers"].as_array().unwrap().len(), if held { 2 } else { 3 });
+        assert_eq!(saved, snapshot(path));
+    }
+}
+
+#[test]
+fn approved_alternative_limit_never_publishes_a_partial_pick() {
+    let dir = market("funded-bound");
+    let path = &dir.0;
+    let x = format!("sha256-{}", deals::hash(b"x"));
+    let mut goods = format!(
+        "product exact by bob gives {x} cost=5\nneed small by ann wants {x}\nproduct safe by bob gives single cost=3\nneed easy by ann wants single\n"
+    );
+    for i in 0..65 {
+        goods.push_str(&format!("product p{i} by bob gives {x} aux{i} cost=4\n"));
+    }
+    fs::write(path.join(FILES[0]), goods).unwrap();
+    fs::write(path.join(FILES[1]), "deposit ann 100\ndeposit bob 120\n").unwrap();
+    let mut buyer = Peer::open(path, &["--buyer", "ann", "100"], true, None);
+    let saved = snapshot(path);
+    let ask = json!({"needs":["easy","small"],"pick":{"payer":"ann","sellers":["bob"],"reserve":0,"max_cost":5,"max_stake":3,"search_approved":true}});
+    let reply = call(&mut buyer, "quotes", ask);
+    assert_eq!(reply["structuredContent"]["incomplete"], true, "{reply}");
+    assert!(reply["structuredContent"]["winner"].is_null() && links(&reply)["review"].is_null());
+    assert_eq!(saved, snapshot(path));
+}
