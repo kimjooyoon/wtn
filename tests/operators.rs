@@ -3,6 +3,8 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "operators/credit.rs"]
 mod credit;
+#[path = "operators/handoff.rs"]
+mod handoff;
 #[path = "operators/outside.rs"]
 mod outside;
 #[path = "contributions/sdk.rs"]
