@@ -12900,10 +12900,15 @@ fn write_reply(output: &mut impl Write, response: &Value) -> io::Result<()> {
     output.flush()
 }
 
-pub(super) fn recycle_input(line: &mut Vec<u8>, previous_large: &mut bool) {
+pub(super) fn recycle_input(line: &mut Vec<u8>, previous_large: &mut bool, limit: usize) {
+    if line.len() > limit {
+        *line = Vec::new();
+        *previous_large = false;
+        return;
+    }
     let large = line.len() > LARGE_FRAME;
     let capacity = line.capacity();
-    if capacity > LIMIT || (capacity > LARGE_FRAME && !(large && *previous_large)) {
+    if capacity > limit + 1 || (capacity > LARGE_FRAME && !(large && *previous_large)) {
         *line = Vec::new();
     } else if capacity > 8192 && capacity > 4 * line.len() {
         *line = if large { Vec::with_capacity(line.len().next_power_of_two()) } else { Vec::new() };
@@ -12990,7 +12995,7 @@ fn repeated_frames_reuse_storage_until_size_class_changes() {
         assert_eq!(line.len(), len);
         assert!(line.ends_with(b"\n"));
         assert_eq!(std::io::read_to_string(input).unwrap(), "next\n");
-        recycle_input(&mut line, &mut previous);
+        recycle_input(&mut line, &mut previous, LIMIT);
         assert_eq!(line.capacity(), retained);
         if stable {
             assert_eq!(line.as_ptr(), before);
@@ -13004,8 +13009,8 @@ fn repeated_frames_reuse_storage_until_size_class_changes() {
     frame((128 << 10) + 1, 256 << 10, false);
     frame(200000, 256 << 10, true);
     frame(256 << 10, 256 << 10, true);
-    frame((256 << 10) + 1, LIMIT, false);
-    frame(LIMIT, LIMIT, true);
+    frame((256 << 10) + 1, LIMIT + 1, false);
+    frame(LIMIT, LIMIT + 1, true);
     frame(1024, 0, false);
 }
 
@@ -13023,12 +13028,15 @@ fn router_input_recycles_bursts_and_drops_excess_capacity() {
         (LIMIT, LIMIT, LIMIT),
         (LIMIT, 128, 0),
         (LIMIT + 1, LIMIT, 0),
+        (LIMIT + 1, LIMIT, LIMIT + 1),
+        (LIMIT + 2, LIMIT, 0),
+        (LIMIT + 1, LIMIT + 1, 0),
     ] {
         let mut line = Vec::with_capacity(capacity);
         line.resize(n, 0);
-        recycle_input(&mut line, &mut large);
+        recycle_input(&mut line, &mut large, LIMIT);
         assert_eq!(line.capacity(), retained);
-        assert_eq!(large, n > 65536);
+        assert_eq!(large, (LARGE_FRAME + 1..=LIMIT).contains(&n));
     }
 }
 

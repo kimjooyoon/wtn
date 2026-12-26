@@ -644,19 +644,56 @@ fn quotes_repeat_only_after_validation_within_one_open_ledger() {
 }
 
 #[test]
+fn typed_quotes_match_the_ordered_single_and_stream_wire_bytes() {
+    let folder = Folder::new("quote-bytes");
+    let needs = format!("{NEEDS}need 서울 by ann has a wants b");
+    for funds in ["deposit ann 5", "deposit ann 43\ngrant ann 17", "deposit ann 100"] {
+        let mut market = folder.market(&needs, &format!("{funds}\ndeposit bob 100\ndeposit eve 100"));
+        let mut expected = String::new();
+        let mut input = String::new();
+        for id in ["n", "n", "서울", "n"] {
+            let mut value = crate::market::Quote::plan(market.needs.read().unwrap(), market.deals.read().unwrap(), id)
+                .unwrap()
+                .response(id);
+            value["buy"] = lines::json!(value["quote_id"].as_str().map(|key| format!("buy {id} if={key}")));
+            let row = value.to_string();
+            assert_eq!(market.ask("quote", id).unwrap(), row);
+            expected.push_str(&row);
+            expected.push('\n');
+            input.push_str(id);
+            input.push('\n');
+        }
+        let mut out = Vec::new();
+        crate::stream(market.deals.read().unwrap(), Some(market.needs.read().unwrap()), input.as_bytes(), &mut out)
+            .unwrap();
+        assert_eq!(out, expected.as_bytes());
+    }
+}
+
+#[test]
 fn quotes_cache_only_complete_lines_and_preserve_write_errors() {
     let mut cached = Vec::new();
-    for len in [crate::QUOTE_LIMIT - 1, crate::QUOTE_LIMIT, crate::QUOTE_LIMIT + 1, crate::QUOTE_LIMIT * 4] {
+    let mut other = vec![0; crate::QUOTE_LIMIT / 2];
+    for len in
+        [64, 512, 513, crate::QUOTE_LIMIT - 1, crate::QUOTE_LIMIT, crate::QUOTE_LIMIT + 1, crate::QUOTE_LIMIT * 4]
+    {
         cached.clear();
         let value = "x".repeat(len - 3);
         let mut output = Vec::new();
-        crate::write_answer(&mut crate::QuoteLine { output: &mut output, line: Some(&mut cached) }, &value).unwrap();
+        crate::write_answer(
+            &mut crate::QuoteLine { output: &mut output, line: Some(&mut cached), other: &mut other },
+            &value,
+        )
+        .unwrap();
+        assert_eq!(other.is_empty(), len > crate::QUOTE_LIMIT / 2);
+        assert!(cached.capacity() + other.capacity() <= crate::QUOTE_LIMIT);
         assert_eq!(cached.len(), if len <= crate::QUOTE_LIMIT { len } else { 0 });
+        assert!(cached.capacity() <= len.max(512).next_power_of_two().min(crate::QUOTE_LIMIT));
         output.extend_from_slice(&cached);
         assert_eq!(output, format!("{}\n", lines::json!(value)).as_bytes());
     }
     let mut empty = &mut [][..];
-    let mut writer = crate::QuoteLine { output: &mut empty, line: Some(&mut cached) };
+    let mut writer = crate::QuoteLine { output: &mut empty, line: Some(&mut cached), other: &mut other };
     assert!(crate::write_answer(&mut writer, &"x".repeat(crate::QUOTE_LIMIT)).is_err());
 }
 
@@ -2768,6 +2805,32 @@ fn snapshot_totals_count_each_claim_once_and_reject_selectors() {
     assert_eq!(rows[1], lines::json!({"day":1,"counts":{"open":1,"offered":1,"paid":1,"given":1}}));
     assert_eq!(rows[1], rows[2]);
     assert_eq!(rows[1], rows[3]);
+}
+
+#[test]
+fn full_frames_reserve_one_overflow_byte_and_release_after_rejection() {
+    use std::io::{BufReader, Read};
+    for limit in [crate::mcp::LIMIT, crate::STREAM_LIMIT] {
+        let mut line = Vec::new();
+        let mut previous = true;
+        let data = std::io::repeat(b'a')
+            .take((limit - 1) as u64)
+            .chain(&b"\n"[..])
+            .chain(std::io::repeat(b'b').take((limit + 2) as u64))
+            .chain(&b"\nok\n"[..]);
+        let mut input = BufReader::with_capacity(997, data);
+        assert_eq!(crate::read_frame(&mut input, &mut line, limit).unwrap(), limit);
+        crate::mcp::recycle_input(&mut line, &mut previous, limit);
+        assert_eq!(line.capacity(), limit + 1);
+        let before = line.as_ptr();
+        assert_eq!(crate::read_frame(&mut input, &mut line, limit).unwrap(), limit + 1);
+        assert_eq!(line.as_ptr(), before);
+        crate::mcp::recycle_input(&mut line, &mut previous, limit);
+        assert_eq!(line.capacity(), 0);
+        assert!(!previous);
+        assert_eq!(crate::read_frame(&mut input, &mut line, limit).unwrap(), 3);
+        assert_eq!(line, b"ok\n");
+    }
 }
 
 #[test]

@@ -208,7 +208,10 @@ impl Market {
             "poll" | "poll-groups" | "poll-pages" | "poll-index" => self.poll(tool, one()),
             "help" => help(one()).map(|value| value.to_string()),
             "snapshot" => Err(linked("questions_on_stdin", lines::json!({}), ["snapshot", "-"])),
-            "quote" => quote(self.needs.read()?, self.deals.read()?, one()).map(|value| value.to_string()),
+            "quote" => {
+                let reply = quote_with(self.needs.read()?, &mut SellerChecks::new(self.deals.read()?), one())?;
+                serde_json::to_string(&reply).map_err(|e| e.to_string())
+            }
             "buy" => {
                 let argument = one();
                 let (need, expected) = argument.split_once(" if=").map_or((argument, None), |(n, id)| (n, Some(id)));
@@ -1134,6 +1137,7 @@ impl Quote {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn response(self, need: &str) -> lines::Value {
         self.render(need, false)
     }
@@ -1164,16 +1168,20 @@ impl Quote {
         self.refused.is_none().then(|| Price { cost: self.cost, stake: self.stake }.id(lines, self.free))
     }
 
-    fn render_lines(self, need: &str, packed: Option<String>, quote_id: Option<String>) -> lines::Value {
-        let Self { payer, offers, cost, stake, balance, free, warnings, refused, .. } = self;
-        let spend = (cost <= balance).then(|| {
-            let free = free.min(cost);
-            lines::json!({"free":free,"earned":cost-free})
+    fn payment(&self) -> (u64, Option<Spend>) {
+        let spend = (self.cost <= self.balance).then(|| {
+            let free = self.free.min(self.cost);
+            Spend { earned: self.cost - free, free }
         });
+        ((self.cost + self.stake).saturating_sub(self.balance), spend)
+    }
+
+    fn render_lines(self, need: &str, packed: Option<String>, quote_id: Option<String>) -> lines::Value {
+        let (shortfall, spend) = self.payment();
+        let Self { payer, offers, cost, stake, balance, warnings, refused, .. } = self;
         let mut result = lines::json!({"need":need,"cost":cost,"stake":stake,"balance":balance,
-            "shortfall":(cost+stake).saturating_sub(balance)});
+            "shortfall":shortfall,"spend":spend});
         result["payer"] = payer.into();
-        result["spend"] = spend.into();
         result["offers"] = if let Some(lines) = packed { lines.into() } else { offers.into() };
         result["warnings"] = warnings.into();
         result["quote_id"] = quote_id.into();
@@ -1182,18 +1190,43 @@ impl Quote {
     }
 }
 
-pub fn quote(document: &Document, deals: &Ledger, need: &str) -> Result<lines::Value, String> {
-    quote_with(document, &mut SellerChecks::new(deals), need)
+#[derive(serde::Serialize)]
+struct Spend {
+    earned: u64,
+    free: u64,
 }
 
-pub(crate) fn quote_with(
+#[derive(serde::Serialize)]
+pub(crate) struct QuoteAnswer<'a> {
+    balance: u64,
+    buy: Option<String>,
+    cost: u64,
+    need: &'a str,
+    offers: Vec<String>,
+    payer: String,
+    quote_id: Option<String>,
+    refused: Option<String>,
+    shortfall: u64,
+    spend: Option<Spend>,
+    stake: u64,
+    warnings: Vec<String>,
+}
+
+pub(crate) fn quote_with<'a>(
     document: &Document,
     sellers: &mut SellerChecks<'_>,
-    need: &str,
-) -> Result<lines::Value, String> {
-    let mut value = Quote::plan_with(document, sellers, need)?.response(need);
-    value["buy"] = lines::json!(value["quote_id"].as_str().map(|id| format!("buy {need} if={id}")));
-    Ok(value)
+    need: &'a str,
+) -> Result<QuoteAnswer<'a>, String> {
+    let quote = Quote::plan_with(document, sellers, need)?;
+    let quote_id = match quote.offers.as_slice() {
+        _ if quote.refused.is_some() => None,
+        [line] => quote.quote_id(line),
+        lines => quote.quote_id(&lines.join("\n")),
+    };
+    let buy = quote_id.as_ref().map(|id| format!("buy {need} if={id}"));
+    let (shortfall, spend) = quote.payment();
+    let Quote { payer, offers, cost, stake, balance, warnings, refused, .. } = quote;
+    Ok(QuoteAnswer { balance, buy, cost, need, offers, payer, quote_id, refused, shortfall, spend, stake, warnings })
 }
 
 fn has(deals: &Ledger, who: &str) -> u64 {

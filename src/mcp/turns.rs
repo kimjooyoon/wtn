@@ -153,7 +153,7 @@ impl<R: io::Read> Frames<R> {
     }
 
     fn recycle(&mut self) {
-        recycle_input(&mut self.line, &mut self.large);
+        recycle_input(&mut self.line, &mut self.large, LIMIT);
     }
 }
 

@@ -77,15 +77,36 @@ fn refused(code: &str, name: &str) -> String {
 const STREAM_LIMIT: usize = mcp::LIMIT + b"phase_counts ".len() + 2;
 const QUOTE_LIMIT: usize = 8192;
 
+#[derive(Default)]
+struct CachedQuote {
+    name: String,
+    line: Vec<u8>,
+}
+
+impl CachedQuote {
+    fn get(&self, name: &str) -> Option<&[u8]> {
+        (!self.line.is_empty() && self.name == name).then_some(&self.line)
+    }
+}
+
 struct QuoteLine<'a, W> {
     output: &'a mut W,
     line: Option<&'a mut Vec<u8>>,
+    other: &'a mut Vec<u8>,
 }
 
 impl<W: Write> Write for QuoteLine<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if let Some(line) = self.line.take() {
             if bytes.len() <= QUOTE_LIMIT - line.len() {
+                let size = line.len() + bytes.len();
+                if size > line.capacity() {
+                    let capacity = size.max(512).next_power_of_two();
+                    if capacity + self.other.capacity() > QUOTE_LIMIT {
+                        *self.other = Vec::new();
+                    }
+                    line.reserve_exact(capacity - line.len());
+                }
                 line.extend_from_slice(bytes);
                 self.line = Some(line);
                 return Ok(bytes.len());
@@ -108,17 +129,12 @@ impl<W: Write> Write for QuoteLine<'_, W> {
 fn read_frame(input: &mut impl BufRead, line: &mut Vec<u8>, limit: usize) -> io::Result<usize> {
     use io::Read;
     line.clear();
-    let first = limit.min(mcp::LIMIT);
-    let small = first.min(line.capacity().max(mcp::LARGE_FRAME));
+    let end = limit + 1;
+    let small = end.min(line.capacity().max(mcp::LARGE_FRAME));
     let mut n = input.take(small as u64).read_until(b'\n', line)?;
-    if n == small && n < first && !line.ends_with(b"\n") {
-        line.reserve_exact(first - small);
-        n += input.take((first - small) as u64).read_until(b'\n', line)?;
-    }
-    if n == first && !line.ends_with(b"\n") {
-        let tail = limit - first + 1;
-        line.reserve_exact(tail);
-        n += input.take(tail as u64).read_until(b'\n', line)?;
+    if n == small && n < end && !line.ends_with(b"\n") {
+        line.reserve_exact(end - small);
+        n += input.take((end - small) as u64).read_until(b'\n', line)?;
     }
     if n > limit && !line.ends_with(b"\n") {
         input.skip_until(b'\n')?;
@@ -133,13 +149,13 @@ fn stream(
     output: impl Write,
 ) -> io::Result<()> {
     let mut input = io::BufReader::new(input);
-    let mut output = io::BufWriter::with_capacity(64 << 10, output);
+    let mut output = io::BufWriter::with_capacity(if quotes.is_some() { 32 << 10 } else { 64 << 10 }, output);
     let tail = format!(",\"phase\":\"paid\",\"reward\":null,\"stake\":null,\"today\":{}}}\n", ledger.day);
     let mut claims = ledger.claim_views();
     let mut phases = ledger.phase_labels();
     let mut sellers = market::SellerChecks::new(ledger);
-    let mut previous = String::new();
-    let mut encoded = Vec::new();
+    let mut recent = CachedQuote::default();
+    let mut prior = CachedQuote::default();
     let mut line = Vec::new();
     let mut previous_large = false;
     loop {
@@ -182,21 +198,36 @@ fn stream(
             }
         };
         for (name, argument) in lines::calls(text).filter(|(name, _)| !name.starts_with('#')) {
-            let argument = if quotes.is_none() && matches!(name, "balance" | "offers") {
-                market::query_argument(argument)
-            } else {
-                argument
-            };
-            let answer = if let Some(document) = quotes {
+            if let Some(document) = quotes {
                 if !argument.is_empty() && !argument.trim_start().starts_with('#') {
-                    Err(refused("one_name_per_line", name))
-                } else if !encoded.is_empty() && name == previous {
-                    output.write_all(&encoded)?;
-                    continue;
+                    write_answer(&mut output, &lines::fault(&refused("one_name_per_line", name)))?;
+                } else if let Some(line) = recent.get(name).or_else(|| prior.get(name)) {
+                    output.write_all(line)?;
                 } else {
-                    market::quote_with(document, &mut sellers, name)
+                    match market::quote_with(document, &mut sellers, name) {
+                        Ok(reply) if name.len() <= lines::events::NAME => {
+                            if !recent.line.is_empty() {
+                                std::mem::swap(&mut recent, &mut prior);
+                            }
+                            recent.line.clear();
+                            let mut writer =
+                                QuoteLine { output: &mut output, line: Some(&mut recent.line), other: &mut prior.line };
+                            write_answer(&mut writer, &reply)?;
+                            if !recent.line.is_empty() {
+                                output.write_all(&recent.line)?;
+                                recent.name.clear();
+                                recent.name.push_str(name);
+                            }
+                        }
+                        Ok(reply) => write_answer(&mut output, &reply)?,
+                        Err(error) => write_answer(&mut output, &lines::fault(&error))?,
+                    }
                 }
-            } else if name == "phase_totals" {
+                continue;
+            }
+            let argument =
+                if matches!(name, "balance" | "offers") { market::query_argument(argument) } else { argument };
+            let answer = if name == "phase_totals" {
                 if argument.is_empty() {
                     Ok(mcp::phase_totals(ledger))
                 } else {
@@ -226,27 +257,11 @@ fn stream(
                     Some(q) => (q.answer)(ledger, argument.trim()),
                 }
             };
-            if quotes.is_some()
-                && name.len() <= lines::events::NAME
-                && let Ok(value) = &answer
-            {
-                encoded.clear();
-                if encoded.capacity() == 0 {
-                    encoded.reserve_exact(QUOTE_LIMIT);
-                }
-                write_answer(&mut QuoteLine { output: &mut output, line: Some(&mut encoded) }, value)?;
-                if !encoded.is_empty() {
-                    output.write_all(&encoded)?;
-                    previous.clear();
-                    previous.push_str(name);
-                }
-                continue;
-            }
             let value = answer.unwrap_or_else(|error| lines::fault(&error));
             write_answer(&mut output, &value)?;
         }
         input.consume(consumed);
-        mcp::recycle_input(&mut line, &mut previous_large);
+        mcp::recycle_input(&mut line, &mut previous_large, STREAM_LIMIT);
         if !input.buffer().contains(&b'\n') {
             output.flush()?;
         }
