@@ -17,7 +17,7 @@ pub(super) const VERSION_LINEAGE: Tool = Tool(
 );
 pub(super) const REPLAY_CHECKS: Tool = Tool(
     "replay_checks",
-    "Run a version's checks again here, never from a cache, and compare scope and evidence with every reviewer's. Send its text, or a claim, unless the version names a claim. result is reproduced, differs, unrecorded, tampered, missing, unsupported or withheld (a run nobody recorded on a claim you may not read). Reviewer keys are not independent operators. Text rules test, they never prove quality.",
+    "Replay a version against its text or claim. Omit both if the version names a claim. reproduced includes repeated failure. Each local_passes compares this run with the requested policy, null without a run. Text rules reach tested. A private unpublished run is withheld. retracted applies only to this version at read time. Reviewer keys may share an operator.",
     &[("id", Name), ("conditions", Conditions), ("text", Cursor), ("claim", OptionalName)],
     false,
 );
@@ -111,6 +111,10 @@ impl Terms {
 
     fn key(&self, body: &str) -> String {
         deals::hash(format!("wtn-check-v1 {:?}", self.parts(body)).as_bytes())
+    }
+
+    fn passes(&self, scope: &str) -> bool {
+        rank(scope) <= rank(self.policy)
     }
 
     fn condition(&self) -> (&str, &str) {
@@ -300,7 +304,7 @@ impl State {
             return Some(Self { scope: if is_split { "conflict" } else { "failed" }, passes: false });
         }
         let scope = records.iter().map(|r| r.scope).min_by_key(|scope| rank(scope))?;
-        Some(Self { scope, passes: records.iter().all(|r| rank(scope) <= rank(r.terms.policy)) })
+        Some(Self { scope, passes: records.iter().all(|r| r.terms.passes(scope)) })
     }
 
     fn urgency(&self) -> usize {
@@ -520,7 +524,7 @@ pub(super) fn record_checks(m: &mut Market, who: &str, args: &Value) -> Result<V
                 let text = Record::text(condition.name, terms, scope, run);
                 lines += &format!("evidence {record} by {who} about {id} level=executed \"{text}\"\n");
             }
-            let mut item = json!({"name":condition.name,"key":key,"scope":scope,"passes":rank(scope) <= rank(terms.policy),
+            let mut item = json!({"name":condition.name,"key":key,"scope":scope,"passes":terms.passes(scope),
                 "record":record,"known":same.is_some()});
             if let Some(why) = why {
                 item["not_run"] = json!(why);
@@ -541,9 +545,10 @@ pub(super) fn record_checks(m: &mut Market, who: &str, args: &Value) -> Result<V
 /// Who may not read the text gets only what a run that somebody recorded has published already.
 pub(super) fn replay_checks(m: &mut Market, actor: Option<&str>, args: &Value) -> Result<Value, String> {
     let conditions = Condition::read_all(args)?;
-    let (_, version) = Version::find(m.needs.read()?, args["id"].as_str().unwrap_or_default())?;
+    let document = m.needs.read()?;
+    let (_, version) = Version::find(document, args["id"].as_str().unwrap_or_default())?;
+    let (records, _, unread) = records(document, &version.id);
     let granted = access::granted(m, actor, "", claim_of(args, Some(&version)))?;
-    let (records, _, unread) = records(m.needs.read()?, &version.id);
     let ledger = m.deals.read()?;
     let text = body(ledger, args, Some(&version))?;
     let source = match &text {
@@ -582,7 +587,8 @@ pub(super) fn replay_checks(m: &mut Market, actor: Option<&str>, args: &Value) -
         });
         let (scope, run) = run.as_ref().map_or((None, None), |(scope, run)| (Some(scope), Some(run)));
         items.push(json!({"name":condition.name,"key":condition.terms.key(&version.body),"result":result,
-            "scope":scope,"run":run,"records":compared.collect::<Vec<_>>()}));
+            "scope":scope,"policy":condition.terms.policy,"local_passes":scope.map(|s|condition.terms.passes(s)),
+            "run":run,"records":compared.collect::<Vec<_>>()}));
     }
     let given: BTreeSet<_> = conditions.iter().map(|c| c.terms.condition()).collect();
     let mut left = BTreeMap::new();
@@ -590,13 +596,13 @@ pub(super) fn replay_checks(m: &mut Market, actor: Option<&str>, args: &Value) -
         left.entry(record.terms.condition()).or_insert_with(Vec::new).push(record);
     }
     for records in left.values() {
-        items.push(json!({"name":records[0].name,"result":"missing","check":records[0].terms.check,
+        items.push(json!({"name":records[0].name,"result":"missing","policy":null,"local_passes":null,"check":records[0].terms.check,
             "input":records[0].terms.input,"records":records.iter().map(|r| brief(r)).collect::<Vec<_>>()}));
     }
     let reproduced = !items.is_empty() && items.iter().all(|item| item["result"] == "reproduced");
     let keys: BTreeSet<_> = records.iter().map(|r| &r.by).collect();
     let is_withheld = items.iter().any(|item| item["result"] == "withheld");
-    let mut page = json!({"id":version.id,"body":source,"environment":local(),"reproduced":reproduced,"items":items,
+    let mut page = json!({"id":version.id,"retracted":version.retracted,"body":source,"environment":local(),"reproduced":reproduced,"items":items,
         "reviewer_keys":keys.len(),"independent_operators":null,"unread":unread});
     if let Some(why) = locked.filter(|_| is_withheld) {
         page["access"] = why.into();

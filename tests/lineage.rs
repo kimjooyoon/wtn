@@ -257,3 +257,120 @@ fn programs_and_foreign_runs_stay_unverified_or_declared_and_parents_are_exact()
     append(&market, "evidence odd by eve about a level=executed \"wtn-check name=x scope=proved\"");
     assert_eq!(maker.ok("version_lineage", json!({"id":"a"}))["unread"], 1);
 }
+
+#[test]
+fn replay_separates_requested_policy_from_history_and_direct_retraction() {
+    let market = Market::new("lineage-policy", "");
+    let mut ann = Agent::new(&market.0, &["--as", "ann"]);
+    let mut raj = Agent::new(&market.0, &["--as", "raj"]);
+    let text = "case 1 => blue";
+    let strict = json!({"name":"tone","input":"1","check":RULE,"policy":"proved"});
+    let mut lab = strict.clone();
+    lab["environment"] = json!("lab");
+    lab["scope"] = json!("proved");
+    lab["evidence"] = json!(deals::hash(b"synthetic-declaration-only"));
+    assert_eq!(record(&mut ann, "v1", &[], text, json!([strict]))["items"][0]["passes"], false);
+    record(&mut raj, "v1", &[], text, json!([lab]));
+    record(&mut ann, "v2", &["v1"], text, json!([strict]));
+    lab["scope"] = json!("failed");
+    record(&mut raj, "v2", &[], text, json!([lab]));
+    let mut read = Agent::new(&market.0, &[]);
+    let args = json!({"id":"v1","text":text,"conditions":[strict]});
+    let files = || (needs(&market), fs::read(market.0.join("market.deals")).unwrap());
+    let before = files();
+    let page = read.ok("replay_checks", args.clone());
+    let item = &page["items"][0];
+    assert_eq!(page["reproduced"], true);
+    assert_eq!(page["retracted"], false);
+    assert_eq!(item["records"][0]["compared"], "same");
+    assert_eq!(item["records"][1]["compared"], "unsupported");
+    assert_eq!(item["scope"], "tested");
+    assert_eq!(item["policy"], "proved");
+    assert_eq!(item["local_passes"], false);
+    assert_eq!(read.ok("reuse_checks", args.clone())["items"][0]["reuse"], true);
+    assert_eq!(read.ok("version_lineage", json!({"id":"v1"}))["conditions"][0]["passes"], true);
+    for (id, policy, passes) in
+        [("v1", "tested", true), ("v1", "assumed", true), ("v2", "proved", false), ("v2", "tested", true)]
+    {
+        let ask =
+            json!({"id":id,"text":text,"conditions":[{"name":"renamed","input":" 1 ","check":RULE,"policy":policy}]});
+        let p = read.ok("replay_checks", ask);
+        assert_eq!(p["items"][0]["policy"], policy);
+        assert_eq!(p["items"][0]["local_passes"], passes);
+        assert!(p.get("passes").is_none());
+    }
+    assert_eq!(read.ok("version_lineage", json!({"id":"v2"}))["conditions"][0]["final"], "conflict");
+    assert_eq!(files(), before);
+    append(&market, "retract v1 by ann");
+    let before = files();
+    let mut after = read.ok("replay_checks", args);
+    assert_eq!(after["retracted"], true);
+    after["retracted"] = json!(false);
+    assert_eq!(after, page);
+    let child = read.ok("replay_checks", json!({"id":"v2","text":text,"conditions":[strict]}));
+    assert_eq!(child["retracted"], false);
+    assert_eq!(child["items"][0]["local_passes"], false);
+    assert_eq!(files(), before);
+    let mut next = json!({"id":"v3","parents":["v1"],"text":text,"conditions":[]});
+    assert!(refused(&mut ann, "record_checks", next.clone()).contains("v1 was retracted"));
+    next["parents"] = json!(["v2"]);
+    assert_eq!(ann.ok("record_checks", next)["new_version"], true);
+}
+
+#[test]
+fn replay_reports_only_the_scope_of_a_fresh_local_run() {
+    let market = Market::new("lineage-local", "");
+    let mut ann = Agent::new(&market.0, &["--as", "ann"]);
+    let good = condition("tone", RULE);
+    let bad = condition("missing", "has red");
+    let text = "blue";
+    record(&mut ann, "v", &[], text, json!([good, bad]));
+    record(&mut ann, "empty", &[], text, json!([]));
+    let before = needs(&market);
+    let mut reader = Agent::new(&market.0, &["--sessions", "3"]);
+    let mut replay = |args: Value| {
+        let reply = reader.on(1, "replay_checks", args);
+        let p = &reply["result"]["structuredContent"];
+        assert_eq!(p["retracted"], false, "{reply}");
+        let mut values = vec![];
+        for item in p["items"].as_array().unwrap() {
+            assert!(item.get("local_passes").is_some());
+            values.push(json!([item["result"], item["policy"], item["local_passes"]]));
+        }
+        json!([p["reproduced"], values])
+    };
+    let args = json!({"id":"v","text":text,"conditions":[good,bad]});
+    assert_eq!(replay(args.clone()), json!([true, [["reproduced", "tested", true], ["reproduced", "tested", false]]]));
+    for policy in ["tested", "assumed", "proved"] {
+        let mut request = args.clone();
+        request["conditions"][0]["policy"] = json!(policy);
+        request["conditions"][1]["policy"] = json!(policy);
+        assert_eq!(
+            replay(request),
+            json!([true, [["reproduced", policy, policy != "proved"], ["reproduced", policy, false]]])
+        );
+    }
+    for (field, why) in [(None, "missing"), (Some("changed"), "tampered")] {
+        let mut request = args.clone();
+        if let Some(body) = field {
+            request["text"] = json!(body);
+        } else {
+            request.as_object_mut().unwrap().remove("text");
+        }
+        assert_eq!(replay(request), json!([false, [[why, "tested", null], [why, "tested", null]]]));
+    }
+    let mut foreign = good.clone();
+    foreign["environment"] = json!("lab");
+    assert_eq!(
+        replay(json!({"id":"v","text":text,"conditions":[foreign]})),
+        json!([false, [["unsupported", "tested", null], ["missing", null, null]]])
+    );
+    let fresh = json!({"id":"empty","text":text,"conditions":[good,bad]});
+    assert_eq!(replay(fresh), json!([false, [["unrecorded", "tested", true], ["unrecorded", "tested", false]]]));
+    assert_eq!(replay(json!({"id":"empty","text":text,"conditions":[]})), json!([false, []]));
+    assert_eq!(
+        replay(json!({"id":"v","text":text,"conditions":[]})),
+        json!([false, [["missing", null, null], ["missing", null, null]]])
+    );
+    assert_eq!(needs(&market), before);
+}

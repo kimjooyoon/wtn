@@ -255,6 +255,10 @@ fn rules_of_a_stranger_do_not_probe_the_text() {
         let page = other.ok("replay_checks", json!({"id":"v1","conditions":ask(name)}));
         assert_eq!(page["items"][0]["result"], result, "{page}");
         assert_eq!(page["access"].is_string(), result == "withheld", "{page}");
+        assert_eq!(
+            page["items"][0].get("local_passes"),
+            Some(&if result == "withheld" { Value::Null } else { json!(true) })
+        );
     }
     let page = Agent::new(&market.0, AS_PAYER).ok("replay_checks", json!({"id":"v1","conditions":ask(SECRET)}));
     assert_eq!((&page["items"][0]["result"], &page["access"]), (&json!("unrecorded"), &Value::Null), "{page}");
