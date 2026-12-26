@@ -197,6 +197,23 @@ fn id_words_keep_the_same_character_rules() {
 
 pub const MAX_BATCH_COST: u64 = 32_768_000_000_000;
 
+pub fn json_size(value: impl Serialize) -> serde_json::Result<usize> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, &value)?;
+    Ok(count.0)
+}
+
 pub fn json_digest(value: impl Serialize) -> serde_json::Result<(String, usize)> {
     use sha2::{Digest, Sha256};
     struct Binding(Sha256, usize);

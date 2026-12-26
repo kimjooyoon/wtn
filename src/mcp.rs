@@ -39,20 +39,7 @@ pub(super) const LIMIT: usize = 1024 * 1024;
 pub(super) const LARGE_FRAME: usize = 64 * 1024;
 
 fn json_bytes(value: &impl serde::Serialize) -> usize {
-    struct Count(usize);
-    impl Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    serde_json::to_writer(&mut count, value).expect("counting a JSON value cannot fail");
-    count.0
+    wtn::json_size(value).expect("counting a JSON value cannot fail")
 }
 
 #[derive(Clone, Copy)]

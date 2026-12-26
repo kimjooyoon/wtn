@@ -1304,6 +1304,42 @@ fn a_proposal_takes_as_many_lines_as_fit_and_the_next_one_the_rest() {
 }
 
 #[test]
+fn proposal_prefixes_match_the_serialized_block_budget() {
+    let parent = "0".repeat(64);
+    let size = |a: &str, b: &str| serde_json::to_vec(&(V1, (7, &parent, [a, b]))).unwrap().len();
+    let base = size("", "");
+    let needs = "서울\n\"a\\b\"\r\n\t\u{1}\n";
+    let deals = "a\ncheck job # x\n\\\t\n";
+    let prefixes = |text: &'static str| {
+        std::iter::once("").chain(text.match_indices('\n').map(|(i, _)| &text[..=i])).collect::<Vec<_>>()
+    };
+    let (left, right) = (prefixes(needs), prefixes(deals));
+    assert_eq!(json_length(needs).unwrap(), size(needs, "") - base);
+    for room in 0..=size(needs, deals) - base {
+        let cap = base + room;
+        let held = (size(needs, "") - base).min(room / 2);
+        let b = right.iter().rev().find(|b| size("", b) <= cap - held).unwrap();
+        let a = left.iter().rev().find(|a| size(a, b) <= cap).unwrap();
+        let actual = cut(7, &parent, cap, [needs.into(), deals.into()]);
+        if a.is_empty() && b.is_empty() {
+            assert_eq!(actual.unwrap_err().to_string(), "split_the_proposal");
+        } else {
+            assert_eq!(actual.unwrap(), [*a, *b], "{room}");
+        }
+    }
+    for cap in [MOST, MOST - 2 * VOTES] {
+        let tail = "x".repeat(cap - base - 2) + "\n";
+        let events = cut(7, &parent, cap, [tail.clone() + "\n", String::new()]).unwrap();
+        assert_eq!(events, [tail, String::new()]);
+        assert_eq!(size(&events[0], &events[1]), cap);
+        for (line, limit) in [("a\n", LINES), ("  check name\n", CHECKS)] {
+            let events = cut(7, &parent, cap, [String::new(), line.repeat(limit + 1)]).unwrap();
+            assert_eq!(events[1], line.repeat(limit));
+        }
+    }
+}
+
+#[test]
 fn a_proposal_is_cut_where_its_json_ends() {
     let parent = "0".repeat(64);
     let lines = |line: &str, n: usize| format!("{line}\n").repeat(n);

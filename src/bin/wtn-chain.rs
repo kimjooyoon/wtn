@@ -423,7 +423,7 @@ fn delta(work: &Work, market: &Path, name: &str, is_cut: bool) -> Result<String>
 
 /// What a text takes inside of JSON.
 fn json_length(text: &str) -> Result<usize> {
-    Ok(serde_json::to_string(text)?.len() - 2)
+    Ok(wtn::json_size(text)? - 2)
 }
 
 /// Whether deals reads this line as a program.
@@ -432,25 +432,34 @@ fn is_check(line: &str) -> bool {
 }
 
 /// The first lines, as many as fit.
-fn fitting(events: &str, bytes: usize, [lines, checks]: [usize; 2]) -> Result<&str> {
+fn fitting(events: &mut String, bytes: usize, [lines, checks]: [usize; 2]) -> Result<usize> {
     let (mut end, mut left) = (0, (bytes, checks));
     for line in events.split_inclusive('\n').take(lines) {
         let rest = (left.0.checked_sub(json_length(line)?), left.1.checked_sub(is_check(line).into()));
         let (Some(bytes), Some(checks)) = rest else { break };
         (end, left) = (end + line.len(), (bytes, checks));
     }
-    Ok(&events[..end])
+    events.truncate(end);
+    Ok(bytes - left.0)
 }
 
 /// The first lines of both that make a block. Half of the room is for needs, and what one leaves the other has.
-fn cut(height: u64, parent: &str, most: usize, [needs, deals]: [String; 2]) -> Result<[String; 2]> {
-    let room = most - wtn::json_digest((V1, (height, parent, ["", ""])))?.1;
-    let first = fitting(&deals, room - json_length(&needs)?.min(room / 2), [LINES, CHECKS])?;
-    let second = fitting(&needs, room - json_length(first)?, [usize::MAX; 2])?;
-    if [first, second] == ["", ""] && !(needs.is_empty() && deals.is_empty()) {
+fn cut(height: u64, parent: &str, most: usize, mut events: [String; 2]) -> Result<[String; 2]> {
+    let [needs, deals] = &mut events;
+    let empty = needs.is_empty() && deals.is_empty();
+    let room = most.checked_sub(wtn::json_size((V1, (height, parent, ["", ""])))?).ok_or("split_the_proposal")?;
+    let needed = if needs.len() > room { needs.len() } else { json_length(needs)? };
+    let spent = fitting(deals, room - needed.min(room / 2), [LINES, CHECKS])?;
+    if needed > room - spent {
+        fitting(needs, room - spent, [usize::MAX; 2])?;
+    }
+    if !empty && needs.is_empty() && deals.is_empty() {
         return Err("split_the_proposal".into());
     }
-    Ok([second.into(), first.into()])
+    for event in &mut events {
+        event.shrink_to_fit();
+    }
+    Ok(events)
 }
 
 /// The next block, whose lines are in `work` from here on.
