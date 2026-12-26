@@ -202,6 +202,52 @@ fn links_find_the_first_reward_and_quote_after_restart() {
 }
 
 #[test]
+fn publication_requires_exact_consent_on_each_call() {
+    for modern in [false, true] {
+        for linked in [false, true] {
+            let dir = market("consent");
+            let need = dir.0.join("market.needs");
+            let deals = dir.0.join("market.deals");
+            let initial = fs::read(&need).unwrap();
+            let ledger = fs::read(&deals).unwrap();
+            let mut author = Peer::open(&dir.0, &["--as", "mina"], modern, None);
+            let mut call = json!({"method":"tools/call","params":{"name":"complain","arguments":{}}});
+            if linked {
+                call["params"]["_meta"] = json!({LINKS:true});
+            }
+            let mut expected = initial;
+            for id in ["before", "after"] {
+                for value in [None, Some(json!(false)), Some(Value::Null), Some(json!(1)), Some(json!("true"))] {
+                    let mut fields = json!({"id":id,"text":"unpublished sample"});
+                    if let Some(v) = &value {
+                        fields["public"] = v.clone();
+                    }
+                    let reply = author.visit(&call, fields);
+                    if value.is_none() || value == Some(json!(false)) {
+                        assert_eq!(reply["structuredContent"], json!({"id":id,"status":"private"}), "{reply}");
+                        assert!(links(&reply)["status"].is_null());
+                    } else if modern {
+                        assert_eq!(reply["isError"], true, "{reply}");
+                    } else {
+                        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+                    }
+                    assert!(!reply.to_string().contains("unpublished sample"));
+                    assert_eq!(fs::read(&need).unwrap(), expected);
+                    assert_eq!(fs::read(&deals).unwrap(), ledger);
+                }
+                if id == "before" {
+                    let ok = author.visit(&call, json!({"id":id,"text":"public sample","public":true}));
+                    assert_eq!(ok["structuredContent"]["status"], "published");
+                    expected.extend_from_slice(b"complaint before by mina \"public sample\"\n");
+                    assert_eq!(fs::read(&need).unwrap(), expected);
+                    assert_eq!(fs::read(&deals).unwrap(), ledger);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn linked_publication_needs_consent_and_roles_stay_separate() {
     for modern in [false, true] {
         let dir = market("roles");

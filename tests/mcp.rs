@@ -186,13 +186,13 @@ fn a_reviewed_demand_is_paid_once_and_buys_a_report() {
     let mina = &["--as", "mina"][..];
     let seller = &["--as", "seller"][..];
     let sponsor = &["--sponsor", "pool"][..];
-    let ask = json!({"id":"c","text":"PDF 보고서가 필요해요"});
+    let ask = json!({"id":"c","text":"PDF 보고서가 필요해요","public":true});
     let review = json!({"id":"c","reward":100});
     assert_eq!(call(&[], "complain", ask.clone())["error"]["code"], -32602);
     assert_eq!(call(sponsor, "complain", ask.clone())["error"]["code"], -32602);
     assert_eq!(call(sponsor, "give", json!({"id":"x","text":"x"}))["error"]["code"], -32602);
     for text in ["  ", "bad\ncomplaint c by seller", "~private", "injected\""] {
-        assert_eq!(call(mina, "complain", json!({"id":"bad","text":text}))["result"]["isError"], true);
+        assert_eq!(call(mina, "complain", json!({"id":"bad","text":text,"public":true}))["result"]["isError"], true);
     }
     assert_eq!(call(mina, "complain", ask)["result"]["structuredContent"]["status"], "published");
     assert_eq!(call(mina, "review_reward", review.clone())["error"]["code"], -32602);
@@ -209,7 +209,7 @@ fn a_reviewed_demand_is_paid_once_and_buys_a_report() {
     let paid = fs::read_to_string(&file).unwrap();
     fs::write(&file, format!("{paid}deposit pool 100\n")).unwrap();
     assert_eq!(call(sponsor, "reward_demand", pay(100))["result"]["isError"], true);
-    let duplicate = call(seller, "complain", json!({"id":"d","text":"pdf   보고서가 필요해요"}));
+    let duplicate = call(seller, "complain", json!({"id":"d","text":"pdf   보고서가 필요해요","public":true}));
     assert_eq!(duplicate["result"]["structuredContent"]["author"], "seller");
     assert_eq!(call(sponsor, "review_reward", json!({"id":"d","reward":90}))["result"]["isError"], true);
     assert!(call(mina,"want",json!({"id":"report","reward":60,"rules":"starts PDF"}))["result"]["structuredContent"]["receipt"].is_string());

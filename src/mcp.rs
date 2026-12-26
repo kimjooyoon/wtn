@@ -915,7 +915,7 @@ const TOOLS: &[Tool] = &[
         &[
             ("id", Name),
             ("text", Text),
-            ("public", Flag("Consent to publish this exact line. Linked requests require true. False writes nothing.")),
+            ("public", Flag("Only explicit true publishes this exact line. Missing or false writes nothing.")),
         ],
         true,
     ),
@@ -2166,7 +2166,7 @@ impl Tool {
             "publish_many" | "publish_need" | "publish_product" => publish_listings(m, actor, args, session),
             "complain" => {
                 let who = actor.ok_or("read-only session")?;
-                if args["public"] == false {
+                if args["public"] != true {
                     return Ok(json!({"id":first,"status":"private"}));
                 }
                 let text = arg("text").trim();
@@ -12843,9 +12843,6 @@ fn dispatch(
                     session.open();
                     cache.ungreeted[slot / 64] |= 1 << (slot % 64);
                 }
-            }
-            if linked && tool.0 == "complain" && args.get("public").is_none() {
-                args["public"] = false.into();
             }
             if linked
                 && args.get("revision").is_none()

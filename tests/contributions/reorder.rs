@@ -48,7 +48,7 @@ impl Pilot {
         let ids: Vec<String> = teams.iter().map(|team| id(team)).collect();
         for team in teams {
             let need = format!("Catch changes of tool text in python-sdk {}", release.name);
-            self.ask(Some(team), "complain", json!({"id":format!("need-{}", id(team)),"text":need}));
+            self.ask(Some(team), "complain", json!({"id":format!("need-{}", id(team)),"text":need,"public":true}));
             self.ask(Some(team), "want", json!({"id":id(team),"reward":REWARD,"rules":rules(release)}));
         }
         let demand = self.ask(None, "demand", json!({"who":"maker","cost":20,"include_ids":true}));

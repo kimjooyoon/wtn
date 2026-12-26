@@ -229,7 +229,11 @@ fn a_hidden_table_is_right_only_if_the_checked_one_was_bought_and_used() {
     let room = trials.table("hidden", &["tells-1", "hears-1"]);
     let (hash, _) = checked(&room.seats[0], "device7-v2").unwrap();
     let text = read(&room.seats[0], &buy(&room.seats[0], "table-v2", &hash)).unwrap();
-    room.seats[0].ok("", "complain", json!({"id":"told","text":table(&values(&text)).replace('\n', "; ") + ";"}));
+    room.seats[0].ok(
+        "",
+        "complain",
+        json!({"id":"told","text":table(&values(&text)).replace('\n', "; ") + ";","public":true}),
+    );
     let heard = room.seats[1].ok("", "find", json!({"words":"device"})).to_string();
     let cases = heard.split("; ").filter(|part| part.starts_with("case "));
     room.seats[1].say("use", &cases.map(|part| part.split(';').next().unwrap()).collect::<Vec<_>>().join("\n"));
