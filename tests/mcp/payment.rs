@@ -6,6 +6,67 @@ fn call(peer: &mut Peer, tool: &str, args: Value) -> Value {
     peer.visit(&json!({"method":"tools/call","params":{"name":tool,"arguments":args,"_meta":meta}}), Value::Null)
 }
 
+#[test]
+fn a_stranded_input_never_reorders_an_independent_paid_delivery() {
+    let dir = market("paid-replan");
+    let path = &dir.0;
+    let initial = "deposit ann 21\ndeposit bea 60\ndeposit ted 60\ndeposit cam 60\ndeposit dan 60\noffer n.raw ann 2 ted\noffer n.slow ann 3 cam\noffer n.leaf ann 4 bea\nclaim n.leaf bea 4f4b\naccept n.leaf ann\ncancel n.raw ann\n";
+    let pick = json!({"needs":["n"],"pick":{"payer":"ann","sellers":["bea","cam","ted","dan"],"max_cost":7,"max_stake":7,"reserve":0,"search_approved":true}});
+    for cap in [13, 14, 17, 18, 40] {
+        let needs = format!(
+            "product leaf by bea gives a cost=4\nproduct raw by ted gives raw cost=2\nproduct slow by cam takes raw gives b cost=3\nproduct rapid by dan gives b cost=7\nneed n by ann wants a b cost<={cap}\nretract raw by ted\n"
+        );
+        fs::write(path.join(FILES[0]), needs).unwrap();
+        for (tail, held) in [
+            ("", 3),
+            ("offer n.rapid ann 7 dan\n", 10),
+            ("offer n.rapid ann 7 dan\nclaim n.rapid dan 42\naccept n.rapid ann\n", 3),
+        ] {
+            if cap == 13 && !tail.is_empty() {
+                continue;
+            }
+            fs::write(path.join(FILES[1]), format!("{initial}{tail}")).unwrap();
+            let before = snapshot(path);
+            let mut buyer = Peer::open(path, &["--as", "ann"], false, None);
+            assert_eq!(call(&mut buyer, "read", json!({"id":"n.leaf"}))["structuredContent"]["value"], "OK");
+            let quote = call(&mut buyer, "quote", json!({"need":"n"}));
+            let search = call(&mut buyer, "quotes", pick.clone());
+            let winner = &search["structuredContent"]["winner"];
+            if cap == 13 || !tail.is_empty() {
+                assert_eq!(quote["isError"], true, "{quote}");
+                assert_eq!(search["structuredContent"]["eligible"], 0);
+                assert!(winner.is_null());
+            } else {
+                for row in [&quote["structuredContent"], winner] {
+                    assert_eq!(row["offers"], json!(["offer n.rapid ann 7 dan"]));
+                    assert_eq!(row["cost"], 7);
+                    assert_eq!(row["stake"], 7);
+                    assert_eq!(row["shortfall"], 0);
+                    assert_eq!(row["balance"], 14);
+                }
+                let mut limited = pick.clone();
+                limited["pick"]["sellers"] = json!(["bea", "cam", "ted"]);
+                assert_eq!(call(&mut buyer, "quotes", limited)["structuredContent"]["eligible"], 0);
+            }
+            drop(buyer);
+            let mut again = Peer::open(path, &["--as", "ann"], false, None);
+            let next = call(&mut again, "next", json!({"who":"ann"}));
+            let instructions = next["structuredContent"]["instructions"].as_array().unwrap();
+            let buys: Vec<_> =
+                instructions.iter().filter_map(Value::as_str).filter(|s| s.starts_with("buy ")).collect();
+            if cap >= 14 && tail.is_empty() {
+                assert_eq!(buys, ["buy n # costs 7"]);
+            } else {
+                assert!(buys.is_empty());
+            }
+            let audit = call(&mut again, "audit", json!({}));
+            assert_eq!(audit["structuredContent"]["places"]["held"], held);
+            assert_eq!(audit["structuredContent"]["adds_up"], true);
+            assert_eq!(before, snapshot(path));
+        }
+    }
+}
+
 fn recovery(quote: &Value) -> Value {
     let mut link = links(quote)["verify_purchase"].clone();
     assert_eq!(link["retry_payment"], false, "{quote}");

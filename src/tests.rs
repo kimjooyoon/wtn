@@ -759,6 +759,40 @@ fn a_batch_gives_one_line_for_each_call() {
 }
 
 #[test]
+fn replan_preserves_only_current_owned_supply_and_all_its_costs() {
+    let catalog = "product leaf by bea gives a cost=4\nproduct raw by ted gives raw cost=2\nproduct slow by cam takes raw gives b cost=3\nproduct rapid by dan gives b cost=7\nneed n by ann wants a b cost<=40\n";
+    let history = "deposit ann 100\ndeposit eve 100\ndeposit bea 60\ndeposit ted 60\ndeposit cam 60\ndeposit dan 60\noffer n.slow ann 3 cam\noffer n.leaf ann 4 bea\nclaim n.leaf bea 4f4b\naccept n.leaf ann\n";
+    let blocked = format!("{catalog}retract raw by ted\n");
+    let quote = |catalog: &str, events: &str| {
+        let folder = Folder::new("support");
+        let mut market = folder.market(catalog, events);
+        market.ask("quote", "n").map(|s| s.parse::<lines::Value>().unwrap()["offers"].clone())
+    };
+    let rapid = lines::json!(["offer n.rapid ann 7 dan"]);
+    assert_eq!(quote(catalog, history).unwrap(), lines::json!(["offer n.raw ann 2 ted"]));
+    assert_eq!(quote(&blocked, history).unwrap(), rapid);
+    assert!(quote(&format!("{blocked}retract rapid by dan\n"), history).is_err());
+    assert_eq!(quote(&blocked.replace("gives b cost=7", "gives a b cost=7"), history).unwrap(), rapid);
+    let recurring = blocked.replace("cost<=40", "cost<=40 every=2");
+    assert_eq!(quote(&recurring, &format!("{history}day\n")).unwrap(), rapid);
+    for (catalog, deals) in [
+        (recurring, format!("{history}day\nday\n")),
+        (blocked.clone(), history.replace("leaf ann", "leaf eve")),
+        (blocked.replace("leaf by bea", "leaf by eve"), history.to_string()),
+    ] {
+        let offers = quote(&catalog, &deals).unwrap();
+        assert!(offers.as_array().unwrap().iter().any(|o| o.as_str().unwrap().starts_with("offer n.1.leaf ")));
+    }
+    let extra = "product x by ted takes a gives k cost=2\nproduct y by cam takes k gives c cost=3\nproduct z by dan takes k gives d cost=3\n";
+    let shared = format!("{extra}{}", blocked.replace("wants a b", "wants a b c d"));
+    let supported = format!("{history}offer n.y ann 3 cam\noffer n.z ann 3 dan\noffer n.x ann 2 ted\n");
+    assert_eq!(quote(&shared, &supported).unwrap(), rapid);
+    let split = shared.replace("takes a gives k", "takes missing gives k");
+    assert!(quote(&split, &supported).is_err());
+    assert_eq!(quote(&split.replace("wants a", "has missing wants a"), &supported).unwrap(), rapid);
+}
+
+#[test]
 fn nobody_buys_twice_what_they_have() {
     let needs =
         "need n by ann wants a cost<=9\nproduct p by bob takes b gives a cost=4\nproduct q by cy gives b cost=3\n";

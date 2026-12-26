@@ -1595,8 +1595,56 @@ fn sources(needs: &Document, id: &str) -> String {
     if names.is_empty() { names } else { format!(" from{names}") }
 }
 
-fn held(document: &Document, deals: &Ledger, need: &str) -> Result<(Held, HashSet<String>), String> {
-    let (mut held, mut last) = (Held::default(), HashMap::new());
+struct Dependency {
+    takes: std::ops::Range<usize>,
+    gives: std::ops::Range<usize>,
+}
+
+#[derive(Default)]
+struct Supply {
+    all: Held,
+    dependent: Vec<Dependency>,
+}
+
+impl Supply {
+    fn supported(&self, has: &[&str]) -> Held {
+        let held = &self.all;
+        let mut live = vec![true; held.gives.len()];
+        let mut waiting = HashMap::<&str, Vec<usize>>::new();
+        let mut remaining = Vec::with_capacity(self.dependent.len());
+        for (i, dep) in self.dependent.iter().enumerate() {
+            live[dep.gives.clone()].fill(false);
+            remaining.push(dep.takes.len());
+            for item in &held.takes[dep.takes.clone()] {
+                waiting.entry(item).or_default().push(i);
+            }
+        }
+        let mut ready = has.to_vec();
+        for (item, &available) in held.gives.iter().zip(&live) {
+            if available {
+                ready.push(item);
+            }
+        }
+        while let Some(item) = ready.pop() {
+            if let Some(users) = waiting.remove(item) {
+                for i in users {
+                    remaining[i] -= 1;
+                    if remaining[i] == 0 {
+                        for j in self.dependent[i].gives.clone() {
+                            live[j] = true;
+                            ready.push(&held.gives[j]);
+                        }
+                    }
+                }
+            }
+        }
+        let gives = held.gives.iter().zip(live).filter(|(_, keep)| *keep).map(|(item, _)| item.clone()).collect();
+        Held { gives, cost: held.cost, ..Held::default() }
+    }
+}
+
+fn held(document: &Document, deals: &Ledger, need: &str) -> Result<(Supply, HashSet<String>), String> {
+    let (mut supply, mut last) = (Supply::default(), HashMap::new());
     let Some((payer, every)) = document.get(need, |need, _| (need.by.to_string(), need.every)) else {
         return Ok(Default::default());
     };
@@ -1627,16 +1675,22 @@ fn held(document: &Document, deals: &Ledger, need: &str) -> Result<(Held, HashSe
         }
         document.get(product, |product, _| {
             if product.kind == "product" && product.by == claim.by {
+                let held = &mut supply.all;
+                let first = held.gives.len();
                 held.gives.extend(owned(&product.gives));
                 held.cost += product.cost.unwrap_or(0).max(deals::least());
-                if claim.phase != Phase::Paid {
+                if claim.phase != Phase::Paid && !product.takes.is_empty() {
+                    let start = held.takes.len();
                     held.takes.extend(owned(&product.takes));
+                    supply
+                        .dependent
+                        .push(Dependency { takes: start..held.takes.len(), gives: first..held.gives.len() });
                 }
             }
         });
     }
     last.retain(|_, phase| *phase == Phase::Cancelled);
-    Ok((held, last.into_keys().collect()))
+    Ok((supply, last.into_keys().collect()))
 }
 
 fn proof<'a>(deals: &Ledger, product: &Statement<'a>) -> Option<&'a str> {
@@ -1851,13 +1905,16 @@ fn open_offers_at(
             .map_err(|error| [error].into_iter().chain(failed.clone()).chain(poor).collect::<Vec<_>>().join(" "))?;
         Ok::<_, String>((order.lines, failed, order.stable_from, raw_cost))
     };
-    let (held, gone) = held(document, deals, need)?;
+    let (supply, gone) = held(document, deals, need)?;
+    let held = &supply.all;
     let plan = |held: &Held| {
         plan(held, &gone).or_else(|error| if gone.is_empty() { Err(error) } else { plan(held, &HashSet::new()) })
     };
-    let mut best = plan(&held);
+    let mut best = plan(held);
     if !held.takes.is_empty()
-        && let Ok(anew) = plan(&Held { cost: held.cost, ..Held::default() })
+        && !best.as_ref().is_ok_and(|best| best.3 == 0)
+        && let Some(supported) = document.get(need, |need, _| supply.supported(&need.has))
+        && let Ok(anew) = plan(&supported)
         && best.as_ref().map_or(true, |best| anew.3 < best.3)
     {
         best = Ok(anew);
