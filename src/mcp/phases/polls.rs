@@ -139,23 +139,7 @@ pub(in crate::mcp) fn phase_alerts(
         result["activity"] = group(ledger.activity_alerts(), true);
     }
     if args["with_earnings"] == true {
-        let mut alerts = [None; 256];
-        if let Some(receipt) = cache.receipt.as_mut().filter(|r| !r.watches.is_empty() || !r.bundles.is_empty()) {
-            if receipt.refresh(ledger).is_some() {
-                for g in &receipt.bundles {
-                    for i in members(g.slots) {
-                        alerts[i] = Some(g.dirty != [0; 4]);
-                    }
-                }
-                for watch in &receipt.watches {
-                    if let Some(slot) = watch.slot {
-                        alerts[usize::from(slot)] = Some(watch.dirty != [0; 4]);
-                    }
-                }
-            } else {
-                cache.receipt = None;
-            }
-        }
+        let alerts = earnings::alerts(cache, ledger);
         result["earnings"] = group(alerts, false);
     }
     if args["with_offers"] == true {
