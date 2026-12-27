@@ -1,6 +1,47 @@
 use super::*;
 
 #[test]
+fn selected_supply_keeps_the_singleton_proof_in_the_review() {
+    for x in [format!("sha256-{}", deals::hash(b"x")), format!("check-{}", deals::hash(b"has x"))] {
+        for goals in ["y z", "z y"] {
+            let dir = market("bound-selected");
+            let path = &dir.0;
+            let products = format!(
+                "product pair by bob gives {x} y cost=4\nproduct convert by cy takes {x} gives z cost=2\nproduct solo by sam gives {x} cost=3\nneed n by ann wants {goals} cost<=9\n"
+            );
+            fs::write(path.join(FILES[0]), products).unwrap();
+            fs::write(
+                path.join(FILES[1]),
+                "deposit ann 18\ndeposit bob 40\ndeposit cy 40\ndeposit sam 40\njudge judy\ncheck 6861732078\n",
+            )
+            .unwrap();
+            let saved = snapshot(path);
+            let mut buyer = Peer::open(path, &["--buyer", "ann", "18"], false, None);
+            let quote = call(&mut buyer, "quote", json!({"need":"n"}));
+            let mut offers = [
+                format!("offer n.solo ann 3 sam {x}"),
+                "offer n.convert ann 2 cy".into(),
+                "offer n.pair ann 4 bob".into(),
+            ];
+            if goals == "z y" {
+                offers.rotate_right(1);
+            }
+            let offers = json!(offers);
+            assert_eq!(quote["structuredContent"]["offers"], offers, "{quote}");
+            assert_eq!(quote["structuredContent"]["cost"], 9);
+            assert_eq!(quote["structuredContent"]["stake"], 6);
+            let pick = json!({"needs":["n"],"pick":{"payer":"ann","sellers":["bob","cy","sam"],"reserve":0,"max_cost":9,"max_stake":9,"search_approved":true}});
+            let review = call(&mut buyer, "quotes", pick.clone());
+            assert_eq!(review["structuredContent"]["winner"]["offers"], offers, "{review}");
+            let mut denied = pick;
+            denied["pick"]["sellers"] = json!(["bob", "cy"]);
+            assert!(links(&call(&mut buyer, "quotes", denied))["review"].is_null());
+            assert_eq!(snapshot(path), saved);
+        }
+    }
+}
+
+#[test]
 fn selected_supply_preserves_funding_and_requires_a_current_review() {
     for (cash, targets) in [(12, "y z"), (18, "y z"), (12, "z y"), (18, "z y")] {
         let dir = market("selected-supply");

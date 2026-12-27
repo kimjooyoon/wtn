@@ -1887,13 +1887,13 @@ fn open_offers_at(
         };
         let own = Known::default();
         let mut raw_cost = 0u64;
-        let order = needs::priced_offers_with(
+        let order = needs::priced_offers_scoped(
             document,
             need,
             (held, if gone.is_empty() { known } else { &own }),
             can_take,
             praise,
-            minimum,
+            (minimum, deals::is_proof),
             |product, _, cost| {
                 raw_cost += cost;
                 offer(product)
