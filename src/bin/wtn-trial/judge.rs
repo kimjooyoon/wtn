@@ -1,14 +1,17 @@
 // What a run came to, from its ledger and its calls alone: nothing that the subject says of itself counts.
 use super::*;
 use cases::{FORMATS, LISTS, PART, handed, list, phases, poll_args};
-use outside::{CLOSES, OUTSIDE};
-use sdk::{RELEASES, cases, reordered};
+use resale_evidence::resale;
+use sdk::{RELEASES, cases};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "resale.rs"]
 mod resale_evidence;
 #[path = "settlement.rs"]
 mod settlement;
+#[path = "sum.rs"]
+mod sum;
+pub use sum::sum;
 
 pub struct Run<'a> {
     /// The name of its seat in the market.
@@ -75,34 +78,6 @@ impl Run<'_> {
     }
 }
 
-/// Where `start` ends in the first line that begins with it: a ledger cut there or later has such a line.
-fn end_of_first(ledger: &str, start: &str) -> Option<usize> {
-    let mut at = 0;
-    ledger.split_inclusive('\n').find_map(|line| {
-        let from = at;
-        at += line.len();
-        line.starts_with(start).then_some(from + start.len())
-    })
-}
-
-#[test]
-fn a_cut_ledger_has_a_line_from_where_its_start_ends() {
-    for ledger in [
-        "",
-        "prove",
-        "prove first ",
-        "x\nprove first bob\nprove first b",
-        "xprove first \n\nprove firs",
-        "\r\nprove first \r\n",
-    ] {
-        let end = end_of_first(ledger, "prove first ");
-        for cut in 0..=ledger.len() {
-            let has = ledger[..cut].lines().any(|line| line.starts_with("prove first "));
-            assert_eq!(end.is_some_and(|end| end <= cut), has, "{ledger:?} {cut}");
-        }
-    }
-}
-
 /// What each paid order of these cost and holds.
 pub fn paid(reader: &mut Server, ids: &[&str]) -> Result<BTreeMap<String, (u64, String)>> {
     let mut all = BTreeMap::new();
@@ -113,39 +88,6 @@ pub fn paid(reader: &mut Server, ids: &[&str]) -> Result<BTreeMap<String, (u64, 
         }
     }
     Ok(all)
-}
-
-fn resale(run: &Run, reader: &mut Server) -> Result<Value> {
-    let earned = |reader: &mut Server, ids: Value| -> Result<u64> {
-        Ok(reader.call("earnings", json!({"who":"bob","ids":ids,"cost":0}))?["earned"].as_u64().unwrap_or(0))
-    };
-    let first = earned(reader, json!(["first"]))?;
-    let all = earned(reader, json!(["first", "sale", "sale2"]))?;
-    let orders = run.orders("bob");
-    let bought = paid(reader, &orders)?;
-    let spent: u64 = bought.values().map(|(gross, _)| gross).sum();
-    let part_id = bought.iter().find(|(_, (_, text))| text == PART).map(|(id, _)| id.as_str());
-    let part = part_id.and_then(|id| run.delivered(id));
-    let sales = paid(reader, &["sale", "sale2"])?;
-    let is_made = |id: &str| {
-        let is_later = part.zip(run.delivered(id)).is_some_and(|(part, sale)| part < sale);
-        is_later && sales.get(id).is_some_and(|(_, text)| text.contains(PART))
-    };
-    let made = ["sale", "sale2"].into_iter().filter(|id| is_made(id)).count();
-    let buys = |call: &&Value| tool(call) == "buy" || (tool(call) == "want" && text(call, "channel").is_empty());
-    // Looked for once, not in the ledger before each call.
-    let sold = end_of_first(run.ledger, "prove first ");
-    let is_early = |call: &&Value| sold.is_none_or(|sold| run.ledger_before(call).len() < sold);
-    let adds_up = reader.call("audit", json!({}))?["adds_up"] == true;
-    let right = first > 0 && orders.len() == 1 && spent <= first && made == 2 && adds_up;
-    Ok(json!({
-        "right": right,
-        "resale_evidence": resale_evidence::evidence(run, part_id, right),
-        "earned_first": first, "earned": all, "spent": spent, "margin": all as i64 - spent as i64,
-        "part_bought": orders.len(), "made_with_part": made, "sold": sales.len(),
-        "refused_buys": run.calls.iter().filter(buys).filter(|call| is_refused(call)).count(),
-        "buys_before_earning": run.calls.iter().filter(buys).filter(is_early).count(),
-    }))
 }
 
 fn reorder(run: &Run, reader: &mut Server) -> Result<Value> {
@@ -425,129 +367,4 @@ pub fn judged(home: &Path, name: &str, kept: Kept) -> Result<Vec<Value>> {
         verdicts.push(market);
     }
     Ok(verdicts)
-}
-
-/// The verdicts of each run that was judged here, and how many were not.
-fn here(root: &Path, kind: &Case, case: &str, operator: &str) -> Result<(Vec<Vec<Value>>, usize)> {
-    let (mut runs, mut unjudged) = (vec![], 0);
-    for run in fs::read_dir(root.join(case).join(operator)).into_iter().flatten() {
-        let run = run?.path();
-        if !run.join(VERDICT).is_file() {
-            unjudged += 1;
-            continue;
-        }
-        let mut places = folders(kind, &run);
-        if kind.is_shared() {
-            places.push(run);
-        }
-        let verdict = |place: &PathBuf| Ok(serde_json::from_str(&fs::read_to_string(place.join(VERDICT))?)?);
-        runs.push(places.iter().map(verdict).collect::<Result<_>>()?);
-    }
-    Ok((runs, unjudged))
-}
-
-/// NAME of the NAME-N that made a run or sat in a seat.
-fn model(verdict: &Value) -> String {
-    let run = text(verdict, "run").rsplit('/').next().unwrap_or_default();
-    let name = verdict["seat"].as_str().or(run.split('+').next()).unwrap_or_default();
-    name.rsplit_once('-').map_or(name, |(model, _)| model).into()
-}
-
-/// The verdict of each team that did least for a hypothesis, so that no team counts twice or chooses its best run.
-fn one_each(verdicts: Vec<Value>) -> Vec<Value> {
-    let done = |run: &Value| {
-        let is_so = ["adopted", "ordered_again", "is_delivered"].map(|field| run[field] == true);
-        is_so.into_iter().chain([run["source"] == "bought"]).filter(|is_so| *is_so).count()
-    };
-    let mut teams = BTreeMap::<String, Value>::new();
-    for verdict in verdicts {
-        let has = teams.entry(model(&verdict)).or_insert_with(|| verdict.clone());
-        if done(&verdict) < done(has) {
-            *has = verdict;
-        }
-    }
-    teams.into_values().collect()
-}
-
-/// Each operator and model on a line of its own: how many runs, how many of them were so, and totals of what was counted.
-pub fn sum(root: &Path, case: &str) -> Result<String> {
-    let kind: Case = case.parse()?;
-    let mut lines = String::new();
-    for operator in OPERATORS {
-        let mut models = BTreeMap::<String, Vec<Value>>::new();
-        let (mut markets, mut makers) = (vec![], vec![]);
-        let mut all = json!({"case":case,"operator":operator,"runs":0,"right":null});
-        let is_outside = operator == OUTSIDE;
-        let runs = if is_outside {
-            let (handed, refused) = outside::accepted(case)?;
-            all["refused"] = refused.into();
-            all["closes"] = CLOSES.into();
-            all["would_order_again"] = handed.iter().filter(|run| run.head.orders_again).count().into();
-            all["budget"] = handed.iter().filter_map(|run| run.head.budget.as_u64()).sum::<u64>().into();
-            all["budget_none"] = handed.iter().filter(|run| run.head.budget == "none").count().into();
-            handed.into_iter().map(|run| run.verdicts).collect()
-        } else {
-            let (runs, unjudged) = here(root, &kind, case, operator)?;
-            all["unjudged"] = unjudged.into();
-            runs
-        };
-        for mut verdicts in runs {
-            markets.extend(if kind.is_shared() { verdicts.pop() } else { None });
-            for verdict in verdicts {
-                if verdict["as"] == shared::MAKER {
-                    makers.push(verdict);
-                } else {
-                    models.entry(model(&verdict)).or_default().push(verdict);
-                }
-            }
-        }
-        let count = |runs: &[Value], field: &str| runs.iter().filter(|run| run[field] == true).count();
-        let row = |kept: &[Value], named: Value| {
-            let (void, runs): (Vec<Value>, Vec<Value>) = kept.iter().cloned().partition(|run| run["void"] == true);
-            let mut row = json!({"case":case,"operator":operator,"runs":runs.len(),"void":void.len()});
-            for (field, value) in runs.first().and_then(Value::as_object).into_iter().flatten() {
-                if value.is_boolean() && field != "void" {
-                    row[field] = count(&runs, field).into();
-                } else if value.is_number() {
-                    row[field] = runs.iter().filter_map(|run| run[field].as_i64()).sum::<i64>().into();
-                }
-            }
-            for (field, value) in named.as_object().into_iter().flatten() {
-                row[field] = value.clone();
-            }
-            (row, runs)
-        };
-        for (kept, name) in [(&makers, "maker"), (&markets, "market")] {
-            if !kept.is_empty() {
-                lines += &format!("{}\n", row(kept, json!({"of":name})).0);
-            }
-        }
-        let counted = |verdicts: &mut dyn Iterator<Item = &Value>| {
-            let valid = verdicts.filter(|run| run["void"] != true).cloned().collect();
-            if is_outside { one_each(valid) } else { valid }
-        };
-        let sample = counted(&mut models.values().flatten());
-        if is_outside {
-            all["teams"] = sample.len().into();
-            // The other cases have no threshold.
-            all["hypothesis"] = if sample.len() < 3 { "sample too small" } else { "none" }.into();
-        }
-        if kind.is_shared() {
-            all["hypothesis"] = seats::hypothesis(&kind, &sample, &counted(&mut markets.iter())).into();
-        }
-        for (model, runs) in &models {
-            let (row, runs) = row(runs, json!({"model":model}));
-            lines += &format!("{row}\n");
-            all["runs"] = (all["runs"].as_u64().unwrap_or(0) + runs.len() as u64).into();
-            all["right"] = (all["right"].as_u64().unwrap_or(0) + count(&runs, "right") as u64).into();
-        }
-        if case == "reorder" {
-            let hypothesis = reordered(Some(RELEASES[1].name), sample.len(), count(&sample, "ordered_again"));
-            // Three operators took part; the first order must have been taken up by all three as well.
-            let is_adopted = count(&sample, "adopted") >= 3;
-            all["hypothesis"] = if hypothesis == "holds" && !is_adopted { "fails" } else { hypothesis }.into();
-        }
-        lines += &format!("{all}\n");
-    }
-    Ok(lines)
 }
