@@ -17,9 +17,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: kimjooyoon/formal@af39602801969da285876380defcccdbda53a05d
+      - uses: kimjooyoon/formal@4e856404219c314ddc309b4b32b1ecc689c3d817
         with:
-          sha256: f38abb14074b215c6ce1f01bb88488c2a74d36f34b16501d9bcf218df1be6bc9
+          sha256: 84754b56ce9419b7c78c70268dd20fd3c40751925affba1439b46246872cc338
           part: lint
   tests:
     strategy:
@@ -32,9 +32,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: kimjooyoon/formal@af39602801969da285876380defcccdbda53a05d
+      - uses: kimjooyoon/formal@4e856404219c314ddc309b4b32b1ecc689c3d817
         with:
-          sha256: f38abb14074b215c6ce1f01bb88488c2a74d36f34b16501d9bcf218df1be6bc9
+          sha256: 84754b56ce9419b7c78c70268dd20fd3c40751925affba1439b46246872cc338
           part: ${{ strategy.job-index }}/${{ strategy.job-total }}
   # The first answer to a run of another team, also where something else has failed: accepted, or refused with a reason.
   # This runs the code of the request, so it proves nothing to who merges: they run it from a clean build of main.
@@ -48,9 +48,9 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: kimjooyoon/formal@af39602801969da285876380defcccdbda53a05d
+      - uses: kimjooyoon/formal@4e856404219c314ddc309b4b32b1ecc689c3d817
         with:
-          sha256: f38abb14074b215c6ce1f01bb88488c2a74d36f34b16501d9bcf218df1be6bc9
+          sha256: 84754b56ce9419b7c78c70268dd20fd3c40751925affba1439b46246872cc338
           run: |
             cargo build --locked --quiet --config profile.dev.debug=false --bins
             failed=0
