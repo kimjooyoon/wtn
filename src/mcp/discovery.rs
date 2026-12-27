@@ -27,7 +27,7 @@ pub(super) fn visible_tools(
             "phase_alerts" | "window_group" | "earnings_group" | "earnings_fork" => multiplex,
             "prepare_group" | "commit_group" => multiplex && actor.is_some() && !sponsor,
             "reward_queue" | "review_reward" | "reward_demand" | "approve_follow_up" => sponsor,
-            "reward_status" => actor.is_some() && !sponsor,
+            "reward_status" | "product_effect" => actor.is_some() && !sponsor,
             _ => !t.3 || (actor.is_some() && !sponsor),
         })
         .map(move |tool| if buyer.is_some() && tool.0 == CURRENT_READS.0 { &CURRENT_READS } else { tool })

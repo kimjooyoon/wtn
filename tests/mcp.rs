@@ -42,6 +42,10 @@ mod phase_changes;
 mod phases;
 #[path = "mcp/plans.rs"]
 mod plans;
+#[path = "mcp/product_effect.rs"]
+mod product_effect;
+#[path = "mcp/product_roles.rs"]
+mod product_roles;
 #[path = "mcp/quotes.rs"]
 mod quotes;
 #[path = "mcp/receipts.rs"]
@@ -98,15 +102,14 @@ fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut af
     writeln!(input, "{}", json!({"jsonrpc":"2.0","method":"tools/list","id":"list"})).unwrap();
     let list = receive();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(
-        tools.len(),
-        match options.first() {
-            None => 47,
-            Some(&"--sponsor") => 51,
-            Some(&"--buyer" | &"--ledger-buyer") => 12,
-            _ => 66,
-        }
-    );
+    let (expected, plans) = match options.first() {
+        None => (47, false),
+        Some(&"--sponsor") => (51, false),
+        Some(&"--buyer" | &"--ledger-buyer") => (12, false),
+        _ => (67, true),
+    };
+    assert_eq!(tools.len(), expected);
+    assert_eq!(tools.iter().filter(|tool| tool["name"] == "product_effect").count(), usize::from(plans));
     let replies = calls
         .into_iter()
         .enumerate()

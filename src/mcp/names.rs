@@ -14,7 +14,7 @@ pub(super) fn violation(m: &mut Market, name: &str, args: &Value, actor: Option<
     match name {
         "complain" if args["public"] == false => None,
         "complain" | "want" => id(LONG_NAME),
-        "publish_need" | "publish_product" => id(NAME),
+        "publish_need" | "publish_product" | "product_effect" => id(NAME),
         "publish_many" => args["items"].as_array()?.iter().enumerate().find_map(|(i, row)| {
             if let Some(s) = row.as_str() {
                 (!new_name(s.split(' ').next()?, NAME)).then(|| (format!("/items/{i}"), NAME))

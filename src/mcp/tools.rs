@@ -239,6 +239,7 @@ pub(super) const TOOLS: &[Tool] = &[
     market::WHY,
     market::GAPS,
     market::QUOTE,
+    listings::PRODUCT_EFFECT,
     listings::PUBLISH_NEED,
     listings::PUBLISH_PRODUCT,
     listings::PUBLISH_MANY,

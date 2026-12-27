@@ -12,6 +12,12 @@ pub(super) const PUBLISH_PRODUCT: Tool = Tool(
     &[("id", Name), ("gives", Goods(1)), ("cost", Cost(1_000_000_000)), ("takes", Goods(0))],
     true,
 );
+pub(super) const PRODUCT_EFFECT: Tool = Tool(
+    "product_effect",
+    "Plan a product as the session maker. Count effects at one needs revision without publishing, quoting or paying.",
+    PUBLISH_PRODUCT.2,
+    false,
+);
 const MAX_LISTINGS: usize = 512;
 
 pub(super) const PUBLISH_MANY: Tool = Tool(
@@ -92,6 +98,60 @@ fn compact_listing(row: &str) -> Option<CompactListing<'_>> {
     Some(CompactListing { id, need, output, points, input })
 }
 
+fn listing_id<'a>(item: &'a Value, row: Option<&CompactListing<'a>>) -> Result<&'a str, String> {
+    let id = row.map(|r| r.id).or_else(|| item["id"].as_str()).ok_or("missing listing ID")?;
+    lines::events::name(id, lines::events::NAME)?;
+    Ok(id)
+}
+
+fn append_listing(
+    lines: &mut String,
+    who: &str,
+    id: &str,
+    item: &Value,
+    row: Option<CompactListing<'_>>,
+) -> Result<(), String> {
+    use std::fmt::Write as _;
+    let need = row.as_ref().map_or_else(|| item.get("wants").is_some(), |r| r.need);
+    let (kind, inputs, outputs, price, op) = if need {
+        ("need", "has", "wants", "budget", "cost<=")
+    } else {
+        ("product", "takes", "gives", "cost", "cost=")
+    };
+    write!(lines, "{kind} {id} by {who}").unwrap();
+    if let Some(row) = row {
+        if let Some(input) = row.input {
+            write!(lines, " {inputs} {input}").unwrap();
+        }
+        writeln!(lines, " {outputs} {} {op}{}", row.output, row.points).unwrap();
+        return Ok(());
+    }
+    for field in [inputs, outputs] {
+        if let Some(goods) = item[field].as_array().filter(|xs| !xs.is_empty()) {
+            write!(lines, " {field}").unwrap();
+            for good in goods {
+                lines.push(' ');
+                lines.push_str(good.as_str().ok_or("expected item")?);
+            }
+        }
+    }
+    writeln!(lines, " {op}{}", item[price]).unwrap();
+    Ok(())
+}
+
+pub(super) fn product_line(who: &str, args: &Value) -> Result<String, String> {
+    if !good(who) {
+        return Err("invalid market actor".into());
+    }
+    if !PUBLISH_PRODUCT.valid_fields(args) {
+        return Err("invalid product listing".into());
+    }
+    let id = listing_id(args, None)?;
+    let mut line = String::new();
+    append_listing(&mut line, who, id, args, None)?;
+    Ok(line)
+}
+
 pub(super) struct SavedListings {
     ticket: String,
     revision: String,
@@ -114,7 +174,6 @@ pub(super) fn publish_listings(
     args: &mut Value,
     session: &mut Session,
 ) -> Result<Value, String> {
-    use std::fmt::Write as _;
     let who = actor.filter(|s| good(s)).ok_or("invalid market actor")?;
     if let Some(ticket) = args["items"].as_str() {
         let saved = session
@@ -144,8 +203,7 @@ pub(super) fn publish_listings(
     for (index, item) in items.iter().enumerate() {
         check_size(lines.len())?;
         let row = item.as_str().and_then(compact_listing);
-        let id = row.as_ref().map(|r| r.id).or_else(|| item["id"].as_str()).ok_or("missing listing ID")?;
-        lines::events::name(id, lines::events::NAME)?;
+        let id = listing_id(item, row.as_ref())?;
         if items.len() > 1 && !ids.insert(id) {
             return Err(format!("duplicate listing at items[{index}]"));
         }
@@ -157,30 +215,7 @@ pub(super) fn publish_listings(
                 continue;
             }
         }
-        let need = row.as_ref().map_or_else(|| item.get("wants").is_some(), |r| r.need);
-        let (kind, inputs, outputs, price, op) = if need {
-            ("need", "has", "wants", "budget", "cost<=")
-        } else {
-            ("product", "takes", "gives", "cost", "cost=")
-        };
-        write!(lines, "{kind} {id} by {who}").unwrap();
-        if let Some(row) = row {
-            if let Some(input) = row.input {
-                write!(lines, " {inputs} {input}").unwrap();
-            }
-            writeln!(lines, " {outputs} {} {op}{}", row.output, row.points).unwrap();
-            continue;
-        }
-        for field in [inputs, outputs] {
-            if let Some(goods) = item[field].as_array().filter(|xs| !xs.is_empty()) {
-                write!(lines, " {field}").unwrap();
-                for good in goods {
-                    lines.push(' ');
-                    lines.push_str(good.as_str().ok_or("expected item")?);
-                }
-            }
-        }
-        writeln!(lines, " {op}{}", item[price]).unwrap();
+        append_listing(&mut lines, who, id, item, row)?;
     }
     let count = items.len();
     if let Some((_, revision)) = preview {

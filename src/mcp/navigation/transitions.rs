@@ -1,5 +1,26 @@
 use super::*;
 
+fn product_form(slot: Option<usize>, missing: &Value) -> Option<Value> {
+    let output = missing.as_array()?.first()?.as_str()?;
+    if !crate::mcp::good(output) {
+        return None;
+    }
+    let tool = &crate::mcp::listings::PRODUCT_EFFECT;
+    let mut schema = tool.schema(None);
+    let mut fields = Vec::with_capacity(3);
+    for (key, presence) in [("id", "required"), ("cost", "required"), ("takes", "optional")] {
+        let mut field = schema["inputSchema"]["properties"].get_mut(key)?.take();
+        field.as_object_mut()?.remove("description");
+        field["path"] = format!("/params/arguments/{key}").into();
+        field[presence] = true.into();
+        fields.push(field);
+    }
+    let mut link = read_link(slot, tool.0, json!({"gives":[output]}), true);
+    link["requires_input"] = true.into();
+    link["fields"] = Value::Array(fields);
+    Some(link)
+}
+
 pub(in crate::mcp) fn transitions(
     value: &Value,
     failed: bool,
@@ -20,6 +41,12 @@ pub(in crate::mcp) fn transitions(
         }
     } else {
         match name {
+            "next" => {
+                links["gaps"] = read_link(slot, "gaps", json!({"top":10}), true);
+                if write && let Some(form) = product_form(slot, &value["missing"]) {
+                    links["product_effect"] = form;
+                }
+            }
             "complain" if write && value["status"] == "published" && value["author"].as_str() == actor => {
                 links["status"] = read_link(slot, "reward_status", json!({"id":value["id"]}), true);
             }

@@ -19,6 +19,7 @@ impl Tool {
         let mut revision = None;
         cache.work = Some(deals::Work::new(MOST_JUDGED));
         let mut answer = match self.0 {
+            "product_effect" => product_effect::run(m, actor.ok_or("read-only session")?, args),
             "publish_many" | "publish_need" | "publish_product" => listings::publish_listings(m, actor, args, session),
             "complain" => {
                 let who = actor.ok_or("read-only session")?;
@@ -214,7 +215,12 @@ impl Tool {
             "want_many" | "want_groups" => want_many(m, actor.ok_or("read-only session")?, args),
             "give_many" | "reuse_many" => give_many(m, actor.ok_or("read-only session")?, args),
             "next" => {
-                Ok(json!({"instructions":m.next_guarded(first,market::SHOWN,actor)?.lines().collect::<Vec<_>>()}))
+                let (instructions, missing) = m.next_guarded(first, market::SHOWN, actor)?;
+                let mut response = json!({"instructions":instructions});
+                if !missing.is_empty() {
+                    response["missing"] = json!(missing);
+                }
+                Ok(response)
             }
             "buy" => {
                 let guard = args

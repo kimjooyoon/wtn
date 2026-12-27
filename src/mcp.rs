@@ -31,6 +31,7 @@ mod phase_codes;
 mod phases;
 mod policy;
 mod pricing;
+mod product_effect;
 mod purchase;
 mod quotes;
 mod receipts;

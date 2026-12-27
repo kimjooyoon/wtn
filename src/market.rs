@@ -8,6 +8,7 @@ use needs::{Document, Held, Known, Statement};
 
 mod evidence;
 pub(crate) mod grants;
+mod next;
 pub(crate) mod pin;
 mod planning;
 use evidence::Evidence;
@@ -531,45 +532,6 @@ impl Market {
             deals.check(&offer).map_err(|error| format!("statement 2: {error}; nothing was added"))
         })?;
         Ok((name, rules, is_any))
-    }
-
-    pub fn next(&mut self, who: &str, shown: usize) -> Result<String, String> {
-        self.next_for(who, shown, None)
-    }
-
-    /// As `next`, for one who reads through MCP only: nothing that `read` refuses there is suggested.
-    pub(crate) fn next_guarded(&mut self, who: &str, shown: usize, actor: Option<&str>) -> Result<String, String> {
-        self.next_for(who, shown, Some(actor.unwrap_or_default()))
-    }
-
-    fn next_for(&mut self, who: &str, shown: usize, reader: Option<&str>) -> Result<String, String> {
-        if who.is_empty() {
-            return Err("next needs a name".into());
-        }
-        let deals = self.deals.read()?;
-        let document = self.needs.ready(["gaps"])?;
-        let mut lines = Vec::new();
-        let guard = reader.map(|_| &self.named);
-        let _ = Actions { guard, reader: reader.map(Into::into), ..Actions::new(deals, document) }.for_agent(
-            who,
-            shown,
-            None,
-            |line| {
-                lines.push(line);
-                ControlFlow::Continue(())
-            },
-        );
-        for gap in document.gaps(5, 1).missing {
-            let (thing, people) = (gap.thing, gap.people);
-            lines.push(format!(
-                "# a product that gives {thing} would help {people} people; diff STATEMENTS tells what one would change"
-            ));
-        }
-        Ok(if lines.is_empty() {
-            format!("# nothing to do for {who}; `help trade` shows how to start")
-        } else {
-            lines.join("\n")
-        })
     }
 }
 
