@@ -309,6 +309,11 @@ impl Tool {
         }
         if self.0 == "quotes" {
             let input = &mut schema["inputSchema"];
+            let fields = &mut input["properties"];
+            for key in ["compact", "factor", "shared"] {
+                fields[key].as_object_mut().unwrap().remove("default");
+            }
+            fields["pick"]["properties"]["search_approved"].as_object_mut().unwrap().remove("default");
             input["dependentSchemas"] = json!({"pick":{"properties":{"compact":false,"factor":false}}});
             let ids = input["properties"]["needs"].take();
             input["properties"]["needs"] = json!({"oneOf":[ids,{"type":"object","required":["check"],"additionalProperties":false,"properties":{"check":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}]});

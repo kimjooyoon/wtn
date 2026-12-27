@@ -1,5 +1,88 @@
 use super::*;
 
+fn materialize_defaults(schema: &Value, args: &mut Value) {
+    let (Some(fields), Some(object)) = (schema["properties"].as_object(), args.as_object_mut()) else { return };
+    for (key, field) in fields {
+        if let Some(default) = field.get("default") {
+            object.entry(key.clone()).or_insert_with(|| default.clone());
+        }
+        if let Some(value) = object.get_mut(key) {
+            materialize_defaults(field, value);
+        }
+    }
+}
+
+#[test]
+fn quote_defaults_preserve_selection_and_check_shapes() {
+    let tool = TOOLS.iter().find(|t| t.0 == "quotes").unwrap();
+    let schema = &tool.schema(None)["inputSchema"];
+    let fields = &schema["properties"];
+    for flag in
+        [&fields["compact"], &fields["factor"], &fields["shared"], &fields["pick"]["properties"]["search_approved"]]
+    {
+        assert_eq!(flag["type"], "boolean");
+        assert!(flag["description"].as_str().is_some_and(|text| !text.is_empty()));
+    }
+    let policy = json!({"payer":"ann","max_cost":5,"max_stake":3,"reserve":1,"sellers":["bob"]});
+    let mut cases = vec![json!({"needs":{"check":"a".repeat(64)}}), json!({"needs":["x","y"]})];
+    for (key, values) in [
+        ("pick", vec![policy]),
+        ("since", vec![json!("start")]),
+        ("compact", vec![json!(false), json!(true)]),
+        ("factor", vec![json!(false), json!(true)]),
+        ("shared", vec![json!(false), json!(true)]),
+    ] {
+        for i in 0..cases.len() {
+            for value in &values {
+                let mut args = cases[i].clone();
+                args[key] = value.clone();
+                cases.push(args);
+            }
+        }
+    }
+    assert_eq!(cases.len(), 216);
+    let mut accepted = 0;
+    for args in cases {
+        let expected = if args["needs"].is_object() {
+            args.as_object().unwrap().len() == 1
+        } else if args.get("pick").is_some() {
+            args.get("compact").is_none() && args.get("factor").is_none()
+        } else {
+            args["factor"] != true || args["compact"] == true
+        };
+        assert_eq!(tool.accepts(&mut args.clone()), expected, "{args}");
+        let mut expanded = args.clone();
+        materialize_defaults(schema, &mut expanded);
+        assert_eq!(tool.accepts(&mut expanded.clone()), expected, "{args} -> {expanded}");
+        assert_eq!(expanded, args);
+        accepted += usize::from(expected);
+    }
+    assert_eq!(accepted, 49);
+}
+
+#[test]
+fn quote_defaults_preserve_nested_approval_and_other_tools() {
+    let control = TOOLS.iter().find(|t| t.0 == "complain").unwrap();
+    let mut complaint = json!({"id":"x","text":"example"});
+    materialize_defaults(&control.schema(None)["inputSchema"], &mut complaint);
+    assert_eq!(complaint["public"], false);
+
+    let tool = TOOLS.iter().find(|t| t.0 == "quotes").unwrap();
+    let schema = &tool.schema(None)["inputSchema"];
+    let args = json!({"needs":["x"],"pick":{"payer":"ann","max_cost":5,"max_stake":3,"reserve":1,"sellers":["bob"]}});
+    for value in [None, Some(json!(false)), Some(json!(true)), Some(json!(null)), Some(json!(0)), Some(json!("false"))]
+    {
+        let mut original = args.clone();
+        if let Some(flag) = &value {
+            original["pick"]["search_approved"] = flag.clone();
+        }
+        let mut expanded = original.clone();
+        materialize_defaults(schema, &mut expanded);
+        assert_eq!(expanded, original);
+        assert_eq!(tool.accepts(&mut expanded), value.as_ref().is_none_or(Value::is_boolean));
+    }
+}
+
 #[test]
 fn quote_pick_preserves_policy_and_rechecks_the_selected_order() {
     let dir = std::env::temp_dir().join(format!("wtn-pick-{}", std::process::id()));
