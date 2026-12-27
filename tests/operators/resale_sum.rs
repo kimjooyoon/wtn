@@ -192,9 +192,22 @@ fn void_invalid_and_failed_verdicts_cannot_contribute_receipts() {
         assert_eq!(totals["runs"], 0);
     }
     run["void"] = false.into();
-    for (field, value) in
-        [("void", json!(0)), ("right", Value::Null), ("tampered", true.into()), ("read_past", true.into())]
-    {
+    for read_past in [Value::Null, json!(false)] {
+        let mut valid = run.clone();
+        valid["tampered"] = false.into();
+        valid["read_past"] = read_past;
+        assert_eq!(Receipts::default().group(&[valid])["both"], 1);
+    }
+    for (field, value) in [
+        ("void", json!(0)),
+        ("right", Value::Null),
+        ("tampered", true.into()),
+        ("tampered", json!("false")),
+        ("tampered", Value::Null),
+        ("read_past", true.into()),
+        ("read_past", json!(1)),
+        ("read_past", json!([])),
+    ] {
         let mut invalid = run.clone();
         invalid[field] = value;
         let totals = Receipts::default().group(&[invalid]);

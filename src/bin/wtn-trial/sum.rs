@@ -27,7 +27,10 @@ fn classify(run: &Value) -> Resale {
     match (run["void"].as_bool(), run["right"].as_bool()) {
         (Some(true), _) => Resale::Void,
         (Some(false), Some(false)) => Resale::Failed,
-        (Some(false), Some(true)) if run["tampered"] != true && run["read_past"] != true => {
+        (Some(false), Some(true))
+            if run.get("tampered").is_none_or(|v| v == false)
+                && (run["read_past"].is_null() || run["read_past"] == false) =>
+        {
             Resale::Right(before_sale(&run["resale_evidence"]))
         }
         _ => Resale::Invalid,
