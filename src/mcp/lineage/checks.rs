@@ -37,11 +37,11 @@ fn claim_of<'a>(args: &'a Value, version: Option<&'a Version>) -> Option<&'a str
 }
 
 /// The text of a version: handed in, or that of a delivered claim.
-fn body(ledger: &deals::Ledger, args: &Value, version: Option<&Version>) -> Result<Option<String>, String> {
+fn body(ledger: &deals::Ledger, args: &Value, version: Option<&Version>) -> Result<Option<Vec<u8>>, String> {
     if let Some(text) = args["text"].as_str() {
         return if args.get("claim").is_some() { Err("send text or claim".into()) } else { Ok(Some(text.into())) };
     }
-    claim_of(args, version).map(|claim| ledger.content(claim)).transpose()
+    claim_of(args, version).map(|claim| ledger.original_bytes(claim)).transpose()
 }
 
 pub(in crate::mcp) fn record_checks(m: &mut Market, who: &str, args: &Value) -> Result<Value, String> {
@@ -55,6 +55,7 @@ pub(in crate::mcp) fn record_checks(m: &mut Market, who: &str, args: &Value) -> 
         access::check(ledger, Some(who), &granted, claim)?;
     }
     let text = body(ledger, args, known.as_ref())?.ok_or("send the text or the claim that delivered it")?;
+    let text = String::from_utf8(text).map_err(|_| "Text checks require a UTF-8 delivery")?;
     let hash = deals::hash(text.as_bytes());
     let results: Vec<_> = conditions
         .iter()
@@ -134,7 +135,7 @@ pub(in crate::mcp) fn replay_checks(m: &mut Market, actor: Option<&str>, args: &
     let text = body(ledger, args, Some(&version))?;
     let source = match &text {
         None => "missing",
-        Some(text) if deals::hash(text.as_bytes()) != version.body => "tampered",
+        Some(text) if deals::hash(text) != version.body => "tampered",
         Some(_) => "same",
     };
     let locked = claim_of(args, Some(&version)).and_then(|claim| access::check(ledger, actor, &granted, claim).err());
@@ -144,7 +145,9 @@ pub(in crate::mcp) fn replay_checks(m: &mut Market, actor: Option<&str>, args: &
         let is_published = || recorded.iter().any(|r| r.terms.environment == local() && r.run != NONE);
         let run = match &text {
             Some(_) if source == "same" && locked.is_some() && !is_published() => Err("withheld"),
-            Some(text) if source == "same" => condition.run(ledger, text),
+            Some(text) if source == "same" => {
+                std::str::from_utf8(text).map_err(|_| "unsupported").and_then(|text| condition.run(ledger, text))
+            }
             _ => Err(source),
         };
         let compare = |r: &Record| match &run {
@@ -198,7 +201,7 @@ pub(in crate::mcp) fn reuse_checks(m: &mut Market, args: &Value) -> Result<Value
     let (version, _) = lineage.versions.last().ok_or("no version")?;
     let is_given = args.get("text").is_some() || args.get("claim").is_some();
     let text = if is_given { body(m.deals.read()?, args, None)? } else { None };
-    let hash = text.map_or_else(|| version.body.clone(), |text| deals::hash(text.as_bytes()));
+    let hash = text.map_or_else(|| version.body.clone(), |text| deals::hash(&text));
     let all = lineage.versions.iter().flat_map(|(v, records)| records.iter().map(move |r| (v, r)));
     let ran = all.filter(|(_, r)| matches!(r.scope, "proved" | "tested" | "failed"));
     let requested = (conditions.len() > 1)

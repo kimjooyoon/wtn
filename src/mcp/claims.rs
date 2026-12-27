@@ -1,5 +1,9 @@
 use super::*;
 
+fn literal(value: &Value) -> (Option<&str>, Option<&str>) {
+    (value.as_str(), value["hex"].as_str())
+}
+
 pub(super) fn read(
     m: &mut Market,
     tool: &str,
@@ -20,33 +24,34 @@ pub(super) fn read(
     let is_withheld = std::cell::Cell::new(false);
     // `of`: whether this session may read it, its proof and where its original is.
     let mut read = |rows: &[Value], id: &str, of: Option<(bool, &str, u64)>| -> Result<Value, String> {
-        if let Some((true, _, at)) = of
-            && let Some(first) = originals.get(&at)
-        {
+        let Some((allowed, proof, at)) = of else {
+            return Err(ledger.original_bytes(id).err().unwrap_or_else(|| "missing delivery view".into()));
+        };
+        if !allowed {
+            is_withheld.set(true);
+            return Ok(access::withheld(&ledger.original_bytes(id)?, proof));
+        }
+        if let Some(first) = originals.get(&at) {
             return Ok(Value::from(*first));
         }
-        let value = ledger.content(id)?;
-        if let Some((false, proof, _)) = of {
-            is_withheld.set(true);
-            return Ok(access::withheld(&value, proof));
-        }
-        if let Some((_, _, at)) = of {
-            if same_text {
-                let slot = texts.binary_search_by(|&i| {
-                    let row = &rows[i];
-                    row.as_str().or_else(|| row["text"].as_str()).cmp(&Some(value.as_str()))
-                });
-                match slot {
-                    Ok(i) => {
-                        originals.insert(at, texts[i]);
-                        return Ok(texts[i].into());
-                    }
-                    Err(i) => texts.insert(i, rows.len()),
+        let value =
+            if args["original"] == true { ledger.original_value(id)? } else { Value::String(ledger.content(id)?) };
+        if same_text {
+            let key = literal(&value);
+            let slot = texts.binary_search_by(|&i| {
+                let row = &rows[i];
+                literal(if tool == "reads" { row } else { &row["text"] }).cmp(&key)
+            });
+            match slot {
+                Ok(i) => {
+                    originals.insert(at, texts[i]);
+                    return Ok(texts[i].into());
                 }
+                Err(i) => texts.insert(i, rows.len()),
             }
-            originals.insert(at, rows.len());
         }
-        Ok(Value::String(value))
+        originals.insert(at, rows.len());
+        Ok(value)
     };
     let mut claims = ledger.claim_views();
     let mut item = |rows: &[Value], id: &str| {

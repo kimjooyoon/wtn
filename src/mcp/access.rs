@@ -63,8 +63,8 @@ fn granted_in<'a>(
 }
 
 /// What everybody may know of a text.
-fn facts(kind: &str, text: &str, proof: &str) -> Value {
-    let mut shown = json!({(kind):"not_paid","sha256":deals::hash(text.as_bytes()),"bytes":text.len()});
+fn facts(kind: &str, text: &[u8], proof: &str) -> Value {
+    let mut shown = json!({(kind):"not_paid","sha256":deals::hash(text),"bytes":text.len()});
     // The proof of an exact text says no more than this hash.
     if proof.starts_with("check-") {
         shown["proof"] = proof.into();
@@ -73,7 +73,7 @@ fn facts(kind: &str, text: &str, proof: &str) -> Value {
 }
 
 /// Stands in a list where the text would be.
-pub(super) fn withheld(text: &str, proof: &str) -> Value {
+pub(super) fn withheld(text: &[u8], proof: &str) -> Value {
     facts("withheld", text, proof)
 }
 
@@ -127,7 +127,7 @@ pub(super) fn refusal(
     id: &str,
 ) -> Result<Option<Value>, String> {
     let Some(claim) = locked(ledger, actor, granted, id) else { return Ok(None) };
-    let mut answer = facts("refusal", &ledger.content(id)?, &claim.proof);
+    let mut answer = facts("refusal", &ledger.original_bytes(id)?, &claim.proof);
     answer["message"] = reason(actor, id, &claim).into();
     if let Some(rules) = ledger.rules(&claim.proof) {
         answer["rules"] = rules.into();

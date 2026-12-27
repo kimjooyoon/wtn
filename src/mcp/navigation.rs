@@ -82,8 +82,10 @@ pub(super) fn next(slot: Option<usize>, name: &str, args: &Value, page: &Value, 
             return None;
         }
         let mut suffix = json!({"ids":&ids[cut..],"max_bytes":args["max_bytes"]});
-        if args["same_text"] == true {
-            suffix["same_text"] = true.into();
+        for flag in ["same_text", "original"] {
+            if args[flag] == true {
+                suffix[flag] = true.into();
+            }
         }
         return Some(read_link(slot, name, suffix, structured));
     }

@@ -112,7 +112,7 @@ impl Tool {
             "simulate" => {
                 let granted = access::granted(m, actor, arg("revision"), strings(&args["sources"]))?;
                 let ledger = snapshot(m, arg("revision"), &mut revision)?;
-                simulate::simulate(ledger, (actor, &granted), args, cache.work.as_ref())
+                simulate::simulate(ledger, (actor, &granted), args, cache.work.as_ref().ok_or(TOO_MUCH)?)
             }
             "version_lineage" => lineage::version_lineage(m.needs.read()?, first, args["details"] == true),
             "replay_checks" => lineage::replay_checks(m, actor, args),
@@ -251,6 +251,12 @@ impl Tool {
                 let ledger = m.deals.read()?;
                 if let Some(refusal) = access::refusal(ledger, actor, &granted, first)? {
                     return Ok(refusal);
+                }
+                if args["original"] == true {
+                    if args["zlib"] == true {
+                        return Err("Use original or zlib, not both".into());
+                    }
+                    return Ok(json!({"value":ledger.original_value(first)?}));
                 }
                 let value = ledger.content(first)?;
                 if args["zlib"] == true {

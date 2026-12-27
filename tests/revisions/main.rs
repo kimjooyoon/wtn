@@ -2,6 +2,7 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod cost;
+mod originals;
 mod rules;
 mod script;
 

@@ -220,7 +220,10 @@ impl Tool {
         if self.0 == "simulate" {
             for (field, text) in [
                 ("cost", "New production, paid even if every order is lost."),
-                ("sources", "This maker's paid proof deliveries to reuse."),
+                (
+                    "sources",
+                    "Readable paid deliveries by this maker. Exact proofs need no read. reprove is the covered subset matching a different proof on original bytes, ineligible for direct reuse. input_pending is excluded. source_reads counts source body reads.",
+                ),
                 ("reuse_cost", "Paid once if a source covers an order."),
                 ("unit_cost", "Per delivered order."),
                 ("past_cost", "Already spent on the sources. Returned, never subtracted."),

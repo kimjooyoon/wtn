@@ -23,7 +23,7 @@ pub(in crate::mcp) const REUSE_CHECKS: Tool = Tool(
 );
 pub(in crate::mcp) const RECORD_CHECKS: Tool = Tool(
     "record_checks",
-    "Run text checks on a version and publish the results with hashes only, never text or inputs. Send text or claim. A new id is recorded with its parents, which must be recorded versions. Repeats add nothing. What can't run here is unverified unless declared.",
+    "Run UTF-8 text checks on a version and publish the results with hashes only, never text or inputs. Send text or claim. A new id is recorded with its parents, which must be recorded versions. Repeats add nothing. What can't run here is unverified unless declared.",
     &[("id", Name), ("conditions", Conditions), ("text", Cursor), ("claim", OptionalName), ("parents", SomeNames(16))],
     true,
 );

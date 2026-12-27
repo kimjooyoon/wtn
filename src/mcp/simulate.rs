@@ -28,21 +28,37 @@ pub(super) fn simulate(
     ledger: &deals::Ledger,
     (actor, granted): (Option<&str>, &access::Granted),
     args: &Value,
-    work: Option<&deals::Work>,
+    work: &deals::Work,
 ) -> Result<Value, String> {
     let who = args["who"].as_str().unwrap();
     let number = |key: &str| args[key].as_i64().unwrap_or(0);
-    let mut texts = Vec::new();
+    use deals::InputState::{Matched, Mismatch, Paid, Pending};
+    let mut sources = Vec::new();
     for id in args["sources"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-        ledger
+        let source = ledger
             .find(id)
-            .filter(|c| c.phase == deals::Phase::Paid && c.by == who && !c.proof.is_empty())
+            .filter(|c| c.phase == deals::Phase::Paid && c.by == who && !c.proof.is_empty() && c.content.is_some())
             .ok_or_else(|| format!("Source {id} requires a paid proof by this maker"))?;
         access::check(ledger, actor, granted, id)?;
-        texts.push(ledger.content(id)?);
+        sources.push((id, source.proof));
     }
-    let mut kept = texts.iter().map(|t| ledger.draft_within(t, work)).collect::<Result<Vec<_>, _>>()?;
-    let mut draft = ledger.draft_within(args["text"].as_str().unwrap(), work)?;
+    let mut checks = deals::InputChecks::with_work(ledger, MOST_JUDGED, work);
+    let mut coverage = |proof: &str| {
+        if sources.iter().any(|(_, paid)| paid.as_str() == proof) {
+            return Paid;
+        }
+        let mut decision = Mismatch;
+        for (id, _) in &sources {
+            match checks.decide(id, proof, true) {
+                hit @ (Matched | Paid) => return hit,
+                Pending => decision = Pending,
+                Mismatch => {}
+            }
+        }
+        decision
+    };
+    let mut reprove = Vec::new();
+    let mut draft = ledger.draft_within(args["text"].as_str().unwrap(), Some(work))?;
     let mut phase = ledger.phase_labels();
     let mut seen = std::collections::HashSet::new();
     let mut sets = BTreeMap::from([("covered", vec![]), ("new", vec![]), ("unmet", vec![]), ("held", vec![])]);
@@ -83,14 +99,23 @@ pub(super) fn simulate(
             continue;
         }
         let order = Order { payer: c.payer, assigned: !c.by.is_empty(), earned };
-        let set = if kept.iter_mut().any(|accepts| accepts(&c.proof) == Some(true)) {
-            covered.push(order);
-            "covered"
-        } else if draft(&c.proof) == Some(true) {
-            new.push(order);
-            "new"
-        } else {
-            "unmet"
+        let set = match coverage(&c.proof) {
+            hit @ (Paid | Matched) => {
+                if hit == Matched {
+                    reprove.push(id);
+                }
+                covered.push(order);
+                "covered"
+            }
+            Pending => {
+                exclude("input_pending");
+                continue;
+            }
+            Mismatch if draft(&c.proof) == Some(true) => {
+                new.push(order);
+                "new"
+            }
+            Mismatch => "unmet",
         };
         sets.get_mut(set).unwrap().push(id);
     }
@@ -100,6 +125,10 @@ pub(super) fn simulate(
     let reuse = outcome(&covered.iter().collect::<Vec<_>>(), again, unit, win);
     let make = outcome(&covered.iter().chain(&new).collect::<Vec<_>>(), number("cost") + again, unit, win);
     let mut result = json!({"who":who,"day":ledger.day,"past_cost":number("past_cost"),"excluded":excluded});
+    if !sources.is_empty() {
+        result["source_reads"] = checks.reads().into();
+        result["reprove"] = json!(reprove);
+    }
     result["gain"] = (make["margin"].as_i64().unwrap() - reuse["margin"].as_i64().unwrap()).into();
     result["reuse"] = reuse;
     result["make"] = make;
