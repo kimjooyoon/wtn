@@ -48,6 +48,30 @@ fn review(buyer: &mut Peer, search: bool) -> Value {
 const ORDER: &str = "offer n.use ann 10 bob\n";
 
 #[test]
+fn buyer_supplied_inputs_do_not_consume_or_replace_an_irrelevant_order() {
+    let dir = market("provided-proof");
+    let path = &dir.0;
+    let want = condition(false, "x");
+    let (products, ledger) = prior(&want, 2, "y");
+    let products = products.replace("wants summary", &format!("has {want} wants summary"));
+    fs::write(path.join(FILES[0]), products).unwrap();
+    fs::write(path.join(FILES[1]), &ledger).unwrap();
+    let saved = snapshot(path);
+    let mut buyer = Peer::open(path, &["--buyer", "ann", "100"], true, None);
+    let row = review(&mut buyer, false);
+    assert_eq!(row["structuredContent"]["offers"], json!([ORDER.trim()]), "{row}");
+    assert_eq!(snapshot(path), saved);
+    let placed = buyer.visit(&links(&row)["review"], Value::Null);
+    assert_eq!(placed["structuredContent"]["buyer_remaining"], 80, "{placed}");
+    drop(buyer);
+    let mut maker = Peer::open(path, &["--as", "bob"], true, None);
+    let next = call(&mut maker, "next", json!({"who":"bob"}));
+    let steps = next["structuredContent"]["instructions"].to_string();
+    assert!(steps.contains("give n.use") && !steps.contains("n.part"), "{next}");
+    assert_eq!(fs::read_to_string(path.join(FILES[1])).unwrap(), format!("{ledger}{ORDER}"));
+}
+
+#[test]
 fn only_a_verified_dependency_allows_review_purchase_and_work_after_restart() {
     let mut counts = [0; 4];
     for modern in [false, true] {
