@@ -376,11 +376,21 @@ impl Market {
             }
             Ok::<_, String>(())
         };
-        validate(ledger, binding.as_deref())?;
+        let pinned = binding.is_some() || ledger.called(need).next().is_some();
         if self.needs.read_versioned()?.1 != needs {
             return Err("catalog changed, review approved sellers again".into());
         }
-        self.deals.add_at(&statements, &deals)?;
+        if pinned {
+            validate(ledger, binding.as_deref())?;
+            self.deals.add_at(&statements, &deals)?;
+        } else {
+            self.deals.add_if(&statements, |current| {
+                if current.called(need).next().is_some() {
+                    return Err("ledger_changed: refresh before submitting another batch".into());
+                }
+                validate(current, None)
+            })?;
+        }
         if let (Some((left, _)), Some(after)) = (budget, remaining) {
             *left = after;
         }
