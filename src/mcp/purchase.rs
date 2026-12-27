@@ -121,13 +121,13 @@ fn outcome(
         if c.payer != who || c.amount != amount {
             return Err("order_mismatch");
         }
+        if c.by != maker || c.proof != proof {
+            return Err("delivery_mismatch");
+        }
         let Some(net) = c.payout() else {
             paid = false;
             continue;
         };
-        if c.by != maker || c.proof != proof {
-            return Err("delivery_mismatch");
-        }
         let row =
             position.as_u64().and_then(|i| usize::try_from(i).ok()).and_then(|i| rows.get(i)).ok_or("missing_row")?;
         let want = [amount, deals::fee(amount), net.sum(), net.free, net.earned, c.since];

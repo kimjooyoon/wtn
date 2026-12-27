@@ -3,6 +3,8 @@ use super::*;
 mod approved_routes;
 #[path = "input_evidence.rs"]
 mod input_evidence;
+#[path = "purchase_terms.rs"]
+mod purchase_terms;
 
 fn call(peer: &mut Peer, tool: &str, args: Value) -> Value {
     let mut meta = peer.root["start"]["params"]["_meta"].clone();
@@ -171,7 +173,12 @@ fn recovery(quote: &Value) -> Value {
 
 #[track_caller]
 fn check(peer: &mut Peer, link: &Value, expect: &str) -> Value {
-    let got = peer.visit(link, Value::Null);
+    checked_page(&peer.visit(link, Value::Null), expect).clone()
+}
+
+#[track_caller]
+fn checked_page<'a>(got: &'a Value, expect: &str) -> &'a Value {
+    assert!(got["isError"] != true, "{got}");
     let page = &got["structuredContent"];
     let p = &page["purchase"];
     assert_eq!(p["payment"], expect, "{got}");
@@ -179,8 +186,9 @@ fn check(peer: &mut Peer, link: &Value, expect: &str) -> Value {
     assert_eq!(p["submission"], "unproven");
     assert_eq!(p["funding"], "unverified");
     assert_eq!(p["retry_payment"], false);
-    assert!(links(&got)["review"].is_null());
-    page.clone()
+    assert!(links(got)["review"].is_null());
+    assert_eq!(links(got)["delivery_batch"].is_object(), expect == "paid");
+    page
 }
 
 fn fixture(dir: &Path, n: usize) {
