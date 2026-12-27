@@ -1,6 +1,8 @@
 use super::*;
 #[path = "admission.rs"]
 mod admission;
+#[path = "allowance.rs"]
+mod allowance;
 #[path = "pin.rs"]
 mod pin;
 #[path = "scan.rs"]

@@ -10,6 +10,7 @@ fn guarded_buy_rechecks_reserve_and_terms_at_commit() {
     fs::write(&ledger, initial).unwrap();
     let run = |calls| session(&dir.0, &["--as", "ann"], calls);
     let quote = run(vec![("quote", json!({"need":"n"}))]);
+    assert!(quote[0]["result"]["_meta"].get("io.github.kimjooyoon/buyerRemaining").is_none());
     let hash = &quote[0]["result"]["structuredContent"]["quote_id"];
     let args = json!({"need":"n","quote_id":hash,"guard":{"cost":5,"stake":5,"reserve":90,"sellers":["bob"]}});
     for (key, value) in [("cost", json!(4)), ("stake", json!(0)), ("sellers", json!(["eve"])), ("reserve", json!(91))] {
@@ -52,15 +53,19 @@ fn buyer_limit_is_shared_across_slots_and_checked_again_on_append() {
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
-    let mut send = |slot: u8, op: &str, args: Value| {
+    let mut request = |slot: u8, op: &str, args: Value, linked: bool| {
         let (method, mut params) = match op {
             "initialize" | "tools/list" | "ping" => (op, json!({})),
             _ => ("tools/call", json!({"name":op,"arguments":args})),
         };
-        params["_meta"] = json!({"io.github.kimjooyoon/session":slot,"io.github.kimjooyoon/links":true,"io.github.kimjooyoon/structuredOnly":true});
+        params["_meta"] = json!({"io.github.kimjooyoon/session":slot,"io.github.kimjooyoon/structuredOnly":true});
+        if linked {
+            params["_meta"]["io.github.kimjooyoon/links"] = true.into();
+        }
         writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})).unwrap();
         serde_json::from_str::<Value>(&output.next().unwrap().unwrap()).unwrap()
     };
+    let mut send = |slot, op: &str, args| request(slot, op, args, true);
     let remaining =
         |response: Value| response["result"]["_meta"]["io.github.kimjooyoon/buyerRemaining"].as_u64().unwrap();
     for slot in [0, 1] {
@@ -99,7 +104,12 @@ fn buyer_limit_is_shared_across_slots_and_checked_again_on_append() {
     assert!(now["result"]["_meta"]["io.github.kimjooyoon/links"]["_links"].get("review").is_none());
     let last = send(1, "buy", buy(2));
     assert_eq!(last["result"]["structuredContent"]["buyer_remaining"], 0, "{last}");
+    let exhausted = send(0, "quotes", query.clone());
+    assert_eq!(exhausted["result"]["structuredContent"]["positions"], page["positions"]);
     assert_eq!(remaining(send(0, "initialize", json!({}))), 0);
+    let plain = request(0, "quotes", query, false);
+    assert_eq!(plain["result"], json!({"content":[],"structuredContent":exhausted["result"]["structuredContent"]}));
+    assert_eq!([remaining(quotes), remaining(now), remaining(exhausted)], [14, 4, 0]);
     drop(input);
     assert!(child.wait().unwrap().success());
 }

@@ -282,6 +282,7 @@ fn every_tool_answers_the_same_in_both_revisions() {
                 steps.push(ask("product_effect", json!({"id":"trial","gives":["it"],"cost":2})));
             }
             "sponsor" => steps.insert(0, ask("reward_queue", json!({}))),
+            "buyer" => steps.insert(5, ask("quotes", json!({"needs":["l"],"compact":true}))),
             _ => {}
         }
         let before = play(&old, &options, &steps, slots, false);
@@ -290,6 +291,12 @@ fn every_tool_answers_the_same_in_both_revisions() {
         for ((step, before), after) in steps.iter().zip(&before[skipped..]).zip(&after[skipped..]) {
             let (Ask(_, name, ..), Some(before), Some(after)) = (step, before, after) else { continue };
             let [mut before, after]: [Value; 2] = [before, after].map(|line| serde_json::from_str(line).unwrap());
+            if process == "buyer" && matches!(*name, "quote" | "quotes") {
+                let result = &before["result"];
+                let left = if *name == "quote" { 40 } else { 30 };
+                assert!(result["structuredContent"].is_object() && result["isError"] != true, "{before}");
+                assert_eq!(result["_meta"]["io.github.kimjooyoon/buyerRemaining"], left, "{name}");
+            }
             for tool in after["result"]["tools"].as_array().into_iter().flatten() {
                 listed.insert(tool["name"].as_str().unwrap().to_string());
             }

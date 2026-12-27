@@ -25,6 +25,7 @@ pub(super) fn dispatch(
     let method = request["method"].as_str();
     const SLOTS: &str = "io.github.kimjooyoon/initializeSlots";
     const NAMES: &str = "io.github.kimjooyoon/toolNames";
+    const REMAINING: &str = "io.github.kimjooyoon/buyerRemaining";
     if let Some(limit) = cache.ledger_limit
         && !(method == Some("tools/call") && matches!(params["name"].as_str(), Some("quote" | "quotes")))
     {
@@ -144,7 +145,8 @@ pub(super) fn dispatch(
             {
                 args["revision"] = "latest".into();
             }
-            let response = if matches!(tool.0, "quote" | "quotes") {
+            let quoting = matches!(tool.0, "quote" | "quotes");
+            let response = if quoting {
                 cache.quotes.payload_as(
                     m,
                     args,
@@ -241,9 +243,12 @@ pub(super) fn dispatch(
                             actor,
                             sponsor,
                         );
+                        if quoting && let Some(left) = cache.buyer_remaining {
+                            meta[REMAINING] = left.into();
+                        }
                         let route = multiplex.then_some(slot);
                         if m.named.pin.is_some()
-                            && matches!(tool.0, "quote" | "quotes")
+                            && quoting
                             && meta[navigation::KEY]["_links"]["review"].is_object()
                             && let Some(who) = actor
                         {
@@ -377,7 +382,7 @@ pub(super) fn dispatch(
         );
     }
     if let Some(remaining) = cache.buyer_remaining {
-        result["_meta"]["io.github.kimjooyoon/buyerRemaining"] = remaining.into();
+        result["_meta"][REMAINING] = remaining.into();
     }
     revision.complete(&mut result);
     let mut response = json!({"jsonrpc":"2.0","id":id});
