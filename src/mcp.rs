@@ -317,7 +317,7 @@ impl RouterCache {
 }
 
 /// Text rules times bytes of the texts that one request may have judged. It ends in about a second at worst.
-const MOST_JUDGED: u64 = 1 << 28;
+const MOST_JUDGED: u64 = market::INPUT_WORK;
 const TOO_MUCH: &str = "too_much_to_judge: nothing was changed. The rules of these orders times the bytes of these texts pass what one request may ask. Ask again with fewer orders, fewer texts or shorter ones.";
 
 fn watch_token(key: &str) -> bool {

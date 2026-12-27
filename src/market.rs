@@ -6,8 +6,13 @@ use deals::{Claim, Ledger, Phase};
 use lines::{Document as _, Store};
 use needs::{Document, Held, Known, Statement};
 
+mod evidence;
 pub(crate) mod grants;
 pub(crate) mod pin;
+mod planning;
+use evidence::Evidence;
+pub(crate) use evidence::INPUT_WORK;
+use planning::{open_offers, open_offers_at};
 
 const START: [(&str, &str); 5] = [
     ("wait WHO", "blocks until WHO has new lines to ask here"),
@@ -294,20 +299,26 @@ impl Market {
         budget: Option<(&mut u64, Option<u64>)>,
     ) -> Result<String, String> {
         let allowance = budget.as_ref().map(|(left, limit)| (**left, *limit));
-        let (order, snapshot) = if let Some(g) = guard.as_ref().filter(|g| g.approved.is_some()) {
-            let (document, needs) = self.needs.read_versioned()?;
-            let (ledger, deals) = self.deals.read_versioned()?;
-            let funding = g.approved.as_ref().map(|approved| Funding {
+        let (document, needs) = self.needs.read_versioned()?;
+        let (ledger, deals) = self.deals.read_versioned()?;
+        let mut evidence = Evidence::new(ledger);
+        if actor.is_some() {
+            evidence.restrict(actor);
+        }
+        let approved_guard = guard.as_ref().filter(|g| g.approved.is_some());
+        let funding = approved_guard.and_then(|g| {
+            g.approved.as_ref().map(|approved| Funding {
                 approved,
                 reserve: g.reserve,
                 allowance: allowance.map(|(left, _)| left),
-            });
-            let order = Order::plan(document, ledger, need, funding)?;
+            })
+        });
+        let order = Order::plan(document, ledger, need, funding, &mut evidence)?;
+        let binding = if let Some(g) = approved_guard {
             let payer = actor.ok_or("buyer required")?;
-            let binding = g.binding(need, payer, allowance, &needs, &deals, self.named.pin.is_some());
-            (order, Some((ledger, needs, deals, binding)))
+            Some(g.binding(need, payer, allowance, &needs, &deals, self.named.pin.is_some()))
         } else {
-            (Order::plan(self.needs.read()?, self.deals.read()?, need, None)?, None)
+            None
         };
         if actor.is_some_and(|who| who != order.payer) {
             return Err("the need belongs to a different payer".into());
@@ -365,15 +376,11 @@ impl Market {
             }
             Ok::<_, String>(())
         };
-        if let Some((ledger, needs, deals, binding)) = snapshot {
-            validate(ledger, Some(&binding))?;
-            if self.needs.read_versioned()?.1 != needs {
-                return Err("catalog changed, review approved sellers again".into());
-            }
-            self.deals.add_at(&statements, &deals)?;
-        } else {
-            self.deals.add_if(&statements, |ledger| validate(ledger, None))?;
+        validate(ledger, binding.as_deref())?;
+        if self.needs.read_versioned()?.1 != needs {
+            return Err("catalog changed, review approved sellers again".into());
         }
+        self.deals.add_at(&statements, &deals)?;
         if let (Some((left, _)), Some(after)) = (budget, remaining) {
             *left = after;
         }
@@ -517,26 +524,31 @@ impl Market {
     }
 
     pub fn next(&mut self, who: &str, shown: usize) -> Result<String, String> {
-        self.next_for(who, shown, false)
+        self.next_for(who, shown, None)
     }
 
     /// As `next`, for one who reads through MCP only: nothing that `read` refuses there is suggested.
-    pub(crate) fn next_guarded(&mut self, who: &str, shown: usize) -> Result<String, String> {
-        self.next_for(who, shown, true)
+    pub(crate) fn next_guarded(&mut self, who: &str, shown: usize, actor: Option<&str>) -> Result<String, String> {
+        self.next_for(who, shown, Some(actor.unwrap_or_default()))
     }
 
-    fn next_for(&mut self, who: &str, shown: usize, is_guarded: bool) -> Result<String, String> {
+    fn next_for(&mut self, who: &str, shown: usize, reader: Option<&str>) -> Result<String, String> {
         if who.is_empty() {
             return Err("next needs a name".into());
         }
         let deals = self.deals.read()?;
         let document = self.needs.ready(["gaps"])?;
         let mut lines = Vec::new();
-        let guard = is_guarded.then_some(&self.named);
-        let _ = Actions { guard, ..Actions::new(deals, document) }.for_agent(who, shown, None, |line| {
-            lines.push(line);
-            ControlFlow::Continue(())
-        });
+        let guard = reader.map(|_| &self.named);
+        let _ = Actions { guard, reader: reader.map(Into::into), ..Actions::new(deals, document) }.for_agent(
+            who,
+            shown,
+            None,
+            |line| {
+                lines.push(line);
+                ControlFlow::Continue(())
+            },
+        );
         for gap in document.gaps(5, 1).missing {
             let (thing, people) = (gap.thing, gap.people);
             lines.push(format!(
@@ -557,11 +569,12 @@ pub(crate) struct Actions<'a> {
     hints: HashMap<lines::Name, Option<String>>,
     /// Set if a text is shown only to those who may read it.
     guard: Option<&'a grants::Named>,
+    reader: Option<lines::Name>,
 }
 
 impl<'a> Actions<'a> {
     pub(crate) fn new(deals: &'a Ledger, needs: &'a Document) -> Self {
-        Self { deals, needs, hints: HashMap::new(), guard: None }
+        Self { deals, needs, hints: HashMap::new(), guard: None, reader: None }
     }
 
     /// The orders of `who` that name no maker, though a product that takes something they have is meant.
@@ -605,7 +618,14 @@ impl<'a> Actions<'a> {
         let deals = self.deals;
         let mut payers = HashSet::new();
         let mut count = 0;
-        for (_, claim) in deals.proof_offers("", false, u64::MAX).take(limit) {
+        let specific = |id: &str| {
+            id.contains('.')
+                && self.needs.get(parts(id).1, |p, _| p.takes.iter().any(|s| deals::is_proof(s))) == Some(true)
+        };
+        for (id, claim) in deals.proof_offers("", false, u64::MAX).take(limit) {
+            if specific(&id) {
+                return Default::default();
+            }
             payers.insert(claim.payer);
             count += 1;
         }
@@ -618,6 +638,7 @@ impl<'a> Actions<'a> {
                     && !deals.judges.contains(who)
                     && deals.list(&format!("in {who}"), "").next().is_none()
                     && deals::todo(deals, who).next().is_none()
+                    && !deals.proof_offers(who, true, u64::MAX).take(limit).any(|(id, _)| specific(&id))
                     && ((fresh && count == limit)
                         || (deals.bought(who).next().is_none() && self.personal_needs(who).next().is_none()))
             })
@@ -682,6 +703,10 @@ impl<'a> Actions<'a> {
         let todo = deals::todo(deals, who);
         let told = notifications.unwrap_or_default();
         let mut prior = Inputs::default();
+        let mut evidence = Evidence::new(deals);
+        if let Some(reader) = &self.reader {
+            evidence.restrict(Some(reader));
+        }
         let mut granted = self.guard.map(|named| grants::Granted::new(who, deals, needs, named));
         let line = |(event, why): (String, String)| -> Vec<String> {
             let id = event.split(' ').nth(1).unwrap_or_default();
@@ -704,6 +729,9 @@ impl<'a> Actions<'a> {
                 &[]
             };
             if let Some(done) = done {
+                if let Some(wait) = evidence.pending(id, who, inputs, &mut granted) {
+                    return vec![wait];
+                }
                 let inputs = inputs.iter().filter_map(|(thing, input)| Some((thing, input.as_ref()?)));
                 if let Some((thing, (from, input))) =
                     inputs.clone().find(|(_, (_, input))| input.phase == Phase::Offered)
@@ -794,11 +822,16 @@ impl<'a> Actions<'a> {
         for (id, claim) in deals.ranked_proof_offers(who).take(shown) {
             ranked += 1;
             assigned += usize::from(claim.by == who);
-            if let Some(granted) = &mut parts_shown
-                && id.contains('.')
-            {
+            if id.contains('.') {
                 let taken = Claim { by: who.into(), ..deals.find(&id).unwrap_or_default() };
-                for (thing, input) in Inputs::default().resolve(needs, deals, &id, &taken) {
+                let mut sources = Inputs::default();
+                let inputs = sources.resolve(needs, deals, &id, &taken);
+                if let Some(wait) = evidence.pending(&id, who, inputs, &mut parts_shown) {
+                    emit(wait)?;
+                    continue;
+                }
+                for (thing, input) in inputs {
+                    let Some(granted) = &mut parts_shown else { break };
                     let Some((from, input)) = input else { continue };
                     if input.content.is_some() {
                         emit(match input.by == who || granted.has(from) == Ok(true) {
@@ -812,6 +845,15 @@ impl<'a> Actions<'a> {
         }
         if notifications.is_some() && ranked == shown {
             for (id, claim) in deals.proof_offers(who, true, u64::MAX).skip(assigned) {
+                if id.contains('.') {
+                    let taken = Claim { by: who.into(), ..deals.find(&id).unwrap_or_default() };
+                    let mut sources = Inputs::default();
+                    let inputs = sources.resolve(needs, deals, &id, &taken);
+                    if let Some(wait) = evidence.pending(&id, who, inputs, &mut parts_shown) {
+                        emit(wait)?;
+                        continue;
+                    }
+                }
                 emit(self.proof_line(&id, who, &claim, told))?;
             }
         }
@@ -840,7 +882,7 @@ impl<'a> Actions<'a> {
                     waits.push(format!("# {need} has to wait: {why}"));
                 }
             };
-            let offers = match open_offers(needs, deals, &need, &known, &cancelled) {
+            let offers = match open_offers(needs, deals, &need, &known, &cancelled, &mut evidence) {
                 Ok(offers) => offers,
                 Err(why) => {
                     waiting(&mut waits, why);
@@ -1100,8 +1142,14 @@ struct Order {
 }
 
 impl Order {
-    fn plan(document: &Document, deals: &Ledger, need: &str, funding: Option<Funding<'_>>) -> Result<Self, String> {
-        let Some(funding) = funding else { return Self::route(document, deals, need, None) };
+    fn plan(
+        document: &Document,
+        deals: &Ledger,
+        need: &str,
+        funding: Option<Funding<'_>>,
+        evidence: &mut Evidence<'_>,
+    ) -> Result<Self, String> {
+        let Some(funding) = funding else { return Self::route(document, deals, need, None, evidence) };
         let mut search = Search {
             approved: funding.approved,
             products: HashMap::new(),
@@ -1109,7 +1157,7 @@ impl Order {
             checked: RefCell::new(SellerChecks::new(deals)),
             visits: Default::default(),
         };
-        let mut first = Self::route(document, deals, need, Some(&search))?;
+        let mut first = Self::route(document, deals, need, Some(&search), evidence)?;
         let available =
             has(deals, &first.payer).saturating_sub(funding.reserve).min(funding.allowance.unwrap_or(u64::MAX));
         let fits = |price: &Price| {
@@ -1128,7 +1176,7 @@ impl Order {
         for i in 0..Search::ALTERNATIVES {
             let Some(excluded) = pending.get(i) else { break };
             search.excluded = *excluded;
-            let mut order = match Self::route(document, deals, need, Some(&search)) {
+            let mut order = match Self::route(document, deals, need, Some(&search), evidence) {
                 Ok(order) => order,
                 Err(e) if e == INCOMPLETE => return Err(e),
                 Err(_) => continue,
@@ -1143,14 +1191,20 @@ impl Order {
         Ok(best.unwrap_or(first))
     }
 
-    fn route(document: &Document, deals: &Ledger, need: &str, search: Option<&Search<'_>>) -> Result<Self, String> {
+    fn route(
+        document: &Document,
+        deals: &Ledger,
+        need: &str,
+        search: Option<&Search<'_>>,
+        evidence: &mut Evidence<'_>,
+    ) -> Result<Self, String> {
         let hint = |error: String| {
             let is_need =
                 !need.contains(' ') && !["not a need", "nothing is called"].iter().any(|why| error.contains(why));
             let more = "; first say `need NAME by WHO wants THING liked=N`, then buy NAME";
             error + if is_need { "" } else { more }
         };
-        let planned = open_offers_at(document, deals, need, &Known::default(), &HashSet::new(), 0, search);
+        let planned = open_offers_at(document, deals, need, &Known::default(), &HashSet::new(), (0, search), evidence);
         if search.is_some_and(|s| s.visits.get() > Search::MAX) {
             return Err(INCOMPLETE.into());
         }
@@ -1296,7 +1350,8 @@ impl Quote {
         funding: Option<Funding<'_>>,
     ) -> Result<Self, String> {
         let deals = sellers.ledger;
-        let Order { offers, payer, price, stable_from } = Order::plan(document, deals, need, funding)?;
+        let Order { offers, payer, price, stable_from } =
+            Order::plan(document, deals, need, funding, &mut sellers.evidence)?;
         let purse = deals.purse(&deals::Place::Person(payer.as_str().into()));
         let balance = purse.sum();
         let refused = price.refused(deals, &offers, &payer, balance);
@@ -1595,104 +1650,6 @@ fn sources(needs: &Document, id: &str) -> String {
     if names.is_empty() { names } else { format!(" from{names}") }
 }
 
-struct Dependency {
-    takes: std::ops::Range<usize>,
-    gives: std::ops::Range<usize>,
-}
-
-#[derive(Default)]
-struct Supply {
-    all: Held,
-    dependent: Vec<Dependency>,
-}
-
-impl Supply {
-    fn supported(&self, has: &[&str]) -> Held {
-        let held = &self.all;
-        let mut live = vec![true; held.gives.len()];
-        let mut waiting = HashMap::<&str, Vec<usize>>::new();
-        let mut remaining = Vec::with_capacity(self.dependent.len());
-        for (i, dep) in self.dependent.iter().enumerate() {
-            live[dep.gives.clone()].fill(false);
-            remaining.push(dep.takes.len());
-            for item in &held.takes[dep.takes.clone()] {
-                waiting.entry(item).or_default().push(i);
-            }
-        }
-        let mut ready = has.to_vec();
-        for (item, &available) in held.gives.iter().zip(&live) {
-            if available {
-                ready.push(item);
-            }
-        }
-        while let Some(item) = ready.pop() {
-            if let Some(users) = waiting.remove(item) {
-                for i in users {
-                    remaining[i] -= 1;
-                    if remaining[i] == 0 {
-                        for j in self.dependent[i].gives.clone() {
-                            live[j] = true;
-                            ready.push(&held.gives[j]);
-                        }
-                    }
-                }
-            }
-        }
-        let gives = held.gives.iter().zip(live).filter(|(_, keep)| *keep).map(|(item, _)| item.clone()).collect();
-        Held { gives, cost: held.cost, ..Held::default() }
-    }
-}
-
-fn held(document: &Document, deals: &Ledger, need: &str) -> Result<(Supply, HashSet<String>), String> {
-    let (mut supply, mut last) = (Supply::default(), HashMap::new());
-    let Some((payer, every)) = document.get(need, |need, _| (need.by.to_string(), need.every)) else {
-        return Ok(Default::default());
-    };
-    for (id, claim) in deals.called(need) {
-        if claim.payer != payer {
-            continue;
-        }
-        let (wanted, product) = parts(&id);
-        if let Some((stem, _)) = id.rsplit_once('.')
-            && stem != wanted
-            && (stem == need
-                || (wanted == need && document.get(stem, |s, _| s.kind == "need" && s.by == payer) == Some(true)))
-        {
-            return Err(format!("ambiguous legacy order {id} for {stem} or {wanted}"));
-        }
-        if wanted != need {
-            continue;
-        }
-        let is_new = every.is_none_or(|days| deals.day < claim.offered + days);
-        let counts = match claim.phase {
-            Phase::Offered | Phase::Funding | Phase::Disputed => true,
-            Phase::Open | Phase::Paid => is_new,
-            _ => false,
-        };
-        last.entry(product.to_string()).or_insert(claim.phase);
-        if !counts {
-            continue;
-        }
-        document.get(product, |product, _| {
-            if product.kind == "product" && product.by == claim.by {
-                let held = &mut supply.all;
-                let first = held.gives.len();
-                held.gives.extend(owned(&product.gives));
-                held.cost += product.cost.unwrap_or(0).max(deals::least());
-                if claim.phase != Phase::Paid && !product.takes.is_empty() {
-                    let start = held.takes.len();
-                    held.takes.extend(owned(&product.takes));
-                    supply
-                        .dependent
-                        .push(Dependency { takes: start..held.takes.len(), gives: first..held.gives.len() });
-                }
-            }
-        });
-    }
-    last.retain(|_, phase| *phase == Phase::Cancelled);
-    Ok((supply, last.into_keys().collect()))
-}
-
 fn proof<'a>(deals: &Ledger, product: &Statement<'a>) -> Option<&'a str> {
     match product.gives[..] {
         [thing] if deals::is_proof(thing) => deals.proof(thing).ok(),
@@ -1767,12 +1724,17 @@ fn short_bonds(offers: &[String], deals: &Ledger) -> Vec<String> {
 
 pub(crate) struct SellerChecks<'a> {
     ledger: &'a Ledger,
+    evidence: Evidence<'a>,
     checked: HashMap<lines::Name, String>,
 }
 
 impl<'a> SellerChecks<'a> {
     pub(crate) fn new(ledger: &'a Ledger) -> Self {
-        Self { ledger, checked: HashMap::new() }
+        Self { ledger, evidence: Evidence::new(ledger), checked: HashMap::new() }
+    }
+
+    pub(crate) fn restrict(&mut self, actor: Option<&str>) {
+        self.evidence.restrict(actor);
     }
 
     fn for_offer(&mut self, offer: &str) -> String {
@@ -1794,155 +1756,6 @@ impl<'a> SellerChecks<'a> {
         self.checked.insert(maker.into(), text.clone());
         text
     }
-}
-
-fn open_offers(
-    document: &Document,
-    deals: &Ledger,
-    need: &str,
-    known: &Known,
-    cancelled: &HashSet<(String, String)>,
-) -> Result<Vec<String>, String> {
-    open_offers_at(document, deals, need, known, cancelled, 0, None).map(|o| o.0)
-}
-
-fn open_offers_at(
-    document: &Document,
-    deals: &Ledger,
-    need: &str,
-    known: &Known,
-    cancelled: &HashSet<(String, String)>,
-    minimum: u32,
-    search: Option<&Search<'_>>,
-) -> Result<(Vec<String>, Option<u64>), String> {
-    let (buyer, budget) = document.get(need, |need, _| (need.by.to_string(), need.budget)).unwrap_or_default();
-    let offer = |product: &Statement| {
-        let cost = product.cost.unwrap_or(0).max(deals::least());
-        let proof = proof(deals, product).unwrap_or_default();
-        let mut digits = itoa::Buffer::new();
-        let cost = digits.format(cost);
-        let mut line = String::with_capacity(
-            11 + need.len() + product.name.len() + buyer.len() + cost.len() + product.by.len() + proof.len(),
-        );
-        line.push_str("offer ");
-        line.push_str(need);
-        line.push('.');
-        let prefix = line.len();
-        let explicit = round_prefix(need).is_some();
-        for round in 0u64.. {
-            line.truncate(prefix);
-            if explicit || round != 0 {
-                line.push_str(itoa::Buffer::new().format(round));
-                if document.get(&line["offer ".len()..], |s, _| s.kind == "need") == Some(true) {
-                    continue;
-                }
-                line.push('.');
-            }
-            line.push_str(product.name);
-            if !deals.has(&line["offer ".len()..]) {
-                break;
-            }
-        }
-        for word in [buyer.as_str(), cost, product.by, proof] {
-            if !word.is_empty() {
-                line.push(' ');
-                line.push_str(word);
-            }
-        }
-        line
-    };
-    let praise = |product: &Statement, enough| praise(document, deals, product, enough).map(|(score, _)| score);
-    let plan = |held: &Held, gone: &HashSet<String>| {
-        let (failed, poor) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
-        let can_take = |product: &Statement| {
-            if search.is_some_and(|s| !s.allows(product.by, product.name)) {
-                return false;
-            }
-            let bond = deals::bond(product.cost.unwrap_or(0).max(deals::least()));
-            let has = has(deals, product.by);
-            if has < bond && proof(deals, product).is_none() {
-                let mut poor = poor.borrow_mut();
-                if poor.len() < POOR {
-                    poor.push(format!("# {}: {} needs {bond} for the bond, and has {has}", product.name, product.by));
-                }
-                return false;
-            }
-            if gone.contains(product.name)
-                || (!cancelled.is_empty() && cancelled.contains(&(product.by.into(), product.name.into())))
-            {
-                return false;
-            }
-            let has_failed = has_failed(deals, product, &buyer);
-            if let Some(phase) = has_failed {
-                failed.borrow_mut().push(match phase {
-                    Phase::Refuted => format!("# {}: {buyer} won the last dispute about it", product.name),
-                    _ => format!(
-                        "# {}: the last order of {buyer} came to nothing; to try again: add {}",
-                        product.name,
-                        offer(product)
-                    ),
-                });
-            }
-            has_failed.is_none()
-        };
-        let own = Known::default();
-        let mut raw_cost = 0u64;
-        let order = needs::priced_offers_scoped(
-            document,
-            need,
-            (held, if gone.is_empty() { known } else { &own }),
-            can_take,
-            praise,
-            (minimum, deals::is_proof),
-            |product, _, cost| {
-                raw_cost += cost;
-                offer(product)
-            },
-        );
-        let failed = failed.into_inner();
-        let poor = poor.into_inner();
-        let order = order
-            .map_err(|error| [error].into_iter().chain(failed.clone()).chain(poor).collect::<Vec<_>>().join(" "))?;
-        Ok::<_, String>((order.lines, failed, order.stable_from, raw_cost))
-    };
-    let (supply, gone) = held(document, deals, need)?;
-    let held = &supply.all;
-    let plan = |held: &Held| {
-        plan(held, &gone).or_else(|error| if gone.is_empty() { Err(error) } else { plan(held, &HashSet::new()) })
-    };
-    let mut best = plan(held);
-    if !held.takes.is_empty()
-        && !best.as_ref().is_ok_and(|best| best.3 == 0)
-        && let Some(supported) = document.get(need, |need, _| supply.supported(&need.has))
-        && let Ok(anew) = plan(&supported)
-        && best.as_ref().map_or(true, |best| anew.3 < best.3)
-    {
-        best = Ok(anew);
-    }
-    let (mut open, failed, stable_from, _) = best?;
-    let comes_back = document.get(need, |need, _| need.every.is_some()) == Some(true);
-    open.retain(|line| line.starts_with("offer ") || line.starts_with("# add "));
-    open.extend(failed.into_iter().filter(|why| why.contains(": add ")));
-    if let Some(limit) = budget {
-        let total = u128::from(held.cost) + u128::from(Price::of(&open).cost);
-        if total > u128::from(limit) {
-            if minimum == 0
-                && deals::least() > 1
-                && let Ok(alternative) =
-                    open_offers_at(document, deals, need, known, cancelled, deals::least() as u32, search)
-            {
-                return Ok(alternative);
-            }
-            return Err(format!("this costs {total}, and {buyer} has {limit} for it"));
-        }
-    }
-    if comes_back
-        && let Some(offer) = open.iter().find(|offer| offer.starts_with("offer ") && offer.split(' ').count() > 5)
-    {
-        let thing = offer.rsplit(' ').next().unwrap_or_default();
-        return Err(format!("what meets {thing} once does so for ever, and everybody can read it then"));
-    }
-    Ok((open, if minimum == 0 { stable_from } else { None }))
 }
 
 #[cfg(test)]

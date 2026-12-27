@@ -145,10 +145,11 @@ pub(super) fn dispatch(
                 args["revision"] = "latest".into();
             }
             let response = if matches!(tool.0, "quote" | "quotes") {
-                cache.quotes.payload(
+                cache.quotes.payload_as(
                     m,
                     args,
                     sessions.len(),
+                    actor,
                     actor.zip(cache.buyer_remaining.as_mut()).map(|(who, left)| (who, left, cache.ledger_limit)),
                 )
             } else if tool.0 == "phase_changes" {

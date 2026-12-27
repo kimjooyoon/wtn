@@ -1,6 +1,8 @@
 use super::*;
 #[path = "approved_routes.rs"]
 mod approved_routes;
+#[path = "input_evidence.rs"]
+mod input_evidence;
 
 fn call(peer: &mut Peer, tool: &str, args: Value) -> Value {
     let mut meta = peer.root["start"]["params"]["_meta"].clone();

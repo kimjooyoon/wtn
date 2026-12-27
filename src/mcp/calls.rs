@@ -213,7 +213,9 @@ impl Tool {
             }
             "want_many" | "want_groups" => want_many(m, actor.ok_or("read-only session")?, args),
             "give_many" | "reuse_many" => give_many(m, actor.ok_or("read-only session")?, args),
-            "next" => Ok(json!({"instructions":m.next_guarded(first,market::SHOWN)?.lines().collect::<Vec<_>>()})),
+            "next" => {
+                Ok(json!({"instructions":m.next_guarded(first,market::SHOWN,actor)?.lines().collect::<Vec<_>>()}))
+            }
             "buy" => {
                 let guard = args
                     .get("guard")

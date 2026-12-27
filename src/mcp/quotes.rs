@@ -16,6 +16,7 @@ type PackedQuote = Result<Box<str>, Box<str>>;
 
 #[derive(Default)]
 pub(super) struct Quotes {
+    reader: Option<lines::Name>,
     scope: Option<Box<str>>,
     needs: String,
     deals: String,
@@ -70,11 +71,23 @@ impl Quotes {
         self.payload(m, args, slots, None).map(|v| serde_json::to_value(v).unwrap())
     }
 
+    #[cfg(test)]
     pub(super) fn payload(
         &mut self,
         m: &mut Market,
         args: &Value,
         slots: usize,
+        buyer: Option<(&str, &mut u64, Option<u64>)>,
+    ) -> Result<Payload, String> {
+        self.payload_as(m, args, slots, buyer.as_ref().map(|v| v.0), buyer)
+    }
+
+    pub(super) fn payload_as(
+        &mut self,
+        m: &mut Market,
+        args: &Value,
+        slots: usize,
+        reader: Option<&str>,
         buyer: Option<(&str, &mut u64, Option<u64>)>,
     ) -> Result<Payload, String> {
         let (doc, needs) = m.needs.read_versioned()?;
@@ -108,14 +121,15 @@ impl Quotes {
             deals::hash(&serde_json::to_vec(&(buyer, limit, pick, pinned.then(pinned_review))).unwrap())
                 .into_boxed_str()
         });
-        if self.needs != needs || self.deals != deals || self.scope != scope {
-            *self = Self { scope, needs, deals, ..Self::default() };
+        if self.needs != needs || self.deals != deals || self.scope != scope || self.reader.as_deref() != reader {
+            *self = Self { scope, needs, deals, reader: reader.map(Into::into), ..Self::default() };
         }
         let mut fields = Value::Null;
         let check = args["needs"].get("check").and_then(Value::as_str);
         if check.is_some() || args["shared"] == true {
-            let snapshot =
-                deals::hash(&serde_json::to_vec(&("quote-snapshot-v1", &self.needs, &self.deals, buyer)).unwrap());
+            let snapshot = deals::hash(
+                &serde_json::to_vec(&("quote-snapshot-v2", &self.needs, &self.deals, buyer, reader)).unwrap(),
+            );
             if let Some(token) = check {
                 return Ok(Payload::Plain(if token == snapshot {
                     json!({"valid":true,"snapshot":snapshot})
@@ -127,7 +141,7 @@ impl Quotes {
         }
         if let Some(since) = args["since"].as_str() {
             let version = if args["factor"] == true { "factored-quotes-v1" } else { "quotes-v1" };
-            let key = (version, &self.needs, &self.deals, buyer, &args["needs"], args["compact"] == true);
+            let key = (version, &self.needs, &self.deals, buyer, reader, &args["needs"], args["compact"] == true);
             let revision = if let Some(scope) = &self.scope {
                 deals::hash(&serde_json::to_vec(&("approved-v2", key, scope)).unwrap())
             } else if let Some(pick) = pick {
@@ -152,6 +166,7 @@ impl Quotes {
         self.picked = None;
         let capacity = 8192 * slots.min(16);
         let mut overflow = false;
+        let mut pending = false;
         let batch = args["needs"].as_array().is_some_and(|ids| {
             args["compact"] == true || ids.len() == 1 || ids.windows(2).any(|pair| pair[0] != pair[1])
         });
@@ -159,6 +174,7 @@ impl Quotes {
         type Plans = Vec<(usize, market::QuoteTemplate)>;
         let mut plans = Plans::new();
         let mut sellers = market::SellerChecks::new(ledger);
+        sellers.restrict(reader);
         let mut joined = String::new();
         let source = |id: &str, index: usize, q: market::Quote, plans: &mut Plans, joined: &mut String| {
             if !share {
@@ -249,6 +265,12 @@ impl Quotes {
                 return Ok(q);
             }
             let reply = market::Quote::plan_with(doc, &mut sellers, id, funding);
+            if let Err(why) = &reply
+                && why.starts_with("input_pending ")
+            {
+                pending = true;
+                return Err(why.clone());
+            }
             let packed = reply
                 .as_ref()
                 .map(|q| {
@@ -335,6 +357,7 @@ impl Quotes {
                     answer["guard"] = serde_json::to_value(guard).unwrap();
                 }
                 if (overflow || items.len() >= 32)
+                    && !pending
                     && let Payload::Plain(answer) = &result
                 {
                     let key = pick_key();

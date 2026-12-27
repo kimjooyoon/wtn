@@ -136,6 +136,12 @@ pub(super) fn pick_quote(
         let q = &row.0;
         if q.get("error").is_some() {
             errors += 1;
+            if fields.get("blocked_input").is_none()
+                && let Some((reason @ ("input_pending" | "input_mismatch"), order)) =
+                    q["error"].as_str().and_then(|s| s.split_once(' '))
+            {
+                fields["blocked_input"] = json!({"need":q["id"], "reason":reason, "order":order});
+            }
             continue;
         }
         let cost = q["cost"].as_u64().unwrap();
