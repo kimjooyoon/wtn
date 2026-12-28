@@ -6,6 +6,8 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
+#[path = "discovery.rs"]
+pub(super) mod discovery;
 #[path = "probe.rs"]
 mod probe;
 #[cfg(test)]
@@ -149,8 +151,7 @@ impl Scheme {
         witness::derive(self, host, ledger, &bytes)
     }
 
-    fn next(&self, plan: &Plan, host: &Attestation, bank: &mut Book<'_>) -> Option<Result<Pending, Decision>> {
-        let (ledger, revision, bytes) = bank.snapshot()?;
+    fn funded<'a>(&self, ledger: &Ledger, bytes: &'a str, host: &Attestation) -> Option<(&'a str, u64)> {
         let (prefix, tail) = bytes.split_at_checked(host.opening_bytes)?;
         if !prefix.ends_with('\n') || host.opening != hash(prefix.as_bytes()) {
             return None;
@@ -164,6 +165,13 @@ impl Scheme {
         if *from != self.funder || *to != self.reserve || !given(ledger, id, from, to, amount) || self.limit > net {
             return None;
         }
+        Some((tail, net))
+    }
+
+    fn next(&self, plan: &Plan, host: &Attestation, bank: &mut Book<'_>) -> Option<Result<Pending, Decision>> {
+        let (ledger, revision, bytes) = bank.snapshot()?;
+        let (tail, net) = self.funded(ledger, &bytes, host)?;
+        let to = self.reserve.as_str();
         let mut paid = 0u64;
         let mut awards = plan.payments.iter();
         for line in tail.split_inclusive('\n') {

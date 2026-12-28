@@ -990,7 +990,8 @@ fn shapes() -> Value {
         ["wtn-credit","credit","CASE/NAME-N"],
         ["wtn-credit","replay","[COMMIT]","[SPONSOR_KEY]"],
         ["wtn-credit","open","SEASON","BUDGET","CREDIT"],
-        ["wtn-credit","effects"]],
+        ["wtn-credit","effects"],
+        ["wtn-credit","discovery"]],
         "env":{"LINES_KEYS":"private keys, else ~/.config/lines; never in a repository"},"credits_are":MEANING})
 }
 
@@ -1008,6 +1009,7 @@ fn run() -> Result<Value> {
         ["replay", commit, sponsor] => replay(commit, Some(sponsor)),
         ["open", season, budget, credit] => open(season, budget, credit),
         ["effects"] => effects::isolated().ok_or_else(|| "effect_held".into()),
+        ["discovery"] => effects::discovery::isolated().ok_or_else(|| "discovery_held".into()),
         _ => Ok(shapes()),
     }
 }
