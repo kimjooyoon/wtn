@@ -17,6 +17,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Output, St
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use deals::{Ledger, Place};
+#[path = "wtn-credit/effects.rs"]
+mod effects;
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use lines::Store;
 use serde::{Deserialize, Serialize};
@@ -987,7 +989,8 @@ fn shapes() -> Value {
         ["wtn-credit","check","BASE","[COMMIT]","[SPONSOR_KEY]"],
         ["wtn-credit","credit","CASE/NAME-N"],
         ["wtn-credit","replay","[COMMIT]","[SPONSOR_KEY]"],
-        ["wtn-credit","open","SEASON","BUDGET","CREDIT"]],
+        ["wtn-credit","open","SEASON","BUDGET","CREDIT"],
+        ["wtn-credit","effects"]],
         "env":{"LINES_KEYS":"private keys, else ~/.config/lines; never in a repository"},"credits_are":MEANING})
 }
 
@@ -1004,6 +1007,7 @@ fn run() -> Result<Value> {
         ["replay", commit] => replay(commit, None),
         ["replay", commit, sponsor] => replay(commit, Some(sponsor)),
         ["open", season, budget, credit] => open(season, budget, credit),
+        ["effects"] => effects::isolated().ok_or_else(|| "effect_held".into()),
         _ => Ok(shapes()),
     }
 }
