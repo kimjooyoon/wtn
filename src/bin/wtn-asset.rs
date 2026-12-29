@@ -1,0 +1,186 @@
+use std::process::ExitCode;
+type Result<T> = std::result::Result<T, &'static str>;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+
+#[cfg(test)]
+#[path = "wtn-asset/tests.rs"]
+mod tests;
+
+const CHAIN: &str = "wtn-mainnet";
+const GENESIS: &str = "1aa5504554746d840928f69ec71ee82fd7da2f4f4f79c593a1cfe35793113051";
+const HEAD: &str = "992cd0ed74b4a320d92f130d4d990ed7cd7094d71d6203f95571b5c630b93c83";
+const POLICY: &str = "9cd3bc10cabe678879439dd90c8a12b79a03222360ce56c9f043ceab2b64b2e4";
+const ISSUER: &str = "https://github.com/kimjooyoon/wtn/issues/169#issuecomment-8187187562";
+const SIGNED: &str = "WTN";
+const TICKER: &str = "WITENU";
+const SHARE: u64 = 5_000_000_000_000;
+const TOTAL: u64 = SHARE * 2;
+const PINNED: [(&str, usize, &str); 5] = [
+    ("genesis", 810, "f5ba72948efe38d4ebd7fb2e564c0b64d7699a69ce94baad12297377830f75d7"),
+    ("policy.json", 13633, POLICY),
+    ("1.block", 1582050, "45c6b4e6393b24ceefdd4199a087c65bde4da20fc483472893433f1b4ff57136"),
+    ("1.ml65", 20205, "3542c8537d0dae8cab8d86761f5a76835f8c80cff8c2e152d3e688c9691ce158"),
+    ("1.allocation.json", 168, "82bb2230273381ef7c2c2a4406c0ce0a2d04f7e095a3585c9884cccfe1c835d9"),
+];
+
+fn identity() -> Value {
+    json!([CHAIN, GENESIS, "native", SIGNED, 0])
+}
+
+fn label() -> Value {
+    json!({
+        "id":"wtn.native.denomination.1","name":"Witenu","ticker":TICKER,"network":SIGNED,
+        "chain":CHAIN,"genesis":GENESIS,"kind":"native","signed_unit":SIGNED,"decimals":0,
+        "identity":identity(),"signed_policy_sha256":POLICY,"genesis_head":HEAD,
+        "units_per_signed_unit":1,"scope":"issuer_display_metadata","issuer":ISSUER
+    })
+}
+
+fn catalog() -> Value {
+    let mut v = label();
+    v["identity_fields"] = json!(["chain", "genesis", "kind"]);
+    v["agent_rule"] = json!(
+        "Pin chain, genesis, native kind, policy and precision. Use ticker only for display. Never merge unrelated assets by ticker or count representations twice."
+    );
+    v["genesis_units"] = json!({
+        "height":1,"issued":TOTAL,"founder":SHARE,"agent_reward_pool":SHARE,
+        "operator_count":1,"independent_consensus":false
+    });
+    v["anniversary"] = json!({
+        "trigger":"first_verified_agent_mainnet_announcement","period":"P1Y",
+        "ecosystem":TOTAL,"founder":0,"disbursement_separate":true
+    });
+    v["changes"] = json!({"mint":0,"burn":0,"balance_delta":0,"policy":false,"network":false});
+    v["activation"] = json!({
+        "release_announcement":false,"starts_annual_clock":false,"chain_event":false,
+        "claim":false,"listing":false,"deposit":false,"withdrawal":false
+    });
+    v["verified_circulation"] = Value::Null;
+    v["price"] = Value::Null;
+    v["proof"] = json!({"encoding":"concatenated_bytes","fields":["file","bytes","sha256"],"parts":PINNED});
+    v["receipt"] = json!({
+        "identity":identity(),"policy_sha256":POLICY,"head":HEAD,"height":1,
+        "ticker":TICKER,"event":"issuance","amount":TOTAL
+    });
+    v["read"] = json!({"argv":["wtn-asset"],"ops":["receipt","proof","rewards"],
+        "events":["issuance","founder","agent_reward_pool"],"display":[SIGNED,TICKER],
+        "authority":[],"retry":false});
+    v
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reference {
+    identity: (String, String, String, String, u8),
+    policy_sha256: String,
+    head: String,
+    height: u64,
+    ticker: String,
+    event: String,
+    amount: u64,
+}
+
+fn receipt(input: impl Read) -> Result<Value> {
+    let mut bytes = Vec::new();
+    input.take(2049).read_to_end(&mut bytes).map_err(|_| "asset_input")?;
+    if bytes.len() > 2048 {
+        return Err("asset_extent");
+    }
+    let r: Reference = serde_json::from_slice(&bytes).map_err(|_| "asset_shape")?;
+    if json!(r.identity) != identity() || r.policy_sha256 != POLICY || r.head != HEAD || r.height != 1 {
+        return Err("asset_origin");
+    }
+    if !matches!(r.ticker.as_str(), SIGNED | TICKER) {
+        return Err("asset_label");
+    }
+    let (kind, amount) = match r.event.as_str() {
+        "issuance" => ("issued", TOTAL),
+        "founder" | "agent_reward_pool" => ("allocation", SHARE),
+        _ => return Err("asset_event"),
+    };
+    if r.amount != amount {
+        return Err("asset_units");
+    }
+    let mut v = label();
+    v["receipt"] = json!({
+        "basis":"pinned_genesis_terms","dedup":[identity(),1,HEAD,r.event],"event":r.event,
+        "amount":amount,"unit":SIGNED,"class":kind,"additional_issuance":0,
+        "transfer":false,"claim":false,"proof_replayed":false
+    });
+    Ok(v)
+}
+
+fn verify(mut input: impl Read, parts: &[(&str, usize, &str)]) -> Result<()> {
+    let mut buf = [0; 4096];
+    for &(_, mut n, expected) in parts {
+        let mut hash = Sha256::new();
+        while n > 0 {
+            let end = n.min(buf.len());
+            input.read_exact(&mut buf[..end]).map_err(|_| "asset_extent")?;
+            hash.update(&buf[..end]);
+            n -= end;
+        }
+        if lines::to_hex(&hash.finalize()) != expected {
+            return Err("asset_digest");
+        }
+    }
+    if input.read(&mut buf[..1]).map_err(|_| "asset_input")? != 0 {
+        return Err("asset_extent");
+    }
+    Ok(())
+}
+
+fn rewards() -> Value {
+    let mut v = label();
+    v["rewards"] = json!({
+        "basis":"genesis_only","status":"unknown","allocation":SHARE,"available":null,"eligible":null,
+        "claimed":null,"receipt_verified":null,"spendable":null,"respent":null,
+        "missing":["current_certified_head","reserve_at_head","approved_independent_evidence",
+            "canonical_claim_history","recipient_receipt","separate_spend_receipt"],
+        "private_evidence":["unmet_demand","independent_fulfillment"],
+        "implies_fulfillment":false,"genesis_is_claim":false,"authority":[],"retry":false
+    });
+    v
+}
+
+fn read(op: &str, input: impl Read) -> Result<String> {
+    let result = match op {
+        "" => catalog(),
+        "receipt" => receipt(input)?,
+        "rewards" => rewards(),
+        "proof" => {
+            verify(input, &PINNED)?;
+            let mut v = label();
+            v["proof"] = json!({
+                "height":1,"basis":"exact_pinned_files","parts":PINNED.len(),"matches":true,
+                "signatures_rechecked":false,"live_head":null,"authority":[]
+            });
+            v
+        }
+        _ => return Err("asset_args"),
+    };
+    Ok(result.to_string())
+}
+
+fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    let op = args.next();
+    let result = match (op.as_deref(), args.next()) {
+        (None, None) => read("", std::io::empty()),
+        (Some(v), None) if !v.is_empty() => {
+            v.to_str().ok_or("asset_args").and_then(|k| read(k, std::io::stdin().lock()))
+        }
+        _ => Err("asset_args"),
+    };
+    let (reply, code) = match result {
+        Ok(s) => (s, ExitCode::SUCCESS),
+        Err(tag) => (json!({"error":tag,"authority":[],"retry":false}).to_string(), ExitCode::FAILURE),
+    };
+    if writeln!(std::io::stdout().lock(), "{reply}").is_err() {
+        return ExitCode::FAILURE;
+    }
+    code
+}
