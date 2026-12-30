@@ -28,6 +28,7 @@ struct Scheme {
     slots: BTreeMap<u16, [u8; 32]>,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct Attestation {
     jobs: String,
     opening: String,

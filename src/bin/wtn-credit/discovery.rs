@@ -3,6 +3,10 @@ use super::{
     Store, Value, fee, fs, given, hash, json,
 };
 use std::path::PathBuf;
+use std::sync::Arc;
+
+#[path = "review.rs"]
+mod review;
 
 #[path = "discovery_policy.rs"]
 mod policy;
@@ -28,11 +32,13 @@ struct Policy {
     legacy: BTreeMap<String, Origin>,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct Review {
     host: Attestation,
     findings: BTreeMap<[u8; 32], ReviewRow>,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct ReviewRow {
     first: u64,
     independent: String,
@@ -150,8 +156,9 @@ impl Policy {
         (balance.free == 0 && balance.earned == net.checked_sub(prior.spent())?).then_some((prior, revision, net))
     }
 
-    fn attempt(&self, slot: [u8; 32], scope: &Books, authority: Option<&Review>) -> Option<Outcome> {
-        let review = authority?;
+    fn attempt(&self, slot: [u8; 32], scope: &Books, handle: &review::Handle) -> Option<Outcome> {
+        let approved = scope.reviews.read(slot, handle)?;
+        let review = approved.evidence();
         let host = &review.host;
         let funder = self.validate(host)?;
         let row = self.registry.get(&slot)?;
@@ -209,12 +216,13 @@ impl Policy {
         }
     }
 
-    fn assess(&self, slot: [u8; 32], scope: &Books, authority: Option<&Review>) -> Outcome {
-        self.attempt(slot, scope, authority).unwrap_or(Outcome::Hold)
+    fn assess(&self, slot: [u8; 32], scope: &Books, authority: Option<&review::Handle>) -> Outcome {
+        authority.and_then(|handle| self.attempt(slot, scope, handle)).unwrap_or(Outcome::Hold)
     }
 }
 
 struct Books {
+    reviews: review::Current,
     temp: Scratch,
     market: PathBuf,
     bank: PathBuf,
@@ -269,12 +277,24 @@ fn sample() -> Option<(Books, Policy, Review)> {
             .collect(),
         cleared: ["a".into()].into(),
     };
-    Some((Books { temp, market, bank }, policy, Review { host, findings: BTreeMap::from([([9; 32], row)]) }))
+    let books = Books { temp, market, bank, reviews: review::Current::default() };
+    Some((books, policy, Review { host, findings: BTreeMap::from([([9; 32], row)]) }))
 }
 
 pub(crate) fn isolated() -> Option<Value> {
     let (scope, policy, proof) = sample()?;
-    let step = || policy.assess([9; 32], &scope, Some(&proof));
+    let slot = [9; 32];
+    let proof = Arc::new(proof);
+    let first = scope.reviews.admit(slot, proof.clone())?;
+    let opened = scope.reviews.reopen(slot, &first)?;
+    if [&first, &opened].into_iter().any(|h| policy.assess(slot, &scope, Some(h)) != Outcome::Hold) {
+        return None;
+    }
+    let current = scope.reviews.confirm(slot, &opened, proof)?;
+    if policy.assess(slot, &scope, Some(&first)) != Outcome::Hold {
+        return None;
+    }
+    let step = || policy.assess(slot, &scope, Some(&current));
     if step() != Outcome::Discover {
         return None;
     }
