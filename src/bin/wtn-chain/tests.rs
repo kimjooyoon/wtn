@@ -261,6 +261,14 @@ fn every_start_leads_to_every_later_state(name: &str, init: &str) {
     if init == "init-agents" {
         net.deal("pay ann pat 1000\npay ann cy 1000");
         net.block();
+        let node = &net.nodes[0];
+        reserve::tests::synthetic(
+            &pin,
+            &fs::read(node.join("genesis")).unwrap(),
+            &block_bytes(node, 1).unwrap(),
+            &block_bytes(node, 2).unwrap(),
+            &value(call(node, "supply ann", "")),
+        );
     }
     for (i, part) in story().iter().enumerate() {
         // Free tokens are only in a market that granted some.

@@ -12,6 +12,10 @@ macro_rules! mark {
 
 #[path = "wtn-chain/light.rs"]
 mod light;
+#[path = "wtn-asset/origin.rs"]
+mod origin;
+#[path = "wtn-chain/reserve.rs"]
+mod reserve;
 #[path = "wtn-chain/rounds.rs"]
 mod rounds;
 #[cfg(test)]
@@ -42,7 +46,7 @@ const LIMIT: u64 = 4 * 1024 * 1024;
 const LINES: usize = 1 << 14;
 /// As many programs to try, which needs no signature and takes more than a thousand other lines do.
 const CHECKS: usize = 1 << 8;
-const CALLS: [&str; 25] = [
+const CALLS: [&str; 26] = [
     "key",
     "init [--rounds] MARKET PUBLIC_KEY...",
     "init-fixed [--rounds] MARKET PUBLIC_KEY...",
@@ -67,6 +71,7 @@ const CALLS: [&str; 25] = [
     "learn",
     "trail HEIGHT",
     "follow GENESIS",
+    "reserve-at HEIGHT EXPECTED_HEAD",
     "judge GENESIS",
 ];
 
@@ -801,9 +806,13 @@ fn run(node: &Path, args: &[String], (input, output): Io) -> Result<String> {
     if node == Path::new("-") {
         return match args {
             [_, pin] if command == "follow" => Ok(light::follow(pin, input)?.to_string()),
+            [_, height, head] if command == "reserve-at" => reserve::read(height, head, input),
             [_, pin] if command == "judge" => Ok(rounds::judge(&bounded(input)?, pin)?.to_string()),
             _ => Err("no_command".into()),
         };
+    }
+    if command == "reserve-at" {
+        return Err("reserve_stdin_only".into());
     }
     if command == "key" && args.len() == 1 {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(node)?;

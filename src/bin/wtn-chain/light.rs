@@ -57,7 +57,7 @@ fn next<T: for<'a> Deserialize<'a>>(input: &mut impl BufRead, limit: u64) -> Res
     Ok(line(input, limit)?.map(|line| serde_json::from_slice(&line)).transpose()?)
 }
 
-fn line(input: &mut impl BufRead, limit: u64) -> Result<Option<Vec<u8>>> {
+pub(super) fn line(input: &mut impl BufRead, limit: u64) -> Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
     input.by_ref().take(limit + 1).read_until(b'\n', &mut line)?;
     if line.len() as u64 > limit {
