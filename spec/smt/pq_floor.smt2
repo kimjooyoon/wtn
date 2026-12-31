@@ -53,7 +53,17 @@
 (define-fun observe () Bool
     (and readMatches (word deadline) (<= opening issued checked) (< checked expires)
          (<= expires deadline) (< elapsed (ite (< expires opening) 0 (- expires opening)))))
+(declare-const reviewedImages Int)
+(declare-const checkpointArtifact Int)
+(declare-const observedImages Int)
+(declare-const imagesComplete Bool)
+(declare-const challengeBound Bool)
+(define-fun installed () Bool
+    (and observe challengeBound imagesComplete (= reviewedImages checkpointArtifact) (= observedImages reviewedImages)))
 (assert (or
+    (and installed (or (not certifiedRead) (not challengeBound) (not imagesComplete)
+                       (distinct supplied external) (distinct observedImages checkpointArtifact)
+                       (distinct reviewedImages checkpointArtifact) (>= checked expires) (>= elapsed 300)))
     (not (and (word endHeight) (word endRevision)))
     (distinct endHeight (+ height increments))
     (distinct endRevision (+ revision increments))

@@ -66,7 +66,8 @@ fn catalog() -> Value {
         "identity":identity(),"policy_sha256":POLICY,"head":HEAD,"height":1,
         "ticker":TICKER,"event":"issuance","amount":TOTAL
     });
-    v["read"] = json!({"argv":["wtn-asset"],"ops":["receipt","proof","rewards","pq","pq-check","pq-rehearse","pq-floor read"],
+    v["read"] = json!({"argv":["wtn-asset"],"ops":["receipt","proof","rewards","pq","pq-check","pq-rehearse",
+        "pq-floor read","pq-observe","pq-inventory","pq-installed"],
         "events":["issuance","founder","agent_reward_pool"],"display":[SIGNED,TICKER],
         "authority":[],"retry":false});
     v
@@ -172,17 +173,33 @@ fn main() -> ExitCode {
     let op = args.next();
     let result = match (op.as_deref(), args.next()) {
         (None, None) => read("", std::io::empty()),
-        (Some(v), Some(dir)) if v == "pq-observe" => match (args.next(), args.next(), args.next(), args.next()) {
-            (Some(checkpoint), Some(release), Some(latest), None) => pq::transition::floor::observe::run(
-                std::io::stdin().lock(),
-                std::io::stdout().lock(),
-                dir.as_ref(),
-                checkpoint.to_str().unwrap_or(""),
-                release.to_str().unwrap_or(""),
-                latest.to_str().unwrap_or(""),
-            ),
-            _ => Err("pq_pins"),
-        },
+        (Some(v), Some(dir)) if v == "pq-inventory" && args.next().is_none() => {
+            pq::transition::floor::images::report(dir.as_ref())
+        }
+        (Some(v), Some(dir)) if v == "pq-observe" || v == "pq-installed" => {
+            match (args.next(), args.next(), args.next()) {
+                (Some(checkpoint), Some(release), Some(latest)) => {
+                    let pins = [&checkpoint, &release, &latest].map(|x| x.to_str().unwrap_or(""));
+                    let read = |images| {
+                        pq::transition::floor::observe::run(
+                            std::io::stdin().lock(),
+                            std::io::stdout().lock(),
+                            dir.as_ref(),
+                            pins,
+                            images,
+                        )
+                    };
+                    match (args.next(), args.next(), args.next()) {
+                        (None, None, None) if v == "pq-observe" => read(None),
+                        (Some(bin), Some(pin), None) if v == "pq-installed" => {
+                            read(Some((bin.as_ref(), pin.to_str().unwrap_or(""))))
+                        }
+                        _ => Err("pq_pins"),
+                    }
+                }
+                _ => Err("pq_pins"),
+            }
+        }
         (Some(v), Some(mode)) if v == "pq-floor" => match (args.next(), args.next(), args.next(), args.next()) {
             (Some(dir), Some(trust), Some(latest), None) => pq::transition::floor::run(
                 std::io::stdin().lock(),

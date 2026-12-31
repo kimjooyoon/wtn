@@ -15,6 +15,10 @@ pub(in crate::pq::transition) struct Request<'a> {
     checkpoint_trust_sha256: &'a str,
     release_trust_sha256: &'a str,
     checkpoint_sha256: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reviewed_images_sha256: Option<&'a str>,
+    #[serde(skip)]
+    image_dir: Option<&'a Path>,
 }
 
 #[derive(Deserialize)]
@@ -43,7 +47,18 @@ impl<'a> Request<'a> {
             checkpoint_trust_sha256: checkpoint,
             release_trust_sha256: release,
             checkpoint_sha256: latest,
+            reviewed_images_sha256: None,
+            image_dir: None,
         })
+    }
+
+    pub(in crate::pq::transition) fn installed(mut self, dir: &'a Path, reviewed: &'a str) -> Result<Self> {
+        if !hash(reviewed) {
+            return Err("pq_image_pin");
+        }
+        self.reviewed_images_sha256 = Some(reviewed);
+        self.image_dir = Some(dir);
+        Ok(self)
     }
 
     fn verify(&self, r: &Reply, c: &Checkpoint) -> Result<u32> {
@@ -72,10 +87,15 @@ impl<'a> Request<'a> {
         let (c, count) = certify(&mut input, self.checkpoint_trust_sha256, self.checkpoint_sha256)?;
         let release = self.verify(&r, &c)?;
         verify_release(input, &c)?;
+        let images = match (self.image_dir, self.reviewed_images_sha256) {
+            (None, None) => None,
+            (Some(bin), Some(pin)) => Some(super::images::verify(bin, pin, &c.state.artifact_sha256)?),
+            _ => return Err("pq_image_pin"),
+        };
         compare(dir, "read", &c)?;
         let (checked, elapsed) = clock()?;
         window([self.opened_at, r.issued_at, r.expires_at, checked, elapsed])?;
-        Ok(json!({
+        let mut report = json!({
             "id":ID,"basis":"offline_challenged_release_observation","request_sha256":digest(&canonical(&self)?),
             "checkpoint_sha256":self.checkpoint_sha256,"checkpoint_trust_sha256":self.checkpoint_trust_sha256,
             "release_trust_sha256":self.release_trust_sha256,"release_signatures":release,"checkpoint_signatures":count,
@@ -85,8 +105,14 @@ impl<'a> Request<'a> {
             "operator_model":"single","independent_control":null,"external_pin_authenticated":null,
             "issuer_authorized":null,"chain_certificate_checked":false,"current":null,"settlement":null,
             "activation":false,"sign":false,"install":false,"authority":[],"retry":false
-        })
-        .to_string())
+        });
+        if let Some(rows) = images {
+            report["images"] = rows;
+            report["images_match"] = json!(true);
+            report["reviewed_images_sha256"] = json!(self.reviewed_images_sha256);
+            report["runtime"] = Value::Null;
+        }
+        Ok(report.to_string())
     }
 }
 
@@ -94,12 +120,15 @@ pub(crate) fn run(
     input: impl BufRead,
     mut out: impl Write,
     dir: &Path,
-    checkpoint: &str,
-    release: &str,
-    latest: &str,
+    [checkpoint, release, latest]: [&str; 3],
+    images: Option<(&Path, &str)>,
 ) -> Result<String> {
     let start = Instant::now();
     let request = Request::new(checkpoint, release, latest)?;
+    let request = match images {
+        Some((bin, pin)) => request.installed(bin, pin)?,
+        None => request,
+    };
     let frame = canonical(&request)?;
     out.write_all(&frame).and_then(|_| out.write_all(b"\n")).and_then(|_| out.flush()).map_err(|_| "pq_output")?;
     request.finish(input, dir, || Ok((now()?, start.elapsed().as_secs())))
@@ -118,6 +147,6 @@ pub(super) fn profile() -> Value {
         "unix_s":"opened_at<=issued_at<=checked_at<expires_at<=opened_at+max_window_s",
         "max_window_s":WINDOW,"requires":["caller_pinned_trust_and_latest_outside_restore_domain","trusted_clock",
             "fresh_process_per_read","caller_io_deadline","existing_exact_floor","exact_artifact","issuer_authority_separate"],
-        "network":false,"authority":[],"current":null,"retry":false
+        "installed":super::images::profile(),"network":false,"authority":[],"current":null,"retry":false
     })
 }

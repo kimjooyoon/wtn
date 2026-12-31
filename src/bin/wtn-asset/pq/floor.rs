@@ -8,6 +8,8 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
+#[path = "images.rs"]
+pub(crate) mod images;
 #[path = "observe.rs"]
 pub(crate) mod observe;
 

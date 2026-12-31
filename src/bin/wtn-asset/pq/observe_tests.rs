@@ -1,6 +1,9 @@
 use super::*;
 use floor::observe::Request;
 
+#[path = "images_tests.rs"]
+mod images_tests;
+
 const DOMAIN: &str = "wtn.native.pq-observe.1";
 
 #[test]

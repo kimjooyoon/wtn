@@ -32,8 +32,12 @@ struct Case {
 }
 impl Case {
     fn new(e: Evidence, prev: &str) -> Self {
+        let artifact = binary(e.prior.height as u8 + 1);
+        Self::with_artifact(e, prev, &artifact)
+    }
+    fn with_artifact(e: Evidence, prev: &str, artifact: &[u8]) -> Self {
         let epoch = e.prior.height as u8 + 1;
-        let bytes = wire(&e, &binary(epoch));
+        let bytes = wire(&e, artifact);
         let packet = e.incoming.into_iter().nth(5).unwrap();
         let c = Checkpoint {
             version: ID.into(),

@@ -33,6 +33,7 @@ fn production_holds_new_keys_claims_credits_and_unauthorized_activation() {
     assert_eq!(v["transition"]["argv"][1], "pq-rehearse");
     assert_eq!(v["transition"]["writes"], false);
     assert_eq!(v["transition"]["floor"]["observe"]["argv"][1], "pq-observe");
+    assert_eq!(v["transition"]["floor"]["observe"]["installed"]["argv"][1], "pq-installed");
     let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-check", "0", "0"]);
     assert!(!ok && v["error"] == "pq_pins");
     let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-rehearse", "0", "0"]);
@@ -47,6 +48,13 @@ fn production_holds_new_keys_claims_credits_and_unauthorized_activation() {
     }
     let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-observe", "absent", &pin, &pin, &pin]);
     assert!(!ok && v == json!({"error":"pq_pins","authority":[],"retry":false}));
+    let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-installed", "absent", &pin, "0", &pin]);
+    assert!(!ok && v["error"] == "pq_pins");
+    let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-inventory", "m"]);
+    assert!(ok && v["complete"] == false && v["artifact_sha256"].is_null());
+    assert_eq!(v["images"].as_array().unwrap().len(), 4);
+    assert_eq!(v["images"][0], json!(["wallet", "wtn", "absent", null, null]));
+    assert_eq!(v["authority"], json!([]));
     assert!(!dir.join("absent").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
