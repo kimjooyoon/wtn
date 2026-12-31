@@ -84,8 +84,8 @@ fn incomplete_unstable_or_untrusted_images_never_stand_in_for_release_bytes() {
     let dir = Temp::new("unknown-images");
     let (_, pin) = images(&dir);
     let check = || assert_eq!(images::verify(&dir.0, &pin, &pin), Err("pq_images_incomplete"));
-    for i in 0..4 {
-        let path = dir.0.join(FILES[i]);
+    for (i, name) in FILES.iter().enumerate() {
+        let path = dir.0.join(name);
         fs::remove_file(&path).unwrap();
         check();
         write(&dir, i, &[0x51 + i as u8; 32769]);
