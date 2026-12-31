@@ -39,6 +39,11 @@ fn production_holds_new_keys_claims_credits_and_unauthorized_activation() {
     let pin = "1".repeat(64);
     let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-rehearse", &pin, &pin]);
     assert!(!ok && v == json!({"error":"pq_extent","authority":[],"retry":false}));
+    for mode in ["init", "read", "advance"] {
+        let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-floor", mode, "absent", &pin, &pin]);
+        assert!(!ok && v == json!({"error":"pq_extent","authority":[],"retry":false}));
+        assert!(!dir.join("absent").exists());
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

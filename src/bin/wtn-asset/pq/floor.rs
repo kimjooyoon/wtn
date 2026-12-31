@@ -1,0 +1,202 @@
+use super::{
+    BufRead, CHAIN, Deserialize, GENESIS, LIMIT, POLICY, Packet, Purpose, ROLES, Read, Result, Scope, Serialize, State,
+    Value, authenticate, canonical, digest, hash, json, rehearse, validate,
+};
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+
+const ID: &str = "wtn.native.pq-floor.1";
+const RECORD: &str = "wtn.pq-floor.1";
+const MAX_RECORD: u64 = 4096;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Checkpoint {
+    pub(super) version: String,
+    pub(super) previous_checkpoint_sha256: String,
+    pub(super) previous_sha256: String,
+    pub(super) parent: String,
+    pub(super) plan_sha256: String,
+    pub(super) state: State,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Certificate {
+    pub(super) checkpoint: Checkpoint,
+    pub(super) proof: Packet,
+}
+
+fn statement(c: &Checkpoint) -> Result<()> {
+    validate(&c.state)?;
+    if c.version != ID
+        || c.state.height < 2
+        || !hash(&c.previous_checkpoint_sha256)
+        || !hash(&c.previous_sha256)
+        || !hash(&c.plan_sha256)
+        || !hash(&c.parent)
+        || c.parent == c.state.head
+        || (c.state.height == 2) != (c.parent == crate::HEAD)
+        || (c.state.height == 2) != (c.previous_checkpoint_sha256 == crate::HEAD)
+    {
+        return Err("pq_floor_scope");
+    }
+    Ok(())
+}
+
+fn certify(input: &mut impl BufRead, trust: &str, latest: &str) -> Result<(Checkpoint, u32)> {
+    if !hash(trust) || !hash(latest) {
+        return Err("pq_pins");
+    }
+    let mut line = Vec::new();
+    let size = input.take(LIMIT + 1).read_until(b'\n', &mut line).map_err(|_| "pq_input")?;
+    if size as u64 > LIMIT || line.pop() != Some(b'\n') {
+        return Err("pq_extent");
+    }
+    let Certificate { checkpoint: c, proof } = serde_json::from_slice(&line).map_err(|_| "pq_format")?;
+    statement(&c)?;
+    if digest(&canonical(&c)?) != latest {
+        return Err("pq_latest_pin");
+    }
+    let idx = ROLES.iter().position(|&p| p == Purpose::Checkpoint).ok_or("pq_floor_scope")?;
+    if c.state.trust[idx] != trust || proof.trust.purpose != Purpose::Checkpoint {
+        return Err("pq_trust");
+    }
+    let scope = Scope {
+        purpose: Purpose::Checkpoint,
+        height: c.state.height,
+        parent: c.parent.clone(),
+        subject_sha256: latest.into(),
+    };
+    let msg = canonical(&(ID, CHAIN, GENESIS, POLICY, trust, &scope))?;
+    let n = authenticate(&proof, trust, &digest(&canonical(&scope)?), &msg)?;
+    if proof.trust.keys.len() < 3 || 3 * proof.trust.threshold <= 2 * proof.trust.keys.len() {
+        return Err("pq_quorum");
+    }
+    Ok((c, n))
+}
+
+fn stored(path: &Path) -> Result<Option<Checkpoint>> {
+    let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("pq_floor_io"),
+    };
+    let meta = file.metadata().map_err(|_| "pq_floor_io")?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+        return Err("pq_floor_file");
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_RECORD + 1).read_to_end(&mut raw).map_err(|_| "pq_floor_io")?;
+    if raw.len() as u64 > MAX_RECORD {
+        return Err("pq_floor_file");
+    }
+    let c = serde_json::from_slice(&raw).map_err(|_| "pq_floor_file")?;
+    statement(&c)?;
+    if canonical(&c)? != raw {
+        return Err("pq_floor_file");
+    }
+    Ok(Some(c))
+}
+
+fn persist(dir: &Path, lock: &File, record: &[u8]) -> Result<()> {
+    if record.len() as u64 > MAX_RECORD {
+        return Err("pq_floor_file");
+    }
+    let tmp = dir.join(format!(".{RECORD}.{}", std::process::id()));
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|_| "pq_floor_io")?;
+    let write = file.write_all(record).and_then(|()| file.sync_all()).and_then(|()| fs::rename(&tmp, dir.join(RECORD)));
+    if write.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return Err("pq_floor_io");
+    }
+    lock.sync_all().map_err(|_| "pq_floor_recheck")
+}
+
+fn compare(dir: &Path, mode: &str, c: &Checkpoint) -> Result<()> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+        .map_err(|_| "pq_floor_dir")?;
+    let meta = lock.metadata().map_err(|_| "pq_floor_dir")?;
+    if !meta.is_dir() || meta.mode() & 0o077 != 0 {
+        return Err("pq_floor_dir");
+    }
+    lock.lock().map_err(|_| "pq_floor_lock")?;
+    let current = fs::symlink_metadata(dir).map_err(|_| "pq_floor_dir")?;
+    if current.dev() != meta.dev() || current.ino() != meta.ino() {
+        return Err("pq_floor_dir");
+    }
+    let old = stored(&dir.join(RECORD))?;
+    match (mode, old) {
+        ("init", Some(_)) => return Err("pq_floor_exists"),
+        ("init", None) => {}
+        (_, None) => return Err("pq_floor_missing"),
+        ("read", Some(old)) => {
+            if canonical(&old)? != canonical(c)? {
+                return Err("pq_floor_mismatch");
+            }
+            return Ok(());
+        }
+        ("advance", Some(old)) => {
+            if digest(&canonical(&old)?) != c.previous_checkpoint_sha256
+                || digest(&canonical(&old.state)?) != c.previous_sha256
+                || old.state.head != c.parent
+                || old.state.height.checked_add(1) != Some(c.state.height)
+                || old.state.release.checked_add(1) != Some(c.state.release)
+            {
+                return Err("pq_floor_conflict");
+            }
+        }
+        _ => return Err("asset_args"),
+    }
+    persist(dir, &lock, &canonical(c)?)
+}
+
+pub(crate) fn run(mut input: impl BufRead, mode: &OsStr, dir: &Path, trust: &str, latest: &str) -> Result<String> {
+    let mode = mode.to_str().filter(|s| matches!(*s, "init" | "read" | "advance")).ok_or("asset_args")?;
+    let (c, n) = certify(&mut input, trust, latest)?;
+    if mode == "read" {
+        if !input.fill_buf().map_err(|_| "pq_input")?.is_empty() {
+            return Err("pq_extent");
+        }
+    } else {
+        let (e, _) = rehearse(input, &c.previous_sha256, &c.plan_sha256)?;
+        if canonical(&e.plan.next)? != canonical(&c.state)? || e.prior.head != c.parent {
+            return Err("pq_floor_scope");
+        }
+    }
+    compare(dir, mode, &c)?;
+    Ok(json!({
+        "id":ID,"op":mode,"basis":"offline_caller_pinned_checkpoint","trust_sha256":trust,
+        "checkpoint_sha256":latest,"state_sha256":digest(&canonical(&c.state)?),
+        "height":c.state.height,"head":c.state.head,"release":c.state.release,
+        "plan_sha256":c.plan_sha256,"artifact_sha256":c.state.artifact_sha256,"signatures":n,
+        "matches_checkpoint":true,"local_write":mode!="read","artifact_checked":mode!="read",
+        "external_pin_authenticated":null,"full_history_checked":false,"chain_certificate_checked":false,
+        "independent_control":null,"current":null,"settlement":null,"activation":false,"authority":[],
+        "install":false,"sign":false,"retry":false
+    })
+    .to_string())
+}
+
+pub(super) fn profile() -> Value {
+    json!({
+        "id":ID,"argv":["wtn-asset","pq-floor","MODE","PRIVATE_DIR","CHECKPOINT_TRUST_SHA256","LATEST_SHA256"],
+        "modes":{"init":"absent_only","read":"exact_stored_checkpoint","advance":"exact_stored_predecessor"},
+        "stdin":{"read":["certificate","LF","EOF"],"init_and_advance":["certificate","LF","pq-rehearse stdin"]},
+        "certificate":["checkpoint","proof"],"proof":"pq-check packet with floor message",
+        "checkpoint":["version","previous_checkpoint_sha256","previous_sha256","parent","plan_sha256","state"],
+        "version":ID,"state":"transition.next","height_2_previous_checkpoint_sha256":crate::HEAD,
+        "latest":"sha256(ordered compact checkpoint)","trust":"state.trust[checkpoint]",
+        "scope":["checkpoint","state.height","parent","LATEST_SHA256"],
+        "message":[ID,CHAIN,GENESIS,POLICY,"CHECKPOINT_TRUST_SHA256","scope_object"],
+        "local_file":RECORD,"certificate_limit_B":LIMIT,"requires":["host_controlled_private_directory",
+        "trusted_current_pin_outside_restore_domain","independently_pinned_checkpoint_trust"],
+        "freshness":"external_only","current":null,"independent_control":null,"authority":[],"retry":false
+    })
+}

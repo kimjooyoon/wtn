@@ -2,6 +2,9 @@ use super::super::{DOMAIN as SUITE, Engine, SIGNATURE, STANDARD, Trust};
 use super::*;
 use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
 
+#[path = "floor_tests.rs"]
+mod floor_tests;
+
 fn pin(x: &impl Serialize) -> String {
     digest(&canonical(x).unwrap())
 }

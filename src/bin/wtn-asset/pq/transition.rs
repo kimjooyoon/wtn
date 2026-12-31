@@ -4,6 +4,9 @@ use super::{
 };
 use std::io::BufRead;
 
+#[path = "floor.rs"]
+pub(crate) mod floor;
+
 #[cfg(test)]
 #[path = "transition_tests.rs"]
 mod tests;
@@ -154,7 +157,7 @@ fn artifact(mut input: impl Read, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn check(mut input: impl BufRead, prior: &str, plan: &str) -> Result<String> {
+fn rehearse(mut input: impl BufRead, prior: &str, plan: &str) -> Result<(Evidence, [[u32; N]; 2])> {
     if !hash(prior) || !hash(plan) {
         return Err("pq_pins");
     }
@@ -168,6 +171,11 @@ pub(crate) fn check(mut input: impl BufRead, prior: &str, plan: &str) -> Result<
     link(&evidence, prior, plan)?;
     let counts = authorize(&evidence, plan)?;
     artifact(input, &evidence.plan)?;
+    Ok((evidence, counts))
+}
+
+pub(crate) fn check(input: impl BufRead, prior: &str, plan: &str) -> Result<String> {
+    let (evidence, counts) = rehearse(input, prior, plan)?;
     let next = &evidence.plan.next;
     Ok(json!({
         "id":DOMAIN,"algorithm":ALGORITHM,"basis":"caller_pinned_offline_rehearsal",
@@ -192,7 +200,8 @@ pub(super) fn profile() -> Value {
         "requires":["external_latest_prior_pin","independent_plan_pin","height_and_release_plus_one",
             "same_prepare_vote_checkpoint_roster","recovery_quorum","unchanged_quorum_sizes","separate_role_keys","full_rotation",
             "incoming_valid_through_next_height_plus_one","exact_artifact"],
-        "missing":["live_activation","certified_freshness","independent_operators","durable_rollback_floor"],
+        "floor":floor::profile(),
+        "missing":["live_activation","independently_authenticated_latest_pin","independent_operators","rollback_resistant_external_storage"],
         "writes":false,"authority":[],"retry":false
     })
 }
