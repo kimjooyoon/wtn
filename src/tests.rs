@@ -1414,9 +1414,13 @@ fn help_finds_what_is_asked_for() {
         Ok::<_, String>((calls, said["also"].clone()))
     };
     let (all, _) = help("").unwrap();
-    for name in ["wait WHO", "balance WHO", "add offer NAME WHO N", "add KIND NAME by WHO", "key NAME"] {
+    for name in ["wait WHO", "balance WHO", "add offer NAME WHO N", "add KIND NAME by WHO"] {
         assert_eq!(all.iter().filter(|[call, _]| call.starts_with(name)).count(), 1, "{name}: {all:?}");
     }
+    assert!(all.iter().all(|[call, _]| !call.starts_with("key ")));
+    let held: lines::Value = help("KEY").unwrap_err().parse().unwrap();
+    assert_eq!(held["error"], "pqc_activation_required");
+    assert_eq!(held["_links"]["next"]["argv"], lines::json!(["wtn-asset", "pq"]));
     let (claim, also) = help("CLAIM").unwrap();
     let names: Vec<&str> = claim.iter().map(|[call, _]| call.split(" NAME").next().unwrap()).collect();
     assert_eq!(names, ["claim", "add claim"]);
@@ -1429,7 +1433,7 @@ fn help_finds_what_is_asked_for() {
     assert!(both.iter().all(|line| line.contains("bond") && line.contains("reward")), "{both:?}");
     assert!(help("xyzzy").is_err());
     let named: Vec<String> = all.iter().map(|[call, _]| call.split(' ').next().unwrap().to_string()).collect();
-    for tool in named.iter().filter(|tool| !["wait", "key", "trade"].contains(&tool.as_str())) {
+    for tool in named.iter().filter(|tool| !["wait", "trade"].contains(&tool.as_str())) {
         assert!(!market.ask(tool, "").is_err_and(|e| e.contains("no_tool")), "{tool}");
     }
 }

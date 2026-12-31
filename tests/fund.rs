@@ -1,3 +1,5 @@
+#[path = "archive/artifact.rs"]
+mod archive;
 mod common;
 
 use common::{Agent, Directory, Process};
@@ -7,7 +9,11 @@ use std::{fs, process::Command, sync::Barrier, thread};
 const RULES: &str = "has ok";
 
 fn admin(dir: &Directory, args: &[&str]) {
-    assert!(Process::start(&dir.0, args).finish(), "{args:?}");
+    assert!(Process::of(Command::new(archive::artifact("archive_market")), &dir.0, args).finish(), "{args:?}");
+}
+
+fn signer(dir: &Directory, who: &str) -> Agent {
+    Agent::using(Command::new(archive::artifact("archive_market")), &dir.0, who)
 }
 
 /// A signed market in which three payers have 60 earned points each, and an order for all of them.
@@ -18,7 +24,7 @@ fn market(name: &str) -> (Directory, [Agent; 3]) {
     }
     let payers = ["a", "b", "c"].map(|who| {
         admin(&dir, &["add", &format!("deposit {who} 60")]);
-        let mut agent = Agent::open_as(&dir.0, who);
+        let mut agent = signer(&dir, who);
         agent.call("want", json!({"id":format!("o{who}"),"reward":60,"rules":RULES}));
         agent
     });
@@ -57,7 +63,7 @@ fn nothing_held(agent: &mut Agent) {
 #[test]
 fn three_payers_reach_a_target_that_two_miss_and_one_of_two_makers_gets_the_right() {
     let (dir, [mut a, mut b, mut c]) = market("fund-target");
-    let [mut m, mut n] = ["m", "n"].map(|who| Agent::open_as(&dir.0, who));
+    let [mut m, mut n] = ["m", "n"].map(|who| signer(&dir, who));
     let preview = a.call("join_fund", terms("oa"));
     for (key, value) in [("free", json!(0)), ("earned", json!(60)), ("counted", json!(57)), ("rules", json!(RULES))] {
         assert_eq!(preview[key], value, "{preview}");
@@ -105,7 +111,7 @@ fn three_payers_reach_a_target_that_two_miss_and_one_of_two_makers_gets_the_righ
     assert_eq!(winner.call("give_many", give.clone())["status"], "paid");
     assert_eq!(winner.ask(0, "give_many", give).unwrap()["isError"], true, "paid once");
     let who = first["maker"].as_str().unwrap();
-    let mut restarted = Agent::open_as(&dir.0, who);
+    let mut restarted = signer(&dir, who);
     assert_eq!(restarted.call("reserve_fund", again), *first, "the same after a restart and the payment");
     let paid = earned(&mut restarted);
     assert_eq!((&paid[..3], paid[3 + won], paid[4 - won]), (&[0, 0, 0][..], 171, 0));
@@ -122,7 +128,7 @@ fn a_fund_that_is_short_or_late_returns_everything_once() {
         }
         let days = |n: usize| (0..n).for_each(|_| admin(&dir, &["add", "day"]));
         days(before);
-        let mut m = Agent::open(&dir.0);
+        let mut m = signer(&dir, "m");
         let reserve = json!({"fund":"f","request":"r"});
         let (is_open, is_due) = (before < 2, before < 2 && before + after < 4);
         if is_open {
@@ -149,7 +155,7 @@ fn a_fund_that_is_short_or_late_returns_everything_once() {
     assert_eq!(refused(&mut a, "leave_fund", json!({"id":"oa"}))["refusal"], "order_over");
     assert_eq!(refused(&mut a, "leave_fund", json!({"id":"oc"}))["refusal"], "not_joined");
     assert_eq!(refused(&mut b, "leave_fund", json!({"id":"oa"}))["refusal"], "not_payer");
-    let mut m = Agent::open(&dir.0);
+    let mut m = signer(&dir, "m");
     assert_eq!(m.call("fund", json!({"fund":"f"}))["counted"], 57);
 }
 

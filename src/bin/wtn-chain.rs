@@ -792,11 +792,16 @@ fn init(node: &Path, args: &[String], state: &str) -> Result<String> {
     Ok(lines::json!({"genesis":chain.id,"format":format}).to_string())
 }
 
-fn run(node: &Path, args: &[String], (input, output): Io) -> Result<String> {
-    let command = args.first().ok_or("no_command")?.as_str();
+fn require_archival_read(command: &str) -> Result<()> {
     if !cfg!(test) && !CALLS.iter().any(|shape| shape.split_ascii_whitespace().next() == Some(command)) {
         return Err("pqc_activation_required".into());
     }
+    Ok(())
+}
+
+fn run(node: &Path, args: &[String], (input, output): Io) -> Result<String> {
+    let command = args.first().ok_or("no_command")?.as_str();
+    require_archival_read(command)?;
     if command.starts_with("init") && args.get(1).is_some_and(|arg| arg == "--rounds") {
         return init(node, &[&args[..1], &args[2..]].concat(), ROUNDS);
     }

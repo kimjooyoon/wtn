@@ -85,7 +85,10 @@ impl Agent {
         Self::open_as(dir, "m")
     }
     pub fn open_as(dir: &Path, who: &str) -> Self {
-        let mut agent = Self::start(Command::new(env!("CARGO_BIN_EXE_wtn")), dir, 1, who);
+        Self::using(Command::new(env!("CARGO_BIN_EXE_wtn")), dir, who)
+    }
+    pub fn using(program: Command, dir: &Path, who: &str) -> Self {
+        let mut agent = Self::start(program, dir, 1, who);
         agent.request("initialize", json!({}));
         agent
     }

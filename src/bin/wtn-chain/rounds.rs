@@ -302,6 +302,7 @@ impl At<'_> {
         work: Option<&mut Work>,
         faults: &[Value],
     ) -> Result<Option<String>> {
+        crate::require_archival_read(call.0)?;
         let said = match (call, work) {
             (("status", [] | [_]), _) if call.1.first().is_none_or(|head| head == self.head) => {
                 self.status(&self.bound()?, faults)?

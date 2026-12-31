@@ -67,10 +67,15 @@ forget TEXT: loses a private text added as "~TEXT"
 then COMMAND: batch only, runs if the previous call succeeded. To decide on its content, read it in a separate call first. No rollback
 batch LINES: one call per line, one answer per line, several lines as a JSON string. No final `wait` after a refusal
 snapshot -: CLI only. Fixed ledger, JSONL. Ask balance, claim, offers, audit, rules, usage or read. phases IDS returns day,codes,legend in order (null=missing). phase_totals returns day,counts for all recorded IDs once. phase_counts IDS returns day,counts including missing. 1..32768 space-separated IDs, <=1 MiB, duplicates count. Restart to refresh.
-Ed25519=archive_only pqc_activation_required"#;
+"#;
 
 // Calls with what they are for, as "CALL: WHAT".
 fn help(words: &str) -> Result<lines::Value, String> {
+    if words.trim().eq_ignore_ascii_case("key") {
+        return Err(lines::json!({"error":"pqc_activation_required","authority":[],"retry":false,
+            "_links":{"next":{"argv":["wtn-asset","pq"]}}})
+        .to_string());
+    }
     let events = deals::EVENTS.iter().map(|event| format!("add {}: {}", event.0, event.2));
     let trade = TRADE.iter().map(|(when, calls)| format!("{when}: `{}`", calls.join("`, `")));
     let trade = format!("trade: {}", Vec::from_iter(trade).join("; "));

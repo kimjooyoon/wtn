@@ -23,6 +23,8 @@ pub fn artifact(target: &'static str) -> &'static str {
         ]);
         if !cfg!(debug_assertions) {
             cmd.arg("--release");
+        } else if std::env::var_os("GITHUB_ACTIONS").is_some() {
+            cmd.args(["--config", "profile.dev.debug=false"]);
         }
         let output = cmd.output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
