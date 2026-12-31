@@ -32,6 +32,7 @@ fn production_holds_new_keys_claims_credits_and_unauthorized_activation() {
     assert_eq!(v["activation"], false);
     assert_eq!(v["transition"]["argv"][1], "pq-rehearse");
     assert_eq!(v["transition"]["writes"], false);
+    assert_eq!(v["transition"]["floor"]["observe"]["argv"][1], "pq-observe");
     let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-check", "0", "0"]);
     assert!(!ok && v["error"] == "pq_pins");
     let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-rehearse", "0", "0"]);
@@ -44,6 +45,9 @@ fn production_holds_new_keys_claims_credits_and_unauthorized_activation() {
         assert!(!ok && v == json!({"error":"pq_extent","authority":[],"retry":false}));
         assert!(!dir.join("absent").exists());
     }
+    let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-observe", "absent", &pin, &pin, &pin]);
+    assert!(!ok && v == json!({"error":"pq_pins","authority":[],"retry":false}));
+    assert!(!dir.join("absent").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -157,17 +157,20 @@ fn artifact(mut input: impl Read, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
+fn frame<T: serde::de::DeserializeOwned>(input: &mut impl BufRead, limit: u64) -> Result<T> {
+    let mut line = Vec::new();
+    let size = input.take(limit + 1).read_until(b'\n', &mut line).map_err(|_| "pq_input")?;
+    if size as u64 > limit || line.pop() != Some(b'\n') {
+        return Err("pq_extent");
+    }
+    serde_json::from_slice(&line).map_err(|_| "pq_format")
+}
+
 fn rehearse(mut input: impl BufRead, prior: &str, plan: &str) -> Result<(Evidence, [[u32; N]; 2])> {
     if !hash(prior) || !hash(plan) {
         return Err("pq_pins");
     }
-    let mut line = Vec::new();
-    let size = input.by_ref().take(ENVELOPE + 1).read_until(b'\n', &mut line).map_err(|_| "pq_input")?;
-    if size as u64 > ENVELOPE || line.pop() != Some(b'\n') {
-        return Err("pq_extent");
-    }
-    let evidence: Evidence = serde_json::from_slice(&line).map_err(|_| "pq_format")?;
-    drop(line);
+    let evidence: Evidence = frame(&mut input, ENVELOPE)?;
     link(&evidence, prior, plan)?;
     let counts = authorize(&evidence, plan)?;
     artifact(input, &evidence.plan)?;

@@ -5,6 +5,9 @@ use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::PathBuf;
 use std::sync::Barrier;
 
+#[path = "observe_tests.rs"]
+mod observe_tests;
+
 const ID: &str = "wtn.native.pq-floor.1";
 struct Temp(PathBuf);
 impl Temp {

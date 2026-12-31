@@ -172,6 +172,17 @@ fn main() -> ExitCode {
     let op = args.next();
     let result = match (op.as_deref(), args.next()) {
         (None, None) => read("", std::io::empty()),
+        (Some(v), Some(dir)) if v == "pq-observe" => match (args.next(), args.next(), args.next(), args.next()) {
+            (Some(checkpoint), Some(release), Some(latest), None) => pq::transition::floor::observe::run(
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+                dir.as_ref(),
+                checkpoint.to_str().unwrap_or(""),
+                release.to_str().unwrap_or(""),
+                latest.to_str().unwrap_or(""),
+            ),
+            _ => Err("pq_pins"),
+        },
         (Some(v), Some(mode)) if v == "pq-floor" => match (args.next(), args.next(), args.next(), args.next()) {
             (Some(dir), Some(trust), Some(latest), None) => pq::transition::floor::run(
                 std::io::stdin().lock(),

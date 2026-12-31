@@ -8,6 +8,9 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
+#[path = "observe.rs"]
+pub(crate) mod observe;
+
 const ID: &str = "wtn.native.pq-floor.1";
 const RECORD: &str = "wtn.pq-floor.1";
 const MAX_RECORD: u64 = 4096;
@@ -51,12 +54,7 @@ fn certify(input: &mut impl BufRead, trust: &str, latest: &str) -> Result<(Check
     if !hash(trust) || !hash(latest) {
         return Err("pq_pins");
     }
-    let mut line = Vec::new();
-    let size = input.take(LIMIT + 1).read_until(b'\n', &mut line).map_err(|_| "pq_input")?;
-    if size as u64 > LIMIT || line.pop() != Some(b'\n') {
-        return Err("pq_extent");
-    }
-    let Certificate { checkpoint: c, proof } = serde_json::from_slice(&line).map_err(|_| "pq_format")?;
+    let Certificate { checkpoint: c, proof } = super::frame(input, LIMIT)?;
     statement(&c)?;
     if digest(&canonical(&c)?) != latest {
         return Err("pq_latest_pin");
@@ -157,6 +155,14 @@ fn compare(dir: &Path, mode: &str, c: &Checkpoint) -> Result<()> {
     persist(dir, &lock, &canonical(c)?)
 }
 
+fn verify_release(input: impl BufRead, c: &Checkpoint) -> Result<()> {
+    let (e, _) = rehearse(input, &c.previous_sha256, &c.plan_sha256)?;
+    if canonical(&e.plan.next)? != canonical(&c.state)? || e.prior.head != c.parent {
+        return Err("pq_floor_scope");
+    }
+    Ok(())
+}
+
 pub(crate) fn run(mut input: impl BufRead, mode: &OsStr, dir: &Path, trust: &str, latest: &str) -> Result<String> {
     let mode = mode.to_str().filter(|s| matches!(*s, "init" | "read" | "advance")).ok_or("asset_args")?;
     let (c, n) = certify(&mut input, trust, latest)?;
@@ -165,10 +171,7 @@ pub(crate) fn run(mut input: impl BufRead, mode: &OsStr, dir: &Path, trust: &str
             return Err("pq_extent");
         }
     } else {
-        let (e, _) = rehearse(input, &c.previous_sha256, &c.plan_sha256)?;
-        if canonical(&e.plan.next)? != canonical(&c.state)? || e.prior.head != c.parent {
-            return Err("pq_floor_scope");
-        }
+        verify_release(input, &c)?;
     }
     compare(dir, mode, &c)?;
     Ok(json!({
@@ -197,6 +200,7 @@ pub(super) fn profile() -> Value {
         "message":[ID,CHAIN,GENESIS,POLICY,"CHECKPOINT_TRUST_SHA256","scope_object"],
         "local_file":RECORD,"certificate_limit_B":LIMIT,"requires":["host_controlled_private_directory",
         "trusted_current_pin_outside_restore_domain","independently_pinned_checkpoint_trust"],
-        "freshness":"external_only","current":null,"independent_control":null,"authority":[],"retry":false
+        "freshness":"external_only","observe":observe::profile(),
+        "current":null,"independent_control":null,"authority":[],"retry":false
     })
 }
