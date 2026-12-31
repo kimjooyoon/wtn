@@ -30,8 +30,15 @@ fn production_holds_new_keys_claims_credits_and_unauthorized_activation() {
     assert_eq!(v["algorithm"], "ML-DSA-65");
     assert_eq!(v["accepted_live_suites"], json!([]));
     assert_eq!(v["activation"], false);
+    assert_eq!(v["transition"]["argv"][1], "pq-rehearse");
+    assert_eq!(v["transition"]["writes"], false);
     let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-check", "0", "0"]);
     assert!(!ok && v["error"] == "pq_pins");
+    let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-rehearse", "0", "0"]);
+    assert!(!ok && v == json!({"error":"pq_pins","authority":[],"retry":false}));
+    let pin = "1".repeat(64);
+    let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-rehearse", &pin, &pin]);
+    assert!(!ok && v == json!({"error":"pq_extent","authority":[],"retry":false}));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -88,6 +95,12 @@ fn each_answer_and_each_error_of_the_chain_is_one_value() {
         "learn",
         "accuse",
         "restore",
+        "recover",
+        "rotate",
+        "activate",
+        "release",
+        "update",
+        "transfer",
         "init-fixed",
         "init-agents",
     ] {

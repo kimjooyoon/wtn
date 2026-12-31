@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::collections::BTreeSet;
 
+#[path = "pq/transition.rs"]
+pub(super) mod transition;
+
 #[cfg(test)]
 #[path = "pq/tests.rs"]
 mod tests;
@@ -24,6 +27,9 @@ enum Purpose {
     Credit,
     Receipt,
     Checkpoint,
+    Recovery,
+    Release,
+    Update,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -90,12 +96,21 @@ fn verify(input: impl Read, pin: &str, expected: &str) -> Result<Value> {
     if raw.len() > LIMIT as usize {
         return Err("pq_extent");
     }
-    let Packet { trust, scope, signatures } = serde_json::from_slice(&raw).map_err(|_| "pq_format")?;
+    let packet: Packet = serde_json::from_slice(&raw).map_err(|_| "pq_format")?;
+    let data = message(pin, &packet.scope)?;
+    let verified = authenticate(&packet, pin, expected, &data)?;
+    Ok(json!({"id":DOMAIN,"algorithm":ALGORITHM,"trust_sha256":pin,"scope_sha256":expected,
+        "purpose":packet.scope.purpose,"height":packet.scope.height,"verified_signatures":verified,
+        "basis":"caller_pinned_offline","activation":false,"current":null,
+        "independent_control":null,"settlement":null,"authority":[],"retry":false}))
+}
+
+fn authenticate(packet: &Packet, pin: &str, expected: &str, data: &[u8]) -> Result<u32> {
+    let Packet { trust, scope, signatures } = packet;
     if trust.version != DOMAIN || trust.algorithm != ALGORITHM {
         return Err("pq_algorithm");
     }
-    if trust.chain != CHAIN || trust.genesis != GENESIS || trust.policy != POLICY || digest(&canonical(&trust)?) != pin
-    {
+    if trust.chain != CHAIN || trust.genesis != GENESIS || trust.policy != POLICY || digest(&canonical(trust)?) != pin {
         return Err("pq_trust");
     }
     if scope.purpose != trust.purpose
@@ -104,7 +119,7 @@ fn verify(input: impl Read, pin: &str, expected: &str) -> Result<Value> {
         || !hash(&scope.subject_sha256)
         || trust.start < 2
         || !(trust.start..=trust.end).contains(&scope.height)
-        || digest(&canonical(&scope)?) != expected
+        || digest(&canonical(scope)?) != expected
     {
         return Err("pq_scope");
     }
@@ -112,7 +127,7 @@ fn verify(input: impl Read, pin: &str, expected: &str) -> Result<Value> {
     if !(1..=64).contains(&count)
         || !(1..=count).contains(&trust.threshold)
         || !(trust.threshold..=count).contains(&signatures.len())
-        || (matches!(scope.purpose, Purpose::Vote | Purpose::Prepare)
+        || (matches!(scope.purpose, Purpose::Vote | Purpose::Prepare | Purpose::Recovery)
             && (count < 3 || 3 * trust.threshold <= 2 * count))
     {
         return Err("pq_quorum");
@@ -126,22 +141,18 @@ fn verify(input: impl Read, pin: &str, expected: &str) -> Result<Value> {
         }
         keys.push(key);
     }
-    let data = message(pin, &scope)?;
     let mut used = 0u64;
-    for (i, text) in signatures {
+    for &(i, ref text) in signatures {
         let key = keys.get(i).ok_or("pq_signer")?;
         let bit = 1u64 << i;
         if used & bit != 0 {
             return Err("pq_duplicate");
         }
-        let signature = decode(&text, SIGNATURE)?;
-        UnparsedPublicKey::new(&ML_DSA_65, key).verify(&data, &signature).map_err(|_| "pq_signature")?;
+        let signature = decode(text, SIGNATURE)?;
+        UnparsedPublicKey::new(&ML_DSA_65, key).verify(data, &signature).map_err(|_| "pq_signature")?;
         used |= bit;
     }
-    Ok(json!({"id":DOMAIN,"algorithm":ALGORITHM,"trust_sha256":pin,"scope_sha256":expected,
-        "purpose":scope.purpose,"height":scope.height,"verified_signatures":used.count_ones(),
-        "basis":"caller_pinned_offline","activation":false,"current":null,
-        "independent_control":null,"settlement":null,"authority":[],"retry":false}))
+    Ok(used.count_ones())
 }
 
 pub(super) fn check(input: impl Read, pin: &str, expected: &str) -> Result<String> {
@@ -156,7 +167,7 @@ pub(super) fn profile() -> Value {
         "offline":["wtn-asset","pq-check","TRUST_SHA256","SCOPE_SHA256"],
         "input":{"trust":["version","algorithm","chain","genesis","policy","purpose","start","end","threshold","keys"],
           "scope":["purpose","height","parent","subject_sha256"],"signatures":[["key_index","base64"]]},
-        "purposes":["prepare","vote","transfer","credit","receipt","checkpoint"],
+        "purposes":transition::ROLES,"transition":transition::profile(),
         "encoding":"ordered compact UTF-8 JSON objects, SHA-256 lowercase hex, padded standard base64, zero-based key index",
         "message":[DOMAIN,CHAIN,GENESIS,POLICY,"TRUST_SHA256","scope_object"],
         "limit_B":LIMIT,"public_key_B":KEY,"signature_B":SIGNATURE,"authority":[],"retry":false

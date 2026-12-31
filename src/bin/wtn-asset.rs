@@ -66,7 +66,7 @@ fn catalog() -> Value {
         "identity":identity(),"policy_sha256":POLICY,"head":HEAD,"height":1,
         "ticker":TICKER,"event":"issuance","amount":TOTAL
     });
-    v["read"] = json!({"argv":["wtn-asset"],"ops":["receipt","proof","rewards","pq","pq-check"],
+    v["read"] = json!({"argv":["wtn-asset"],"ops":["receipt","proof","rewards","pq","pq-check","pq-rehearse"],
         "events":["issuance","founder","agent_reward_pool"],"display":[SIGNED,TICKER],
         "authority":[],"retry":false});
     v
@@ -172,10 +172,12 @@ fn main() -> ExitCode {
     let op = args.next();
     let result = match (op.as_deref(), args.next()) {
         (None, None) => read("", std::io::empty()),
-        (Some(v), Some(pin)) if v == "pq-check" => match (pin.to_str(), args.next(), args.next()) {
-            (Some(pin), Some(scope), None) => {
-                scope.to_str().ok_or("pq_pins").and_then(|s| pq::check(std::io::stdin().lock(), pin, s))
-            }
+        (Some(v), Some(pin)) if v == "pq-check" || v == "pq-rehearse" => match (pin.to_str(), args.next(), args.next())
+        {
+            (Some(pin), Some(scope), None) => scope.to_str().ok_or("pq_pins").and_then(|s| {
+                let input = std::io::stdin().lock();
+                if v == "pq-rehearse" { pq::transition::check(input, pin, s) } else { pq::check(input, pin, s) }
+            }),
             _ => Err("pq_pins"),
         },
         (Some(v), None) if !v.is_empty() => {
