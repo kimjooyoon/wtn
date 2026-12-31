@@ -83,8 +83,10 @@ impl Start {
             .map(|i| {
                 let market = net.dir.join(format!("m{i}"));
                 copy(&net.market(), &market);
-                let mut store =
-                    Store::<deals::Ledger>::with_keys(market.join(FILES[1]).to_str().unwrap(), net.dir.join("keys"));
+                let mut store = Store::<deals::Ledger>::with_fixture_keys(
+                    market.join(FILES[1]).to_str().unwrap(),
+                    net.dir.join("keys"),
+                );
                 store.add(&format!("pay ann bob {}", 5 + i)).unwrap();
                 let mut work = Work::beside(&net.nodes[0], &chain).unwrap();
                 work.take(1).unwrap();

@@ -3,8 +3,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const CHAIN: &str = env!("CARGO_BIN_EXE_wtn-chain");
-const MARKET: &str = env!("CARGO_BIN_EXE_wtn");
+#[path = "archive/artifact.rs"]
+mod archive;
 
 struct Sandbox(PathBuf);
 impl Drop for Sandbox {
@@ -46,9 +46,9 @@ fn validators_replay_two_blocks_and_refuse_conflicting_history() {
     let dir = Sandbox(std::env::temp_dir().join(format!("wtn-chain-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
     fs::create_dir(dir.0.join("market")).unwrap();
-    let chain = |args: &[&str], input: &str| run(&dir, CHAIN, args, input, true);
-    let reject = |args: &[&str], input: &str| run(&dir, CHAIN, args, input, false);
-    let market = |args: &[&str]| run(&dir, MARKET, args, "", true);
+    let chain = |args: &[&str], input: &str| run(&dir, archive::artifact("archive_chain"), args, input, true);
+    let reject = |args: &[&str], input: &str| run(&dir, archive::artifact("archive_chain"), args, input, false);
+    let market = |args: &[&str]| run(&dir, archive::artifact("archive_market"), args, "", true);
     let nodes = ["a", "b", "c", "d"];
     assert!(reject(&["a", "nothing"], "").contains("genesis") || reject(&["a"], "").contains("no_command"));
     let keys = nodes.map(|node| fact(chain(&[node, "key"], ""), "key"));
@@ -121,7 +121,7 @@ fn streamed_batches_answer_every_line_in_order() {
     fs::create_dir(&dir.0).unwrap();
     fs::create_dir(dir.0.join("market")).unwrap();
     let batch = |input: &str, disconnect: bool| {
-        let mut child = Command::new(MARKET)
+        let mut child = Command::new(archive::artifact("archive_market"))
             .current_dir(&dir.0)
             .env("LINES_KEYS", dir.0.join("keys"))
             .env("LINES_CACHE", dir.0.join("cache"))
@@ -153,9 +153,9 @@ fn compact_supply_matches(dir: &Sandbox, page: &lines::Value) {
     let mut args = vec!["b", "supply-many", "--compact", page["head"].as_str().unwrap()];
     let rows = page["items"].as_array().unwrap();
     args.extend(rows.iter().map(|v| v["who"].as_str().unwrap()));
-    let raw = run(dir, CHAIN, &args, "", true);
+    let raw = run(dir, archive::artifact("archive_chain"), &args, "", true);
     let request = serde_json::to_string(&args[4..]).unwrap();
-    assert_eq!(run(dir, CHAIN, &["b", "supply-stream", args[3]], &request, true), raw);
+    assert_eq!(run(dir, archive::artifact("archive_chain"), &["b", "supply-stream", args[3]], &request, true), raw);
     let mut compact: lines::Value = raw.parse().unwrap();
     let obj = compact.as_object_mut().unwrap();
     assert_eq!(
@@ -200,9 +200,9 @@ fn fixed_allocation_pins_owners_and_rejects_reissuance_after_expiry() {
     let dir = Sandbox(std::env::temp_dir().join(format!("wtn-fixed-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
     fs::create_dir(dir.0.join("market")).unwrap();
-    let chain = |args: &[&str], input: &str| run(&dir, CHAIN, args, input, true);
-    let reject = |args: &[&str], input: &str| run(&dir, CHAIN, args, input, false);
-    let market = |args: &[&str]| run(&dir, MARKET, args, "", true);
+    let chain = |args: &[&str], input: &str| run(&dir, archive::artifact("archive_chain"), args, input, true);
+    let reject = |args: &[&str], input: &str| run(&dir, archive::artifact("archive_chain"), args, input, false);
+    let market = |args: &[&str]| run(&dir, archive::artifact("archive_market"), args, "", true);
     let nodes = ["a", "b", "c"];
     let keys = nodes.map(|n| fact(chain(&[n, "key"], ""), "key"));
     let [a, b, c] = keys.each_ref().map(String::as_str);
@@ -224,7 +224,7 @@ fn fixed_allocation_pins_owners_and_rejects_reissuance_after_expiry() {
     };
     let head = finalize(first);
     let pinned = chain(&["b", "supply-many", "--compact", &head, "bob", "ann"], "");
-    let mut stream = Command::new(CHAIN)
+    let mut stream = Command::new(archive::artifact("archive_chain"))
         .current_dir(&dir.0)
         .args(["b", "supply-stream", &head])
         .stdin(Stdio::piped())
@@ -312,8 +312,8 @@ fn agent_genesis_binds_equal_wallets_and_pays_for_verified_work() {
     let dir = Sandbox(std::env::temp_dir().join(format!("wtn-agents-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
     fs::create_dir(dir.0.join("market")).unwrap();
-    let chain = |args: &[&str], input: &str| run(&dir, CHAIN, args, input, true);
-    let market = |args: &[&str]| run(&dir, MARKET, args, "", true);
+    let chain = |args: &[&str], input: &str| run(&dir, archive::artifact("archive_chain"), args, input, true);
+    let market = |args: &[&str]| run(&dir, archive::artifact("archive_market"), args, "", true);
     let nodes = ["a", "b", "c"];
     let keys = nodes.map(|n| fact(chain(&[n, "key"], ""), "key"));
     let [a, b, c] = keys.each_ref().map(String::as_str);
@@ -326,7 +326,13 @@ fn agent_genesis_binds_equal_wallets_and_pays_for_verified_work() {
     };
     let (r, p) = (key("reserve"), key("rewards"));
     let init = |node, rk, pk, ok| {
-        run(&dir, CHAIN, &[node, "init-agents", "market", "reserve", rk, "rewards", pk, a, b, c], "", ok)
+        run(
+            &dir,
+            archive::artifact("archive_chain"),
+            &[node, "init-agents", "market", "reserve", rk, "rewards", pk, a, b, c],
+            "",
+            ok,
+        )
     };
     market(&["market", "add", "deposit reserve 100"]);
     market(&["market", "add", "deposit rewards 99"]);
@@ -367,21 +373,21 @@ fn agent_genesis_binds_equal_wallets_and_pays_for_verified_work() {
     for bad in [vec![], vec!["agent", "agent"], vec![""], vec!["bad name"]] {
         let mut args = vec!["c", "supply-many", &head];
         args.extend(bad);
-        run(&dir, CHAIN, &args, "", false);
+        run(&dir, archive::artifact("archive_chain"), &args, "", false);
         args.insert(2, "--compact");
-        run(&dir, CHAIN, &args, "", false);
+        run(&dir, archive::artifact("archive_chain"), &args, "", false);
     }
     let names: Vec<_> = (0..257).map(|i| format!("wallet{i}")).collect();
     let mut args = vec!["c", "supply-many", &head];
     args.extend(names.iter().map(String::as_str));
-    assert!(run(&dir, CHAIN, &args, "", false).contains("256"));
+    assert!(run(&dir, archive::artifact("archive_chain"), &args, "", false).contains("256"));
     args.pop();
     let all: lines::Value = chain(&args, "").parse().unwrap();
     assert_eq!(all["items"].as_array().unwrap().len(), 256);
     compact_supply_matches(&dir, &all);
     assert_eq!(all["items"][255]["who"], "wallet255");
     fs::remove_file(dir.0.join("c/1.block")).unwrap();
-    run(&dir, CHAIN, &args, "", false);
+    run(&dir, archive::artifact("archive_chain"), &args, "", false);
 }
 
 /// Calls of each version, and by which name to find the program that wrote them: that of c072231, before there were
@@ -433,7 +439,14 @@ fn repeat(file: &str) {
                 fs::write(dir.0.join("market").join(name), text.as_str().unwrap()).unwrap();
             }
             let args: Vec<&str> = call["args"].as_array().unwrap().iter().map(|word| word.as_str().unwrap()).collect();
-            let mut answers = [said(&dir.0, CHAIN, &args, call["input"].as_str().unwrap()), call["answer"].clone()];
+            let exe = match args.get(1).copied() {
+                Some(
+                    "supply" | "status" | "export" | "certificate" | "start" | "next" | "evidence" | "highest"
+                    | "trail" | "follow" | "judge",
+                ) => env!("CARGO_BIN_EXE_wtn-chain"),
+                _ => archive::artifact("archive_chain"),
+            };
+            let mut answers = [said(&dir.0, exe, &args, call["input"].as_str().unwrap()), call["answer"].clone()];
             // Which commands there are is a fact about the program and not about the chain.
             for answer in &mut answers {
                 if answer["fault"].as_str().unwrap().contains(r#""error":"no_command""#) {
@@ -465,7 +478,7 @@ fn write_calls(file: &str, old: &str, has_states: bool) {
     for kind in ["init", "init-fixed", "init-agents"] {
         let dir = Sandbox(std::env::temp_dir().join(format!("wtn-write-{kind}-{}", std::process::id())));
         fs::create_dir_all(dir.0.join("market")).unwrap();
-        let market = |args: &[&str]| run(&dir, MARKET, args, "", true);
+        let market = |args: &[&str]| run(&dir, archive::artifact("archive_market"), args, "", true);
         for who in ["ann", "bob", "cy"] {
             market(&["market", "key", who]);
         }

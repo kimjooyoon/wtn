@@ -10,6 +10,7 @@ default-run = "wtn"
 members = ["tools"]
 
 [dependencies]
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.22"
 miniz_oxide = "0.9"
 itoa = "1"
@@ -20,6 +21,9 @@ sha2 = "0.11"
 deals = { git = "https://github.com/kimjooyoon/deals" }
 lines = { git = "https://github.com/kimjooyoon/lines" }
 needs = { git = "https://github.com/kimjooyoon/needs" }
+
+[dev-dependencies]
+lines = { git = "https://github.com/kimjooyoon/lines", features = ["archive-fixtures"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc = "0.2"
@@ -45,3 +49,21 @@ inherits = "release"
 incremental = false
 lto = "thin"
 codegen-units = 1
+
+[[test]]
+name = "archive_chain"
+path = "tests/archive/chain.rs"
+harness = false
+test = false
+
+[[test]]
+name = "archive_credit"
+path = "tests/archive/credit.rs"
+harness = false
+test = false
+
+[[test]]
+name = "archive_market"
+path = "tests/archive/market.rs"
+harness = false
+test = false

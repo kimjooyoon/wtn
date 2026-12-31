@@ -47,7 +47,10 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(dir: &Path, options: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_wtn"))
+        Self::using(env!("CARGO_BIN_EXE_wtn"), dir, options)
+    }
+    pub fn using(program: &str, dir: &Path, options: &[&str]) -> Self {
+        let mut child = Command::new(program)
             .arg(dir)
             .arg("mcp")
             .args(options)

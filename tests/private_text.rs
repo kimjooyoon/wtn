@@ -140,9 +140,10 @@ fn no_tool_tells_the_text_to_a_seat_that_has_not_paid() {
     }
 }
 
-/// The command line of whoever has the folder.
+#[path = "archive/artifact.rs"]
+mod archive;
 fn owner(market: &Market, args: &[&str]) -> String {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_wtn"));
+    let mut command = Command::new(archive::artifact("archive_market"));
     command.arg(&market.0).args(args);
     let said = command.env("LINES_CACHE", market.0.join("cache")).env("LINES_KEYS", market.0.join("keys")).output();
     let said = said.unwrap();

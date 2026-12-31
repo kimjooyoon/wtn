@@ -3,8 +3,8 @@ mod cache;
 mod payers;
 mod rank;
 mod select;
+pub(super) use self::batch::{draft_plans, draft_rate};
 use super::*;
-pub(super) use batch::{draft_plans, draft_rate};
 use select::draft_above;
 
 #[cfg(test)]

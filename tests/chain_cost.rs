@@ -8,7 +8,9 @@ use std::{env, fs};
 
 use lines::{Document, Store, Value, json};
 
-const CHAIN: &str = env!("CARGO_BIN_EXE_wtn-chain");
+#[path = "archive/artifact.rs"]
+mod archive;
+
 const SIZES: [u64; 3] = [10, 100, 1000];
 const RUNS: usize = 5;
 
@@ -30,7 +32,7 @@ fn call(program: &str, dir: &Path, words: &str, input: &str) -> String {
 }
 
 fn add<D: Document>(dir: &Path, name: &str, statements: &str) {
-    let mut store = Store::<D>::with_keys(dir.join("market").join(name).to_str().unwrap(), dir.join("keys"));
+    let mut store = Store::<D>::with_fixture_keys(dir.join("market").join(name).to_str().unwrap(), dir.join("keys"));
     store.add(statements).unwrap();
 }
 
@@ -101,9 +103,9 @@ fn check_cost() {
     let dir = &dir.0;
     fs::create_dir_all(dir.join("market")).unwrap();
     let market = |name: &str| dir.join("market").join(name).to_str().unwrap().to_string();
-    Store::<deals::Ledger>::with_keys(&market("market.deals"), dir.join("keys")).key("ann").unwrap();
-    Store::<needs::Document>::with_keys(&market("market.needs"), dir.join("keys")).key("ann").unwrap();
-    let chain = |words: &str, input: &str| call(CHAIN, dir, words, input);
+    Store::<deals::Ledger>::with_fixture_keys(&market("market.deals"), dir.join("keys")).key("ann").unwrap();
+    Store::<needs::Document>::with_fixture_keys(&market("market.needs"), dir.join("keys")).key("ann").unwrap();
+    let chain = |words: &str, input: &str| call(archive::artifact("archive_chain"), dir, words, input);
     let nodes = ["a", "b", "c"];
     let key = |node| chain(&format!("{node} key"), "").parse::<Value>().unwrap()["key"].as_str().unwrap().to_string();
     let words = format!("init market {}", nodes.map(key).join(" "));
@@ -140,9 +142,11 @@ fn chain_cost() {
         let dir = Sandbox(env::temp_dir().join(format!("wtn-chain-cost-{version}-{}", std::process::id())));
         let dir = &dir.0;
         fs::create_dir_all(dir.join("market")).unwrap();
-        let chain = |words: &str, input: &str| call(CHAIN, dir, words, input);
-        let mut ledger =
-            Store::<deals::Ledger>::with_keys(dir.join("market/market.deals").to_str().unwrap(), dir.join("keys"));
+        let chain = |words: &str, input: &str| call(archive::artifact("archive_chain"), dir, words, input);
+        let mut ledger = Store::<deals::Ledger>::with_fixture_keys(
+            dir.join("market/market.deals").to_str().unwrap(),
+            dir.join("keys"),
+        );
         for who in ["ann", "bob"] {
             let (key, is_there) = ledger.key(who).unwrap();
             if !is_there {
@@ -151,7 +155,7 @@ fn chain_cost() {
         }
         ledger.add("deposit ann 1000000000\ndeposit bob 1000").unwrap();
         let needs = dir.join("market/market.needs");
-        Store::<needs::Document>::with_keys(needs.to_str().unwrap(), dir.join("keys")).key("ann").unwrap();
+        Store::<needs::Document>::with_fixture_keys(needs.to_str().unwrap(), dir.join("keys")).key("ann").unwrap();
         let nodes = ["a", "b", "c"];
         let key = |node: &str| {
             let said: Value = chain(&format!("{node} key"), "").parse().unwrap();
@@ -226,7 +230,7 @@ fn chain_cost() {
                 time(&format!("{of}.before.vote"), || vote(&program));
             }
             time(&format!("{of}.status"), || _ = chain("b status", ""));
-            time(&format!("{of}.vote"), || vote(CHAIN));
+            time(&format!("{of}.vote"), || vote(archive::artifact("archive_chain")));
             propose(count + 1);
             time(&format!("{of}.propose"), || {
                 if has_rounds {

@@ -16,6 +16,9 @@ use wtn::*;
 use market::Market;
 
 fn main() -> ExitCode {
+    if cfg!(test) && std::env::args().nth(1).is_some_and(|s| s.starts_with("--")) {
+        return ExitCode::SUCCESS;
+    }
     if std::env::args().nth(2).as_deref() == Some("mcp") {
         let args: Vec<_> = std::env::args().skip(1).collect();
         return match mcp::serve(&args[0], &args[2..]) {
@@ -50,6 +53,9 @@ fn main() -> ExitCode {
         };
     }
     lines::main(market::start, |folder, tool, argument| {
+        if !cfg!(test) && tool == "key" {
+            return Err("pqc_activation_required".into());
+        }
         let mut market = Market::open(folder)?;
         if tool == "key" { market.key(argument) } else { market.data(tool, argument) }
     })

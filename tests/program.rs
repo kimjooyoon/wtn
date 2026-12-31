@@ -11,6 +11,30 @@ fn call(folder: &Path, program: &str, words: &[&str]) -> (bool, Value) {
     (done.status.success(), said.parse().unwrap_or_else(|_| panic!("{words:?}: {said}")))
 }
 
+#[test]
+fn production_holds_new_keys_claims_credits_and_unauthorized_activation() {
+    let dir = folder("pq");
+    for (exe, words) in [
+        (env!("CARGO_BIN_EXE_wtn"), &["m", "key", "alice"][..]),
+        (env!("CARGO_BIN_EXE_wtn-credit"), &["open", "epoch", "100", "10"]),
+        (env!("CARGO_BIN_EXE_wtn-credit"), &["claim", "file"]),
+        (env!("CARGO_BIN_EXE_wtn-credit"), &["credit", "run"]),
+    ] {
+        let (ok, v) = call(&dir, exe, words);
+        assert!(!ok && v.to_string().contains("pqc_activation_required"), "{v}");
+        assert!(!dir.join("keys").exists());
+        assert!(!dir.join("credits").exists());
+    }
+    let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq"]);
+    assert!(ok);
+    assert_eq!(v["algorithm"], "ML-DSA-65");
+    assert_eq!(v["accepted_live_suites"], json!([]));
+    assert_eq!(v["activation"], false);
+    let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-check", "0", "0"]);
+    assert!(!ok && v["error"] == "pq_pins");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn folder(name: &str) -> PathBuf {
     let folder = std::env::temp_dir().join(format!("wtn-program-{name}-{}", std::process::id()));
     _ = std::fs::remove_dir_all(&folder);
@@ -54,12 +78,27 @@ fn each_answer_and_each_error_of_the_market_is_one_value() {
 fn each_answer_and_each_error_of_the_chain_is_one_value() {
     let folder = folder("chain");
     let chain = |words: &[&str]| call(&folder, env!("CARGO_BIN_EXE_wtn-chain"), words);
-    let (done, said) = chain(&["n", "key"]);
-    assert!(done && said["key"].as_str().is_some_and(|key| key.len() == 64), "{said}");
+    for op in [
+        "key",
+        "propose",
+        "prepare",
+        "vote",
+        "commit",
+        "round",
+        "learn",
+        "accuse",
+        "restore",
+        "init-fixed",
+        "init-agents",
+    ] {
+        let (done, said) = chain(&["n", op]);
+        assert!(!done && said["error"] == "pqc_activation_required", "{said}");
+        assert!(!folder.join("n").exists());
+    }
     for (words, code) in [
         (&[][..], "no_command"),
-        (&["n", "init", "m", "a", "b", "b"], "needs_3_to_64_distinct_validators"),
-        (&["n", "init", "m", "a", "b", "c"], "not_lowercase_hex"),
+        (&["n", "init", "m", "a", "b", "b"], "pqc_activation_required"),
+        (&["n", "init", "m", "a", "b", "c"], "pqc_activation_required"),
         (&["n", "supply-stream"], "needs_checkpoint"),
         (&["none", "status"], "io"),
     ] {

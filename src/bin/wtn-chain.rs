@@ -46,29 +46,17 @@ const LIMIT: u64 = 4 * 1024 * 1024;
 const LINES: usize = 1 << 14;
 /// As many programs to try, which needs no signature and takes more than a thousand other lines do.
 const CHECKS: usize = 1 << 8;
-const CALLS: [&str; 26] = [
-    "key",
-    "init [--rounds] MARKET PUBLIC_KEY...",
-    "init-fixed [--rounds] MARKET PUBLIC_KEY...",
-    "init-agents [--rounds] MARKET RESERVE KEY REWARDS KEY VALIDATOR_KEYS...",
+const CALLS: [&str; 14] = [
     "supply WHO [EXPECTED_HEAD]",
     "supply-many [--compact] EXPECTED_HEAD WHO...",
     "supply-stream EXPECTED_HEAD",
-    "propose MARKET",
-    "prepare",
-    "vote",
-    "commit",
     "status [EXPECTED_HEAD]",
-    "restore NEW_FOLDER [EXPECTED_HEAD]",
     "export HEIGHT",
     "certificate HEIGHT",
     "start [HEIGHT]",
     "next HEIGHT [LAST]",
-    "accuse",
     "evidence HEIGHT",
-    "round [ROUND]",
     "highest",
-    "learn",
     "trail HEIGHT",
     "follow GENESIS",
     "reserve-at HEIGHT EXPECTED_HEAD",
@@ -239,6 +227,12 @@ fn publish(node: &Path, name: &str, data: &[u8]) -> Result<()> {
     result
 }
 
+#[cfg(not(test))]
+fn signing_key(_: &Path) -> Result<SigningKey> {
+    Err("pqc_activation_required".into())
+}
+
+#[cfg(test)]
 fn signing_key(node: &Path) -> Result<SigningKey> {
     let secret: [u8; 32] = fs::read(node.join("validator.private"))?.try_into().map_err(|_| "bad_key_file")?;
     Ok(SigningKey::from_bytes(&secret))
@@ -800,6 +794,9 @@ fn init(node: &Path, args: &[String], state: &str) -> Result<String> {
 
 fn run(node: &Path, args: &[String], (input, output): Io) -> Result<String> {
     let command = args.first().ok_or("no_command")?.as_str();
+    if !cfg!(test) && !CALLS.iter().any(|shape| shape.split_ascii_whitespace().next() == Some(command)) {
+        return Err("pqc_activation_required".into());
+    }
     if command.starts_with("init") && args.get(1).is_some_and(|arg| arg == "--rounds") {
         return init(node, &[&args[..1], &args[2..]].concat(), ROUNDS);
     }
@@ -814,6 +811,7 @@ fn run(node: &Path, args: &[String], (input, output): Io) -> Result<String> {
     if command == "reserve-at" {
         return Err("reserve_stdin_only".into());
     }
+    #[cfg(test)]
     if command == "key" && args.len() == 1 {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(node)?;
         if !node.join("validator.private").try_exists()? {
@@ -1048,6 +1046,9 @@ fn run(node: &Path, args: &[String], (input, output): Io) -> Result<String> {
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if cfg!(test) && args.first().is_none_or(|a| a.starts_with("--")) {
+        return ExitCode::SUCCESS;
+    }
     let node = args.first().ok_or("no_command".into());
     match node.and_then(|node| run(Path::new(node), &args[1..], (&mut io::stdin().lock(), &mut io::stdout().lock()))) {
         Ok(output) => {
@@ -1068,7 +1069,7 @@ fn fault(error: &(dyn std::error::Error + 'static)) -> lines::Value {
     let text = error.to_string();
     let is_code = text.bytes().all(|b| b == b'_' || b.is_ascii_lowercase() || b.is_ascii_digit());
     if text == "no_command" {
-        lines::json!({"error":text,"argv":["wtn-chain", "NODE", "COMMAND"],"commands":CALLS})
+        lines::json!({"error":text,"argv":["wtn-chain", "NODE", "COMMAND"],"commands":CALLS,"ed25519":"archive_only","activation":false,"authority":[]})
     } else if is_code {
         lines::json!({"error":text})
     } else if error.is::<io::Error>() {

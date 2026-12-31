@@ -9,10 +9,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 mod checks;
 mod schema;
 
-pub(super) use checks::{record_checks, replay_checks, reuse_checks, version_lineage};
-pub(super) use schema::{
+pub(super) use self::schema::{
     RECORD_CHECKS, REPLAY_CHECKS, REUSE_CHECKS, VERSION_LINEAGE, conditions_schema, valid_conditions,
 };
+pub(super) use checks::{record_checks, replay_checks, reuse_checks, version_lineage};
 const VERSIONS: usize = 256;
 const RECORDS: usize = 4096;
 /// From strongest to weakest. A policy is the weakest of the first three that still passes.

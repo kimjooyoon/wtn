@@ -100,7 +100,7 @@ fn signed_want_many_consumes_a_revision_once() {
     let dir = Sandbox(std::env::temp_dir().join(format!("wtn-buy-race-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
     for args in [["key", "buyer"], ["add", "deposit buyer 100"]] {
-        let out = Command::new(env!("CARGO_BIN_EXE_wtn"))
+        let out = Command::new(crate::archive::artifact("archive_market"))
             .arg(&dir.0)
             .args(args)
             .env("LINES_KEYS", dir.0.join("keys"))
@@ -110,9 +110,9 @@ fn signed_want_many_consumes_a_revision_once() {
         assert!(out.status.success(), "{out:?}");
     }
     let rev =
-        session(&dir.0, &[], vec![("ledger_head", json!({}))])[0]["result"]["structuredContent"]["revision"].clone();
+        crate::historical_session(&dir.0, &[], vec![("ledger_head", json!({}))])[0]["result"]["structuredContent"]["revision"].clone();
     let submit = |ids: [&str; 2]| {
-        session(
+        crate::historical_session(
             &dir.0,
             &["--as", "buyer"],
             vec![("want_many", json!({"ids":ids,"reward":10,"rules":"starts yes","commit_revision":rev}))],
@@ -127,7 +127,7 @@ fn signed_want_many_consumes_a_revision_once() {
     assert_eq!(pair.iter().filter(|v| v["result"]["isError"] == true).count(), 1);
     let body = fs::read_to_string(dir.0.join("market.deals")).unwrap();
     assert_eq!(body.lines().filter(|l| l.starts_with("offer ") && l.contains(" ~")).count(), 2);
-    let now = session(&dir.0, &[], vec![("balances", json!({"people":["buyer"]}))]);
+    let now = crate::historical_session(&dir.0, &[], vec![("balances", json!({"people":["buyer"]}))]);
     assert_eq!(now[0]["result"]["structuredContent"]["accounts"]["buyer"]["earned"], 80);
 }
 

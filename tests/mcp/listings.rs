@@ -53,10 +53,36 @@ fn agent_listings_move_gaps_without_spending() {
 }
 
 #[test]
+fn release_rejects_writes_even_with_the_matching_archive_key() {
+    let dir = Sandbox(std::env::temp_dir().join(format!("wtn-pq-hold-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let keys = dir.0.join("keys");
+    let needs = dir.0.join("market.needs");
+    let deals = dir.0.join("market.deals");
+    lines::Store::<needs::Document>::with_fixture_keys(needs.to_str().unwrap(), keys.clone()).key("buyer").unwrap();
+    lines::Store::<deals::Ledger>::with_fixture_keys(deals.to_str().unwrap(), keys.clone()).key("buyer").unwrap();
+    let read = || [fs::read(&needs).unwrap(), fs::read(&deals).unwrap()];
+    let before = read();
+    let requests = vec![("publish_need", json!({"id":"hold","wants":["task"],"budget":5}))];
+    let result = session(&dir.0, &["--as", "buyer"], requests);
+    assert_eq!(result[0]["result"]["isError"], true, "{result:?}");
+    assert!(result[0].to_string().contains("pqc_activation_required"), "{result:?}");
+    let attempt = Command::new(env!("CARGO_BIN_EXE_wtn"))
+        .arg(&dir.0)
+        .args(["add", "deposit buyer 100"])
+        .env("LINES_KEYS", keys)
+        .env("LINES_CACHE", dir.0.join("cache"))
+        .output()
+        .unwrap();
+    assert!(!attempt.status.success());
+    assert_eq!(before, read());
+}
+
+#[test]
 fn signed_listings_guard_the_whole_batch() {
     let dir = Sandbox(std::env::temp_dir().join(format!("wtn-batch-listings-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_wtn"))
+    let out = Command::new(crate::archive::artifact("archive_market"))
         .arg(&dir.0)
         .args(["key", "agent"])
         .env("LINES_KEYS", dir.0.join("keys"))
@@ -69,7 +95,7 @@ fn signed_listings_guard_the_whole_batch() {
     let item = |i| json!({"id":format!("n{i}"),"wants":["api"],"budget":4});
     let mut items = (0..511).map(item).collect::<Vec<_>>();
     items.push(json!({"id":"api1","gives":["api"],"cost":5}));
-    let call = |opts: &[&str], args| session(&dir.0, opts, vec![("publish_many", args)]).remove(0);
+    let call = |opts: &[&str], args| crate::historical_session(&dir.0, opts, vec![("publish_many", args)]).remove(0);
     let actor = &["--as", "agent"][..];
     let request = json!({"items":items});
     for opts in [&[][..], &["--sponsor", "pool"][..]] {
@@ -105,7 +131,7 @@ fn signed_listings_guard_the_whole_batch() {
     assert_eq!(call(actor, json!({"items":[item(700),item(0)],"commit_revision":next}))["result"]["isError"], true);
     assert_eq!(call(actor, request)["result"]["isError"], true);
     assert_eq!(fs::read(&path).unwrap(), after);
-    let gaps = session(&dir.0, &[], vec![("gaps", json!({"top":0}))]);
+    let gaps = crate::historical_session(&dir.0, &[], vec![("gaps", json!({"top":0}))]);
     assert_eq!(gaps[0]["result"]["structuredContent"]["too_dear_count"], 511);
 }
 

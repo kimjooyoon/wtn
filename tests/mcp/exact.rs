@@ -69,7 +69,7 @@ fn signed_exact_writers_cannot_advance_to_the_next_order_on_retry() {
         ["add", &format!("offer a buyer 10 {hash}")],
         ["add", &format!("offer b buyer 10 {hash}")],
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_wtn"))
+        let out = Command::new(crate::archive::artifact("archive_market"))
             .arg(&dir.0)
             .args(args)
             .env("LINES_CACHE", dir.0.join("setup"))
@@ -79,9 +79,9 @@ fn signed_exact_writers_cannot_advance_to_the_next_order_on_retry() {
         assert!(out.status.success(), "{out:?}");
     }
     let rev =
-        session(&dir.0, &[], vec![("ledger_head", json!({}))])[0]["result"]["structuredContent"]["revision"].clone();
+        crate::historical_session(&dir.0, &[], vec![("ledger_head", json!({}))])[0]["result"]["structuredContent"]["revision"].clone();
     let submit = || {
-        session(
+        crate::historical_session(
             &dir.0,
             &["--as", "maker"],
             vec![("reuse_exact", json!({"unit_cost":0,"min_margin":1,"limit":1,"commit_revision":rev}))],

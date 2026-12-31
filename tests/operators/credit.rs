@@ -8,6 +8,9 @@ const PIN: &str = "credits/pin.json";
 const LEDGER: &str = "credits/ledger.deals";
 const PLAIN: &str = "100644";
 
+#[path = "../archive/artifact.rs"]
+mod archive;
+
 fn hash(text: &str) -> String {
     deals::hash(text.as_bytes())
 }
@@ -83,7 +86,7 @@ impl Season {
     }
 
     fn command(&self, who: &str, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_wtn-credit"));
+        let mut command = Command::new(archive::artifact("archive_credit"));
         command.args(args).current_dir(self.0.join("repo")).env("LINES_KEYS", self.keys(who));
         command.env("LINES_CACHE", self.0.join("cache"));
         command
@@ -169,7 +172,7 @@ impl Season {
     fn signed(&self, who: &str, ledger: &str, line: &str) -> String {
         let file = self.0.join("forged");
         fs::write(&file, ledger).unwrap();
-        let mut store = lines::Store::<deals::Ledger>::with_keys(file.to_str().unwrap(), self.keys(who));
+        let mut store = lines::Store::<deals::Ledger>::with_fixture_keys(file.to_str().unwrap(), self.keys(who));
         store.add(line).unwrap();
         fs::read_to_string(file).unwrap()
     }
@@ -275,9 +278,10 @@ fn a_forged_or_replayed_signature_is_refused() {
     assert_eq!(ledger(&format!("{other} ~{}", "0".repeat(128))), "signature");
     assert_eq!(ledger(&format!("{line} ~{signature}")), "copy");
     assert_eq!(ledger(&other), "entry");
-    let key = lines::Store::<deals::Ledger>::with_keys(season.0.join("own").to_str().unwrap(), season.keys("eve"))
-        .key("sponsor")
-        .unwrap();
+    let key =
+        lines::Store::<deals::Ledger>::with_fixture_keys(season.0.join("own").to_str().unwrap(), season.keys("eve"))
+            .key("sponsor")
+            .unwrap();
     let own = season.signed("eve", "", &key.0);
     let theirs = season.signed("eve", &own, "deposit sponsor 1000 season-1");
     let theirs = season.signed("eve", &theirs, &other);
@@ -590,7 +594,7 @@ fn one_contribution_is_credited_once() {
     assert_eq!(season.refuses(&[put(LEDGER, format!("{after}{line}"))]), "copy");
     let file = season.0.join("twice");
     fs::write(&file, &after).unwrap();
-    let mut store = lines::Store::<deals::Ledger>::with_keys(file.to_str().unwrap(), season.keys("sponsor"));
+    let mut store = lines::Store::<deals::Ledger>::with_fixture_keys(file.to_str().unwrap(), season.keys("sponsor"));
     assert!(store.add(line.rsplit_once(" ~").unwrap().0).unwrap_err().contains("done already"));
 }
 
@@ -693,8 +697,9 @@ fn own_late_idle_and_bundled_work_earns_nothing() {
     assert_eq!(code(&season.run("eve", &["claim", &file_of(&idle.0)])), "copy");
     season.git(&["clean", "-fdq"], b"");
     let eve = season.keys("eve");
-    let key =
-        lines::Store::<deals::Ledger>::with_keys(season.0.join("own").to_str().unwrap(), eve).key("idle").unwrap();
+    let key = lines::Store::<deals::Ledger>::with_fixture_keys(season.0.join("own").to_str().unwrap(), eve)
+        .key("idle")
+        .unwrap();
     let words = key.0.rsplit_once(' ').unwrap().0.to_string();
     let signed = season.signed("eve", "", &format!("{words} run-{}", hash(&idle.1)));
     let request = [put(file_of(&idle.0), &idle.1), put("credits/claims/resale/idle.key", signed)];
@@ -916,7 +921,8 @@ fn crowd(season: &Season, claims: usize) {
         fs::create_dir_all(place.parent().unwrap()).unwrap();
         fs::write(place, text).unwrap();
     };
-    let store = |file: PathBuf, who| lines::Store::<deals::Ledger>::with_keys(file.to_str().unwrap(), season.keys(who));
+    let store =
+        |file: PathBuf, who| lines::Store::<deals::Ledger>::with_fixture_keys(file.to_str().unwrap(), season.keys(who));
     let key = store(season.0.join("own"), "crowd").key("made").unwrap().0;
     let wallet = key.split(' ').nth(2).unwrap();
     let mut ledger = store(repo.join(LEDGER), "sponsor");
@@ -974,6 +980,32 @@ fn one_more_claim_costs_the_same_after_ten_and_after_a_thousand() {
             "{costs:?}"
         );
     }
+}
+
+#[test]
+fn production_replays_existing_credit_without_accepting_a_new_one() {
+    let season = Season::open("archive-pq", 200);
+    let before = season.file(LEDGER);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_wtn-credit"))
+            .args(args)
+            .current_dir(season.0.join("repo"))
+            .env("LINES_KEYS", season.keys("sponsor"))
+            .output()
+            .unwrap()
+    };
+    let replay = run(&["replay", "HEAD", &season.sponsor()]);
+    assert!(replay.status.success(), "{replay:?}");
+    let v: Value = serde_json::from_slice(&replay.stdout).unwrap();
+    assert_eq!(v["left"], 200);
+    assert_eq!(v["activation"], false);
+    assert_eq!(v["authority"], json!([]));
+    assert_eq!(v["next"], "pqc_activation_required");
+    for edit in [put(LEDGER, "new"), put(PIN, "new"), put("trials/outside/case/name-1.run", "new")] {
+        let revision = season.request(&[edit]);
+        assert_eq!(code(&run(&["check", "main", &revision, &season.sponsor()])), "pqc_activation_required");
+    }
+    assert_eq!(before, season.file(LEDGER));
 }
 
 #[test]

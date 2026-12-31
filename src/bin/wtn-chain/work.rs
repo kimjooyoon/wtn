@@ -166,7 +166,8 @@ impl<'a> Work<'a> {
         let dir = node.join(format!("{OWN}{}{end}", std::process::id()));
         remove(&dir)?;
         let file = |i: usize| dir.join(FILES[i]).to_str().map(String::from).ok_or("bad_path");
-        let (needs, ledger) = (Store::with_keys(&file(0)?, dir.clone()), Store::with_keys(&file(1)?, dir.clone()));
+        let needs = Store::with_keys(&file(0)?, dir.clone()).without_signing();
+        let ledger = Store::with_keys(&file(1)?, dir.clone()).without_signing();
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let checked = Checked {
             start: String::new(),

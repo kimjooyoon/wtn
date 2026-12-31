@@ -171,7 +171,12 @@ impl Drop for Scratch {
 }
 
 fn store(file: &Path, keys: &Path) -> Result<Store<Ledger>> {
-    Ok(Store::with_keys(file.to_str().ok_or("a path that is no text")?, keys.into()))
+    let file = file.to_str().ok_or("a path that is no text")?;
+    #[cfg(test)]
+    let ledger = Store::with_fixture_keys(file, keys.into());
+    #[cfg(not(test))]
+    let ledger = Store::with_keys(file, keys.into()).without_signing();
+    Ok(ledger)
 }
 
 struct Repo(PathBuf);
@@ -644,6 +649,8 @@ fn judge(run: &str, text: &str) -> Result<()> {
     fs::create_dir_all(file.parent().ok_or("no folder")?)?;
     fs::write(&file, text)?;
     let judge = std::env::current_exe()?.with_file_name("wtn-trial");
+    #[cfg(test)]
+    let judge = option_env!("CARGO_BIN_EXE_wtn-trial").map(PathBuf::from).unwrap_or(judge);
     let said = Command::new(judge).arg("check").env("WTN_OUTSIDE", &scratch.0).output()?;
     let told = String::from_utf8(said.stdout)?;
     let first: Value = serde_json::from_str(told.lines().next().unwrap_or_default())
@@ -739,6 +746,9 @@ fn check(base: &str, commit: &str, sponsor: Option<&str>) -> Result<Value> {
     let changes = repo.changes(&base, &merged)?;
     let find = |path: &str| changes.iter().find(|change| change.path == path);
     let is_ours = |change: &Change| is_in("credits/", &change.path);
+    if !cfg!(test) && changes.iter().any(is_ours) {
+        return refused("pqc_activation_required", "credits_read_only");
+    }
     let mut said = json!({"ok":true,"base":base,"commit":commit,"changes":"no credits",
         "next":"merge it while main is at base, else check again"});
     let mut own;
@@ -752,6 +762,9 @@ fn check(base: &str, commit: &str, sponsor: Option<&str>) -> Result<Value> {
             return refused("changed", format!("{} was taken and stays as it is", short(&change.path)));
         }
         own = pin.sponsor.clone();
+        if !cfg!(test) && changes.iter().any(is_run) {
+            return refused("pqc_activation_required", "credits_read_only");
+        }
         if let Some(change) = find(LEDGER) {
             if changes.len() > 1 {
                 return refused("bundle", "the ledger with other files");
@@ -814,11 +827,17 @@ fn replay(commit: &str, sponsor: Option<&str>) -> Result<Value> {
         }
         None => json!({"open":false,"next":"nothing"}),
     };
+    if !cfg!(test) && said["open"] != false {
+        said["authority"] = json!([]);
+        said["next"] = json!("pqc_activation_required");
+        said["activation"] = false.into();
+    }
     (said["ok"], said["commit"], said["cost"]) = (true.into(), commit.into(), cost());
     Ok(said)
 }
 
 /// Where private keys are, as in every program that signs with `lines`, but never in the repository.
+#[cfg(test)]
 fn keys(repo: &Repo) -> Result<PathBuf> {
     let folder = match std::env::var_os("LINES_KEYS") {
         Some(folder) => std::path::absolute(folder)?,
@@ -831,6 +850,11 @@ fn keys(repo: &Repo) -> Result<PathBuf> {
         return refused("keys_folder", folder.display().to_string());
     }
     Ok(folder)
+}
+
+#[cfg(not(test))]
+fn keys(_: &Repo) -> Result<PathBuf> {
+    refused("pqc_activation_required", "credits_read_only")
 }
 
 /// A file of this clone that is no link.
@@ -982,9 +1006,13 @@ fn open(season: &str, budget: &str, credit: &str) -> Result<Value> {
             again(&["check", "origin/main", "HEAD", &pin.sponsor])?]}))
 }
 
+fn permitted(op: &str) -> bool {
+    cfg!(test) || matches!(op, "check" | "replay" | "effects" | "discovery")
+}
+
 /// The commands as shapes of argv. A word in [] may be left out, with all after it.
 fn shapes() -> Value {
-    json!({"commands":[
+    let mut result = json!({"commands":[
         ["wtn-credit","claim","trials/outside/CASE/NAME-N.run"],
         ["wtn-credit","check","BASE","[COMMIT]","[SPONSOR_KEY]"],
         ["wtn-credit","credit","CASE/NAME-N"],
@@ -993,12 +1021,17 @@ fn shapes() -> Value {
         ["wtn-credit","effects"],
         ["wtn-credit","discovery"],
         ["wtn-credit","discovery","history"]],
-        "env":{"LINES_KEYS":"private keys, else ~/.config/lines; never in a repository"},"credits_are":MEANING})
+        "ed25519":"archive_only","activation":false,"authority":[],"credits_are":MEANING});
+    result["commands"].as_array_mut().unwrap().retain(|c| c[1].as_str().is_some_and(permitted));
+    result
 }
 
 fn run() -> Result<Value> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args.first().is_some_and(|op| !permitted(op)) {
+        return refused("pqc_activation_required", "credits_read_only");
+    }
     match args[..] {
         ["claim", file] => claim(file),
         ["check", base] => check(base, "HEAD", None),
@@ -1018,6 +1051,9 @@ fn run() -> Result<Value> {
 
 /// One JSON value, whatever happens: exit 0 if it was done or if nothing was asked, else 1.
 fn main() -> ExitCode {
+    if cfg!(test) && std::env::args().nth(1).is_some_and(|s| s.starts_with("--")) {
+        return ExitCode::SUCCESS;
+    }
     let (said, is_done) = match run() {
         Ok(said) => {
             let is_done = said["commands"].is_null() || std::env::args().len() == 1;

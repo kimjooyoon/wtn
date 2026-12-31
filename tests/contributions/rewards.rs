@@ -111,12 +111,12 @@ impl Round {
 
     fn funds(&self, who: &str) -> Store<Ledger> {
         let file = self.market.0.join("market.deals");
-        Store::with_keys(file.to_str().unwrap(), self.market.0.join("keys").join(who))
+        Store::with_fixture_keys(file.to_str().unwrap(), self.market.0.join("keys").join(who))
     }
 
     fn said(&self, who: &str) -> Store<Document> {
         let file = self.market.0.join("market.needs");
-        Store::with_keys(file.to_str().unwrap(), self.market.0.join("keys").join(who))
+        Store::with_fixture_keys(file.to_str().unwrap(), self.market.0.join("keys").join(who))
     }
 
     fn review(&self, item: &Item, n: usize, who: &str, verdict: &str) {

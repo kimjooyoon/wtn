@@ -39,8 +39,8 @@ impl Folder {
             idle: Default::default(),
             named: crate::market::grants::Named::new(&deals),
             latest: None,
-            needs: lines::Store::with_keys(&needs, keys.clone()),
-            deals: lines::Store::with_keys(&deals, keys),
+            needs: lines::Store::with_fixture_keys(&needs, keys.clone()),
+            deals: lines::Store::with_fixture_keys(&deals, keys),
         }
     }
 
@@ -876,13 +876,13 @@ fn who_waits_is_woken_once_for_each_thing() {
     let open = || {
         let store = |name: &str| (folder.0.join(name).to_str().unwrap().to_string(), folder.0.join("keys"));
         let ((needs, keys), (deals, _)) = (store("market.needs"), store("market.deals"));
-        let needs = lines::Store::with_keys(&needs, keys.clone()).with_cache(cache.clone());
+        let needs = lines::Store::with_fixture_keys(&needs, keys.clone()).with_cache(cache.clone());
         Market {
             idle: crate::wait::Idle::at(folder.0.to_str().unwrap()),
             needs,
             named: crate::market::grants::Named::new(&deals),
             latest: None,
-            deals: lines::Store::with_keys(&deals, keys).with_cache(cache.clone()),
+            deals: lines::Store::with_fixture_keys(&deals, keys).with_cache(cache.clone()),
         }
     };
     let ask = |tool: &str, argument: &str| open().ask(tool, argument).unwrap();
@@ -928,13 +928,13 @@ fn who_has_much_to_do_still_hears_of_more() {
         let file = |name: &str| folder.0.join(name).to_str().unwrap().to_string();
         let store = |name: &str| (file(name), folder.0.join("keys"), folder.0.join("cache"));
         let ((needs, keys, cache), (deals, ..)) = (store("market.needs"), store("market.deals"));
-        let needs = lines::Store::with_keys(&needs, keys.clone()).with_cache(cache.clone());
+        let needs = lines::Store::with_fixture_keys(&needs, keys.clone()).with_cache(cache.clone());
         Market {
             idle: Default::default(),
             needs,
             named: crate::market::grants::Named::new(&deals),
             latest: None,
-            deals: lines::Store::with_keys(&deals, keys).with_cache(cache),
+            deals: lines::Store::with_fixture_keys(&deals, keys).with_cache(cache),
         }
     };
     let ask = |tool: &str, argument: &str| open().ask(tool, argument).unwrap();

@@ -106,7 +106,7 @@ impl Net {
     }
 
     fn store<D: Document>(&self, name: &str) -> Store<D> {
-        Store::with_keys(self.market().join(name).to_str().unwrap(), self.dir.join("keys"))
+        Store::with_fixture_keys(self.market().join(name).to_str().unwrap(), self.dir.join("keys"))
     }
 
     fn deal(&self, statements: &str) {

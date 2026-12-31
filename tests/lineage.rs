@@ -1,5 +1,7 @@
 // #14: what was checked on each version of a deliverable, by whom and where, and what a replay says of it.
 mod agent;
+#[path = "archive/artifact.rs"]
+mod archive;
 use agent::{Agent, Market, check, proof, text_of};
 use serde_json::{Value, json};
 use std::fs;
@@ -191,11 +193,11 @@ fn reuse_keeps_conflicting_scopes_in_their_own_ancestry() {
 fn two_signed_reviewers_reproduce_an_example_and_nothing_else_looks_like_success() {
     let market = Market::new("lineage-replay", "");
     let file = market.0.join("market.needs");
-    let mut signed = lines::Store::<needs::Document>::with_keys(file.to_str().unwrap(), market.0.join("keys"));
+    let mut signed = lines::Store::<needs::Document>::with_fixture_keys(file.to_str().unwrap(), market.0.join("keys"));
     signed.key("rita").unwrap();
     let (key, _) = signed.key("raj").unwrap();
     signed.add(&key).unwrap();
-    let agent = |who: &str| Agent::new(&market.0, &["--as", who]);
+    let agent = |who: &str| Agent::using(archive::artifact("archive_market"), &market.0, &["--as", who]);
     let example = "case [] => []\ncase \"x\" => x";
     let conditions = json!([
         {"name":"empty","check":"has []","input":"[]"},

@@ -76,12 +76,29 @@ impl Drop for Sandbox {
     }
 }
 
+#[path = "archive/artifact.rs"]
+mod archive;
+
 fn session(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>) -> Vec<Value> {
     session_after(dir, options, calls, |_| {})
 }
 
-fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, mut after: impl FnMut(usize)) -> Vec<Value> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_wtn"))
+fn session_after(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>, after: impl FnMut(usize)) -> Vec<Value> {
+    run_session(env!("CARGO_BIN_EXE_wtn"), dir, options, calls, after)
+}
+
+fn historical_session(dir: &Path, options: &[&str], calls: Vec<(&str, Value)>) -> Vec<Value> {
+    run_session(archive::artifact("archive_market"), dir, options, calls, |_| {})
+}
+
+fn run_session(
+    exe: &str,
+    dir: &Path,
+    options: &[&str],
+    calls: Vec<(&str, Value)>,
+    mut after: impl FnMut(usize),
+) -> Vec<Value> {
+    let mut child = Command::new(exe)
         .arg(dir)
         .arg("mcp")
         .args(options)

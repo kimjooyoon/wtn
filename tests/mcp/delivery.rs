@@ -86,7 +86,7 @@ fn overlapping_signed_deliveries_pay_only_one_group() {
     let dir = Sandbox(std::env::temp_dir().join(format!("wtn-draft-race-{}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
     let market = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_wtn"))
+        let output = Command::new(crate::archive::artifact("archive_market"))
             .arg(&dir.0)
             .args(args)
             .env("LINES_CACHE", dir.0.join("setup"))
@@ -102,7 +102,7 @@ fn overlapping_signed_deliveries_pay_only_one_group() {
         market(&["want", id, "buyer", "11", "starts ok"]);
     }
     let submit = |ids| {
-        session(
+        crate::historical_session(
             &dir.0,
             &["--as", "maker"],
             vec![("give_many", json!({"ids":ids,"text":"ok","min_total_earned":20,"reuse":true}))],
@@ -124,14 +124,17 @@ fn overlapping_signed_deliveries_pay_only_one_group() {
     for event in ["prove ", "reuse "] {
         assert_eq!(file.lines().filter(|s| s.starts_with(event) && s.contains(" ~")).count(), 1);
     }
-    let r =
-        session(&dir.0, &[], vec![("claims", json!({"ids":["a","b","c"]})), ("balances", json!({"people":["maker"]}))]);
+    let r = crate::historical_session(
+        &dir.0,
+        &[],
+        vec![("claims", json!({"ids":["a","b","c"]})), ("balances", json!({"people":["maker"]}))],
+    );
     let rows = r[0]["result"]["structuredContent"]["items"].as_array().unwrap();
     assert_eq!(rows[1]["phase"], "paid");
     assert_eq!(rows.iter().filter(|row| row["phase"] == "offered").count(), 1);
     assert_eq!(r[1]["result"]["structuredContent"]["accounts"]["maker"]["earned"], 20);
     market(&["want", "later", "buyer", "11", "starts ok"]);
-    let later = session(
+    let later = crate::historical_session(
         &dir.0,
         &["--as", "maker"],
         vec![("reuse_many", json!({"source":"b","ids":["later"],"min_total_earned":10}))],
@@ -139,7 +142,7 @@ fn overlapping_signed_deliveries_pay_only_one_group() {
     assert_eq!(later[0]["result"]["structuredContent"]["earned"], 10);
     let log = fs::read_to_string(dir.0.join("market.deals")).unwrap();
     assert!(log.lines().last().unwrap().starts_with("reuse later maker b ~"));
-    let read = session(&dir.0, &["--as", "buyer"], vec![("read", json!({"id":"later"}))]);
+    let read = crate::historical_session(&dir.0, &["--as", "buyer"], vec![("read", json!({"id":"later"}))]);
     assert_eq!(read[0]["result"]["structuredContent"]["value"], "ok");
 }
 

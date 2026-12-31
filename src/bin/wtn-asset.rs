@@ -11,6 +11,8 @@ mod tests;
 
 #[path = "wtn-asset/origin.rs"]
 mod origin;
+#[path = "wtn-asset/pq.rs"]
+mod pq;
 use origin::{CHAIN, GENESIS, HEAD, POLICY};
 const ISSUER: &str = "https://github.com/kimjooyoon/wtn/issues/169#issuecomment-8187187562";
 const SIGNED: &str = "WTN";
@@ -64,7 +66,7 @@ fn catalog() -> Value {
         "identity":identity(),"policy_sha256":POLICY,"head":HEAD,"height":1,
         "ticker":TICKER,"event":"issuance","amount":TOTAL
     });
-    v["read"] = json!({"argv":["wtn-asset"],"ops":["receipt","proof","rewards"],
+    v["read"] = json!({"argv":["wtn-asset"],"ops":["receipt","proof","rewards","pq","pq-check"],
         "events":["issuance","founder","agent_reward_pool"],"display":[SIGNED,TICKER],
         "authority":[],"retry":false});
     v
@@ -148,6 +150,7 @@ fn rewards() -> Value {
 fn read(op: &str, input: impl Read) -> Result<String> {
     let result = match op {
         "" => catalog(),
+        "pq" => pq::profile(),
         "receipt" => receipt(input)?,
         "rewards" => rewards(),
         "proof" => {
@@ -169,6 +172,12 @@ fn main() -> ExitCode {
     let op = args.next();
     let result = match (op.as_deref(), args.next()) {
         (None, None) => read("", std::io::empty()),
+        (Some(v), Some(pin)) if v == "pq-check" => match (pin.to_str(), args.next(), args.next()) {
+            (Some(pin), Some(scope), None) => {
+                scope.to_str().ok_or("pq_pins").and_then(|s| pq::check(std::io::stdin().lock(), pin, s))
+            }
+            _ => Err("pq_pins"),
+        },
         (Some(v), None) if !v.is_empty() => {
             v.to_str().ok_or("asset_args").and_then(|k| read(k, std::io::stdin().lock()))
         }

@@ -49,9 +49,10 @@ impl Round {
         fs::DirBuilder::new().mode(0o700).create(&path).map_err(|e| e.to_string())?;
         let root = Sandbox(path);
         let mut funds =
-            Store::<Ledger>::with_keys(root.0.join("market.deals").to_str().unwrap(), root.0.join("pool")).with_sync();
+            Store::<Ledger>::with_fixture_keys(root.0.join("market.deals").to_str().unwrap(), root.0.join("pool"))
+                .with_sync();
         let mut evidence =
-            Store::<Document>::with_keys(root.0.join("market.needs").to_str().unwrap(), root.0.join("pool"));
+            Store::<Document>::with_fixture_keys(root.0.join("market.needs").to_str().unwrap(), root.0.join("pool"));
         funds.key("pool")?;
         evidence.key("pool")?;
         let variant = match candidate {
@@ -79,7 +80,7 @@ impl Round {
     }
 
     fn writer(&self, who: &str) -> Store<Document> {
-        Store::with_keys(self.root.0.join("market.needs").to_str().unwrap(), self.root.0.join(who))
+        Store::with_fixture_keys(self.root.0.join("market.needs").to_str().unwrap(), self.root.0.join(who))
     }
 
     fn attest(&self, who: &str, name: &str, report: &str) -> Result<()> {
