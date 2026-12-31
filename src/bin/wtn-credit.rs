@@ -991,7 +991,8 @@ fn shapes() -> Value {
         ["wtn-credit","replay","[COMMIT]","[SPONSOR_KEY]"],
         ["wtn-credit","open","SEASON","BUDGET","CREDIT"],
         ["wtn-credit","effects"],
-        ["wtn-credit","discovery"]],
+        ["wtn-credit","discovery"],
+        ["wtn-credit","discovery","history"]],
         "env":{"LINES_KEYS":"private keys, else ~/.config/lines; never in a repository"},"credits_are":MEANING})
 }
 
@@ -1010,6 +1011,7 @@ fn run() -> Result<Value> {
         ["open", season, budget, credit] => open(season, budget, credit),
         ["effects"] => effects::isolated().ok_or_else(|| "effect_held".into()),
         ["discovery"] => effects::discovery::isolated().ok_or_else(|| "discovery_held".into()),
+        ["discovery", "history"] => effects::discovery::readback::isolated().ok_or_else(|| "history_held".into()),
         _ => Ok(shapes()),
     }
 }

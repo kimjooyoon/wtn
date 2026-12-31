@@ -8,6 +8,9 @@ use std::sync::Arc;
 #[path = "review.rs"]
 mod review;
 
+#[path = "readback.rs"]
+pub(crate) mod readback;
+
 #[path = "discovery_policy.rs"]
 mod policy;
 use policy::{Budget, Finding, History, Origin, Outcome};
@@ -30,6 +33,13 @@ struct Policy {
     per_operator: usize,
     registry: BTreeMap<[u8; 32], Ticket>,
     legacy: BTreeMap<String, Origin>,
+}
+
+struct Inspection<'a> {
+    _market: fs::File,
+    bank: Book<'a>,
+    revision: String,
+    outcome: Outcome,
 }
 
 #[cfg_attr(test, derive(Clone))]
@@ -156,9 +166,7 @@ impl Policy {
         (balance.free == 0 && balance.earned == net.checked_sub(prior.spent())?).then_some((prior, revision, net))
     }
 
-    fn attempt(&self, slot: [u8; 32], scope: &Books, handle: &review::Handle) -> Option<Outcome> {
-        let approved = scope.reviews.read(slot, handle)?;
-        let review = approved.evidence();
+    fn inspect<'a>(&self, slot: [u8; 32], scope: &'a Books, review: &Review) -> Option<Inspection<'a>> {
         let host = &review.host;
         let funder = self.validate(host)?;
         let row = self.registry.get(&slot)?;
@@ -201,9 +209,16 @@ impl Policy {
         let policy =
             Budget { funder, unit: self.pool.gross, cap: self.pool.limit, per_operator: self.per_operator, reserve };
         let outcome = prior.decide(finding, policy);
+        Some(Inspection { _market: guard, bank, revision, outcome })
+    }
+
+    fn attempt(&self, slot: [u8; 32], scope: &Books, handle: &review::Handle) -> Option<Outcome> {
+        let approved = scope.reviews.read(slot, handle)?;
+        let Inspection { _market, mut bank, revision, outcome } = self.inspect(slot, scope, approved.evidence())?;
         if outcome != Outcome::Discover {
             return Some(outcome);
         }
+        let row = self.registry.get(&slot)?;
         if row.gross != self.pool.gross {
             return None;
         }

@@ -14,6 +14,7 @@ struct Entry {
     revision: u64,
     identity: Arc<()>,
     proof: Arc<Review>,
+    history_bound: bool,
 }
 
 pub(super) struct Handle {
@@ -27,7 +28,59 @@ pub(super) struct Approved<'a> {
     guard: RwLockReadGuard<'a, BTreeMap<Slot, Entry>>,
 }
 
+pub(super) struct View {
+    slot: Slot,
+    revision: u64,
+    identity: Arc<()>,
+    pub(super) proof: Arc<Review>,
+}
+
+impl View {
+    pub(super) fn bind_history(&self, source: &Current) -> Option<()> {
+        let mut guard = source.0.try_write().ok()?;
+        let entry = guard.get_mut(&self.slot)?;
+        if entry.history_bound
+            || entry.revision != self.revision
+            || !Arc::ptr_eq(&entry.identity, &self.identity)
+            || !Arc::ptr_eq(&entry.proof, &self.proof)
+        {
+            return None;
+        }
+        entry.history_bound = true;
+        Some(())
+    }
+
+    pub(super) fn same_book(&self, other: &Self) -> bool {
+        self.slot == other.slot && Arc::ptr_eq(&self.identity, &other.identity)
+    }
+
+    pub(super) fn binding(&self) -> (Slot, u64) {
+        (self.slot, self.revision)
+    }
+
+    pub(super) fn observe(&self, source: &Current) -> Option<(u64, u64, &'static str)> {
+        let guard = source.0.try_read().ok()?;
+        let entry = guard.get(&self.slot)?;
+        if !Arc::ptr_eq(&entry.identity, &self.identity) || entry.revision < self.revision {
+            return None;
+        }
+        let state = if entry.revision == self.revision {
+            "same"
+        } else if entry.revision & 1 == 0 {
+            "pending"
+        } else {
+            "superseded"
+        };
+        Some((self.revision, entry.revision, state))
+    }
+}
+
 impl Approved<'_> {
+    pub(super) fn view(&self) -> View {
+        let entry = &self.guard[&self.slot];
+        View { slot: self.slot, revision: entry.revision, identity: entry.identity.clone(), proof: entry.proof.clone() }
+    }
+
     pub(super) fn evidence(&self) -> &Review {
         &self.guard[&self.slot].proof
     }
@@ -51,7 +104,7 @@ impl Current {
             return None;
         }
         proof.findings.get(&slot)?;
-        let entry = Entry { revision: 1, identity: Arc::new(()), proof };
+        let entry = Entry { revision: 1, identity: Arc::new(()), proof, history_bound: false };
         let handle = entry.handle(slot);
         entries.insert(slot, entry);
         Some(handle)
