@@ -6,6 +6,8 @@ use std::io::BufRead;
 
 #[path = "floor.rs"]
 pub(crate) mod floor;
+#[path = "gates.rs"]
+mod gates;
 
 #[cfg(test)]
 #[path = "transition_tests.rs"]
@@ -82,8 +84,7 @@ fn link(e: &Evidence, prior: &str, plan: &str) -> Result<()> {
     }
     validate(&e.prior)?;
     validate(next)?;
-    if e.prior.height.checked_add(1) != Some(next.height)
-        || e.prior.release.checked_add(1) != Some(next.release)
+    if !gates::successor([e.prior.height, e.prior.release, next.height, next.release])
         || next.head == e.prior.head
         || next.artifact_sha256 == e.prior.artifact_sha256
         || !(1..=ARTIFACT).contains(&e.plan.artifact_bytes)

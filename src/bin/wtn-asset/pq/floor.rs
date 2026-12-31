@@ -144,8 +144,7 @@ fn compare(dir: &Path, mode: &str, c: &Checkpoint) -> Result<()> {
             if digest(&canonical(&old)?) != c.previous_checkpoint_sha256
                 || digest(&canonical(&old.state)?) != c.previous_sha256
                 || old.state.head != c.parent
-                || old.state.height.checked_add(1) != Some(c.state.height)
-                || old.state.release.checked_add(1) != Some(c.state.release)
+                || !super::gates::successor([old.state.height, old.state.release, c.state.height, c.state.release])
             {
                 return Err("pq_floor_conflict");
             }

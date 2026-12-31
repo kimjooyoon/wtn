@@ -3,6 +3,26 @@ use floor::observe::Request;
 
 const DOMAIN: &str = "wtn.native.pq-observe.1";
 
+#[test]
+fn counter_and_time_limits_do_not_wrap_or_extend() {
+    use crate::pq::transition::gates::{WINDOW, successor, window};
+    const M: u64 = u64::MAX;
+    assert_eq!(WINDOW, 300);
+    for i in [0, 1, 2, M - 1, M] {
+        for j in [0, 1, M - 1, M] {
+            let proposed = [i, j, i.wrapping_add(1), j.wrapping_add(1)];
+            assert_eq!(successor(proposed), i != 0 && i != M && j != M);
+            assert!(!successor([i, j, i, proposed[3]]));
+            assert!(!successor([i, j, proposed[2], j]));
+        }
+    }
+    assert_eq!(window([M - 299, M - 2, M, M - 1, 1]), Err("pq_clock"));
+    assert_eq!(window([M - 300, M - 2, M, M - 1, 299]), Ok(()));
+    assert_eq!(window([M - 300, M - 2, M, M - 1, 300]), Err("pq_window"));
+    assert_eq!(window([0, 0, 1, 0, 0]), Ok(()));
+    assert_eq!(window([0, 0, 1, 1, 0]), Err("pq_window"));
+}
+
 fn pins(case: &Case) -> [String; 3] {
     [case.trust(), case.cert.checkpoint.state.trust[7].clone(), case.latest()]
 }

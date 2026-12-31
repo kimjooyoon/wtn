@@ -1,3 +1,4 @@
+use super::super::gates::{WINDOW, window};
 use super::{
     BufRead, CHAIN, Checkpoint, Deserialize, GENESIS, LIMIT, POLICY, Packet, Path, Purpose, ROLES, Result, Scope,
     Serialize, Value, Write, authenticate, canonical, certify, compare, digest, hash, json, verify_release,
@@ -5,7 +6,6 @@ use super::{
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const ID: &str = "wtn.native.pq-observe.1";
-const WINDOW: u64 = 300;
 
 #[derive(Serialize)]
 pub(in crate::pq::transition) struct Request<'a> {
@@ -74,15 +74,7 @@ impl<'a> Request<'a> {
         verify_release(input, &c)?;
         compare(dir, "read", &c)?;
         let (checked, elapsed) = clock()?;
-        let deadline = self.opened_at.checked_add(WINDOW).ok_or("pq_clock")?;
-        if self.opened_at > r.issued_at
-            || r.issued_at > checked
-            || checked >= r.expires_at
-            || r.expires_at > deadline
-            || elapsed >= r.expires_at.saturating_sub(self.opened_at)
-        {
-            return Err("pq_window");
-        }
+        window([self.opened_at, r.issued_at, r.expires_at, checked, elapsed])?;
         Ok(json!({
             "id":ID,"basis":"offline_challenged_release_observation","request_sha256":digest(&canonical(&self)?),
             "checkpoint_sha256":self.checkpoint_sha256,"checkpoint_trust_sha256":self.checkpoint_trust_sha256,
