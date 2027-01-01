@@ -9,6 +9,8 @@ use std::io::BufRead;
 pub(crate) mod floor;
 #[path = "gates.rs"]
 mod gates;
+#[path = "proposal.rs"]
+pub(crate) mod proposal;
 
 #[cfg(test)]
 #[path = "transition_tests.rs"]
@@ -100,6 +102,19 @@ fn message(phase: &str, pin: &str, scope: &Scope) -> Result<Vec<u8>> {
 }
 
 fn authorize(e: &Evidence, plan: &str) -> Result<[[u32; N]; 2]> {
+    let mut counts = [[0; N]; 2];
+    visit(e, plan, |side, i, packet, pin, scope, data| {
+        counts[side][i] = authenticate(packet, pin, &digest(&canonical(scope)?), data)?;
+        Ok(())
+    })?;
+    Ok(counts)
+}
+
+fn visit(
+    e: &Evidence,
+    plan: &str,
+    mut check: impl FnMut(usize, usize, &Packet, &str, &Scope, &[u8]) -> Result<()>,
+) -> Result<()> {
     let old = Suite::from(&e.retiring[0].trust)?;
     let new = Suite::from(&e.incoming[0].trust)?;
     if old == Suite::Category5 && new != old {
@@ -112,12 +127,11 @@ fn authorize(e: &Evidence, plan: &str) -> Result<[[u32; N]; 2]> {
             }
         }
     }
-    let mut counts = [[0; N]; 2];
     let mut used = BTreeSet::new();
-    for ((phase, packets, roots), signed) in
+    for (side, (phase, packets, roots)) in
         [("retiring", &e.retiring, &e.prior.trust), ("incoming", &e.incoming, &e.plan.next.trust)]
             .into_iter()
-            .zip(&mut counts)
+            .enumerate()
     {
         let validators = &packets[0].trust;
         for (i, &purpose) in ROLES.iter().enumerate() {
@@ -130,7 +144,7 @@ fn authorize(e: &Evidence, plan: &str) -> Result<[[u32; N]; 2]> {
                 subject_sha256: plan.to_owned(),
             };
             let data = message(phase, &roots[i], &scope)?;
-            signed[i] = authenticate(packet, &roots[i], &digest(&canonical(&scope)?), &data)?;
+            check(side, i, packet, &roots[i], &scope, &data)?;
             if phase == "incoming" {
                 let old = &e.retiring[i].trust;
                 if trust.end <= scope.height {
@@ -149,7 +163,7 @@ fn authorize(e: &Evidence, plan: &str) -> Result<[[u32; N]; 2]> {
             }
         }
     }
-    Ok(counts)
+    Ok(())
 }
 
 fn artifact(mut input: impl Read, plan: &Plan) -> Result<()> {
@@ -207,6 +221,7 @@ pub(crate) fn check(input: impl BufRead, prior: &str, plan: &str) -> Result<Stri
 pub(super) fn profile() -> Value {
     json!({
         "id":DOMAIN,"argv":["wtn-asset","pq-rehearse","PRIOR_SHA256","PLAN_SHA256"],
+        "proposal":proposal::profile(),
         "stdin":["evidence","LF","raw_artifact","EOF"],"envelope_limit_B":ENVELOPE,"artifact_limit_B":ARTIFACT,
         "evidence":["prior","plan","retiring","incoming"],"plan":["previous_sha256","next","artifact_bytes"],
         "prior_and_next":["version","chain","genesis","policy","height","head","release","artifact_sha256","trust"],

@@ -32,6 +32,13 @@ fn production_holds_new_keys_claims_credits_and_unauthorized_activation() {
     assert_eq!(v["activation"], false);
     assert_eq!(v["transition"]["argv"][1], "pq-rehearse");
     assert_eq!(v["transition"]["writes"], false);
+    assert_eq!(v["transition"]["proposal"]["candidate_is_approval"], false);
+    assert_eq!(v["transition"]["proposal"]["argv"][1], "pq-plan");
+    let (accepted, plan) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-plan", "uncreated", "partial"]);
+    assert!(!accepted && plan["error"] == "pq_pins" && plan["authority"] == json!([]));
+    let (accepted, plan) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-plan", "uncreated"]);
+    assert!(!accepted && plan.get("error").is_some() && plan["authority"] == json!([]));
+    assert!(!dir.join("uncreated").exists());
     assert_eq!(v["transition"]["floor"]["observe"]["argv"][1], "pq-observe");
     assert_eq!(v["transition"]["floor"]["observe"]["installed"]["argv"][1], "pq-installed");
     assert_eq!(v["anchor"]["required"], 3);

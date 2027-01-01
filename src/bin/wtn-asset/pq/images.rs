@@ -155,6 +155,11 @@ pub(crate) fn inventory(dir: &Path) -> Result<String> {
     .to_string())
 }
 
+pub(in crate::pq::transition) fn manifest(dir: &Path) -> Result<Vec<u8>> {
+    let snapshot = scan(dir, FULL_ID, FULL)?;
+    canonical(&snapshot.artifact.ok_or("pq_images_incomplete")?)
+}
+
 pub(super) fn full_profile() -> Value {
     json!({"id":FULL_ID,"files":FULL,"inventory":["wtn-asset","pq-cutover","BIN_DIR"],
         "extra_files":false,"limit_per_file_B":LIMIT,"runtime":null,"authority":[]})

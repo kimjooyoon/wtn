@@ -15,7 +15,7 @@ pub(crate) mod observe;
 #[path = "floor_rule.rs"]
 pub(super) mod rule;
 
-const ID: &str = "wtn.native.pq-floor.1";
+pub(super) const ID: &str = "wtn.native.pq-floor.1";
 const RECORD: &str = "wtn.pq-floor.1";
 const MAX_RECORD: u64 = 4096;
 
@@ -37,7 +37,7 @@ pub(super) struct Certificate {
     pub(super) proof: Packet,
 }
 
-fn statement(c: &Checkpoint) -> Result<()> {
+pub(super) fn statement(c: &Checkpoint) -> Result<()> {
     validate(&c.state)?;
     if c.version != ID
         || c.state.height < 2

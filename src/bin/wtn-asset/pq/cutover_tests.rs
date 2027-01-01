@@ -6,6 +6,9 @@ use std::os::unix::fs::PermissionsExt;
 #[path = "finality_tests.rs"]
 pub(super) mod finality_tests;
 
+#[path = "proposal_tests.rs"]
+mod proposal_tests;
+
 const FILES: [&str; 9] = [
     "wtn",
     "wtn-chain",

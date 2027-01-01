@@ -67,7 +67,7 @@ fn catalog() -> Value {
         "ticker":TICKER,"event":"issuance","amount":TOTAL
     });
     v["read"] = json!({"argv":["wtn-asset"],"ops":["receipt","proof","rewards","pq","pq-check","pq-rehearse",
-        "pq-floor read","pq-observe","pq-inventory","pq-installed","pq-anchor","pq-cutover","pq-action"],
+        "pq-floor read","pq-observe","pq-inventory","pq-installed","pq-anchor","pq-plan","pq-cutover","pq-action"],
         "events":["issuance","founder","agent_reward_pool"],"display":[SIGNED,TICKER],
         "authority":[],"retry":false});
     v
@@ -174,6 +174,17 @@ fn main() -> ExitCode {
     let op = args.next();
     let result = match (op.as_deref(), args.next()) {
         (None, None) => read("", std::io::empty()),
+        (Some(v), Some(bin)) if v == "pq-plan" => {
+            let values: Vec<_> = args.take(7).collect();
+            let pins: Vec<_> = values.iter().map(|s| s.to_str().unwrap_or("")).collect();
+            match pins.as_slice() {
+                [] => pq::transition::proposal::run(std::io::stdin().lock(), bin.as_ref(), None),
+                [a, b, c, d, e, f] => {
+                    pq::transition::proposal::run(std::io::stdin().lock(), bin.as_ref(), Some([a, b, c, d, e, f]))
+                }
+                _ => Err("pq_pins"),
+            }
+        }
         (Some(v), Some(bin)) if v == "pq-cutover" || v == "pq-action" => match args.next() {
             None if v == "pq-cutover" => pq::transition::floor::images::inventory(bin.as_ref()),
             None => Err("pq_pins"),
@@ -247,7 +258,9 @@ fn main() -> ExitCode {
         _ => Err("asset_args"),
     };
     let (reply, code) = match result {
-        Ok(s) if op.as_deref().is_some_and(|v| v == "pq-cutover" || v == "pq-action") => (s, ExitCode::from(2)),
+        Ok(s) if op.as_deref().is_some_and(|v| v == "pq-cutover" || v == "pq-action" || v == "pq-plan") => {
+            (s, ExitCode::from(2))
+        }
         Ok(s) => (s, ExitCode::SUCCESS),
         Err(tag) => (json!({"error":tag,"authority":[],"retry":false}).to_string(), ExitCode::FAILURE),
     };

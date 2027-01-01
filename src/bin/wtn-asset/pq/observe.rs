@@ -8,7 +8,7 @@ use crate::pq::{Suite, suite};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[path = "finality.rs"]
-mod finality;
+pub(in crate::pq::transition) mod finality;
 
 const ID: &str = "wtn.native.pq-observe.1";
 const CUTOVER: &str = "wtn.native.pq-cutover.2";

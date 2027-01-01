@@ -124,8 +124,29 @@ fn verify_signed(
     expected: &str,
     data: &[u8],
 ) -> Result<u32> {
+    let (suite, keys) = public_keys(trust, scope, pin, expected)?;
+    let count = keys.len();
+    if !(trust.threshold..=count).contains(&signatures.len()) {
+        return Err("pq_quorum");
+    }
+    let signature_bytes = suite.sizes().1;
+    let mut used = 0u64;
+    for &(i, ref text) in signatures {
+        let key = keys.get(i).ok_or("pq_signer")?;
+        let bit = 1u64 << i;
+        if used & bit != 0 {
+            return Err("pq_duplicate");
+        }
+        let signature = decode(text, signature_bytes)?;
+        suite.verify(key, data, &signature)?;
+        used |= bit;
+    }
+    Ok(used.count_ones())
+}
+
+fn public_keys(trust: &Trust, scope: &Scope, pin: &str, expected: &str) -> Result<(Suite, Vec<Vec<u8>>)> {
     let suite = Suite::from(trust)?;
-    let (key_bytes, signature_bytes) = suite.sizes();
+    let key_bytes = suite.sizes().0;
     if trust.chain != CHAIN || trust.genesis != GENESIS || trust.policy != POLICY || digest(&canonical(trust)?) != pin {
         return Err("pq_trust");
     }
@@ -142,7 +163,6 @@ fn verify_signed(
     let count = trust.keys.len();
     if !(1..=64).contains(&count)
         || !(1..=count).contains(&trust.threshold)
-        || !(trust.threshold..=count).contains(&signatures.len())
         || (matches!(scope.purpose, Purpose::Vote | Purpose::Prepare | Purpose::Recovery)
             && (count < 3 || 3 * trust.threshold <= 2 * count))
     {
@@ -157,18 +177,7 @@ fn verify_signed(
         }
         keys.push(key);
     }
-    let mut used = 0u64;
-    for &(i, ref text) in signatures {
-        let key = keys.get(i).ok_or("pq_signer")?;
-        let bit = 1u64 << i;
-        if used & bit != 0 {
-            return Err("pq_duplicate");
-        }
-        let signature = decode(text, signature_bytes)?;
-        suite.verify(key, data, &signature)?;
-        used |= bit;
-    }
-    Ok(used.count_ones())
+    Ok((suite, keys))
 }
 
 pub(super) fn check(input: impl Read, pin: &str, expected: &str) -> Result<String> {

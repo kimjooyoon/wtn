@@ -11,7 +11,7 @@ type Signatures = Vec<(usize, String)>;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct LedgerState {
+pub(in crate::pq::transition) struct LedgerState {
     genesis: String,
     needs: (u64, String),
     deals: String,
@@ -64,6 +64,15 @@ fn signed(e: &Evidence, domain: &str, purpose: Purpose, subject: &str, signature
     verify_signed(trust, &scope, signatures, pin, &digest(&canonical(&scope)?), &data)
 }
 
+impl LedgerState {
+    pub(in crate::pq::transition) fn head(&self, height: u64, parent: &str, events: &str) -> Result<String> {
+        if self.genesis != GENESIS || ![self.needs.1.as_str(), self.deals.as_str(), events].into_iter().all(hash) {
+            return Err("pq_finality_state");
+        }
+        Ok(wtn::json_digest((V2, (height, parent, self, events))).map_err(|_| "pq_format")?.0)
+    }
+}
+
 impl Proof {
     pub(super) fn verify(
         self,
@@ -72,13 +81,7 @@ impl Proof {
         action: Option<&Action<'_>>,
         request_subject: &str,
     ) -> Result<Value> {
-        if self.state.genesis != GENESIS
-            || ![&self.state.needs.1, &self.state.deals, &self.events].into_iter().all(|s| hash(s))
-        {
-            return Err("pq_finality_state");
-        }
-        let head =
-            wtn::json_digest((V2, (c.state.height, &c.parent, &self.state, &self.events))).map_err(|_| "pq_format")?.0;
+        let head = self.state.head(c.state.height, &c.parent, &self.events)?;
         if head != c.state.head || e.plan.next.head != head || c.parent != e.prior.head {
             return Err("pq_finality_head");
         }
