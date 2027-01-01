@@ -20,6 +20,7 @@ fn current(epoch: u8) -> Evidence {
 
 #[test]
 fn historical_records_can_be_read_and_upgraded_but_never_written_in_the_archived_suite() {
+    use std::os::unix::fs::PermissionsExt;
     let tmp = Temp::new("historical");
     let a = Case::new(fixture(1), crate::HEAD);
     let b = Case::new(fixture(2), &a.latest());
@@ -27,6 +28,9 @@ fn historical_records_can_be_read_and_upgraded_but_never_written_in_the_archived
     assert!(!tmp.file().exists());
     let original = canonical(&a.cert.checkpoint).unwrap();
     fs::write(tmp.file(), &original).unwrap();
+    fs::set_permissions(tmp.file(), fs::Permissions::from_mode(0o640)).unwrap();
+    assert_eq!(a.call("read", &tmp), Err("pq_floor_file"));
+    fs::set_permissions(tmp.file(), fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(a.call("read", &tmp).unwrap()["local_write"], false);
     assert_eq!(b.call("advance", &tmp), Err("pq_floor_suite"));
     assert_eq!(fs::read(tmp.file()).unwrap(), original);
