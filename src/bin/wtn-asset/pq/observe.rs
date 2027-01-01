@@ -12,6 +12,7 @@ pub(in crate::pq::transition) mod finality;
 
 const ID: &str = "wtn.native.pq-observe.1";
 const CUTOVER: &str = "wtn.native.pq-cutover.2";
+const ADOPT: &str = "wtn.native.pq-adopt.1";
 
 #[derive(Serialize)]
 struct First<'a> {
@@ -115,6 +116,13 @@ impl<'a> Request<'a> {
         Ok(self)
     }
 
+    pub(in crate::pq::transition) fn adopt(mut self) -> Result<Self> {
+        let plan = self.first.as_ref().ok_or("pq_cutover_scope")?.plan_sha256;
+        self = self.action("recovery", plan)?;
+        self.id = ADOPT;
+        Ok(self)
+    }
+
     fn verify(&self, r: &Reply, c: &Checkpoint) -> Result<u32> {
         if Suite::from(&r.proof.trust)? != Suite::Category5 {
             return Err("pq_reply_suite");
@@ -184,16 +192,33 @@ impl<'a> Request<'a> {
             (Some(bin), Some(pin)) => Some(super::images::verify(bin, pin, &c.state.artifact_sha256)?),
             _ => return Err("pq_image_pin"),
         };
-        compare(dir, "read", &c)?;
-        let (checked, elapsed) = clock()?;
-        window([self.opened_at, r.issued_at, r.expires_at, checked, elapsed])?;
+        let fresh = || {
+            let (checked, elapsed) = clock()?;
+            window([self.opened_at, r.issued_at, r.expires_at, checked, elapsed])?;
+            Ok(checked)
+        };
+        let adopt = self.id == ADOPT;
+        let checked = if adopt {
+            let bin = self.image_dir.ok_or("pq_image_pin")?;
+            let pin = self.reviewed_images_sha256.ok_or("pq_image_pin")?;
+            if self.first.is_none() || finality.is_none() || self.action.is_none() {
+                return Err("pq_cutover_scope");
+            }
+            super::checked(dir, "init", &c, || {
+                super::images::verify_full(bin, pin, &c.state.artifact_sha256)?;
+                fresh()
+            })?
+        } else {
+            compare(dir, "read", &c)?;
+            fresh()?
+        };
         let mut report = json!({
             "id":self.id,"basis":"offline_challenged_release_observation","request_sha256":digest(&canonical(&self)?),
             "checkpoint_sha256":self.checkpoint_sha256,"checkpoint_trust_sha256":self.checkpoint_trust_sha256,
             "release_trust_sha256":self.release_trust_sha256,"release_signatures":release,"checkpoint_signatures":count,
             "issued_at":r.issued_at,"checked_at":checked,"expires_at":r.expires_at,"height":c.state.height,
             "head":c.state.head,"release":c.state.release,"artifact_sha256":c.state.artifact_sha256,
-            "challenge_verified":true,"artifact_checked":true,"matches_checkpoint":true,"local_write":false,
+            "challenge_verified":true,"artifact_checked":true,"matches_checkpoint":true,"local_write":adopt,
             "operator_model":"single","independent_control":null,"external_pin_authenticated":null,
             "issuer_authorized":null,"chain_certificate_checked":finality.is_some(),"current":null,"settlement":null,
             "activation":false,"sign":false,"install":false,"authority":[],"retry":false
@@ -211,6 +236,10 @@ impl<'a> Request<'a> {
                 "genesis_signatures":3,"retiring_roster_match":true,"floor_match":true,"legacy_disabled":null,
                 "verified_roles":ROLES,"ready":false,"remaining":["external_latest_authentication","issuer_approval",
                     "runtime_enforcement","legacy_retirement","ledger_replay"],"authority":[]});
+        }
+        if adopt {
+            report["basis"] = json!("first_challenged_floor");
+            report["next"] = json!("pq-cutover");
         }
         Ok(report.to_string())
     }
@@ -256,6 +285,7 @@ pub(crate) fn preflight<'a>(
     dir: &Path,
     [checkpoint, release, latest, reviewed, prior, plan]: [&'a str; 6],
     action: Option<(&str, &'a str)>,
+    adopt: bool,
 ) -> Result<String> {
     let start = Instant::now();
     let request = Request::new(checkpoint, release, latest)?.cutover(bin, reviewed, prior, plan)?;
@@ -263,6 +293,7 @@ pub(crate) fn preflight<'a>(
         Some((role, subject)) => request.action(role, subject)?,
         None => request,
     };
+    let request = if adopt { request.adopt()? } else { request };
     exchange(request, start, input, out, dir)
 }
 
@@ -279,6 +310,9 @@ fn exchange(
 }
 
 pub(super) fn profile() -> Value {
+    let adopt = json!({"id":ADOPT,"argv_replace":["pq-cutover","pq-adopt"],"action":{"purpose":"recovery","payload_sha256":"plan_sha256"},
+        "requires":["empty_private_floor","fresh_release_proof","finality","recovery_signatures","rechecked_images"],
+        "effect":"initialize_rollback_floor_once","restart":"pq-cutover","exit":2,"activation":false,"authority":[]});
     json!({
         "id":ID,"reply_suite":suite::NEXT,"argv":["wtn-asset","pq-observe","PRIVATE_DIR","CHECKPOINT_TRUST_SHA256","RELEASE_TRUST_SHA256","LATEST_SHA256"],
         "stdout":["request","LF","result","LF"],"request":["id","challenge","opened_at","checkpoint_trust_sha256",
@@ -299,6 +333,7 @@ pub(super) fn profile() -> Value {
             "from":crate::pq::DOMAIN,"to":suite::NEXT,
             "message":[CUTOVER,CHAIN,GENESIS,POLICY,"RELEASE_TRUST_SHA256","scope_object"],
             "stdin":["reply","LF","certificate","LF","pq-anchor stdin","finality","LF","pq-rehearse stdin"],
+            "adopt":adopt,
             "finality":finality::profile(),
             "external":["trusted_clock","trust_roots","latest_outside_restore_domain","image_review","prior_state","plan"],
             "height":[1,2],"legacy_new_authority":false,"exit":{"1":"refused","2":"hold"},

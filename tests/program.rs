@@ -47,6 +47,13 @@ fn production_holds_new_keys_claims_credits_and_unauthorized_activation() {
     assert_eq!(cutover["id"], "wtn.native.pq-cutover.2");
     assert_eq!(cutover["finality"]["suite"], "wtn.native.ml-dsa-87.1");
     assert_eq!(cutover["finality"]["action"]["argv_replace"][1], "pq-action");
+    assert_eq!(cutover["adopt"]["argv_replace"][1], "pq-adopt");
+    assert_eq!(cutover["adopt"]["activation"], false);
+    for args in [vec!["pq-adopt", "uncreated"], vec!["pq-adopt", "uncreated", "absent", "one"]] {
+        let (ok, refusal) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &args);
+        assert!(!ok && refusal["error"] == "pq_pins" && refusal["authority"] == json!([]));
+    }
+    assert!(!dir.join("absent").exists() && !dir.join("uncreated").exists());
     let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-action", "m"]);
     assert!(!ok && v["error"] == "pq_pins", "{v}");
     let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-anchor"]);

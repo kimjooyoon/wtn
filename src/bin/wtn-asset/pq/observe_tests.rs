@@ -50,7 +50,11 @@ fn answer(case: &Case, req: &Request, role: Purpose, issued: u64, expires: u64) 
     let subject = digest(format!("[{request},{issued},{expires}]").as_bytes());
     proof.scope =
         Scope { purpose: role, height: c.state.height, parent: c.parent.clone(), subject_sha256: subject.clone() };
-    let domain = if json!(req).get("first").is_some() { "wtn.native.pq-cutover.2" } else { DOMAIN };
+    let domain = match json!(req)["id"].as_str() {
+        Some("wtn.native.pq-adopt.1") => "wtn.native.pq-adopt.1",
+        Some("wtn.native.pq-cutover.2") => "wtn.native.pq-cutover.2",
+        _ => DOMAIN,
+    };
     let msg = canonical(&(domain, CHAIN, GENESIS, POLICY, pin(&proof.trust), &proof.scope)).unwrap();
     let mut sig = vec![0; size];
     assert_eq!(keys(epoch, role, strong)[0].sign(&msg, &mut sig).unwrap(), size);

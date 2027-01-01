@@ -185,7 +185,7 @@ fn main() -> ExitCode {
                 _ => Err("pq_pins"),
             }
         }
-        (Some(v), Some(bin)) if v == "pq-cutover" || v == "pq-action" => match args.next() {
+        (Some(v), Some(bin)) if v == "pq-cutover" || v == "pq-action" || v == "pq-adopt" => match args.next() {
             None if v == "pq-cutover" => pq::transition::floor::images::inventory(bin.as_ref()),
             None => Err("pq_pins"),
             Some(dir) => {
@@ -203,6 +203,7 @@ fn main() -> ExitCode {
                         dir.as_ref(),
                         pins.each_ref().map(|x| x.as_ref().and_then(|v| v.to_str()).unwrap_or("")),
                         action,
+                        v == "pq-adopt",
                     )
                 }
             }
@@ -258,7 +259,11 @@ fn main() -> ExitCode {
         _ => Err("asset_args"),
     };
     let (reply, code) = match result {
-        Ok(s) if op.as_deref().is_some_and(|v| v == "pq-cutover" || v == "pq-action" || v == "pq-plan") => {
+        Ok(s)
+            if op
+                .as_deref()
+                .is_some_and(|v| v == "pq-cutover" || v == "pq-action" || v == "pq-plan" || v == "pq-adopt") =>
+        {
             (s, ExitCode::from(2))
         }
         Ok(s) => (s, ExitCode::SUCCESS),

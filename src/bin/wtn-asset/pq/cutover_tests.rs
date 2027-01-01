@@ -9,6 +9,9 @@ pub(super) mod finality_tests;
 #[path = "proposal_tests.rs"]
 mod proposal_tests;
 
+#[path = "adopt_tests.rs"]
+mod adopt_tests;
+
 const FILES: [&str; 9] = [
     "wtn",
     "wtn-chain",

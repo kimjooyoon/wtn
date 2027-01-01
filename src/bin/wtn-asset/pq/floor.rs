@@ -104,21 +104,58 @@ fn stored(path: &Path) -> Result<Option<Checkpoint>> {
     Ok(Some(c))
 }
 
-fn persist(dir: &Path, lock: &File, record: &[u8]) -> Result<()> {
+fn persist<T>(dir: &Path, lock: &File, record: &[u8], init: bool, check: impl FnOnce() -> Result<T>) -> Result<T> {
     if record.len() as u64 > MAX_RECORD {
         return Err("pq_floor_file");
     }
     let tmp = dir.join(format!(".{RECORD}.{}", std::process::id()));
     let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|_| "pq_floor_io")?;
-    let write = file.write_all(record).and_then(|()| file.sync_all()).and_then(|()| fs::rename(&tmp, dir.join(RECORD)));
-    if write.is_err() {
+    let write = || {
+        file.write_all(record).and_then(|()| file.sync_all()).map_err(|_| "pq_floor_io")?;
+        let checked = check()?;
+        let current = fs::symlink_metadata(dir).map_err(|_| "pq_floor_dir")?;
+        let meta = lock.metadata().map_err(|_| "pq_floor_dir")?;
+        if current.dev() != meta.dev() || current.ino() != meta.ino() || meta.mode() & 0o077 != 0 {
+            return Err("pq_floor_dir");
+        }
+        let entry = fs::symlink_metadata(&tmp).map_err(|_| "pq_floor_file")?;
+        let written = file.metadata().map_err(|_| "pq_floor_file")?;
+        if entry.dev() != written.dev()
+            || entry.ino() != written.ino()
+            || written.nlink() != 1
+            || written.mode() & 0o077 != 0
+        {
+            return Err("pq_floor_file");
+        }
+        let dest = dir.join(RECORD);
+        if init {
+            fs::hard_link(&tmp, dest).map_err(|e| match e.kind() {
+                ErrorKind::AlreadyExists => "pq_floor_exists",
+                _ => "pq_floor_io",
+            })?;
+            fs::remove_file(&tmp).map_err(|_| "pq_floor_recheck")?;
+        } else {
+            fs::rename(&tmp, dest).map_err(|_| "pq_floor_io")?;
+        }
+        lock.sync_all().map_err(|_| "pq_floor_recheck")?;
+        Ok(checked)
+    };
+    let result = write();
+    if result.is_err()
+        && let (Ok(a), Ok(b)) = (fs::symlink_metadata(&tmp), file.metadata())
+        && a.dev() == b.dev()
+        && a.ino() == b.ino()
+    {
         let _ = fs::remove_file(&tmp);
-        return Err("pq_floor_io");
     }
-    lock.sync_all().map_err(|_| "pq_floor_recheck")
+    result
 }
 
 fn compare(dir: &Path, mode: &str, c: &Checkpoint) -> Result<()> {
+    checked(dir, mode, c, || Ok(()))
+}
+
+fn checked<T>(dir: &Path, mode: &str, c: &Checkpoint, check: impl FnOnce() -> Result<T>) -> Result<T> {
     let lock = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -153,9 +190,9 @@ fn compare(dir: &Path, mode: &str, c: &Checkpoint) -> Result<()> {
     };
     rule::compare(facts)?;
     if mode == "read" {
-        return Ok(());
+        return check();
     }
-    persist(dir, &lock, &canonical(c)?)
+    persist(dir, &lock, &canonical(c)?, mode == "init", check)
 }
 
 fn verify_release(input: impl BufRead, c: &Checkpoint) -> Result<super::Evidence> {
