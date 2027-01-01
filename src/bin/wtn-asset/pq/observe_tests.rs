@@ -48,22 +48,40 @@ fn answer(case: &Case, req: &Request, role: Purpose, issued: u64, expires: u64) 
     let mut proof = cohort(epoch, strong).into_iter().find(|p| p.trust.purpose == role).unwrap();
     let request = String::from_utf8(canonical(req).unwrap()).unwrap();
     let subject = digest(format!("[{request},{issued},{expires}]").as_bytes());
-    proof.scope = Scope { purpose: role, height: c.state.height, parent: c.parent.clone(), subject_sha256: subject };
-    let domain = if json!(req).get("first").is_some() { "wtn.native.pq-cutover.1" } else { DOMAIN };
+    proof.scope =
+        Scope { purpose: role, height: c.state.height, parent: c.parent.clone(), subject_sha256: subject.clone() };
+    let domain = if json!(req).get("first").is_some() { "wtn.native.pq-cutover.2" } else { DOMAIN };
     let msg = canonical(&(domain, CHAIN, GENESIS, POLICY, pin(&proof.trust), &proof.scope)).unwrap();
     let mut sig = vec![0; size];
     assert_eq!(keys(epoch, role, strong)[0].sign(&msg, &mut sig).unwrap(), size);
     proof.signatures.push((0, STANDARD.encode(sig)));
     let mut bytes = canonical(&json!({"proof":proof,"issued_at":issued,"expires_at":expires})).unwrap();
     bytes.push(b'\n');
-    bytes.extend_from_slice(&case.frame("init"));
+    bytes.extend_from_slice(&case.frame("read"));
+    if json!(req).get("first").is_some() {
+        let proof = cutover_tests::finality_tests::proof(case, req, &subject);
+        bytes.extend_from_slice(&canonical(&proof).unwrap());
+        bytes.push(b'\n');
+    }
+    bytes.extend_from_slice(&case.bytes);
     bytes
+}
+
+#[test]
+fn even_a_valid_archived_key_cannot_answer_a_fresh_challenge() {
+    let dir = Temp::new("archived-reply");
+    let old = Case::new(fixture(1), crate::HEAD);
+    let trust = pins(&old);
+    let (request, t) = begin(&trust);
+    let frame = answer(&old, &request, Purpose::Release, t, t + 30);
+    assert_eq!(request.finish(frame.as_slice(), &dir.0, || Ok((t, 0))), Err("pq_reply_suite"));
+    assert!(!dir.file().exists());
 }
 
 #[test]
 fn fresh_release_reply_expires_and_cannot_cross_process_challenges() {
     let tmp = Temp::new("nonce");
-    let a = Case::new(fixture(1), crate::HEAD);
+    let a = Case::new(current(1), crate::HEAD);
     let trust = pins(&a);
     a.call("init", &tmp).unwrap();
     let initial = fs::read(tmp.file()).unwrap();
@@ -98,7 +116,7 @@ fn fresh_release_reply_expires_and_cannot_cross_process_challenges() {
 #[test]
 fn exact_release_artifact_and_distinct_pinned_roles_are_required() {
     let tmp = Temp::new("observed-release");
-    let a = Case::new(fixture(1), crate::HEAD);
+    let a = Case::new(current(1), crate::HEAD);
     let trust = pins(&a);
     a.call("init", &tmp).unwrap();
     let initial = fs::read(tmp.file()).unwrap();
@@ -129,8 +147,8 @@ fn exact_release_artifact_and_distinct_pinned_roles_are_required() {
 #[test]
 fn observation_never_recovers_a_missing_or_restored_floor_by_itself() {
     let tmp = Temp::new("observation");
-    let a = Case::new(fixture(1), crate::HEAD);
-    let b = Case::new(fixture(2), &a.latest());
+    let a = Case::new(current(1), crate::HEAD);
+    let b = Case::new(current(2), &a.latest());
     let trust = pins(&b);
     let read = || {
         let (req, t) = begin(&trust);

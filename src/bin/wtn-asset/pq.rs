@@ -113,6 +113,17 @@ fn verify(input: impl Read, pin: &str, expected: &str) -> Result<Value> {
 
 fn authenticate(packet: &Packet, pin: &str, expected: &str, data: &[u8]) -> Result<u32> {
     let Packet { trust, scope, signatures } = packet;
+    verify_signed(trust, scope, signatures, pin, expected, data)
+}
+
+fn verify_signed(
+    trust: &Trust,
+    scope: &Scope,
+    signatures: &[(usize, String)],
+    pin: &str,
+    expected: &str,
+    data: &[u8],
+) -> Result<u32> {
     let suite = Suite::from(trust)?;
     let (key_bytes, signature_bytes) = suite.sizes();
     if trust.chain != CHAIN || trust.genesis != GENESIS || trust.policy != POLICY || digest(&canonical(trust)?) != pin {

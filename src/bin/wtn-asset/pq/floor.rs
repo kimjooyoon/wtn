@@ -174,7 +174,10 @@ pub(crate) fn run(mut input: impl BufRead, mode: &OsStr, dir: &Path, trust: &str
             return Err("pq_extent");
         }
     } else {
-        verify_release(input, &c)?;
+        let e = verify_release(input, &c)?;
+        if crate::pq::Suite::from(&e.incoming[0].trust)? != crate::pq::Suite::Category5 {
+            return Err("pq_floor_suite");
+        }
     }
     compare(dir, mode, &c)?;
     Ok(json!({
@@ -194,6 +197,7 @@ pub(super) fn profile() -> Value {
     json!({
         "id":ID,"argv":["wtn-asset","pq-floor","MODE","PRIVATE_DIR","CHECKPOINT_TRUST_SHA256","LATEST_SHA256"],
         "modes":{"init":"absent_only","read":"exact_stored_checkpoint","advance":"exact_stored_predecessor"},
+        "write_suite":crate::pq::suite::NEXT,"historical_read":[crate::pq::DOMAIN,crate::pq::suite::NEXT],
         "stdin":{"read":["certificate","LF","EOF"],"init_and_advance":["certificate","LF","pq-rehearse stdin"]},
         "certificate":["checkpoint","proof"],"proof":"pq-check packet with floor message",
         "checkpoint":["version","previous_checkpoint_sha256","previous_sha256","parent","plan_sha256","state"],

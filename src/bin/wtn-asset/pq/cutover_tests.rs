@@ -3,6 +3,9 @@ use crate::pq::anchor::Origin;
 use floor::images;
 use std::os::unix::fs::PermissionsExt;
 
+#[path = "finality_tests.rs"]
+pub(super) mod finality_tests;
+
 const FILES: [&str; 9] = [
     "wtn",
     "wtn-chain",
@@ -34,6 +37,7 @@ fn images(dir: &Temp) -> (Vec<u8>, String) {
 fn first(bytes: &[u8]) -> (Case, [String; 3]) {
     let mut e = fixture(1);
     e.incoming = cohort(2, true);
+    e.plan.next.head = finality_tests::head();
     e.plan.artifact_bytes = bytes.len() as u64;
     e.plan.next.artifact_sha256 = digest(bytes);
     for p in e.retiring.iter_mut().chain(e.incoming.iter_mut()) {
@@ -94,7 +98,14 @@ fn first_transition_binds_retiring_roster_independent_pins_floor_and_operator_by
     case.call("init", &floor).unwrap();
     let stored = fs::read(floor.file()).unwrap();
     let v: Value = serde_json::from_str(&read(keys.clone(), 1).unwrap()).unwrap();
-    assert_eq!(v["id"], "wtn.native.pq-cutover.1");
+    assert_eq!(v["id"], "wtn.native.pq-cutover.2");
+    assert_eq!(v["chain_certificate_checked"], true);
+    assert_eq!(v["finality"]["prepare"], 3);
+    assert_eq!(v["finality"]["vote"], 3);
+    assert_eq!(v["finality"]["head"], c.state.head);
+    assert_eq!(v["finality"]["events_replayed"], false);
+    assert_eq!(v["finality"]["action"], Value::Null);
+    assert_eq!(v["finality"]["application_authorized"], false);
     assert_eq!(v["images"].as_array().unwrap().len(), 9);
     assert_eq!(v["cutover"]["retiring_roster_match"], true);
     for k in ["activation", "sign", "install", "ready", "retry", "local_write"] {

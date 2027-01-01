@@ -36,6 +36,12 @@ fn production_holds_new_keys_claims_credits_and_unauthorized_activation() {
     assert_eq!(v["transition"]["floor"]["observe"]["installed"]["argv"][1], "pq-installed");
     assert_eq!(v["anchor"]["required"], 3);
     assert_eq!(v["transition"]["floor"]["observe"]["cutover"]["argv"][1], "pq-cutover");
+    let cutover = &v["transition"]["floor"]["observe"]["cutover"];
+    assert_eq!(cutover["id"], "wtn.native.pq-cutover.2");
+    assert_eq!(cutover["finality"]["suite"], "wtn.native.ml-dsa-87.1");
+    assert_eq!(cutover["finality"]["action"]["argv_replace"][1], "pq-action");
+    let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-action", "m"]);
+    assert!(!ok && v["error"] == "pq_pins", "{v}");
     let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-anchor"]);
     assert!(!ok && v["error"] == "pq_genesis_extent", "{v}");
     let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-cutover", "m"]);

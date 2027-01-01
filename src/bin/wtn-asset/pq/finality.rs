@@ -1,0 +1,114 @@
+use super::{
+    CHAIN, Checkpoint, Deserialize, GENESIS, POLICY, Purpose, ROLES, Result, Scope, Serialize, Value, canonical,
+    digest, hash, json,
+};
+use crate::pq::{Suite, suite, transition::Evidence, verify_signed};
+
+const DOMAIN: &str = "wtn.native.pq-finality.1";
+const ACTION: &str = "wtn.native.pq-action.1";
+const V2: &str = "wtn-chain-v2";
+type Signatures = Vec<(usize, String)>;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LedgerState {
+    genesis: String,
+    needs: (u64, String),
+    deals: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Proof {
+    state: LedgerState,
+    events: String,
+    prepare: Signatures,
+    vote: Signatures,
+    action: Signatures,
+}
+
+#[derive(Serialize)]
+pub(in crate::pq::transition) struct Action<'a> {
+    purpose: Purpose,
+    payload_sha256: &'a str,
+}
+
+impl<'a> Action<'a> {
+    pub(in crate::pq::transition) fn parse(role: &str, payload_sha256: &'a str) -> Result<Self> {
+        let purpose = match role {
+            "transfer" => Purpose::Transfer,
+            "credit" => Purpose::Credit,
+            "receipt" => Purpose::Receipt,
+            "recovery" => Purpose::Recovery,
+            "release" => Purpose::Release,
+            "update" => Purpose::Update,
+            _ => return Err("pq_action_role"),
+        };
+        if !hash(payload_sha256) {
+            return Err("pq_action_subject");
+        }
+        Ok(Self { purpose, payload_sha256 })
+    }
+}
+
+fn signed(e: &Evidence, domain: &str, purpose: Purpose, subject: &str, signatures: &Signatures) -> Result<u32> {
+    let i = ROLES.iter().position(|&r| r == purpose).ok_or("pq_action_role")?;
+    let trust = &e.incoming[i].trust;
+    let next = &e.plan.next;
+    let pin = &next.trust[i];
+    if Suite::from(trust)? != Suite::Category5 {
+        return Err("pq_finality_suite");
+    }
+    let scope = Scope { purpose, height: next.height, parent: e.prior.head.clone(), subject_sha256: subject.into() };
+    let data = canonical(&(domain, CHAIN, GENESIS, POLICY, pin, &scope))?;
+    verify_signed(trust, &scope, signatures, pin, &digest(&canonical(&scope)?), &data)
+}
+
+impl Proof {
+    pub(super) fn verify(
+        self,
+        c: &Checkpoint,
+        e: &Evidence,
+        action: Option<&Action<'_>>,
+        request_subject: &str,
+    ) -> Result<Value> {
+        if self.state.genesis != GENESIS
+            || ![&self.state.needs.1, &self.state.deals, &self.events].into_iter().all(|s| hash(s))
+        {
+            return Err("pq_finality_state");
+        }
+        let head =
+            wtn::json_digest((V2, (c.state.height, &c.parent, &self.state, &self.events))).map_err(|_| "pq_format")?.0;
+        if head != c.state.head || e.plan.next.head != head || c.parent != e.prior.head {
+            return Err("pq_finality_head");
+        }
+        let subject = digest(&canonical(&(digest(&canonical(c)?), &head))?);
+        let prepare = signed(e, DOMAIN, Purpose::Prepare, &subject, &self.prepare)?;
+        let vote = signed(e, DOMAIN, Purpose::Vote, &subject, &self.vote)?;
+        let assertion = match action {
+            Some(a) => {
+                let count = signed(e, ACTION, a.purpose, request_subject, &self.action)?;
+                json!({"purpose":a.purpose,"signatures":count,"request_subject_sha256":request_subject})
+            }
+            None if self.action.is_empty() => Value::Null,
+            None => return Err("pq_unexpected_action"),
+        };
+        Ok(json!({"id":DOMAIN,"suite":suite::NEXT,"header":V2,"head":head,
+            "prepare":prepare,"vote":vote,"action":assertion,"scope":"pq_header_only","events_replayed":false,
+            "application_authorized":false,"independent_control":null,"authority":[]}))
+    }
+}
+
+pub(super) fn profile() -> Value {
+    json!({"id":DOMAIN,"suite":suite::NEXT,"header":[V2,["height","parent",["genesis","needs","deals"],"events_sha256"]],
+        "state":"ordered object genesis,needs=[bytes,sha256],deals","proof":["state","events","prepare","vote","action"],
+        "scope":"pq_header_only","policy_change":false,"legacy_votes_accepted":false,
+        "subject_sha256":"sha256(ordered_compact([checkpoint_sha256,head]))",
+        "message":[DOMAIN,CHAIN,GENESIS,POLICY,"ROLE_TRUST_SHA256","scope_object"],
+        "roles":["prepare","vote"],"lists":[["key_index","base64"]],"authority":[],
+        "action":{"id":ACTION,"argv_replace":["pq-cutover","pq-action"],"argv_append":["ROLE","PAYLOAD_SHA256"],
+            "roles":["transfer","credit","receipt","recovery","release","update"],
+            "request_append":{"action":["purpose","payload_sha256"]},"subject_sha256":"same_as_release_reply",
+            "message":[ACTION,CHAIN,GENESIS,POLICY,"ROLE_TRUST_SHA256","scope_object"],
+            "absent":"empty_action_list","authorization":false}})
+}

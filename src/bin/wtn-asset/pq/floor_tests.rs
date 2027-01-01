@@ -9,6 +9,35 @@ use std::sync::Barrier;
 mod observe_tests;
 
 const ID: &str = "wtn.native.pq-floor.1";
+
+fn current(epoch: u8) -> Evidence {
+    let mut e = fixture(epoch);
+    e.retiring = cohort(epoch, epoch > 1);
+    e.incoming = cohort(epoch + 1, true);
+    sign(&mut e, epoch, epoch + 1);
+    e
+}
+
+#[test]
+fn historical_records_can_be_read_and_upgraded_but_never_written_in_the_archived_suite() {
+    let tmp = Temp::new("historical");
+    let a = Case::new(fixture(1), crate::HEAD);
+    let b = Case::new(fixture(2), &a.latest());
+    assert_eq!(a.call("init", &tmp), Err("pq_floor_suite"));
+    assert!(!tmp.file().exists());
+    let original = canonical(&a.cert.checkpoint).unwrap();
+    fs::write(tmp.file(), &original).unwrap();
+    assert_eq!(a.call("read", &tmp).unwrap()["local_write"], false);
+    assert_eq!(b.call("advance", &tmp), Err("pq_floor_suite"));
+    assert_eq!(fs::read(tmp.file()).unwrap(), original);
+    let mut e = fixture(2);
+    e.incoming = cohort(3, true);
+    sign(&mut e, 2, 3);
+    let migrated = Case::new(e, &a.latest());
+    assert_eq!(migrated.call("advance", &tmp).unwrap()["height"], 3);
+    assert_eq!(a.call("read", &tmp), Err("pq_floor_mismatch"));
+}
+
 struct Temp(PathBuf);
 impl Temp {
     fn new(label: &str) -> Self {
@@ -128,8 +157,8 @@ fn floor_rule_requires_all_links_and_successors_before_mutation() {
 #[test]
 fn restored_files_need_the_independent_latest_pin() {
     let tmp = Temp::new("restore");
-    let a = Case::new(fixture(1), crate::HEAD);
-    let b = Case::new(fixture(2), &a.latest());
+    let a = Case::new(current(1), crate::HEAD);
+    let b = Case::new(current(2), &a.latest());
     assert_eq!(a.call("read", &tmp), Err("pq_floor_missing"));
     assert_eq!(b.call("advance", &tmp), Err("pq_floor_missing"));
     assert!(!tmp.file().exists());
@@ -152,9 +181,9 @@ fn restored_files_need_the_independent_latest_pin() {
 #[test]
 fn competing_plans_cannot_replace_the_winner() {
     let tmp = Temp::new("race");
-    let a = Case::new(fixture(1), crate::HEAD);
-    let b = Case::new(fixture(2), &a.latest());
-    let mut alt = fixture(2);
+    let a = Case::new(current(1), crate::HEAD);
+    let b = Case::new(current(2), &a.latest());
+    let mut alt = current(2);
     alt.plan.next.head = digest(b"other");
     sign(&mut alt, 2, 3);
     let c = Case::new(alt, &a.latest());
@@ -182,7 +211,7 @@ fn competing_plans_cannot_replace_the_winner() {
 #[test]
 fn approval_scope_and_artifact_fail_before_persistence() {
     let tmp = Temp::new("cert");
-    let mut a = Case::new(fixture(1), crate::HEAD);
+    let mut a = Case::new(current(1), crate::HEAD);
     let raw = a.frame("read");
     let check = |input: &[u8], key: &str, pin: &str| run(input, "read".as_ref(), &tmp.0, key, pin);
     assert_eq!(check(&raw, "", &a.latest()), Err("pq_pins"));
@@ -214,9 +243,9 @@ fn approval_scope_and_artifact_fail_before_persistence() {
 #[test]
 fn staged_bytes_are_never_observed_and_updates_need_the_exact_previous_checkpoint() {
     let tmp = Temp::new("stage");
-    let a = Case::new(fixture(1), crate::HEAD);
-    let b = Case::new(fixture(2), &a.latest());
-    let wrong = Case::new(fixture(2), &digest(b"other checkpoint"));
+    let a = Case::new(current(1), crate::HEAD);
+    let b = Case::new(current(2), &a.latest());
+    let wrong = Case::new(current(2), &digest(b"other checkpoint"));
     a.call("init", &tmp).unwrap();
     let original = fs::read(tmp.file()).unwrap();
     assert_eq!(wrong.call("advance", &tmp), Err("pq_floor_conflict"));
@@ -227,7 +256,7 @@ fn staged_bytes_are_never_observed_and_updates_need_the_exact_previous_checkpoin
     assert_eq!(fs::read(tmp.file()).unwrap(), original);
     fs::remove_file(staged).unwrap();
     assert_eq!(b.call("advance", &tmp).unwrap()["height"], 3);
-    let mut other = Case::new(fixture(3), &b.latest());
+    let mut other = Case::new(current(3), &b.latest());
     other.cert.checkpoint.state.chain = "different".into();
     other.sign(4);
     assert_eq!(other.call("advance", &tmp), Err("pq_identity"));
@@ -237,8 +266,8 @@ fn staged_bytes_are_never_observed_and_updates_need_the_exact_previous_checkpoin
 #[test]
 fn corrupt_and_linked_records_never_reset_the_floor() {
     let tmp = Temp::new("file");
-    let a = Case::new(fixture(1), crate::HEAD);
-    let b = Case::new(fixture(2), &a.latest());
+    let a = Case::new(current(1), crate::HEAD);
+    let b = Case::new(current(2), &a.latest());
     let other = tmp.0.join("separate");
     a.call("init", &tmp).unwrap();
     let old = fs::read(tmp.file()).unwrap();

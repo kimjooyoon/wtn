@@ -7,8 +7,11 @@ use crate::pq::anchor;
 use crate::pq::{Suite, suite};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+#[path = "finality.rs"]
+mod finality;
+
 const ID: &str = "wtn.native.pq-observe.1";
-const CUTOVER: &str = "wtn.native.pq-cutover.1";
+const CUTOVER: &str = "wtn.native.pq-cutover.2";
 
 #[derive(Serialize)]
 struct First<'a> {
@@ -30,6 +33,8 @@ pub(in crate::pq::transition) struct Request<'a> {
     reviewed_images_sha256: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     first: Option<First<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action: Option<finality::Action<'a>>,
     #[serde(skip)]
     image_dir: Option<&'a Path>,
 }
@@ -62,6 +67,7 @@ impl<'a> Request<'a> {
             checkpoint_sha256: latest,
             reviewed_images_sha256: None,
             first: None,
+            action: None,
             image_dir: None,
         })
     }
@@ -101,7 +107,18 @@ impl<'a> Request<'a> {
         Ok(request)
     }
 
+    pub(in crate::pq::transition) fn action(mut self, role: &str, subject: &'a str) -> Result<Self> {
+        if self.first.is_none() || self.action.is_some() {
+            return Err("pq_action_scope");
+        }
+        self.action = Some(finality::Action::parse(role, subject)?);
+        Ok(self)
+    }
+
     fn verify(&self, r: &Reply, c: &Checkpoint) -> Result<u32> {
+        if Suite::from(&r.proof.trust)? != Suite::Category5 {
+            return Err("pq_reply_suite");
+        }
         let i = ROLES.iter().position(|&role| role == Purpose::Release).ok_or("pq_trust")?;
         let pin = self.release_trust_sha256;
         if c.state.trust[i] != pin || r.proof.trust.purpose != Purpose::Release {
@@ -148,10 +165,17 @@ impl<'a> Request<'a> {
         } else {
             None
         };
+        let proof =
+            if genesis.is_some() { Some(super::super::frame::<finality::Proof>(&mut input, LIMIT)?) } else { None };
         let e = verify_release(input, &c)?;
-        if let Some(g) = &genesis {
+        let finality = if let (Some(g), Some(proof)) = (&genesis, proof) {
             check_origin(g, &e)?;
-        }
+            Some(proof.verify(&c, &e, self.action.as_ref(), &r.proof.scope.subject_sha256)?)
+        } else if genesis.is_none() && self.action.is_none() {
+            None
+        } else {
+            return Err("pq_finality_required");
+        };
         let images = match (self.image_dir, self.reviewed_images_sha256) {
             (None, None) => None,
             (Some(bin), Some(pin)) if self.first.is_some() => {
@@ -171,7 +195,7 @@ impl<'a> Request<'a> {
             "head":c.state.head,"release":c.state.release,"artifact_sha256":c.state.artifact_sha256,
             "challenge_verified":true,"artifact_checked":true,"matches_checkpoint":true,"local_write":false,
             "operator_model":"single","independent_control":null,"external_pin_authenticated":null,
-            "issuer_authorized":null,"chain_certificate_checked":false,"current":null,"settlement":null,
+            "issuer_authorized":null,"chain_certificate_checked":finality.is_some(),"current":null,"settlement":null,
             "activation":false,"sign":false,"install":false,"authority":[],"retry":false
         });
         if let Some(rows) = images {
@@ -181,11 +205,12 @@ impl<'a> Request<'a> {
             report["runtime"] = Value::Null;
         }
         if let Some(g) = genesis {
+            report["finality"] = finality.ok_or("pq_finality_required")?;
             report["ready"] = json!(false);
             report["cutover"] = json!({"first":self.first,"genesis_head":crate::HEAD,"roster_sha256":g.roster()?,
                 "genesis_signatures":3,"retiring_roster_match":true,"floor_match":true,"legacy_disabled":null,
                 "verified_roles":ROLES,"ready":false,"remaining":["external_latest_authentication","issuer_approval",
-                    "runtime_enforcement","legacy_retirement","chain_certificate"],"authority":[]});
+                    "runtime_enforcement","legacy_retirement","ledger_replay"],"authority":[]});
         }
         Ok(report.to_string())
     }
@@ -224,15 +249,20 @@ pub(crate) fn run(
     exchange(request, start, input, out, dir)
 }
 
-pub(crate) fn preflight(
+pub(crate) fn preflight<'a>(
     input: impl BufRead,
     out: impl Write,
-    bin: &Path,
+    bin: &'a Path,
     dir: &Path,
-    [checkpoint, release, latest, reviewed, prior, plan]: [&str; 6],
+    [checkpoint, release, latest, reviewed, prior, plan]: [&'a str; 6],
+    action: Option<(&str, &'a str)>,
 ) -> Result<String> {
     let start = Instant::now();
     let request = Request::new(checkpoint, release, latest)?.cutover(bin, reviewed, prior, plan)?;
+    let request = match action {
+        Some((role, subject)) => request.action(role, subject)?,
+        None => request,
+    };
     exchange(request, start, input, out, dir)
 }
 
@@ -250,7 +280,7 @@ fn exchange(
 
 pub(super) fn profile() -> Value {
     json!({
-        "id":ID,"argv":["wtn-asset","pq-observe","PRIVATE_DIR","CHECKPOINT_TRUST_SHA256","RELEASE_TRUST_SHA256","LATEST_SHA256"],
+        "id":ID,"reply_suite":suite::NEXT,"argv":["wtn-asset","pq-observe","PRIVATE_DIR","CHECKPOINT_TRUST_SHA256","RELEASE_TRUST_SHA256","LATEST_SHA256"],
         "stdout":["request","LF","result","LF"],"request":["id","challenge","opened_at","checkpoint_trust_sha256",
             "release_trust_sha256","checkpoint_sha256"],"challenge":"random_32B_lower_hex_one_process",
         "stdin":["reply","LF","certificate","LF","pq-rehearse stdin"],
@@ -268,7 +298,8 @@ pub(super) fn profile() -> Value {
             "request_append":["reviewed_images_sha256",{"first":["from","to","previous_sha256","plan_sha256"]}],
             "from":crate::pq::DOMAIN,"to":suite::NEXT,
             "message":[CUTOVER,CHAIN,GENESIS,POLICY,"RELEASE_TRUST_SHA256","scope_object"],
-            "stdin":["reply","LF","certificate","LF","pq-anchor stdin","pq-rehearse stdin"],
+            "stdin":["reply","LF","certificate","LF","pq-anchor stdin","finality","LF","pq-rehearse stdin"],
+            "finality":finality::profile(),
             "external":["trusted_clock","trust_roots","latest_outside_restore_domain","image_review","prior_state","plan"],
             "height":[1,2],"legacy_new_authority":false,"exit":{"1":"refused","2":"hold"},
             "runtime":null,"activation":false,"retry":false,"authority":[]}

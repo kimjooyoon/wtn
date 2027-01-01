@@ -27,7 +27,7 @@ fn images(dir: &Temp) -> (Vec<u8>, String) {
 }
 
 fn bind(raw: &[u8]) -> Case {
-    let mut e = fixture(1);
+    let mut e = current(1);
     e.plan.next.artifact_sha256 = digest(raw);
     e.plan.artifact_bytes = raw.len() as u64;
     sign(&mut e, 1, 2);
