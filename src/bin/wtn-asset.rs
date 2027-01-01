@@ -67,7 +67,7 @@ fn catalog() -> Value {
         "ticker":TICKER,"event":"issuance","amount":TOTAL
     });
     v["read"] = json!({"argv":["wtn-asset"],"ops":["receipt","proof","rewards","pq","pq-check","pq-rehearse",
-        "pq-floor read","pq-observe","pq-inventory","pq-installed"],
+        "pq-floor read","pq-observe","pq-inventory","pq-installed","pq-anchor","pq-cutover"],
         "events":["issuance","founder","agent_reward_pool"],"display":[SIGNED,TICKER],
         "authority":[],"retry":false});
     v
@@ -152,6 +152,7 @@ fn read(op: &str, input: impl Read) -> Result<String> {
     let result = match op {
         "" => catalog(),
         "pq" => pq::profile(),
+        "pq-anchor" => return pq::anchor::check(input),
         "receipt" => receipt(input)?,
         "rewards" => rewards(),
         "proof" => {
@@ -173,6 +174,23 @@ fn main() -> ExitCode {
     let op = args.next();
     let result = match (op.as_deref(), args.next()) {
         (None, None) => read("", std::io::empty()),
+        (Some(v), Some(bin)) if v == "pq-cutover" => match args.next() {
+            None => pq::transition::floor::images::inventory(bin.as_ref()),
+            Some(dir) => {
+                let pins: [_; 6] = std::array::from_fn(|_| args.next());
+                if args.next().is_some() {
+                    Err("pq_pins")
+                } else {
+                    pq::transition::floor::observe::preflight(
+                        std::io::stdin().lock(),
+                        std::io::stdout().lock(),
+                        bin.as_ref(),
+                        dir.as_ref(),
+                        pins.each_ref().map(|x| x.as_ref().and_then(|v| v.to_str()).unwrap_or("")),
+                    )
+                }
+            }
+        },
         (Some(v), Some(dir)) if v == "pq-inventory" && args.next().is_none() => {
             pq::transition::floor::images::report(dir.as_ref())
         }
@@ -224,6 +242,7 @@ fn main() -> ExitCode {
         _ => Err("asset_args"),
     };
     let (reply, code) = match result {
+        Ok(s) if op.as_deref() == Some(std::ffi::OsStr::new("pq-cutover")) => (s, ExitCode::from(2)),
         Ok(s) => (s, ExitCode::SUCCESS),
         Err(tag) => (json!({"error":tag,"authority":[],"retry":false}).to_string(), ExitCode::FAILURE),
     };

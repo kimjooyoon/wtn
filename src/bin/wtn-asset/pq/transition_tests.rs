@@ -1,6 +1,6 @@
 use super::super::{DOMAIN as SUITE, Engine, SIGNATURE, STANDARD, Trust};
 use super::*;
-use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, ML_DSA_87_SIGNING, PqdsaKeyPair};
 
 #[path = "floor_tests.rs"]
 mod floor_tests;
@@ -16,23 +16,27 @@ fn group(role: Purpose) -> usize {
     }
 }
 
-fn keys(epoch: u8, role: Purpose) -> Vec<PqdsaKeyPair> {
+fn keys(epoch: u8, role: Purpose, strong: bool) -> Vec<PqdsaKeyPair> {
     let n = if group(role) == 0 || role == Purpose::Recovery { 4 } else { 1 };
     (0..n)
         .map(|i| {
             let seed = epoch * 40 + group(role) as u8 * 4 + i;
-            PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[seed; 32]).unwrap()
+            PqdsaKeyPair::from_seed(if strong { &ML_DSA_87_SIGNING } else { &ML_DSA_65_SIGNING }, &[seed; 32]).unwrap()
         })
         .collect()
 }
 
 fn batch(epoch: u8) -> [Packet; N] {
+    cohort(epoch, false)
+}
+
+fn cohort(epoch: u8, strong: bool) -> [Packet; N] {
     ROLES.map(|purpose| {
-        let signers = keys(epoch, purpose);
+        let signers = keys(epoch, purpose, strong);
         Packet {
             trust: Trust {
-                version: SUITE.into(),
-                algorithm: ALGORITHM.into(),
+                version: if strong { suite::NEXT } else { SUITE }.into(),
+                algorithm: if strong { suite::DSA } else { ALGORITHM }.into(),
                 chain: CHAIN.into(),
                 genesis: GENESIS.into(),
                 policy: POLICY.into(),
@@ -80,13 +84,15 @@ fn sign(e: &mut Evidence, before: u8, after: u8) {
             p.scope.parent.clone_from(&e.prior.head);
             p.scope.subject_sha256.clone_from(&plan);
             let msg = message(phase, &pin(&p.trust), &p.scope).unwrap();
-            p.signatures = keys(epoch, p.scope.purpose)
+            let strong = p.trust.algorithm == suite::DSA;
+            let size = if strong { 4627 } else { SIGNATURE };
+            p.signatures = keys(epoch, p.scope.purpose, strong)
                 .iter()
                 .take(p.trust.threshold)
                 .enumerate()
                 .map(|(i, key)| {
-                    let mut buf = vec![0; SIGNATURE];
-                    assert_eq!(key.sign(&msg, &mut buf).unwrap(), SIGNATURE);
+                    let mut buf = vec![0; size];
+                    assert_eq!(key.sign(&msg, &mut buf).unwrap(), size);
                     (i, STANDARD.encode(buf))
                 })
                 .collect();
@@ -117,6 +123,30 @@ fn wire(e: &Evidence, artifact: &[u8]) -> Vec<u8> {
 
 fn run(e: &Evidence, bytes: &[u8]) -> Result<String> {
     check(wire(e, bytes).as_slice(), &pin(&e.prior), &pin(&e.plan))
+}
+
+#[test]
+fn category_five_rotation_never_downgrades_or_splits_roles() {
+    for before in [false, true] {
+        let mut e = fixture(1);
+        e.retiring = cohort(1, before);
+        e.incoming = cohort(2, true);
+        sign(&mut e, 1, 2);
+        let result: Value = serde_json::from_str(&run(&e, &binary(2)).unwrap()).unwrap();
+        assert_eq!(result["algorithm"], suite::DSA);
+        assert_eq!(result["authority"], json!([]));
+        assert_eq!(result["activation"], false);
+        for i in 0..N {
+            let old = std::mem::replace(&mut e.incoming[i], batch(2).into_iter().nth(i).unwrap());
+            assert_eq!(run(&e, &binary(2)), Err(if i == 0 && before { "pq_downgrade" } else { "pq_mixed_suite" }));
+            e.incoming[i] = old;
+        }
+        if before {
+            e.incoming = batch(2);
+            sign(&mut e, 1, 2);
+            assert_eq!(run(&e, &binary(2)), Err("pq_downgrade"));
+        }
+    }
 }
 
 #[test]

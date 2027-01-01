@@ -34,6 +34,14 @@ fn production_holds_new_keys_claims_credits_and_unauthorized_activation() {
     assert_eq!(v["transition"]["writes"], false);
     assert_eq!(v["transition"]["floor"]["observe"]["argv"][1], "pq-observe");
     assert_eq!(v["transition"]["floor"]["observe"]["installed"]["argv"][1], "pq-installed");
+    assert_eq!(v["anchor"]["required"], 3);
+    assert_eq!(v["transition"]["floor"]["observe"]["cutover"]["argv"][1], "pq-cutover");
+    let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-anchor"]);
+    assert!(!ok && v["error"] == "pq_genesis_extent", "{v}");
+    let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-cutover", "m"]);
+    assert!(!ok && v["ready"] == false && v["complete"] == false && v["authority"] == json!([]), "{v}");
+    let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-cutover", "m", "unknown"]);
+    assert!(!ok && v["error"] == "pq_pins", "{v}");
     let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-check", "0", "0"]);
     assert!(!ok && v["error"] == "pq_pins");
     let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-rehearse", "0", "0"]);

@@ -156,12 +156,12 @@ fn compare(dir: &Path, mode: &str, c: &Checkpoint) -> Result<()> {
     persist(dir, &lock, &canonical(c)?)
 }
 
-fn verify_release(input: impl BufRead, c: &Checkpoint) -> Result<()> {
+fn verify_release(input: impl BufRead, c: &Checkpoint) -> Result<super::Evidence> {
     let (e, _) = rehearse(input, &c.previous_sha256, &c.plan_sha256)?;
     if canonical(&e.plan.next)? != canonical(&c.state)? || e.prior.head != c.parent {
         return Err("pq_floor_scope");
     }
-    Ok(())
+    Ok(e)
 }
 
 pub(crate) fn run(mut input: impl BufRead, mode: &OsStr, dir: &Path, trust: &str, latest: &str) -> Result<String> {

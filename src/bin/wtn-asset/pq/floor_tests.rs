@@ -56,13 +56,15 @@ impl Case {
         let p = &mut self.cert.proof;
         p.scope.subject_sha256 = latest;
         let msg = canonical(&(ID, CHAIN, GENESIS, POLICY, pin(&p.trust), &p.scope)).unwrap();
-        p.signatures = keys(epoch, Purpose::Checkpoint)
+        let strong = p.trust.algorithm == suite::DSA;
+        let size = if strong { 4627 } else { SIGNATURE };
+        p.signatures = keys(epoch, Purpose::Checkpoint, strong)
             .iter()
             .take(p.trust.threshold)
             .enumerate()
             .map(|(i, key)| {
-                let mut signature = vec![0; SIGNATURE];
-                assert_eq!(key.sign(&msg, &mut signature).unwrap(), SIGNATURE);
+                let mut signature = vec![0; size];
+                assert_eq!(key.sign(&msg, &mut signature).unwrap(), size);
                 (i, STANDARD.encode(signature))
             })
             .collect();

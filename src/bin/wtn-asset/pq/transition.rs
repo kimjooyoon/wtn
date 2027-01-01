@@ -2,6 +2,7 @@ use super::{
     ALGORITHM, BTreeSet, CHAIN, Deserialize, Digest, GENESIS, LIMIT, POLICY, Packet, Purpose, Read, Result, Scope,
     Serialize, Sha256, Value, authenticate, canonical, digest, hash, json,
 };
+use super::{Suite, suite};
 use std::io::BufRead;
 
 #[path = "floor.rs"]
@@ -99,6 +100,18 @@ fn message(phase: &str, pin: &str, scope: &Scope) -> Result<Vec<u8>> {
 }
 
 fn authorize(e: &Evidence, plan: &str) -> Result<[[u32; N]; 2]> {
+    let old = Suite::from(&e.retiring[0].trust)?;
+    let new = Suite::from(&e.incoming[0].trust)?;
+    if old == Suite::Category5 && new != old {
+        return Err("pq_downgrade");
+    }
+    for (cohort, kind) in [(&e.retiring, old), (&e.incoming, new)] {
+        for p in cohort {
+            if Suite::from(&p.trust)? != kind {
+                return Err("pq_mixed_suite");
+            }
+        }
+    }
     let mut counts = [[0; N]; 2];
     let mut used = BTreeSet::new();
     for ((phase, packets, roots), signed) in
@@ -182,7 +195,7 @@ pub(crate) fn check(input: impl BufRead, prior: &str, plan: &str) -> Result<Stri
     let (evidence, counts) = rehearse(input, prior, plan)?;
     let next = &evidence.plan.next;
     Ok(json!({
-        "id":DOMAIN,"algorithm":ALGORITHM,"basis":"caller_pinned_offline_rehearsal",
+        "id":DOMAIN,"algorithm":evidence.incoming[0].trust.algorithm,"basis":"caller_pinned_offline_rehearsal",
         "previous_sha256":prior,"plan_sha256":plan,"next_sha256":digest(&canonical(next)?),
         "next":next,"roles":ROLES,"retiring":counts[0],"incoming":counts[1],"artifact_checked":true,
         "current":null,"independent_control":null,"settlement":null,"activation":false,
@@ -198,6 +211,7 @@ pub(super) fn profile() -> Value {
         "evidence":["prior","plan","retiring","incoming"],"plan":["previous_sha256","next","artifact_bytes"],
         "prior_and_next":["version","chain","genesis","policy","height","head","release","artifact_sha256","trust"],
         "version":DOMAIN,"pins":"sha256(ordered compact object)","trust":"trust_sha256 in role order",
+        "cohorts":[[ALGORITHM,ALGORITHM],[ALGORITHM,suite::DSA],[suite::DSA,suite::DSA]],
         "role_order":ROLES,"phases":["retiring","incoming"],"packets":"one per role per phase",
         "scope":["role","next.height","prior.head","PLAN_SHA256"],
         "message":[DOMAIN,"phase",CHAIN,GENESIS,POLICY,"TRUST_SHA256","scope_object"],

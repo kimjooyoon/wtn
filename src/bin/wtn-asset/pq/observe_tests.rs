@@ -4,6 +4,9 @@ use floor::observe::Request;
 #[path = "images_tests.rs"]
 mod images_tests;
 
+#[path = "cutover_tests.rs"]
+mod cutover_tests;
+
 const DOMAIN: &str = "wtn.native.pq-observe.1";
 
 #[test]
@@ -40,13 +43,16 @@ fn begin(pins: &[String; 3]) -> (Request<'_>, u64) {
 fn answer(case: &Case, req: &Request, role: Purpose, issued: u64, expires: u64) -> Vec<u8> {
     let c = &case.cert.checkpoint;
     let epoch = c.state.height as u8;
-    let mut proof = batch(epoch).into_iter().find(|p| p.trust.purpose == role).unwrap();
+    let strong = case.cert.proof.trust.algorithm == suite::DSA;
+    let size = if strong { 4627 } else { SIGNATURE };
+    let mut proof = cohort(epoch, strong).into_iter().find(|p| p.trust.purpose == role).unwrap();
     let request = String::from_utf8(canonical(req).unwrap()).unwrap();
     let subject = digest(format!("[{request},{issued},{expires}]").as_bytes());
     proof.scope = Scope { purpose: role, height: c.state.height, parent: c.parent.clone(), subject_sha256: subject };
-    let msg = canonical(&(DOMAIN, CHAIN, GENESIS, POLICY, pin(&proof.trust), &proof.scope)).unwrap();
-    let mut sig = vec![0; SIGNATURE];
-    assert_eq!(keys(epoch, role)[0].sign(&msg, &mut sig).unwrap(), SIGNATURE);
+    let domain = if json!(req).get("first").is_some() { "wtn.native.pq-cutover.1" } else { DOMAIN };
+    let msg = canonical(&(domain, CHAIN, GENESIS, POLICY, pin(&proof.trust), &proof.scope)).unwrap();
+    let mut sig = vec![0; size];
+    assert_eq!(keys(epoch, role, strong)[0].sign(&msg, &mut sig).unwrap(), size);
     proof.signatures.push((0, STANDARD.encode(sig)));
     let mut bytes = canonical(&json!({"proof":proof,"issued_at":issued,"expires_at":expires})).unwrap();
     bytes.push(b'\n');

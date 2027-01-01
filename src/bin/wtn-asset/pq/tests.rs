@@ -1,7 +1,7 @@
 use super::*;
 use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
 
-fn sample(purpose: Purpose) -> Packet {
+pub(super) fn sample(purpose: Purpose) -> Packet {
     let keys: Vec<_> = (1..=4).map(|i| PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[i; 32]).unwrap()).collect();
     let trust = Trust {
         version: DOMAIN.into(),
@@ -16,7 +16,7 @@ fn sample(purpose: Purpose) -> Packet {
         keys: keys.iter().map(|k| STANDARD.encode(k.public_key().as_ref())).collect(),
     };
     let scope = Scope { purpose, height: 17, parent: "e".repeat(64), subject_sha256: digest(b"fixture") };
-    let data = message(&digest(&canonical(&trust).unwrap()), &scope).unwrap();
+    let data = message(&trust.version, &digest(&canonical(&trust).unwrap()), &scope).unwrap();
     let signatures = keys
         .iter()
         .enumerate()
@@ -114,4 +114,26 @@ fn independent_pins_bounded_packet_and_strict_decode() {
         assert_eq!(verify(bad.as_slice(), &t, &s), Err("pq_format"));
     }
     assert_eq!(verify([data.as_slice(), b"{}"].concat().as_slice(), &t, &s), Err("pq_format"));
+}
+
+#[test]
+fn signature_identity_and_transport_are_not_interchangeable() {
+    let profile = profile();
+    assert_eq!(profile["agility"]["key_establishment"]["library_available"], true);
+    assert_eq!(profile["agility"]["key_establishment"]["active"], false);
+    let mut p = sample(Purpose::Credit);
+    for (version, algorithm) in [
+        (DOMAIN, suite::DSA),
+        (suite::NEXT, ALGORITHM),
+        (suite::KEM, "ML-KEM-1024"),
+        (suite::NEXT, "ML-KEM-1024"),
+        ("wtn.native.ml-dsa-87.2", suite::DSA),
+    ] {
+        p.trust.version = version.into();
+        p.trust.algorithm = algorithm.into();
+        assert_eq!(check_sample(&p), Err("pq_algorithm"));
+    }
+    p.trust.version = suite::NEXT.into();
+    p.trust.algorithm = suite::DSA.into();
+    assert_eq!(check_sample(&p), Err("pq_size"));
 }

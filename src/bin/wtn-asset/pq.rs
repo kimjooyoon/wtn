@@ -1,5 +1,4 @@
 use super::{CHAIN, GENESIS, POLICY, Read, Result, Sha256, Value, json};
-use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -7,6 +6,13 @@ use std::collections::BTreeSet;
 
 #[path = "pq/transition.rs"]
 pub(super) mod transition;
+
+#[path = "pq/anchor.rs"]
+pub(super) mod anchor;
+
+#[path = "pq/suite.rs"]
+mod suite;
+use suite::Suite;
 
 #[cfg(test)]
 #[path = "pq/tests.rs"]
@@ -83,8 +89,8 @@ fn canonical(item: &impl Serialize) -> Result<Vec<u8>> {
     serde_json::to_vec(item).map_err(|_| "pq_format")
 }
 
-fn message(pin: &str, scope: &Scope) -> Result<Vec<u8>> {
-    canonical(&(DOMAIN, CHAIN, GENESIS, POLICY, pin, scope))
+fn message(version: &str, pin: &str, scope: &Scope) -> Result<Vec<u8>> {
+    canonical(&(version, CHAIN, GENESIS, POLICY, pin, scope))
 }
 
 fn verify(input: impl Read, pin: &str, expected: &str) -> Result<Value> {
@@ -97,9 +103,9 @@ fn verify(input: impl Read, pin: &str, expected: &str) -> Result<Value> {
         return Err("pq_extent");
     }
     let packet: Packet = serde_json::from_slice(&raw).map_err(|_| "pq_format")?;
-    let data = message(pin, &packet.scope)?;
+    let data = message(&packet.trust.version, pin, &packet.scope)?;
     let verified = authenticate(&packet, pin, expected, &data)?;
-    Ok(json!({"id":DOMAIN,"algorithm":ALGORITHM,"trust_sha256":pin,"scope_sha256":expected,
+    Ok(json!({"id":packet.trust.version,"algorithm":packet.trust.algorithm,"trust_sha256":pin,"scope_sha256":expected,
         "purpose":packet.scope.purpose,"height":packet.scope.height,"verified_signatures":verified,
         "basis":"caller_pinned_offline","activation":false,"current":null,
         "independent_control":null,"settlement":null,"authority":[],"retry":false}))
@@ -107,9 +113,8 @@ fn verify(input: impl Read, pin: &str, expected: &str) -> Result<Value> {
 
 fn authenticate(packet: &Packet, pin: &str, expected: &str, data: &[u8]) -> Result<u32> {
     let Packet { trust, scope, signatures } = packet;
-    if trust.version != DOMAIN || trust.algorithm != ALGORITHM {
-        return Err("pq_algorithm");
-    }
+    let suite = Suite::from(trust)?;
+    let (key_bytes, signature_bytes) = suite.sizes();
     if trust.chain != CHAIN || trust.genesis != GENESIS || trust.policy != POLICY || digest(&canonical(trust)?) != pin {
         return Err("pq_trust");
     }
@@ -135,7 +140,7 @@ fn authenticate(packet: &Packet, pin: &str, expected: &str, data: &[u8]) -> Resu
     let mut seen = BTreeSet::new();
     let mut keys = Vec::with_capacity(count);
     for k in &trust.keys {
-        let key = decode(k, KEY)?;
+        let key = decode(k, key_bytes)?;
         if !seen.insert(k) || key.iter().all(|&x| x == 0) {
             return Err("pq_key");
         }
@@ -148,8 +153,8 @@ fn authenticate(packet: &Packet, pin: &str, expected: &str, data: &[u8]) -> Resu
         if used & bit != 0 {
             return Err("pq_duplicate");
         }
-        let signature = decode(text, SIGNATURE)?;
-        UnparsedPublicKey::new(&ML_DSA_65, key).verify(data, &signature).map_err(|_| "pq_signature")?;
+        let signature = decode(text, signature_bytes)?;
+        suite.verify(key, data, &signature)?;
         used |= bit;
     }
     Ok(used.count_ones())
@@ -162,12 +167,12 @@ pub(super) fn check(input: impl Read, pin: &str, expected: &str) -> Result<Strin
 pub(super) fn profile() -> Value {
     json!({
         "id":DOMAIN,"algorithm":ALGORITHM,"standard":"FIPS 204","chain":CHAIN,"genesis":GENESIS,"policy":POLICY,
-        "activation":false,"accepted_live_suites":[],"legacy":"Ed25519_historical_read_only",
+        "activation":false,"accepted_live_suites":[],"legacy":"Ed25519_historical_read_only","agility":suite::profile(),
         "required":["independent_trust_pin","independent_scope_pin","issuer_activation","key_rotation","fresh_checkpoint"],
         "offline":["wtn-asset","pq-check","TRUST_SHA256","SCOPE_SHA256"],
         "input":{"trust":["version","algorithm","chain","genesis","policy","purpose","start","end","threshold","keys"],
           "scope":["purpose","height","parent","subject_sha256"],"signatures":[["key_index","base64"]]},
-        "purposes":transition::ROLES,"transition":transition::profile(),
+        "purposes":transition::ROLES,"transition":transition::profile(),"anchor":anchor::profile(),
         "encoding":"ordered compact UTF-8 JSON objects, SHA-256 lowercase hex, padded standard base64, zero-based key index",
         "message":[DOMAIN,CHAIN,GENESIS,POLICY,"TRUST_SHA256","scope_object"],
         "limit_B":LIMIT,"public_key_B":KEY,"signature_B":SIGNATURE,"authority":[],"retry":false

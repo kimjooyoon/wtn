@@ -3,9 +3,20 @@ use super::{
     BufRead, CHAIN, Checkpoint, Deserialize, GENESIS, LIMIT, POLICY, Packet, Path, Purpose, ROLES, Result, Scope,
     Serialize, Value, Write, authenticate, canonical, certify, compare, digest, hash, json, verify_release,
 };
+use crate::pq::anchor;
+use crate::pq::{Suite, suite};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const ID: &str = "wtn.native.pq-observe.1";
+const CUTOVER: &str = "wtn.native.pq-cutover.1";
+
+#[derive(Serialize)]
+struct First<'a> {
+    from: &'static str,
+    to: &'static str,
+    previous_sha256: &'a str,
+    plan_sha256: &'a str,
+}
 
 #[derive(Serialize)]
 pub(in crate::pq::transition) struct Request<'a> {
@@ -17,6 +28,8 @@ pub(in crate::pq::transition) struct Request<'a> {
     checkpoint_sha256: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reviewed_images_sha256: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first: Option<First<'a>>,
     #[serde(skip)]
     image_dir: Option<&'a Path>,
 }
@@ -48,6 +61,7 @@ impl<'a> Request<'a> {
             release_trust_sha256: release,
             checkpoint_sha256: latest,
             reviewed_images_sha256: None,
+            first: None,
             image_dir: None,
         })
     }
@@ -59,6 +73,32 @@ impl<'a> Request<'a> {
         self.reviewed_images_sha256 = Some(reviewed);
         self.image_dir = Some(dir);
         Ok(self)
+    }
+
+    pub(in crate::pq::transition) fn cutover(
+        self,
+        dir: &'a Path,
+        reviewed: &'a str,
+        prior: &'a str,
+        plan: &'a str,
+    ) -> Result<Self> {
+        let mut request = self.installed(dir, reviewed)?;
+        let pins = [
+            request.checkpoint_trust_sha256,
+            request.release_trust_sha256,
+            request.checkpoint_sha256,
+            reviewed,
+            prior,
+            plan,
+        ];
+        if pins.iter().any(|s| !hash(s)) || pins.iter().collect::<std::collections::BTreeSet<_>>().len() != pins.len() {
+            return Err("pq_cutover_pins");
+        }
+        super::images::verify_full(dir, reviewed, reviewed)?;
+        request.id = CUTOVER;
+        request.first =
+            Some(First { from: crate::pq::DOMAIN, to: suite::NEXT, previous_sha256: prior, plan_sha256: plan });
+        Ok(request)
     }
 
     fn verify(&self, r: &Reply, c: &Checkpoint) -> Result<u32> {
@@ -73,22 +113,50 @@ impl<'a> Request<'a> {
             parent: c.parent.clone(),
             subject_sha256: digest(&canonical(&(self, r.issued_at, r.expires_at))?),
         };
-        let msg = canonical(&(ID, CHAIN, GENESIS, POLICY, pin, &scope))?;
+        let msg = canonical(&(self.id, CHAIN, GENESIS, POLICY, pin, &scope))?;
         authenticate(&r.proof, pin, &digest(&canonical(&scope)?), &msg)
     }
 
     pub(in crate::pq::transition) fn finish(
         self,
-        mut input: impl BufRead,
+        input: impl BufRead,
         dir: &Path,
         clock: impl FnOnce() -> Result<(u64, u64)>,
+    ) -> Result<String> {
+        self.frames(input, dir, clock, anchor::read)
+    }
+
+    pub(in crate::pq::transition) fn frames<R: BufRead>(
+        self,
+        mut input: R,
+        dir: &Path,
+        clock: impl FnOnce() -> Result<(u64, u64)>,
+        read_origin: impl FnOnce(&mut R) -> Result<anchor::Origin>,
     ) -> Result<String> {
         let r: Reply = super::super::frame(&mut input, LIMIT)?;
         let (c, count) = certify(&mut input, self.checkpoint_trust_sha256, self.checkpoint_sha256)?;
         let release = self.verify(&r, &c)?;
-        verify_release(input, &c)?;
+        let genesis = if let Some(first) = &self.first {
+            if c.state.height != 2
+                || c.parent != crate::HEAD
+                || first.previous_sha256 != c.previous_sha256
+                || first.plan_sha256 != c.plan_sha256
+            {
+                return Err("pq_cutover_scope");
+            }
+            Some(read_origin(&mut input)?)
+        } else {
+            None
+        };
+        let e = verify_release(input, &c)?;
+        if let Some(g) = &genesis {
+            check_origin(g, &e)?;
+        }
         let images = match (self.image_dir, self.reviewed_images_sha256) {
             (None, None) => None,
+            (Some(bin), Some(pin)) if self.first.is_some() => {
+                Some(super::images::verify_full(bin, pin, &c.state.artifact_sha256)?)
+            }
             (Some(bin), Some(pin)) => Some(super::images::verify(bin, pin, &c.state.artifact_sha256)?),
             _ => return Err("pq_image_pin"),
         };
@@ -96,7 +164,7 @@ impl<'a> Request<'a> {
         let (checked, elapsed) = clock()?;
         window([self.opened_at, r.issued_at, r.expires_at, checked, elapsed])?;
         let mut report = json!({
-            "id":ID,"basis":"offline_challenged_release_observation","request_sha256":digest(&canonical(&self)?),
+            "id":self.id,"basis":"offline_challenged_release_observation","request_sha256":digest(&canonical(&self)?),
             "checkpoint_sha256":self.checkpoint_sha256,"checkpoint_trust_sha256":self.checkpoint_trust_sha256,
             "release_trust_sha256":self.release_trust_sha256,"release_signatures":release,"checkpoint_signatures":count,
             "issued_at":r.issued_at,"checked_at":checked,"expires_at":r.expires_at,"height":c.state.height,
@@ -112,13 +180,37 @@ impl<'a> Request<'a> {
             report["reviewed_images_sha256"] = json!(self.reviewed_images_sha256);
             report["runtime"] = Value::Null;
         }
+        if let Some(g) = genesis {
+            report["ready"] = json!(false);
+            report["cutover"] = json!({"first":self.first,"genesis_head":crate::HEAD,"roster_sha256":g.roster()?,
+                "genesis_signatures":3,"retiring_roster_match":true,"floor_match":true,"legacy_disabled":null,
+                "verified_roles":ROLES,"ready":false,"remaining":["external_latest_authentication","issuer_approval",
+                    "runtime_enforcement","legacy_retirement","chain_certificate"],"authority":[]});
+        }
         Ok(report.to_string())
     }
 }
 
+pub(in crate::pq::transition) fn check_origin(origin: &anchor::Origin, e: &super::super::Evidence) -> Result<()> {
+    if Suite::from(&e.retiring[0].trust)? != Suite::Archive || Suite::from(&e.incoming[0].trust)? != Suite::Category5 {
+        return Err("pq_cutover_suite");
+    }
+    if e.prior.height != 1 || e.prior.head != crate::HEAD || e.plan.next.height != 2 {
+        return Err("pq_cutover_scope");
+    }
+    for p in &e.retiring {
+        if matches!(p.trust.purpose, Purpose::Prepare | Purpose::Vote | Purpose::Checkpoint)
+            && (p.trust.threshold != 3 || p.trust.keys != origin.0)
+        {
+            return Err("pq_genesis_roster");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run(
     input: impl BufRead,
-    mut out: impl Write,
+    out: impl Write,
     dir: &Path,
     [checkpoint, release, latest]: [&str; 3],
     images: Option<(&Path, &str)>,
@@ -129,6 +221,28 @@ pub(crate) fn run(
         Some((bin, pin)) => request.installed(bin, pin)?,
         None => request,
     };
+    exchange(request, start, input, out, dir)
+}
+
+pub(crate) fn preflight(
+    input: impl BufRead,
+    out: impl Write,
+    bin: &Path,
+    dir: &Path,
+    [checkpoint, release, latest, reviewed, prior, plan]: [&str; 6],
+) -> Result<String> {
+    let start = Instant::now();
+    let request = Request::new(checkpoint, release, latest)?.cutover(bin, reviewed, prior, plan)?;
+    exchange(request, start, input, out, dir)
+}
+
+fn exchange(
+    request: Request<'_>,
+    start: Instant,
+    input: impl BufRead,
+    mut out: impl Write,
+    dir: &Path,
+) -> Result<String> {
     let frame = canonical(&request)?;
     out.write_all(&frame).and_then(|_| out.write_all(b"\n")).and_then(|_| out.flush()).map_err(|_| "pq_output")?;
     request.finish(input, dir, || Ok((now()?, start.elapsed().as_secs())))
@@ -147,6 +261,16 @@ pub(super) fn profile() -> Value {
         "unix_s":"opened_at<=issued_at<=checked_at<expires_at<=opened_at+max_window_s",
         "max_window_s":WINDOW,"requires":["caller_pinned_trust_and_latest_outside_restore_domain","trusted_clock",
             "fresh_process_per_read","caller_io_deadline","existing_exact_floor","exact_artifact","issuer_authority_separate"],
-        "installed":super::images::profile(),"network":false,"authority":[],"current":null,"retry":false
+        "installed":super::images::profile(),"network":false,"authority":[],"current":null,"retry":false,
+        "cutover":{"id":CUTOVER,"images":super::images::full_profile(),
+            "argv":["wtn-asset","pq-cutover","BIN_DIR","PRIVATE_DIR","CHECKPOINT_TRUST_SHA256","RELEASE_TRUST_SHA256",
+              "LATEST_SHA256","REVIEWED_IMAGES_SHA256","PRIOR_SHA256","PLAN_SHA256"],
+            "request_append":["reviewed_images_sha256",{"first":["from","to","previous_sha256","plan_sha256"]}],
+            "from":crate::pq::DOMAIN,"to":suite::NEXT,
+            "message":[CUTOVER,CHAIN,GENESIS,POLICY,"RELEASE_TRUST_SHA256","scope_object"],
+            "stdin":["reply","LF","certificate","LF","pq-anchor stdin","pq-rehearse stdin"],
+            "external":["trusted_clock","trust_roots","latest_outside_restore_domain","image_review","prior_state","plan"],
+            "height":[1,2],"legacy_new_authority":false,"exit":{"1":"refused","2":"hold"},
+            "runtime":null,"activation":false,"retry":false,"authority":[]}
     })
 }

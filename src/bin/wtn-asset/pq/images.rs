@@ -8,6 +8,18 @@ const ID: &str = "wtn.native.pq-images.1";
 const LIMIT: u64 = 256 << 20;
 const FILES: [(&str, &str); 4] =
     [("wallet", "wtn"), ("validator", "wtn-chain"), ("award", "wtn-credit"), ("recovery_verifier", "wtn-asset")];
+const FULL_ID: &str = "wtn.native.pq-images.2";
+const FULL: [(&str, &str); 9] = [
+    FILES[0],
+    FILES[1],
+    FILES[2],
+    FILES[3],
+    ("treasury_operator", "wtn-operator"),
+    ("reserve_identity", "wtn-reserve-id"),
+    ("genesis_verifier", "wtn-verify-signatures"),
+    ("annual_policy", "annual"),
+    ("audit", "audit"),
+];
 
 fn stamp(m: &Metadata) -> (u64, u64, u64, i64, i64, i64, i64, u32, u64) {
     (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(), m.mode(), m.nlink())
@@ -60,15 +72,23 @@ struct Inventory {
     sha256: Option<String>,
 }
 
-fn scan(dir: &Path) -> Result<Inventory> {
+fn scan<const N: usize>(dir: &Path, id: &str, files: [(&str, &str); N]) -> Result<Inventory> {
     let dir_meta = metadata(dir).map_err(|_| "pq_image_dir")?;
     if !dir_meta.is_dir() || dir_meta.mode() & 0o022 != 0 {
         return Err("pq_image_dir");
     }
-    let images = FILES.map(|(_, name)| read_image(&dir.join(name)));
-    let mut rows = Vec::with_capacity(FILES.len());
-    let mut records = Vec::with_capacity(FILES.len());
-    for ((role, name), image) in FILES.into_iter().zip(images) {
+    if id == FULL_ID {
+        for entry in fs::read_dir(dir).map_err(|_| "pq_image_dir")?.take(N + 1) {
+            let name = entry.map_err(|_| "pq_image_dir")?.file_name();
+            if !files.iter().any(|f| name == f.1) {
+                return Err("pq_extra_image");
+            }
+        }
+    }
+    let images = files.map(|(_, name)| read_image(&dir.join(name)));
+    let mut rows = Vec::with_capacity(N);
+    let mut records = Vec::with_capacity(N);
+    for ((role, name), image) in files.into_iter().zip(images) {
         match image {
             Ok((m, hash)) => {
                 if !metadata(&dir.join(name)).is_ok_and(|x| stamp(&x) == stamp(&m)) {
@@ -83,13 +103,13 @@ fn scan(dir: &Path) -> Result<Inventory> {
     if !metadata(dir).is_ok_and(|m| stamp(&m) == stamp(&dir_meta)) {
         return Err("pq_images_changed");
     }
-    let artifact = (records.len() == FILES.len()).then(|| json!([ID, CHAIN, GENESIS, POLICY, records]));
+    let artifact = (records.len() == N).then(|| json!([id, CHAIN, GENESIS, POLICY, records]));
     let sha256 = artifact.as_ref().map(canonical).transpose()?.map(|b| digest(&b));
     Ok(Inventory { rows: Value::Array(rows), artifact, sha256 })
 }
 
 pub(crate) fn report(dir: &Path) -> Result<String> {
-    let inventory = scan(dir)?;
+    let inventory = scan(dir, ID, FILES)?;
     Ok(json!({
         "id":ID,"images":inventory.rows,"artifact":inventory.artifact,"artifact_sha256":inventory.sha256,
         "complete":inventory.sha256.is_some(),"basis":"local_files_only","reviewed":null,
@@ -99,15 +119,45 @@ pub(crate) fn report(dir: &Path) -> Result<String> {
 }
 
 pub(in crate::pq::transition) fn verify(dir: &Path, reviewed: &str, artifact: &str) -> Result<Value> {
+    verify_scan(dir, reviewed, artifact, ID, FILES)
+}
+
+fn verify_scan<const N: usize>(
+    dir: &Path,
+    reviewed: &str,
+    artifact: &str,
+    id: &str,
+    files: [(&str, &str); N],
+) -> Result<Value> {
     if reviewed != artifact {
         return Err("pq_image_pin");
     }
-    let inventory = scan(dir)?;
+    let inventory = scan(dir, id, files)?;
     match inventory.sha256.as_deref() {
         None => Err("pq_images_incomplete"),
         Some(s) if s != reviewed => Err("pq_images_mismatch"),
         _ => Ok(inventory.rows),
     }
+}
+
+pub(super) fn verify_full(dir: &Path, reviewed: &str, artifact: &str) -> Result<Value> {
+    verify_scan(dir, reviewed, artifact, FULL_ID, FULL)
+}
+
+pub(crate) fn inventory(dir: &Path) -> Result<String> {
+    let inventory = scan(dir, FULL_ID, FULL)?;
+    let complete = inventory.artifact.is_some();
+    let next = if complete { "independent_image_review" } else { "incomplete_image_set" };
+    Ok(json!({"id":FULL_ID,"basis":"operator_files_only","images":inventory.rows,
+        "artifact":inventory.artifact,"artifact_sha256":inventory.sha256,"complete":complete,
+        "next":next,"runtime":null,"legacy_disabled":null,"issuer_authorized":null,"current":null,
+        "authority":[],"ready":false,"activation":false,"sign":false,"retry":false})
+    .to_string())
+}
+
+pub(super) fn full_profile() -> Value {
+    json!({"id":FULL_ID,"files":FULL,"inventory":["wtn-asset","pq-cutover","BIN_DIR"],
+        "extra_files":false,"limit_per_file_B":LIMIT,"runtime":null,"authority":[]})
 }
 
 pub(super) fn profile() -> Value {
