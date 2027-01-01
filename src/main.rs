@@ -16,6 +16,18 @@ use wtn::*;
 use market::Market;
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("--records-check") {
+        let result = market::records::check(std::env::args().skip(2), io::stdin().lock());
+        let (answer, exit) = match result {
+            Ok(receipt) => (receipt, ExitCode::SUCCESS),
+            Err(error) => (
+                lines::json!({"error":error,"verified":false,"activation":false,
+                "payment_authorized":false,"writes":false,"authority":[],"retry":false}),
+                ExitCode::FAILURE,
+            ),
+        };
+        return if write_answer(&mut io::stdout().lock(), &answer).is_ok() { exit } else { ExitCode::FAILURE };
+    }
     if cfg!(test) && std::env::args().nth(1).is_some_and(|s| s.starts_with("--")) {
         return ExitCode::SUCCESS;
     }
