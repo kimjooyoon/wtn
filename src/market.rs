@@ -11,6 +11,7 @@ pub(crate) mod grants;
 mod next;
 pub(crate) mod pin;
 mod planning;
+pub(crate) mod records;
 use evidence::Evidence;
 pub(crate) use evidence::INPUT_WORK;
 use planning::{open_offers, open_offers_at};
