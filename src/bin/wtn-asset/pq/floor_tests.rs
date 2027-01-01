@@ -101,6 +101,31 @@ impl Case {
 }
 
 #[test]
+fn floor_rule_requires_all_links_and_successors_before_mutation() {
+    use floor::rule::{Check, Predecessor, compare};
+    assert_eq!(compare(Check::Init(false)), Ok(()));
+    assert_eq!(compare(Check::Init(true)), Err("pq_floor_exists"));
+    assert_eq!(compare(Check::Read(None)), Err("pq_floor_missing"));
+    assert_eq!(compare(Check::Read(Some(true))), Ok(()));
+    assert_eq!(compare(Check::Read(Some(false))), Err("pq_floor_mismatch"));
+    assert_eq!(compare(Check::Advance(None)), Err("pq_floor_missing"));
+    for mask in 0..8 {
+        for (counters, next) in [
+            ([2, 0, 3, 1], true),
+            ([2, 8, 2, 9], false),
+            ([2, 3, 4, 4], false),
+            ([2, 4, 3, 4], false),
+            ([u64::MAX, 4, 0, 5], false),
+            ([3, u64::MAX, 4, 0], false),
+        ] {
+            let link = Predecessor { checkpoint: mask & 1 != 0, state: mask & 2 != 0, parent: mask & 4 != 0, counters };
+            let expected = if mask == 7 && next { Ok(()) } else { Err("pq_floor_conflict") };
+            assert_eq!(compare(Check::Advance(Some(link))), expected);
+        }
+    }
+}
+
+#[test]
 fn restored_files_need_the_independent_latest_pin() {
     let tmp = Temp::new("restore");
     let a = Case::new(fixture(1), crate::HEAD);

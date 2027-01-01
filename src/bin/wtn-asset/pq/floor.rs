@@ -12,6 +12,8 @@ use std::path::Path;
 pub(crate) mod images;
 #[path = "observe.rs"]
 pub(crate) mod observe;
+#[path = "floor_rule.rs"]
+pub(super) mod rule;
 
 const ID: &str = "wtn.native.pq-floor.1";
 const RECORD: &str = "wtn.pq-floor.1";
@@ -132,26 +134,26 @@ fn compare(dir: &Path, mode: &str, c: &Checkpoint) -> Result<()> {
         return Err("pq_floor_dir");
     }
     let old = stored(&dir.join(RECORD))?;
-    match (mode, old) {
-        ("init", Some(_)) => return Err("pq_floor_exists"),
-        ("init", None) => {}
-        (_, None) => return Err("pq_floor_missing"),
-        ("read", Some(old)) => {
-            if canonical(&old)? != canonical(c)? {
-                return Err("pq_floor_mismatch");
-            }
-            return Ok(());
-        }
+    use rule::{Check, Predecessor};
+    let facts = match (mode, old) {
+        ("init", old) => Check::Init(old.is_some()),
+        ("read", None) => Check::Read(None),
+        ("read", Some(old)) => Check::Read(Some(canonical(&old)? == canonical(c)?)),
+        ("advance", None) => Check::Advance(None),
         ("advance", Some(old)) => {
-            if digest(&canonical(&old)?) != c.previous_checkpoint_sha256
-                || digest(&canonical(&old.state)?) != c.previous_sha256
-                || old.state.head != c.parent
-                || !super::gates::successor([old.state.height, old.state.release, c.state.height, c.state.release])
-            {
-                return Err("pq_floor_conflict");
-            }
+            let checkpoint = digest(&canonical(&old)?) == c.previous_checkpoint_sha256;
+            Check::Advance(Some(Predecessor {
+                checkpoint,
+                state: checkpoint && digest(&canonical(&old.state)?) == c.previous_sha256,
+                parent: old.state.head == c.parent,
+                counters: [old.state.height, old.state.release, c.state.height, c.state.release],
+            }))
         }
         _ => return Err("asset_args"),
+    };
+    rule::compare(facts)?;
+    if mode == "read" {
+        return Ok(());
     }
     persist(dir, &lock, &canonical(c)?)
 }
