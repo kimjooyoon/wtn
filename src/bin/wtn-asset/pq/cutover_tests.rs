@@ -142,3 +142,6 @@ fn first_transition_binds_retiring_roster_independent_pins_floor_and_operator_by
     );
     assert_eq!(fs::read(floor.file()).unwrap(), stored);
 }
+
+#[path = "handover_tests.rs"]
+mod handover_tests;

@@ -49,6 +49,15 @@ fn production_holds_new_keys_claims_credits_and_unauthorized_activation() {
     assert_eq!(cutover["finality"]["action"]["argv_replace"][1], "pq-action");
     assert_eq!(cutover["adopt"]["argv_replace"][1], "pq-adopt");
     assert_eq!(cutover["adopt"]["activation"], false);
+    let handover = &v["transition"]["floor"]["handover"];
+    assert_eq!(handover["argv"][1], "pq-handover");
+    assert_eq!(handover["order"].as_array().unwrap().len(), 16);
+    assert_eq!(handover["on_uncertain_stage"], "read");
+    assert_eq!(handover["activation"], false);
+    for mode in ["plan", "stage", "read", "sign", "apply"] {
+        let (ok, refusal) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-handover", mode, "uncreated"]);
+        assert!(!ok && refusal["authority"] == json!([]) && refusal["retry"] == false);
+    }
     for args in [vec!["pq-adopt", "uncreated"], vec!["pq-adopt", "uncreated", "absent", "one"]] {
         let (ok, refusal) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &args);
         assert!(!ok && refusal["error"] == "pq_pins" && refusal["authority"] == json!([]));

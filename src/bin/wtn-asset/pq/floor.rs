@@ -8,6 +8,8 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
+#[path = "handover.rs"]
+pub(crate) mod handover;
 #[path = "images.rs"]
 pub(crate) mod images;
 #[path = "observe.rs"]
@@ -81,7 +83,7 @@ fn certify(input: &mut impl BufRead, trust: &str, latest: &str) -> Result<(Check
     Ok((c, n))
 }
 
-fn stored(path: &Path) -> Result<Option<Checkpoint>> {
+fn record_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -96,6 +98,11 @@ fn stored(path: &Path) -> Result<Option<Checkpoint>> {
     if raw.len() as u64 > MAX_RECORD {
         return Err("pq_floor_file");
     }
+    Ok(Some(raw))
+}
+
+fn stored(path: &Path) -> Result<Option<Checkpoint>> {
+    let Some(raw) = record_bytes(path)? else { return Ok(None) };
     let c = serde_json::from_slice(&raw).map_err(|_| "pq_floor_file")?;
     statement(&c)?;
     if canonical(&c)? != raw {
@@ -104,11 +111,18 @@ fn stored(path: &Path) -> Result<Option<Checkpoint>> {
     Ok(Some(c))
 }
 
-fn persist<T>(dir: &Path, lock: &File, record: &[u8], init: bool, check: impl FnOnce() -> Result<T>) -> Result<T> {
+fn persist<T>(
+    dir: &Path,
+    lock: &File,
+    name: &str,
+    record: &[u8],
+    init: bool,
+    check: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     if record.len() as u64 > MAX_RECORD {
         return Err("pq_floor_file");
     }
-    let tmp = dir.join(format!(".{RECORD}.{}", std::process::id()));
+    let tmp = dir.join(format!(".{name}.{}", std::process::id()));
     let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|_| "pq_floor_io")?;
     let write = || {
         file.write_all(record).and_then(|()| file.sync_all()).map_err(|_| "pq_floor_io")?;
@@ -127,7 +141,7 @@ fn persist<T>(dir: &Path, lock: &File, record: &[u8], init: bool, check: impl Fn
         {
             return Err("pq_floor_file");
         }
-        let dest = dir.join(RECORD);
+        let dest = dir.join(name);
         if init {
             fs::hard_link(&tmp, dest).map_err(|e| match e.kind() {
                 ErrorKind::AlreadyExists => "pq_floor_exists",
@@ -155,7 +169,7 @@ fn compare(dir: &Path, mode: &str, c: &Checkpoint) -> Result<()> {
     checked(dir, mode, c, || Ok(()))
 }
 
-fn checked<T>(dir: &Path, mode: &str, c: &Checkpoint, check: impl FnOnce() -> Result<T>) -> Result<T> {
+fn exclusive(dir: &Path) -> Result<File> {
     let lock = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -169,6 +183,14 @@ fn checked<T>(dir: &Path, mode: &str, c: &Checkpoint, check: impl FnOnce() -> Re
     let current = fs::symlink_metadata(dir).map_err(|_| "pq_floor_dir")?;
     if current.dev() != meta.dev() || current.ino() != meta.ino() {
         return Err("pq_floor_dir");
+    }
+    Ok(lock)
+}
+
+fn checked<T>(dir: &Path, mode: &str, c: &Checkpoint, check: impl FnOnce() -> Result<T>) -> Result<T> {
+    let lock = exclusive(dir)?;
+    if mode != "read" && record_bytes(&dir.join(handover::RECORD))?.is_some() {
+        return Err("pq_floor_conflict");
     }
     let old = stored(&dir.join(RECORD))?;
     use rule::{Check, Predecessor};
@@ -192,7 +214,7 @@ fn checked<T>(dir: &Path, mode: &str, c: &Checkpoint, check: impl FnOnce() -> Re
     if mode == "read" {
         return check();
     }
-    persist(dir, &lock, &canonical(c)?, mode == "init", check)
+    persist(dir, &lock, RECORD, &canonical(c)?, mode == "init", check)
 }
 
 fn verify_release(input: impl BufRead, c: &Checkpoint) -> Result<super::Evidence> {
@@ -244,7 +266,7 @@ pub(super) fn profile() -> Value {
         "message":[ID,CHAIN,GENESIS,POLICY,"CHECKPOINT_TRUST_SHA256","scope_object"],
         "local_file":RECORD,"certificate_limit_B":LIMIT,"requires":["host_controlled_private_directory",
         "trusted_current_pin_outside_restore_domain","independently_pinned_checkpoint_trust"],
-        "freshness":"external_only","observe":observe::profile(),
+        "freshness":"external_only","observe":observe::profile(),"handover":handover::profile(),
         "current":null,"independent_control":null,"authority":[],"retry":false
     })
 }

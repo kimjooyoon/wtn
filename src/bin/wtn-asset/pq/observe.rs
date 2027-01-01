@@ -48,7 +48,7 @@ struct Reply {
     proof: Packet,
 }
 
-fn now() -> Result<u64> {
+pub(in crate::pq::transition) fn now() -> Result<u64> {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).map_err(|_| "pq_clock")
 }
 

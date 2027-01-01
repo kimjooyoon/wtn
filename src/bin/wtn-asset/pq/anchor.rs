@@ -9,13 +9,17 @@ pub(super) struct Origin(pub(super) [String; 3]);
 #[path = "anchor_tests.rs"]
 mod tests;
 
-fn part(input: &mut impl Read, (_, n, expected): (&str, usize, &str)) -> Result<Value> {
+fn bytes(input: &mut impl Read, (_, n, expected): (&str, usize, &str)) -> Result<Vec<u8>> {
     let mut bytes = vec![0; n];
     input.read_exact(&mut bytes).map_err(|_| "pq_genesis_extent")?;
     if digest(&bytes) != expected {
         return Err("pq_genesis_digest");
     }
-    serde_json::from_slice(&bytes).map_err(|_| "pq_genesis_format")
+    Ok(bytes)
+}
+
+fn part(input: &mut impl Read, entry: (&str, usize, &str)) -> Result<Value> {
+    serde_json::from_slice(&bytes(input, entry)?).map_err(|_| "pq_genesis_format")
 }
 
 fn message() -> String {
@@ -56,6 +60,15 @@ fn fields(policy: &Value, seal: &Value, text: &str) -> Result<Origin> {
 pub(super) fn read(input: &mut impl Read) -> Result<Origin> {
     let policy = part(input, PINNED[1])?;
     let seal = part(input, PINNED[3])?;
+    fields(&policy, &seal, &message())
+}
+
+pub(super) fn pinned(input: &mut impl Read) -> Result<Origin> {
+    bytes(input, PINNED[0])?;
+    let policy = part(input, PINNED[1])?;
+    bytes(input, PINNED[2])?;
+    let seal = part(input, PINNED[3])?;
+    bytes(input, PINNED[4])?;
     fields(&policy, &seal, &message())
 }
 
