@@ -24,7 +24,7 @@ fn fixture() -> (Value, Value, String) {
 }
 
 fn replay(g: &Value, b: &Value, head: &str) -> Result<Opening> {
-    reconstruct(&canonical(g)?, &canonical(b)?, head)
+    reconstruct(&canonical(g)?, &canonical(b)?, head, None)
 }
 
 #[test]
@@ -73,6 +73,50 @@ fn custody_recomputes_event_state_and_both_halves() {
         if i == 11 {
             assert_eq!(err, "pq_opening_issuance")
         }
+    }
+}
+
+#[test]
+fn custody_checks_policy_and_claim_when_genesis_has_no_fixed_allocation() {
+    let (mut g, b, head) = fixture();
+    let policy = json!({
+        "chain": crate::CHAIN, "schema": "wtn.mainnet.genesis-policy.v1", "format": "wtn-chain-v2",
+        "trust":{"operator_count":1,"independent_consensus":false},
+        "genesis":{"total":crate::TOTAL,"allocations":[
+            {"role":"founder","wallet":"reserve","amount":crate::SHARE,"share_bps":5000},
+            {"role":"ecosystem_agent_rewards","wallet":"rewards","amount":crate::SHARE,"share_bps":5000}
+        ]}
+    });
+    let claim =
+        json!({"head":head,"height":1,"issued":crate::TOTAL,"founder":crate::SHARE,"agent_reward_pool":crate::SHARE});
+    let raw = canonical(&b).unwrap();
+    let read = |g: &Value, p: &Value, c: &Value| reconstruct(&canonical(g).unwrap(), &raw, &head, Some((p, c))).err();
+    assert_eq!(read(&g, &policy, &claim), Some("pq_opening_genesis"));
+    g.as_object_mut().unwrap().remove("fixed");
+    assert_eq!(replay(&g, &b, &head).err(), Some("pq_opening_genesis"));
+    assert_eq!(read(&g, &policy, &claim), Some("pq_opening_key"));
+    for i in 0..11 {
+        let (mut p, mut c) = (policy.clone(), claim.clone());
+        let rows = &mut p["genesis"]["allocations"];
+        let expected = match i {
+            0..=5 => {
+                match i {
+                    0 => rows[0]["role"] = json!("ecosystem_agent_rewards"),
+                    1 => rows[1]["wallet"] = json!("reserve"),
+                    2 => rows[0]["amount"] = json!(crate::SHARE - 1),
+                    3 => rows[1]["share_bps"] = json!(5001),
+                    4 => p["trust"]["independent_consensus"] = json!(true),
+                    _ => p["genesis"]["total"] = json!(crate::TOTAL + 1),
+                }
+                "pq_opening_policy"
+            }
+            _ => {
+                let field = ["head", "height", "issued", "founder", "agent_reward_pool"][i - 6];
+                c[field] = json!(0);
+                "pq_opening_allocation"
+            }
+        };
+        assert_eq!(read(&g, &p, &c), Some(expected));
     }
 }
 

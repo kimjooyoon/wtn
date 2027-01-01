@@ -12,6 +12,7 @@ const ID: &str = "wtn.native.pq-handover.1";
 const PERIOD: u64 = 90;
 const INITIAL: [Purpose; 6] =
     [Purpose::Transfer, Purpose::Credit, Purpose::Receipt, Purpose::Recovery, Purpose::Release, Purpose::Update];
+const BENEFICIARIES: [&str; 2] = ["founder", "ecosystem_agent_rewards"];
 const ROLES_BOUND: [&str; 16] = [
     "retire_validators",
     "original_policy",
@@ -118,7 +119,7 @@ impl Policy {
             crate::HEAD,
             crate::PINNED[4].2,
             suite::NEXT,
-            ("key_only", 1, 0, crate::TOTAL, ["founder", "ecosystem_agent_rewards"], [crate::SHARE; 2]),
+            ("key_only", 1, 0, crate::TOTAL, BENEFICIARIES, [crate::SHARE; 2]),
             ("first_appointments", INITIAL),
             &artifact,
             ROLES_BOUND,
@@ -305,7 +306,7 @@ pub(in crate::pq::transition) fn profile() -> Value {
         "verified":["stage|read","BIN_DIR","PRIVATE_DIR","POLICY_ROOT","FOUNDER_ROOT","POOL_ROOT","LATEST_ROOT","IMAGES","CHECKPOINT"],
         "stdin":["proof stdin","proposal","LF"],"proposal":["first_appointments","approvals","incoming","holders","latest"],
         "first_appointments":INITIAL,"approvals":["original_policy","founder","pool"],"incoming":ROLES,
-        "holders":["founder","ecosystem_agent_rewards"],"trust":["update","role_order","transfer","checkpoint"],
+        "holders":BENEFICIARIES,"trust":["update","role_order","transfer","checkpoint"],
         "candidate":["policy_root","founder_root","pool_root","latest_root","artifact","checkpoint"],
         "challenge":["op","nonce","opened","expires"],"seconds":PERIOD,"order":ROLES_BOUND,
         "messages":["role","base64"],"reply":"16 LF terminated signature lists then EOF",

@@ -19,6 +19,16 @@ fn statement(p: &Policy, i: usize, binding: &str) -> Result<(Scope, Vec<u8>)> {
 }
 
 pub(crate) fn run(mut input: impl BufRead, out: impl Write, args: &[OsString]) -> Result<String> {
+    if matches!(args, [mode] if mode == "opening") {
+        let (_, opening) = opening::pinned(&mut input)?;
+        eof(&mut input)?;
+        return Ok(json!({"id":READ,"scope":"pinned_opening_only","height":1,"head":crate::HEAD,"opening":opening,
+            "ledger_replayed":true,"genesis_signatures":3,"current":null,"canonical_claims":null,
+            "issuer_authorized":null,"operator_model":"single","independent_control":null,"distributable":null,
+            "balance_delta":0,"mint":0,"chain_write":false,"local_write":false,"activation":false,"authority":[],
+            "approved":false,"ready":false,"sign":false,"retry":false})
+        .to_string());
+    }
     frames(&mut input, out, args, opening::pinned, |start| Ok((observe::now()?, start.elapsed().as_secs())))
 }
 
@@ -87,6 +97,7 @@ pub(in crate::pq::transition) fn frames<R: BufRead>(
 pub(in crate::pq::transition) fn profile() -> Value {
     json!({"id":READ,"argv":["wtn-asset","pq-custody","BIN_DIR","PRIVATE_DIR","POLICY_ROOT","FOUNDER_ROOT",
        "POOL_ROOT","LATEST_ROOT","IMAGES","CHECKPOINT"],"suite":suite::NEXT,"after":"pq-handover stage",
+       "opening_only":{"argv":["wtn-asset","pq-custody","opening"],"input":["proof.parts","EOF"],"authority":[]},
        "input":["proof.parts","handover.proposal","handover.signatures[0..15)"],
        "challenge":"base64(compact([id,read_only,candidate,1,head,opening,nonce,opened,expires]))",
        "role_order":LIVE.map(|i| ROLES_BOUND[i]),"reply":"signature rows per role, LF then EOF",
