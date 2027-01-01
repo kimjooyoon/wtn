@@ -66,10 +66,29 @@ fn signed(e: &Evidence, domain: &str, purpose: Purpose, subject: &str, signature
 
 impl LedgerState {
     pub(in crate::pq::transition) fn head(&self, height: u64, parent: &str, events: &str) -> Result<String> {
+        self.id(V2, height, parent, events)
+    }
+
+    pub(in crate::pq::transition) fn opening(
+        &self,
+        events: &[String; 2],
+        deals: &str,
+        rounds: bool,
+    ) -> Result<(String, String)> {
+        let domain = if rounds { "wtn-chain-v3" } else { V2 };
+        let needs = events[0].as_bytes();
+        if self.deals != deals || self.needs != (needs.len() as u64, digest(needs)) {
+            return Err("pq_opening_state");
+        }
+        let hash = wtn::json_digest((domain, events)).map_err(|_| "pq_format")?.0;
+        Ok((self.id(domain, 1, GENESIS, &hash)?, hash))
+    }
+
+    fn id(&self, domain: &str, height: u64, parent: &str, events: &str) -> Result<String> {
         if self.genesis != GENESIS || ![self.needs.1.as_str(), self.deals.as_str(), events].into_iter().all(hash) {
             return Err("pq_finality_state");
         }
-        Ok(wtn::json_digest((V2, (height, parent, self, events))).map_err(|_| "pq_format")?.0)
+        Ok(wtn::json_digest((domain, (height, parent, self, events))).map_err(|_| "pq_format")?.0)
     }
 }
 

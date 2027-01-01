@@ -34,6 +34,9 @@ fn fixture_data() -> (Value, [String; 3]) {
     (p, std::array::from_fn(|i| STANDARD.encode(old[i].public_key().as_ref())))
 }
 
+#[path = "custody_tests.rs"]
+mod custody_tests;
+
 type Lists = Vec<Vec<(usize, String)>>;
 struct Response<'a, F> {
     fill: RefCell<Option<F>>,

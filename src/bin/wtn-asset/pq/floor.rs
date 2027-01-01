@@ -266,7 +266,7 @@ pub(super) fn profile() -> Value {
         "message":[ID,CHAIN,GENESIS,POLICY,"CHECKPOINT_TRUST_SHA256","scope_object"],
         "local_file":RECORD,"certificate_limit_B":LIMIT,"requires":["host_controlled_private_directory",
         "trusted_current_pin_outside_restore_domain","independently_pinned_checkpoint_trust"],
-        "freshness":"external_only","observe":observe::profile(),"handover":handover::profile(),
+        "freshness":"external_only","observe":observe::profile(),"handover":handover::profile(),"custody":handover::custody::profile(),
         "current":null,"independent_control":null,"authority":[],"retry":false
     })
 }

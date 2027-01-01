@@ -4,6 +4,9 @@ use crate::pq::{
 };
 use std::{collections::BTreeSet, ffi::OsString, time::Instant};
 
+#[path = "custody.rs"]
+pub(crate) mod custody;
+
 pub(super) const RECORD: &str = "wtn.pq-handover.1";
 const ID: &str = "wtn.native.pq-handover.1";
 const PERIOD: u64 = 90;
@@ -136,16 +139,25 @@ impl Policy {
         Ok((s, msg))
     }
 
-    fn verify(&self, input: &mut impl BufRead, fresh: &Value) -> Result<[u32; 16]> {
-        let mut counts = [0; 16];
+    fn archive(&self, input: &mut impl BufRead) -> Result<[u32; 15]> {
+        let mut counts = [0; 15];
         for (i, count) in counts.iter_mut().enumerate() {
             let rows: Signatures = super::super::frame(input, LIMIT)?;
             if (4..=14).contains(&i) && rows.len() != self.groups[i].keys.len() {
                 return Err("pq_possession");
             }
-            let (s, msg) = self.message(i, if i == 15 { fresh } else { &Value::Null })?;
+            let (s, msg) = self.message(i, &Value::Null)?;
             *count = verify_signed(&self.groups[i], &s, &rows, &self.pins[i], &digest(&canonical(&s)?), &msg)?;
         }
+        Ok(counts)
+    }
+
+    fn verify(&self, input: &mut impl BufRead, fresh: &Value) -> Result<[u32; 16]> {
+        let mut counts = [0; 16];
+        counts[..15].copy_from_slice(&self.archive(input)?);
+        let (s, msg) = self.message(15, fresh)?;
+        let rows: Signatures = super::super::frame(input, LIMIT)?;
+        counts[15] = verify_signed(&self.groups[15], &s, &rows, &self.pins[15], &digest(&canonical(&s)?), &msg)?;
         eof(input)?;
         Ok(counts)
     }
@@ -230,6 +242,17 @@ impl Challenge {
     }
 }
 
+fn external(roots: &[OsString]) -> Result<[&str; 6]> {
+    if roots.len() != 6 {
+        return Err("pq_pins");
+    }
+    let pins: [&str; 6] = std::array::from_fn(|i| roots[i].to_str().unwrap_or(""));
+    if !pins.iter().all(|s| hash(s)) || pins.iter().collect::<BTreeSet<_>>().len() != 6 {
+        return Err("pq_pins");
+    }
+    Ok(pins)
+}
+
 pub(crate) fn run(mut input: impl BufRead, out: impl Write, args: &[OsString]) -> Result<String> {
     frames(&mut input, out, args, anchor::pinned, |start| Ok((observe::now()?, start.elapsed().as_secs())))
 }
@@ -246,11 +269,7 @@ pub(in crate::pq::transition) fn frames<R: BufRead>(
     let supplied = match (mode.to_str(), tail) {
         (Some("plan"), []) => None,
         (Some(op @ ("stage" | "read")), [dir, roots @ ..]) if roots.len() == 6 => {
-            let pins: [&str; 6] = std::array::from_fn(|i| roots[i].to_str().unwrap_or(""));
-            if !pins.iter().all(|s| hash(s)) || pins.iter().collect::<BTreeSet<_>>().len() != 6 {
-                return Err("pq_pins");
-            }
-            Some((op == "stage", Path::new(dir), pins))
+            Some((op == "stage", Path::new(dir), external(roots)?))
         }
         _ => return Err("pq_pins"),
     };

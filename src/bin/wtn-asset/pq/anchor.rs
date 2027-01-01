@@ -64,12 +64,16 @@ pub(super) fn read(input: &mut impl Read) -> Result<Origin> {
 }
 
 pub(super) fn pinned(input: &mut impl Read) -> Result<Origin> {
-    bytes(input, PINNED[0])?;
+    Ok(opening(input)?.0)
+}
+
+pub(super) fn opening(input: &mut impl Read) -> Result<(Origin, Vec<u8>, Vec<u8>)> {
+    let genesis = bytes(input, PINNED[0])?;
     let policy = part(input, PINNED[1])?;
-    bytes(input, PINNED[2])?;
+    let block = bytes(input, PINNED[2])?;
     let seal = part(input, PINNED[3])?;
     bytes(input, PINNED[4])?;
-    fields(&policy, &seal, &message())
+    Ok((fields(&policy, &seal, &message())?, genesis, block))
 }
 
 impl Origin {

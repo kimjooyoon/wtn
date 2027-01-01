@@ -49,6 +49,12 @@ fn production_holds_new_keys_claims_credits_and_unauthorized_activation() {
     assert_eq!(cutover["finality"]["action"]["argv_replace"][1], "pq-action");
     assert_eq!(cutover["adopt"]["argv_replace"][1], "pq-adopt");
     assert_eq!(cutover["adopt"]["activation"], false);
+    let custody = &v["transition"]["floor"]["custody"];
+    assert_eq!(custody["argv"][1], "pq-custody");
+    assert_eq!(custody["role_order"].as_array().unwrap().len(), 7);
+    assert_eq!(custody["activation"], false);
+    let (ok, refusal) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-custody", "uncreated", "absent"]);
+    assert!(!ok && refusal["error"] == "pq_pins" && refusal["authority"] == json!([]));
     let handover = &v["transition"]["floor"]["handover"];
     assert_eq!(handover["argv"][1], "pq-handover");
     assert_eq!(handover["order"].as_array().unwrap().len(), 16);
