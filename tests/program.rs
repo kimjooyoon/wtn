@@ -32,6 +32,18 @@ fn production_holds_new_keys_claims_credits_and_unauthorized_activation() {
     assert_eq!(v["activation"], false);
     assert_eq!(v["transition"]["argv"][1], "pq-rehearse");
     assert_eq!(v["transition"]["writes"], false);
+    assert_eq!(v["transition"]["operator_count"], 1);
+    assert_eq!(v["transition"]["third_party_required"], false);
+    assert_eq!(v["transition"]["independent_consensus"], false);
+    let rekey = &v["transition"]["floor"]["observe"]["rekey"];
+    assert_eq!(rekey["argv"][1], "pq-rekey");
+    assert_eq!(rekey["suite"], "wtn.native.ml-dsa-87.1");
+    assert_eq!(rekey["recovery_without_quorum"], false);
+    for mode in ["plan", "init", "advance", "read"] {
+        let (ok, refusal) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-rekey", mode, "uncreated"]);
+        assert!(!ok && refusal["error"] == "pq_pins" && refusal["authority"] == json!([]));
+        assert!(!dir.join("uncreated").exists());
+    }
     assert_eq!(v["transition"]["proposal"]["candidate_is_approval"], false);
     assert_eq!(v["transition"]["proposal"]["argv"][1], "pq-plan");
     let (accepted, plan) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-plan", "uncreated", "partial"]);

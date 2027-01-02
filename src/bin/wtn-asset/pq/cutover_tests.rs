@@ -12,6 +12,9 @@ mod proposal_tests;
 #[path = "adopt_tests.rs"]
 mod adopt_tests;
 
+#[path = "rekey_tests.rs"]
+mod rekey_tests;
+
 const FILES: [&str; 9] = [
     "wtn",
     "wtn-chain",

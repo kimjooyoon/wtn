@@ -18,7 +18,7 @@ struct Input {
     incoming: [Trust; N],
 }
 
-fn roots(trust: &[Trust; N]) -> Result<[String; N]> {
+pub(super) fn roots(trust: &[Trust; N]) -> Result<[String; N]> {
     let mut pins = std::array::from_fn(|_| String::new());
     for (pin, t) in pins.iter_mut().zip(trust) {
         *pin = digest(&canonical(t)?);
@@ -26,9 +26,9 @@ fn roots(trust: &[Trust; N]) -> Result<[String; N]> {
     Ok(pins)
 }
 
-fn packets(trust: [Trust; N], plan: &str) -> [Packet; N] {
+pub(super) fn packets(trust: [Trust; N], plan: &str, height: u64, parent: &str) -> [Packet; N] {
     trust.map(|trust| Packet {
-        scope: Scope { purpose: trust.purpose, height: 2, parent: crate::HEAD.into(), subject_sha256: plan.into() },
+        scope: Scope { purpose: trust.purpose, height, parent: parent.into(), subject_sha256: plan.into() },
         trust,
         signatures: vec![],
     })
@@ -65,30 +65,12 @@ fn prepare(origin: anchor::Origin, input: Input, dir: &Path, pins: Option<[&str;
     let e = Evidence {
         prior,
         plan,
-        retiring: packets(input.retiring, &proposed),
-        incoming: packets(input.incoming, &proposed),
+        retiring: packets(input.retiring, &proposed, 2, crate::HEAD),
+        incoming: packets(input.incoming, &proposed, 2, crate::HEAD),
     };
     link(&e, &previous, &proposed)?;
     observe::check_origin(&origin, &e)?;
-    let mut requests = Vec::new();
-    visit(&e, &proposed, |side, i, p, pin, scope, data| {
-        let (suite, keys) = public_keys(&p.trust, scope, pin, &digest(&canonical(scope)?))?;
-        let alg = match suite {
-            Suite::Archive => &aws_lc_rs::signature::ML_DSA_65,
-            Suite::Category5 => &aws_lc_rs::signature::ML_DSA_87,
-        };
-        for key in keys {
-            aws_lc_rs::signature::ParsedPublicKey::new(alg, &key).map_err(|_| "pq_key")?;
-        }
-        let mut row = json!({"phase":(["retiring","incoming"][side]),"purpose":ROLES[i],
-            "algorithm":p.trust.algorithm,"trust_sha256":pin,"threshold":p.trust.threshold,
-            "keys":p.trust.keys.len(),"message_sha256":digest(data)});
-        if pins.is_some() {
-            row["message_base64"] = json!(STANDARD.encode(data));
-        }
-        requests.push(row);
-        Ok(())
-    })?;
+    let requests = requests(&e, &proposed, Event::Release, pins.is_some())?;
     let checkpoint = floor::Checkpoint {
         version: floor::ID.into(),
         previous_checkpoint_sha256: crate::HEAD.into(),
@@ -114,6 +96,29 @@ fn prepare(origin: anchor::Origin, input: Input, dir: &Path, pins: Option<[&str;
         "verified_signatures":0,"approved":false,"sign":false,"install":false,"activation":false,
         "authority":[],"ready":false,"retry":false})
     .to_string())
+}
+
+pub(super) fn requests(e: &Evidence, proposed: &str, event: Event, emit: bool) -> Result<Vec<Value>> {
+    let mut requests = Vec::new();
+    visit(e, proposed, event, |side, i, p, pin, scope, data| {
+        let (suite, keys) = public_keys(&p.trust, scope, pin, &digest(&canonical(scope)?))?;
+        let alg = match suite {
+            Suite::Archive => &aws_lc_rs::signature::ML_DSA_65,
+            Suite::Category5 => &aws_lc_rs::signature::ML_DSA_87,
+        };
+        for key in keys {
+            aws_lc_rs::signature::ParsedPublicKey::new(alg, &key).map_err(|_| "pq_key")?;
+        }
+        let mut row = json!({"phase":event.phase(side),"purpose":ROLES[i],
+            "algorithm":p.trust.algorithm,"trust_sha256":pin,"threshold":p.trust.threshold,
+            "keys":p.trust.keys.len(),"message_sha256":digest(data)});
+        if emit {
+            row["message_base64"] = json!(STANDARD.encode(data));
+        }
+        requests.push(row);
+        Ok(())
+    })?;
+    Ok(requests)
 }
 
 pub(crate) fn run(mut input: impl BufRead, dir: &Path, pins: Option<[&str; 6]>) -> Result<String> {

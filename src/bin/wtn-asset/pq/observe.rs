@@ -9,6 +9,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[path = "finality.rs"]
 pub(in crate::pq::transition) mod finality;
+#[path = "rekey.rs"]
+pub(crate) mod rekey;
 
 const ID: &str = "wtn.native.pq-observe.1";
 const CUTOVER: &str = "wtn.native.pq-cutover.2";
@@ -313,7 +315,7 @@ pub(super) fn profile() -> Value {
     let adopt = json!({"id":ADOPT,"argv_replace":["pq-cutover","pq-adopt"],"action":{"purpose":"recovery","payload_sha256":"plan_sha256"},
         "requires":["empty_private_floor","fresh_release_proof","finality","recovery_signatures","rechecked_images"],
         "effect":"initialize_rollback_floor_once","restart":"pq-cutover","exit":2,"activation":false,"authority":[]});
-    json!({
+    let mut profile = json!({
         "id":ID,"reply_suite":suite::NEXT,"argv":["wtn-asset","pq-observe","PRIVATE_DIR","CHECKPOINT_TRUST_SHA256","RELEASE_TRUST_SHA256","LATEST_SHA256"],
         "stdout":["request","LF","result","LF"],"request":["id","challenge","opened_at","checkpoint_trust_sha256",
             "release_trust_sha256","checkpoint_sha256"],"challenge":"random_32B_lower_hex_one_process",
@@ -338,5 +340,7 @@ pub(super) fn profile() -> Value {
             "external":["trusted_clock","trust_roots","latest_outside_restore_domain","image_review","prior_state","plan"],
             "height":[1,2],"legacy_new_authority":false,"exit":{"1":"refused","2":"hold"},
             "runtime":null,"activation":false,"retry":false,"authority":[]}
-    })
+    });
+    profile["rekey"] = rekey::profile();
+    profile
 }

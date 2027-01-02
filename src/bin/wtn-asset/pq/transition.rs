@@ -32,7 +32,7 @@ pub(super) const ROLES: [Purpose; N] = [
     Purpose::Update,
 ];
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
     version: String,
@@ -103,20 +103,39 @@ fn message(phase: &str, pin: &str, scope: &Scope) -> Result<Vec<u8>> {
 
 fn authorize(e: &Evidence, plan: &str) -> Result<[[u32; N]; 2]> {
     let mut counts = [[0; N]; 2];
-    visit(e, plan, |side, i, packet, pin, scope, data| {
+    visit(e, plan, Event::Release, |side, i, packet, pin, scope, data| {
         counts[side][i] = authenticate(packet, pin, &digest(&canonical(scope)?), data)?;
         Ok(())
     })?;
     Ok(counts)
 }
 
+#[derive(Clone, Copy)]
+enum Event {
+    Release,
+    Rekey,
+}
+
+impl Event {
+    fn phase(self, side: usize) -> &'static str {
+        match self {
+            Self::Release => ["retiring", "incoming"][side],
+            Self::Rekey => ["rekey_retiring", "rekey_incoming"][side],
+        }
+    }
+}
+
 fn visit(
     e: &Evidence,
     plan: &str,
+    event: Event,
     mut check: impl FnMut(usize, usize, &Packet, &str, &Scope, &[u8]) -> Result<()>,
 ) -> Result<()> {
     let old = Suite::from(&e.retiring[0].trust)?;
     let new = Suite::from(&e.incoming[0].trust)?;
+    if matches!(event, Event::Rekey) && (old != Suite::Category5 || new != old) {
+        return Err("pq_rekey_suite");
+    }
     if old == Suite::Category5 && new != old {
         return Err("pq_downgrade");
     }
@@ -128,10 +147,8 @@ fn visit(
         }
     }
     let mut used = BTreeSet::new();
-    for (side, (phase, packets, roots)) in
-        [("retiring", &e.retiring, &e.prior.trust), ("incoming", &e.incoming, &e.plan.next.trust)]
-            .into_iter()
-            .enumerate()
+    for (side, (packets, roots)) in
+        [(&e.retiring, &e.prior.trust), (&e.incoming, &e.plan.next.trust)].into_iter().enumerate()
     {
         let validators = &packets[0].trust;
         for (i, &purpose) in ROLES.iter().enumerate() {
@@ -143,9 +160,9 @@ fn visit(
                 parent: e.prior.head.clone(),
                 subject_sha256: plan.to_owned(),
             };
-            let data = message(phase, &roots[i], &scope)?;
+            let data = message(event.phase(side), &roots[i], &scope)?;
             check(side, i, packet, &roots[i], &scope, &data)?;
-            if phase == "incoming" {
+            if side == 1 {
                 let old = &e.retiring[i].trust;
                 if trust.end <= scope.height {
                     return Err("pq_expiring");
@@ -234,7 +251,8 @@ pub(super) fn profile() -> Value {
             "same_prepare_vote_checkpoint_roster","recovery_quorum","unchanged_quorum_sizes","separate_role_keys","full_rotation",
             "incoming_valid_through_next_height_plus_one","exact_artifact"],
         "floor":floor::profile(),
-        "missing":["live_activation","independently_authenticated_latest_pin","independent_operators","rollback_resistant_external_storage"],
+        "operator_count":1,"independent_consensus":false,"third_party_required":false,
+        "missing":["live_activation","independently_authenticated_latest_pin","rollback_resistant_external_storage"],
         "writes":false,"authority":[],"retry":false
     })
 }
