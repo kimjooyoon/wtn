@@ -39,7 +39,9 @@ struct Rounded {
 #[derive(Clone, Serialize)]
 pub(in crate::pq::transition) struct Opening {
     events: String,
-    checkpoint: String,
+    pub(in crate::pq::transition) checkpoint: String,
+    #[serde(skip)]
+    pub(in crate::pq::transition) archive: [String; 2],
     issued: Purse,
     founder: Purse,
     rewards: Purse,
@@ -187,10 +189,10 @@ pub(in crate::pq::transition) fn reconstruct(
     if id != head {
         return Err("pq_opening_head");
     }
-    Ok(Opening { events, checkpoint, issued: ISSUED, founder, rewards })
+    Ok(Opening { events, checkpoint, archive: block.events, issued: ISSUED, founder, rewards })
 }
 
-pub(super) fn pinned(input: &mut impl Read) -> Result<(anchor::Origin, Opening)> {
+pub(in crate::pq::transition::floor::handover) fn pinned(input: &mut impl Read) -> Result<(anchor::Origin, Opening)> {
     let a = anchor::opening(input)?;
     Ok((a.origin, reconstruct(&a.genesis, &a.block, crate::HEAD, Some((&a.policy, &a.allocation)))?))
 }

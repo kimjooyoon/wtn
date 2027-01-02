@@ -78,6 +78,15 @@ fn production_holds_new_keys_claims_credits_and_unauthorized_activation() {
     assert_eq!(handover["order"].as_array().unwrap().len(), 16);
     assert_eq!(handover["on_uncertain_stage"], "read");
     assert_eq!(handover["activation"], false);
+    let first = &v["transition"]["floor"]["first"];
+    assert_eq!(first["records"]["argv"][1], "pq-records");
+    assert_eq!(first["pins"].as_array().unwrap().len(), 10);
+    assert_eq!(first["live_order"].as_array().unwrap().len(), 15);
+    assert_eq!(first["activation"], false);
+    for args in [&["pq-records", "bad", "bad"][..], &["pq-first", "init", "bin", "absent"], &["pq-first", "sign"]] {
+        let (ok, v) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), args);
+        assert!(!ok && v["authority"] == json!([]) && v["retry"] == false && v["error"] == "pq_pins");
+    }
     for mode in ["plan", "stage", "read", "sign", "apply"] {
         let (ok, refusal) = call(&dir, env!("CARGO_BIN_EXE_wtn-asset"), &["pq-handover", mode, "uncreated"]);
         assert!(!ok && refusal["authority"] == json!([]) && refusal["retry"] == false);

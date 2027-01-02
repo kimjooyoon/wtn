@@ -5,7 +5,7 @@ use handover::custody::{
 };
 use lines::Document;
 
-fn fixture() -> (Value, Value, String) {
+pub(super) fn fixture() -> (Value, Value, String) {
     let text = "deposit a 1000000000\ndeposit b 1000000000\n".repeat(5000);
     let mut ledger = deals::Ledger::default();
     for line in text.lines() {
@@ -23,7 +23,7 @@ fn fixture() -> (Value, Value, String) {
     (g, b, head)
 }
 
-fn replay(g: &Value, b: &Value, head: &str) -> Result<Opening> {
+pub(super) fn replay(g: &Value, b: &Value, head: &str) -> Result<Opening> {
     reconstruct(&canonical(g)?, &canonical(b)?, head, None)
 }
 

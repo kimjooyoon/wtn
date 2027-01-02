@@ -56,6 +56,10 @@ pub(super) fn statement(c: &Checkpoint) -> Result<()> {
     Ok(())
 }
 
+fn proof_message(domain: &str, trust: &str, scope: &Scope) -> Result<Vec<u8>> {
+    canonical(&(domain, CHAIN, GENESIS, POLICY, trust, scope))
+}
+
 fn certify(input: &mut impl BufRead, trust: &str, latest: &str) -> Result<(Checkpoint, u32)> {
     if !hash(trust) || !hash(latest) {
         return Err("pq_pins");
@@ -75,7 +79,7 @@ fn certify(input: &mut impl BufRead, trust: &str, latest: &str) -> Result<(Check
         parent: c.parent.clone(),
         subject_sha256: latest.into(),
     };
-    let msg = canonical(&(ID, CHAIN, GENESIS, POLICY, trust, &scope))?;
+    let msg = proof_message(ID, trust, &scope)?;
     let n = authenticate(&proof, trust, &digest(&canonical(&scope)?), &msg)?;
     if proof.trust.keys.len() < 3 || 3 * proof.trust.threshold <= 2 * proof.trust.keys.len() {
         return Err("pq_quorum");
@@ -267,6 +271,6 @@ pub(super) fn profile() -> Value {
         "local_file":RECORD,"certificate_limit_B":LIMIT,"requires":["host_controlled_private_directory",
         "trusted_current_pin_outside_restore_domain","independently_pinned_checkpoint_trust"],
         "freshness":"external_only","observe":observe::profile(),"handover":handover::profile(),"custody":handover::custody::profile(),
-        "current":null,"independent_control":null,"authority":[],"retry":false
+        "first":handover::first::profile(),"current":null,"independent_control":null,"authority":[],"retry":false
     })
 }

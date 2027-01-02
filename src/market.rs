@@ -11,10 +11,10 @@ pub(crate) mod grants;
 mod next;
 pub(crate) mod pin;
 mod planning;
-pub(crate) mod records;
 use evidence::Evidence;
 pub(crate) use evidence::INPUT_WORK;
 use planning::{open_offers, open_offers_at};
+pub(crate) use wtn::records;
 
 const START: [(&str, &str); 5] = [
     ("wait WHO", "blocks until WHO has new lines to ask here"),

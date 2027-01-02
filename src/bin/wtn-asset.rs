@@ -68,7 +68,8 @@ fn catalog() -> Value {
     });
     v["read"] = json!({"argv":["wtn-asset"],"ops":["receipt","proof","rewards","pq","pq-check","pq-rehearse",
         "pq-floor read","pq-observe","pq-inventory","pq-installed","pq-anchor","pq-plan","pq-cutover","pq-action",
-        "pq-handover plan","pq-handover read","pq-custody","pq-rekey plan","pq-rekey read"],
+        "pq-handover plan","pq-handover read","pq-custody","pq-rekey plan","pq-rekey read",
+        "pq-records","pq-first plan","pq-first read"],
         "events":["issuance","founder","agent_reward_pool"],"display":[SIGNED,TICKER],
         "authority":[],"retry":false});
     v
@@ -175,6 +176,15 @@ fn main() -> ExitCode {
     let op = args.next();
     let result = match (op.as_deref(), args.next()) {
         (None, None) => read("", std::io::empty()),
+        (Some(v), Some(mode)) if v == "pq-first" || v == "pq-records" => {
+            let params: Vec<_> = std::iter::once(mode).chain(args.take(13)).collect();
+            let input = std::io::stdin().lock();
+            if v == "pq-records" {
+                pq::transition::floor::handover::first::records(input, &params)
+            } else {
+                pq::transition::floor::handover::first::run(input, std::io::stdout().lock(), &params)
+            }
+        }
         (Some(v), Some(mode)) if v == "pq-rekey" => {
             let params: Vec<_> = std::iter::once(mode).chain(args.take(11)).collect();
             pq::transition::floor::observe::rekey::run(std::io::stdin().lock(), std::io::stdout().lock(), &params)
@@ -281,6 +291,8 @@ fn main() -> ExitCode {
                     || v == "pq-handover"
                     || v == "pq-custody"
                     || v == "pq-rekey"
+                    || v == "pq-records"
+                    || v == "pq-first"
             }) =>
         {
             (s, ExitCode::from(2))

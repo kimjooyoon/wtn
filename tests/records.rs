@@ -275,6 +275,38 @@ fn signed_books_are_read_only_and_old_authors_and_payments_are_not_reissued() {
         json!({"demand":{"author":"ann","need":"new"}}),
     );
     dir.check(&overlay, &overlay, Some("need_statement"));
+    let replay = |w: &Value, books: &[String; 2]| {
+        let trust = deals::hash(w["trust"].to_string().as_bytes());
+        let scope = deals::hash(w["scope"].to_string().as_bytes());
+        wtn::records::detached(w.to_string().as_bytes(), &trust, &scope, books)
+    };
+    assert_eq!(replay(&overlay, &books), Err("record_embedded_archive"));
+    let mut detached = overlay.clone();
+    detached["archive"] = json!("");
+    let (proof, line) = replay(&detached, &books).unwrap();
+    assert_eq!(proof, dir.check(&overlay, &overlay, Some("need_statement")));
+    assert_eq!(line.as_deref(), Some("need new by ann wants report\n"));
+    let mut other = books.clone();
+    other.swap(0, 1);
+    assert_eq!(replay(&detached, &other), Err("record_archive"));
+    let (p, m) = (key(3), key(4));
+    let mut next = paid();
+    next["paid_claim"]["claim"] = json!("b");
+    let offer = format!("offer b p 10 m sha256-{}", deals::hash(b"abc"));
+    let mut settled = packet::<deals::Ledger>(
+        &books[1],
+        &[(Some("p"), &p), (Some("m"), &m)],
+        &[(offer.as_str(), &p), ("prove b m 616263", &m)],
+        next,
+    );
+    let expected = dir.check(&settled, &settled, Some("paid_claim"));
+    settled["archive"] = json!("");
+    assert_eq!(replay(&settled, &books), Ok((expected, None)));
+    assert_eq!(replay(&settled, &other), Err("record_archive"));
+    settled["scope"]["tip"] = json!("ab".repeat(32));
+    assert_eq!(replay(&settled, &books), Err("record_tip"));
+    settled["trust"]["suite"] = json!("kimjooyoon/lines 2 ML-DSA-65");
+    assert_eq!(replay(&settled, &books), Err("record_policy"));
     overlay["scope"]["subject"] = json!({"identity":{"author":"ann","statement":"old"}});
     assert_eq!(dir.check(&overlay, &overlay, None)["error"], "record_author");
     overlay["scope"]["subject"] = json!({"demand":{"author":"ann","need":"new"}});

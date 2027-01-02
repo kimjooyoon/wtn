@@ -1,6 +1,8 @@
 pub mod job_ids;
 #[cfg(target_os = "macos")]
 pub mod pages;
+#[path = "market/records.rs"]
+pub mod records;
 pub use job_ids::same_job_ids;
 
 use serde::Serialize;

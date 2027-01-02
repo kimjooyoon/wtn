@@ -146,7 +146,7 @@ impl Packet {
     }
 }
 
-fn verify(input: impl Read, trust: &str, scope: &str) -> Result<Value> {
+fn parse(input: impl Read, trust: &str, scope: &str) -> Result<Packet> {
     hash(trust)?;
     hash(scope)?;
     let mut raw = Vec::new();
@@ -158,6 +158,10 @@ fn verify(input: impl Read, trust: &str, scope: &str) -> Result<Value> {
     if !pinned(&packet.trust, trust) || !pinned(&packet.scope, scope) {
         return Err("record_pin");
     }
+    Ok(packet)
+}
+
+fn verify(packet: &Packet, trust: &str, scope: &str) -> Result<Value> {
     let checked = match &packet.scope.subject {
         Subject::Demand { author, need } => {
             packet.author(need, author, true)?;
@@ -180,9 +184,31 @@ fn verify(input: impl Read, trust: &str, scope: &str) -> Result<Value> {
         "writes":false,"activation":false,"payment_authorized":false,"authority":[]}))
 }
 
-pub(crate) fn check(mut args: impl Iterator<Item = String>, input: impl Read) -> Result<Value> {
+pub fn check(mut args: impl Iterator<Item = String>, input: impl Read) -> Result<Value> {
     match (args.next(), args.next(), args.next()) {
-        (Some(trust), Some(scope), None) => verify(input, &trust, &scope),
+        (Some(trust), Some(scope), None) => verify(&parse(input, &trust, &scope)?, &trust, &scope),
         _ => Err("record_pins"),
     }
+}
+
+pub fn detached(input: impl Read, trust: &str, scope: &str, archive: &[String; 2]) -> Result<(Value, Option<String>)> {
+    let mut packet = parse(input, trust, scope)?;
+    if !packet.archive.is_empty() {
+        return Err("record_embedded_archive");
+    }
+    let paid = matches!(packet.scope.subject, Subject::PaidClaim { .. });
+    let prefix = &archive[usize::from(paid)];
+    if prefix.is_empty() || deals::hash(prefix.as_bytes()) != packet.scope.archive_sha256 {
+        return Err("record_archive");
+    }
+    packet.archive.clone_from(prefix);
+    let checked = verify(&packet, trust, scope)?;
+    let event = if !paid && packet.records.len() == 1 {
+        let (mut statement, _) = packet.records.pop().ok_or("record_extent")?;
+        statement.push('\n');
+        Some(statement)
+    } else {
+        None
+    };
+    Ok((checked, event))
 }

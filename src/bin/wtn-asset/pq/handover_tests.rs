@@ -37,6 +37,9 @@ fn fixture_data() -> (Value, [String; 3]) {
 #[path = "custody_tests.rs"]
 mod custody_tests;
 
+#[path = "first_tests.rs"]
+mod first_tests;
+
 type Lists = Vec<Vec<(usize, String)>>;
 struct Response<'a, F> {
     fill: RefCell<Option<F>>,

@@ -4,7 +4,7 @@ use super::{
 };
 use crate::pq::{Suite, suite, transition::Evidence, verify_signed};
 
-const DOMAIN: &str = "wtn.native.pq-finality.1";
+pub(in crate::pq::transition) const DOMAIN: &str = "wtn.native.pq-finality.1";
 const ACTION: &str = "wtn.native.pq-action.1";
 const V2: &str = "wtn-chain-v2";
 type Signatures = Vec<(usize, String)>;
@@ -60,11 +60,29 @@ fn signed(e: &Evidence, domain: &str, purpose: Purpose, subject: &str, signature
         return Err("pq_finality_suite");
     }
     let scope = Scope { purpose, height: next.height, parent: e.prior.head.clone(), subject_sha256: subject.into() };
-    let data = canonical(&(domain, CHAIN, GENESIS, POLICY, pin, &scope))?;
+    let data = super::super::proof_message(domain, pin, &scope)?;
     verify_signed(trust, &scope, signatures, pin, &digest(&canonical(&scope)?), &data)
 }
 
 impl LedgerState {
+    pub(in crate::pq::transition) fn first_header(&self, events: &str) -> Result<Vec<u8>> {
+        canonical(&(V2, (2, crate::HEAD, self, events)))
+    }
+
+    pub(in crate::pq::transition) fn extend(before: &str, event: &str, deals: &str) -> Result<(Self, String)> {
+        if !event.ends_with('\n') || event.trim().is_empty() || event.lines().count() != 1 {
+            return Err("pq_first_event");
+        }
+        let needs = [before, event].concat();
+        let state = Self {
+            genesis: GENESIS.into(),
+            needs: (needs.len() as u64, digest(needs.as_bytes())),
+            deals: deals.into(),
+        };
+        let events = wtn::json_digest((V2, [event, ""])).map_err(|_| "pq_format")?.0;
+        Ok((state, events))
+    }
+
     pub(in crate::pq::transition) fn head(&self, height: u64, parent: &str, events: &str) -> Result<String> {
         self.id(V2, height, parent, events)
     }
@@ -92,6 +110,10 @@ impl LedgerState {
     }
 }
 
+pub(in crate::pq::transition) fn subject(c: &Checkpoint) -> Result<String> {
+    Ok(digest(&canonical(&(digest(&canonical(c)?), &c.state.head))?))
+}
+
 impl Proof {
     pub(super) fn verify(
         self,
@@ -104,7 +126,7 @@ impl Proof {
         if head != c.state.head || e.plan.next.head != head || c.parent != e.prior.head {
             return Err("pq_finality_head");
         }
-        let subject = digest(&canonical(&(digest(&canonical(c)?), &head))?);
+        let subject = subject(c)?;
         let prepare = signed(e, DOMAIN, Purpose::Prepare, &subject, &self.prepare)?;
         let vote = signed(e, DOMAIN, Purpose::Vote, &subject, &self.vote)?;
         let assertion = match action {
