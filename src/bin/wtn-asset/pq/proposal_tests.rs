@@ -45,14 +45,22 @@ fn unsigned_proposal_matches_all_eighteen_authenticated_role_messages() {
     let e: Evidence = frame(&mut case.bytes.as_slice(), ENVELOPE).unwrap();
     let rows = reviewed["requests"].as_array().unwrap();
     assert_eq!(rows.len(), 2 * N);
+    assert_eq!(reviewed["requests"], draft["requests"]);
+    assert!(!reviewed.to_string().contains("message_base64"));
+    let mut exact = Vec::new();
+    visit(&e, &checkpoint.plan_sha256, Event::Release, |_, _, _, _, _, data| {
+        exact.push(data.to_vec());
+        Ok(())
+    })
+    .unwrap();
     for (i, p) in e.retiring.iter().chain(e.incoming.iter()).enumerate() {
-        let msg = STANDARD.decode(rows[i]["message_base64"].as_str().unwrap()).unwrap();
+        let msg = exact[i].clone();
         assert_eq!(rows[i]["message_sha256"], draft["requests"][i]["message_sha256"]);
         assert_eq!(rows[i]["message_sha256"], crate::pq::digest(&msg));
         assert_eq!(rows[i]["purpose"], json!(ROLES[i % N]));
         let count = authenticate(p, &pin(&p.trust), &pin(&p.scope), &msg).unwrap();
         assert_eq!(count as usize, p.trust.threshold);
-        let other = STANDARD.decode(rows[(i + N) % (2 * N)]["message_base64"].as_str().unwrap()).unwrap();
+        let other = exact[(i + N) % (2 * N)].clone();
         assert!(authenticate(p, &pin(&p.trust), &pin(&p.scope), &other).is_err());
     }
 }

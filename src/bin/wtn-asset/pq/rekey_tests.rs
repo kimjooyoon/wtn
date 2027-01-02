@@ -50,7 +50,7 @@ impl Exchange {
         let dir = Temp::new(&format!("{label}-floor"));
         let (bytes, _) = images(&bin);
         let (prior, _) = first(&bytes);
-        prior.call("init", &dir).unwrap();
+        prior.archived(&dir);
         let e: Evidence = frame(&mut prior.bytes.as_slice(), ENVELOPE).unwrap();
         let proposal = json!({"state":{"genesis":GENESIS,"needs":[0,digest(b"")],"deals":digest(b"ledger")},
             "events_sha256":digest(b"new-events"),"retiring":e.incoming.map(|p|p.trust),

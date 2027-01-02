@@ -138,13 +138,14 @@ fn precheck(dir: &Path, p: &Policy, op: &str, c: &Checkpoint) -> Result<()> {
 }
 
 pub(crate) fn run(mut input: impl BufRead, out: impl Write, args: &[OsString]) -> Result<String> {
-    frames(&mut input, out, args, opening::pinned, |start| Ok((observe::now()?, start.elapsed().as_secs())))
+    frames(&mut input, out, args, None, opening::pinned, |start| Ok((observe::now()?, start.elapsed().as_secs())))
 }
 
 pub(in crate::pq::transition) fn frames<R: BufRead>(
     input: &mut R,
     mut out: impl Write,
     args: &[OsString],
+    mandate: Option<&str>,
     history: impl FnOnce(&mut R) -> Result<(anchor::Origin, Opening)>,
     clock: impl FnOnce(Instant) -> Result<(u64, u64)>,
 ) -> Result<String> {
@@ -154,10 +155,13 @@ pub(in crate::pq::transition) fn frames<R: BufRead>(
         Some(mode @ ("init" | "read")) if tail.len() == 10 => mode,
         _ => return Err("pq_pins"),
     };
+    if op == "init" && mandate.is_none() {
+        return Err("pq_succession_required");
+    }
     let (bin, dir, roots) = (Path::new(bin), Path::new(dir), pins(tail)?);
     let (origin, opening) = history(input)?;
     let manifest = images::manifest(bin)?;
-    let p = Policy::bind(origin, frame(input, 15 * LIMIT)?, digest(&manifest))?;
+    let p = Policy::load(input, origin, digest(&manifest), mandate)?;
     if roots[..6] != p.expected {
         return Err("pq_handover_pins");
     }
@@ -217,13 +221,16 @@ pub(in crate::pq::transition) fn frames<R: BufRead>(
     report["verification"] = json!({"checkpoint":certified,"prepare":votes[0],"vote":votes[1],
         "challenge_sha256":binding,"counts":live,"checked_at":checked_at,"expires_at":expires});
     report["local_write"] = json!(op == "init");
-    report["next"] = json!(["wtn-asset", "pq-first", "read"]);
+    report["next"] = match mandate {
+        Some(pin) => json!(["wtn-asset", "pq-succession", pin, "first", "read"]),
+        None => json!(["wtn-asset", "pq-first", "read"]),
+    };
     Ok(report.to_string())
 }
 
 pub(in crate::pq::transition) fn profile() -> Value {
     json!({"id":ID,"argv":["wtn-asset","pq-first","MODE","BIN_DIR","HANDOVER_DIR"],
-        "suite":suite::NEXT,"modes":["plan","init","read"],"base":"pq-handover stage",
+        "suite":suite::NEXT,"modes":["plan","read"],"base":"historical detached handover",
         "pins":["policy_root","founder_root","pool_root","latest_root","images","handover","record_trust","record_scope","plan","checkpoint"],
         "plan_only":"last two optional, messages require all ten external pins",
         "prefix":["proof.parts","handover.proposal","handover.signatures[0..15)","detached_packet"],

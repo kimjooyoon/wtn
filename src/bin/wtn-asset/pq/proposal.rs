@@ -70,7 +70,7 @@ fn prepare(origin: anchor::Origin, input: Input, dir: &Path, pins: Option<[&str;
     };
     link(&e, &previous, &proposed)?;
     observe::check_origin(&origin, &e)?;
-    let requests = requests(&e, &proposed, Event::Release, pins.is_some())?;
+    let requests = requests(&e, &proposed, Event::Release, false)?;
     let checkpoint = floor::Checkpoint {
         version: floor::ID.into(),
         previous_checkpoint_sha256: crate::HEAD.into(),
@@ -148,6 +148,6 @@ pub(super) fn profile() -> Value {
         "proposal":["prior_release","prior_artifact_sha256","state","events_sha256","retiring","incoming"],
         "state":"cutover.finality.state","cohorts":"public trust only in role_order",
         "candidate":["checkpoint_trust","release_trust","checkpoint","reviewed_images","previous","plan"],
-        "append_all_six_external_sha256":"emit unsigned message_base64 for each role only on match",
+        "append_all_six_external_sha256":"match historical commitments only","emit_signing_bytes":false,
         "candidate_is_approval":false,"exit":{"1":"refused","2":"hold"},"authority":[]})
 }

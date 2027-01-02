@@ -1,7 +1,7 @@
 use super::super::gates::{WINDOW, window};
 use super::{
     BufRead, CHAIN, Checkpoint, Deserialize, GENESIS, LIMIT, POLICY, Packet, Path, Purpose, ROLES, Result, Scope,
-    Serialize, Value, Write, authenticate, canonical, certify, compare, digest, hash, json, verify_release,
+    Serialize, Value, Write, authenticate, canonical, certify, digest, hash, json, verify_release,
 };
 use crate::pq::anchor;
 use crate::pq::{Suite, suite};
@@ -200,27 +200,24 @@ impl<'a> Request<'a> {
             Ok(checked)
         };
         let adopt = self.id == ADOPT;
-        let checked = if adopt {
-            let bin = self.image_dir.ok_or("pq_image_pin")?;
-            let pin = self.reviewed_images_sha256.ok_or("pq_image_pin")?;
-            if self.first.is_none() || finality.is_none() || self.action.is_none() {
-                return Err("pq_cutover_scope");
-            }
-            super::checked(dir, "init", &c, || {
+        if adopt && (self.first.is_none() || finality.is_none() || self.action.is_none()) {
+            return Err("pq_cutover_scope");
+        }
+        let checked = super::checked(dir, "read", &c, || {
+            if adopt {
+                let bin = self.image_dir.ok_or("pq_image_pin")?;
+                let pin = self.reviewed_images_sha256.ok_or("pq_image_pin")?;
                 super::images::verify_full(bin, pin, &c.state.artifact_sha256)?;
-                fresh()
-            })?
-        } else {
-            compare(dir, "read", &c)?;
-            fresh()?
-        };
+            }
+            fresh()
+        })?;
         let mut report = json!({
             "id":self.id,"basis":"offline_challenged_release_observation","request_sha256":digest(&canonical(&self)?),
             "checkpoint_sha256":self.checkpoint_sha256,"checkpoint_trust_sha256":self.checkpoint_trust_sha256,
             "release_trust_sha256":self.release_trust_sha256,"release_signatures":release,"checkpoint_signatures":count,
             "issued_at":r.issued_at,"checked_at":checked,"expires_at":r.expires_at,"height":c.state.height,
             "head":c.state.head,"release":c.state.release,"artifact_sha256":c.state.artifact_sha256,
-            "challenge_verified":true,"artifact_checked":true,"matches_checkpoint":true,"local_write":adopt,
+            "challenge_verified":true,"artifact_checked":true,"matches_checkpoint":true,"local_write":false,
             "operator_model":"single","independent_control":null,"external_pin_authenticated":null,
             "issuer_authorized":null,"chain_certificate_checked":finality.is_some(),"current":null,"settlement":null,
             "activation":false,"sign":false,"install":false,"authority":[],"retry":false
@@ -240,7 +237,7 @@ impl<'a> Request<'a> {
                     "runtime_enforcement","legacy_retirement","ledger_replay"],"authority":[]});
         }
         if adopt {
-            report["basis"] = json!("first_challenged_floor");
+            report["basis"] = json!("historical_challenged_floor");
             report["next"] = json!("pq-cutover");
         }
         Ok(report.to_string())
@@ -313,8 +310,8 @@ fn exchange(
 
 pub(super) fn profile() -> Value {
     let adopt = json!({"id":ADOPT,"argv_replace":["pq-cutover","pq-adopt"],"action":{"purpose":"recovery","payload_sha256":"plan_sha256"},
-        "requires":["empty_private_floor","fresh_release_proof","finality","recovery_signatures","rechecked_images"],
-        "effect":"initialize_rollback_floor_once","restart":"pq-cutover","exit":2,"activation":false,"authority":[]});
+        "requires":["existing_exact_private_floor","fresh_release_proof","finality","recovery_signatures","rechecked_images"],
+        "effect":"historical_read_only","restart":"pq-cutover","exit":2,"activation":false,"authority":[]});
     let mut profile = json!({
         "id":ID,"reply_suite":suite::NEXT,"argv":["wtn-asset","pq-observe","PRIVATE_DIR","CHECKPOINT_TRUST_SHA256","RELEASE_TRUST_SHA256","LATEST_SHA256"],
         "stdout":["request","LF","result","LF"],"request":["id","challenge","opened_at","checkpoint_trust_sha256",

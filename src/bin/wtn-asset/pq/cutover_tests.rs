@@ -104,7 +104,7 @@ fn first_transition_binds_retiring_roster_independent_pins_floor_and_operator_by
         request.frames(frame.as_slice(), &floor.0, || Ok((t + elapsed, elapsed)), |_| Ok(Origin(origin)))
     };
     assert_eq!(read(keys.clone(), 1), Err("pq_floor_missing"));
-    case.call("init", &floor).unwrap();
+    case.archived(&floor);
     let stored = fs::read(floor.file()).unwrap();
     let v: Value = serde_json::from_str(&read(keys.clone(), 1).unwrap()).unwrap();
     assert_eq!(v["id"], "wtn.native.pq-cutover.2");

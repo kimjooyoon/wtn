@@ -253,3 +253,32 @@ fn nothing_prints_prose() {
         }
     }
 }
+
+#[test]
+fn new_retirement_needs_an_explicit_external_mandate_before_any_prompt() {
+    let dir = folder("pq-succession");
+    let exe = env!("CARGO_BIN_EXE_wtn-asset");
+    let (_, view) = call(&dir, exe, &["pq"]);
+    let floor = &view["transition"]["floor"];
+    let spec = &floor["succession"];
+    assert_eq!(spec["suite"], "wtn.native.ml-dsa-87.1");
+    assert_eq!(spec["retirement"]["threshold"], 3);
+    assert_eq!(spec["retirement"]["keys"], 3);
+    assert_eq!(spec["activation"], false);
+    assert_eq!(floor["first"]["modes"], json!(["plan", "read"]));
+    assert_eq!(floor["observe"]["cutover"]["adopt"]["effect"], "historical_read_only");
+    assert_eq!(view["transition"]["proposal"]["emit_signing_bytes"], false);
+    let zero = "0".repeat(64);
+    let valid = "a".repeat(64);
+    for (pin, action, expected) in [
+        ("untrusted", "handover", "pq_succession_pin"),
+        (&zero, "handover", "pq_succession_pin"),
+        (&valid, "sign", "pq_pins"),
+        (&valid, "handover", "pq_genesis_extent"),
+    ] {
+        let (ok, r) = call(&dir, exe, &["pq-succession", pin, action, "plan", "unavailable"]);
+        assert!(!ok);
+        assert_eq!(r, json!({"error":expected,"authority":[],"retry":false}));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

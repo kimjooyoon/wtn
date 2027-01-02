@@ -238,7 +238,12 @@ pub(crate) fn run(mut input: impl BufRead, mode: &OsStr, dir: &Path, trust: &str
         }
     } else {
         let e = verify_release(input, &c)?;
-        if crate::pq::Suite::from(&e.incoming[0].trust)? != crate::pq::Suite::Category5 {
+        if !e
+            .retiring
+            .iter()
+            .chain(&e.incoming)
+            .all(|p| matches!(crate::pq::Suite::from(&p.trust), Ok(crate::pq::Suite::Category5)))
+        {
             return Err("pq_floor_suite");
         }
     }
@@ -260,7 +265,7 @@ pub(super) fn profile() -> Value {
     json!({
         "id":ID,"argv":["wtn-asset","pq-floor","MODE","PRIVATE_DIR","CHECKPOINT_TRUST_SHA256","LATEST_SHA256"],
         "modes":{"init":"absent_only","read":"exact_stored_checkpoint","advance":"exact_stored_predecessor"},
-        "write_suite":crate::pq::suite::NEXT,"historical_read":[crate::pq::DOMAIN,crate::pq::suite::NEXT],
+        "write_suite":crate::pq::suite::NEXT,"both_cohorts_required":true,"historical_read":[crate::pq::DOMAIN,crate::pq::suite::NEXT],
         "stdin":{"read":["certificate","LF","EOF"],"init_and_advance":["certificate","LF","pq-rehearse stdin"]},
         "certificate":["checkpoint","proof"],"proof":"pq-check packet with floor message",
         "checkpoint":["version","previous_checkpoint_sha256","previous_sha256","parent","plan_sha256","state"],
@@ -271,6 +276,6 @@ pub(super) fn profile() -> Value {
         "local_file":RECORD,"certificate_limit_B":LIMIT,"requires":["host_controlled_private_directory",
         "trusted_current_pin_outside_restore_domain","independently_pinned_checkpoint_trust"],
         "freshness":"external_only","observe":observe::profile(),"handover":handover::profile(),"custody":handover::custody::profile(),
-        "first":handover::first::profile(),"current":null,"independent_control":null,"authority":[],"retry":false
+        "first":handover::first::profile(),"succession":handover::succession::profile(),"current":null,"independent_control":null,"authority":[],"retry":false
     })
 }

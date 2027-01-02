@@ -29,20 +29,21 @@ pub(crate) fn run(mut input: impl BufRead, out: impl Write, args: &[OsString]) -
             "approved":false,"ready":false,"sign":false,"retry":false})
         .to_string());
     }
-    frames(&mut input, out, args, opening::pinned, |start| Ok((observe::now()?, start.elapsed().as_secs())))
+    frames(&mut input, out, args, None, opening::pinned, |start| Ok((observe::now()?, start.elapsed().as_secs())))
 }
 
 pub(in crate::pq::transition) fn frames<R: BufRead>(
     input: &mut R,
     mut out: impl Write,
     args: &[OsString],
+    mandate: Option<&str>,
     history: impl FnOnce(&mut R) -> Result<(anchor::Origin, opening::Opening)>,
     clock: impl FnOnce(Instant) -> Result<(u64, u64)>,
 ) -> Result<String> {
     let [bin, dir, roots @ ..] = args else { return Err("pq_pins") };
     let (bin, dir, pins) = (Path::new(bin), Path::new(dir), external(roots)?);
     let (origin, opening) = history(input)?;
-    let p = Policy::bind(origin, frame(input, 15 * LIMIT)?, digest(&images::manifest(bin)?))?;
+    let p = Policy::load(input, origin, digest(&images::manifest(bin)?), mandate)?;
     if pins != p.expected.each_ref().map(String::as_str) {
         return Err("pq_handover_pins");
     }

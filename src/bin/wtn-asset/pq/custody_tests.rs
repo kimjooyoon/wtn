@@ -162,7 +162,7 @@ fn read(s: &Setup, history: &Lists, state: &Opening, age: u64, reply: impl FnOnc
     let mut args = vec![s.bin.0.clone().into_os_string(), s.dir.0.clone().into_os_string()];
     args.extend_from_slice(&s.pins);
     let prompt = RefCell::new(vec![]);
-    let mut data = format!("{}\n", s.input).into_bytes();
+    let mut data = s.prefix().into_bytes();
     data.extend(encode(history));
     let rest = Response { fill: RefCell::new(Some(reply)), prompt: &prompt, bytes: Cursor::default() };
     let mut input = BufReader::new(data.as_slice().chain(rest));
@@ -170,6 +170,7 @@ fn read(s: &Setup, history: &Lists, state: &Opening, age: u64, reply: impl FnOnc
         &mut input,
         Prompt(&prompt),
         &args,
+        Some(&s.mandate),
         |_| Ok((Origin(s.old.clone()), state.clone())),
         |_| Ok((floor::observe::now().unwrap(), age)),
     )?;

@@ -54,7 +54,7 @@ fn validators_must_certify_the_exact_header_and_checkpoint_twice() {
     let floor = Temp::new("finality-floor");
     let (raw, images) = images(&dir);
     let (case, roster) = first(&raw);
-    case.call("init", &floor).unwrap();
+    case.archived(&floor);
     let trust = pins(&case);
     let c = &case.cert.checkpoint;
     let before = fs::read(floor.file()).unwrap();
@@ -92,7 +92,7 @@ fn each_operation_needs_its_own_fresh_signature_and_exact_subject() {
     let floor = Temp::new("action-floor");
     let (raw, images) = images(&dir);
     let (case, roster) = first(&raw);
-    case.call("init", &floor).unwrap();
+    case.archived(&floor);
     let trust = pins(&case);
     let c = &case.cert.checkpoint;
     let open = || {

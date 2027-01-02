@@ -12,14 +12,14 @@ const ID: &str = "wtn.native.pq-floor.1";
 
 fn current(epoch: u8) -> Evidence {
     let mut e = fixture(epoch);
-    e.retiring = cohort(epoch, epoch > 1);
+    e.retiring = cohort(epoch, true);
     e.incoming = cohort(epoch + 1, true);
     sign(&mut e, epoch, epoch + 1);
     e
 }
 
 #[test]
-fn historical_records_can_be_read_and_upgraded_but_never_written_in_the_archived_suite() {
+fn historical_records_and_mixed_transitions_are_read_only() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = Temp::new("historical");
     let a = Case::new(fixture(1), crate::HEAD);
@@ -38,8 +38,9 @@ fn historical_records_can_be_read_and_upgraded_but_never_written_in_the_archived
     e.incoming = cohort(3, true);
     sign(&mut e, 2, 3);
     let migrated = Case::new(e, &a.latest());
-    assert_eq!(migrated.call("advance", &tmp).unwrap()["height"], 3);
-    assert_eq!(a.call("read", &tmp), Err("pq_floor_mismatch"));
+    assert_eq!(migrated.call("advance", &tmp), Err("pq_floor_suite"));
+    assert_eq!(fs::read(tmp.file()).unwrap(), original);
+    assert_eq!(a.call("read", &tmp).unwrap()["local_write"], false);
 }
 
 struct Temp(PathBuf);
@@ -64,6 +65,13 @@ struct Case {
     bytes: Vec<u8>,
 }
 impl Case {
+    fn archived(&self, dir: &Temp) {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        assert_eq!(self.call("init", dir), Err("pq_floor_suite"));
+        let mut f = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(dir.file()).unwrap();
+        f.write_all(&canonical(&self.cert.checkpoint).unwrap()).unwrap();
+        assert_eq!(self.call("read", dir).unwrap()["local_write"], false);
+    }
     fn new(e: Evidence, prev: &str) -> Self {
         let artifact = binary(e.prior.height as u8 + 1);
         Self::with_artifact(e, prev, &artifact)

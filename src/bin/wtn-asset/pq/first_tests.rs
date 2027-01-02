@@ -125,7 +125,7 @@ impl Trial {
     fn run(&self, op: &str, age: u64, fill: impl FnOnce(Value) -> Vec<u8>) -> Result<Value> {
         let mut args = vec![op.into(), self.s.bin.0.clone().into_os_string(), self.s.dir.0.clone().into_os_string()];
         args.extend_from_slice(&self.pins);
-        let mut data = format!("{}\n", self.s.input).into_bytes();
+        let mut data = self.s.prefix().into_bytes();
         data.extend(encode(&self.history));
         data.extend(format!("{}\n", self.packet).bytes());
         if op != "plan" {
@@ -139,6 +139,7 @@ impl Trial {
             &mut input,
             Prompt(&prompt),
             &args,
+            Some(&self.s.mandate),
             |_| Ok((Origin(self.s.old.clone()), self.opening.clone())),
             |_| Ok((floor::observe::now().unwrap(), age)),
         )?;
@@ -181,6 +182,8 @@ fn first_joins_real_records_rules_and_appointed_roles_to_a_restartable_floor() {
     assert_eq!(t.run("init", 0, |_| panic!()), Err("pq_floor_exists"));
     assert!(t.run("read", 0, |_| encode(&old)).is_err());
     let after = t.run("read", 0, |q| encode(&answer(q))).unwrap();
+    assert_eq!(v["next"], json!(["wtn-asset", "pq-succession", t.s.mandate, "first", "read"]));
+    assert_eq!(after["next"], v["next"]);
     assert_eq!(after["local_write"], false);
     assert_eq!(after["chain_write"], false);
     assert!(after["current"].is_null());

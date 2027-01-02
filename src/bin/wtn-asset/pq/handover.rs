@@ -8,6 +8,8 @@ use std::{collections::BTreeSet, ffi::OsString, time::Instant};
 pub(crate) mod custody;
 #[path = "first.rs"]
 pub(crate) mod first;
+#[path = "succession.rs"]
+pub(crate) mod succession;
 
 pub(super) const RECORD: &str = "wtn.pq-handover.1";
 const ID: &str = "wtn.native.pq-handover.1";
@@ -35,7 +37,7 @@ const ROLES_BOUND: [&str; 16] = [
 ];
 type Signatures = Vec<(usize, String)>;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Proposal {
     first_appointments: [Purpose; 6],
@@ -46,6 +48,7 @@ struct Proposal {
 }
 
 struct Policy {
+    id: &'static str,
     groups: Vec<Trust>,
     pins: Vec<String>,
     state: Vec<u8>,
@@ -57,22 +60,11 @@ fn scope(t: &Trust, subject_sha256: String) -> Scope {
 }
 
 impl Policy {
-    fn bind(origin: anchor::Origin, p: Proposal, artifact: String) -> Result<Self> {
+    fn bind(retiring: Trust, p: Proposal, artifact: String, mandate: Option<&str>) -> Result<Self> {
         if p.first_appointments != INITIAL || !hash(&artifact) {
             return Err("pq_first_appointments");
         }
-        let mut groups = vec![Trust {
-            version: DOMAIN.into(),
-            algorithm: ALGORITHM.into(),
-            chain: CHAIN.into(),
-            genesis: GENESIS.into(),
-            policy: POLICY.into(),
-            purpose: Purpose::Checkpoint,
-            start: 2,
-            end: 2,
-            threshold: 3,
-            keys: origin.0.into(),
-        }];
+        let mut groups = vec![retiring];
         groups.extend(p.approvals);
         groups.extend(p.incoming);
         groups.extend(p.holders);
@@ -87,7 +79,7 @@ impl Policy {
                 _ => Purpose::Transfer,
             };
             let suite = Suite::from(t)?;
-            if t.purpose != role || (i == 0) != (suite == Suite::Archive) || i > 0 && t.end < 3 {
+            if t.purpose != role || (i == 0 && mandate.is_none()) != (suite == Suite::Archive) || i > 0 && t.end < 3 {
                 return Err("pq_handover_scope");
             }
             if matches!(i, 4..=5 | 9) && (t.threshold != 3 || t.keys.len() != 3 || t.keys != groups[4].keys) {
@@ -113,14 +105,18 @@ impl Policy {
             }
             pins.push(pin);
         }
+        let (id, binding) = match mandate {
+            Some(pin) => (succession::VERSION, json!([suite::NEXT, pin])),
+            None => (ID, json!(suite::NEXT)),
+        };
         let state = canonical(&(
-            ID,
+            id,
             CHAIN,
             GENESIS,
             POLICY,
             crate::HEAD,
             crate::PINNED[4].2,
-            suite::NEXT,
+            binding,
             ("key_only", 1, 0, crate::TOTAL, BENEFICIARIES, [crate::SHARE; 2]),
             ("first_appointments", INITIAL),
             &artifact,
@@ -131,14 +127,14 @@ impl Policy {
         if expected.iter().collect::<BTreeSet<_>>().len() != expected.len() {
             return Err("pq_pins");
         }
-        Ok(Self { groups, pins, state, expected })
+        Ok(Self { id, groups, pins, state, expected })
     }
 
     fn message(&self, i: usize, fresh: &Value) -> Result<(Scope, Vec<u8>)> {
         let name = ROLES_BOUND[i];
-        let subject = digest(&canonical(&(ID, name, &self.expected[5], fresh))?);
+        let subject = digest(&canonical(&(self.id, name, &self.expected[5], fresh))?);
         let s = scope(&self.groups[i], subject);
-        let msg = canonical(&(ID, CHAIN, GENESIS, POLICY, &self.pins[i], &s))?;
+        let msg = canonical(&(self.id, CHAIN, GENESIS, POLICY, &self.pins[i], &s))?;
         Ok((s, msg))
     }
 
@@ -166,7 +162,7 @@ impl Policy {
     }
 
     fn report(&self, mode: &str) -> Value {
-        json!({"id":ID,"op":mode,"candidate":self.expected,"suite":suite::NEXT,"height":1,"head":crate::HEAD,
+        json!({"id":self.id,"op":mode,"candidate":self.expected,"suite":suite::NEXT,"height":1,"head":crate::HEAD,
             "scope":"detached_handover_only","ledger_replayed":false,"approved":false,
             "genesis_signatures":3,"issued_period":0,"issued":crate::TOTAL,"mint":0,"balance_delta":0,
             "chain_write":false,"local_write":false,"operator_model":"single","independent_control":null,
@@ -257,13 +253,14 @@ fn external(roots: &[OsString]) -> Result<[&str; 6]> {
 }
 
 pub(crate) fn run(mut input: impl BufRead, out: impl Write, args: &[OsString]) -> Result<String> {
-    frames(&mut input, out, args, anchor::pinned, |start| Ok((observe::now()?, start.elapsed().as_secs())))
+    frames(&mut input, out, args, None, anchor::pinned, |start| Ok((observe::now()?, start.elapsed().as_secs())))
 }
 
 pub(in crate::pq::transition) fn frames<R: BufRead>(
     input: &mut R,
     mut out: impl Write,
     args: &[OsString],
+    mandate: Option<&str>,
     origin: impl FnOnce(&mut R) -> Result<anchor::Origin>,
     clock: impl FnOnce(Instant) -> Result<(u64, u64)>,
 ) -> Result<String> {
@@ -276,9 +273,11 @@ pub(in crate::pq::transition) fn frames<R: BufRead>(
         }
         _ => return Err("pq_pins"),
     };
+    if matches!(supplied, Some((true, _, _))) && mandate.is_none() {
+        return Err("pq_succession_required");
+    }
     let origin = origin(input)?;
-    let proposal = super::super::frame(input, 15 * LIMIT)?;
-    let p = Policy::bind(origin, proposal, digest(&images::manifest(bin)?))?;
+    let p = Policy::load(input, origin, digest(&images::manifest(bin)?), mandate)?;
     let Some((stage, dir, pins)) = supplied else {
         eof(input)?;
         let mut plan = p.report("plan");
@@ -297,7 +296,7 @@ pub(in crate::pq::transition) fn frames<R: BufRead>(
             Ok(json!([ROLES_BOUND[i], STANDARD.encode(msg)]))
         })
         .collect::<Result<_>>()?;
-    let prompt = json!({"id":ID,"challenge":challenge.fresh,"candidate":p.expected,
+    let prompt = json!({"id":p.id,"challenge":challenge.fresh,"candidate":p.expected,
         "messages":requests,"authority":[],"sign":false,"retry":false});
     writeln!(out, "{prompt}").and_then(|_| out.flush()).map_err(|_| "pq_output")?;
     Ok(challenge.receive(&p, input, bin, dir, || clock(start))?.to_string())
@@ -305,13 +304,13 @@ pub(in crate::pq::transition) fn frames<R: BufRead>(
 
 pub(in crate::pq::transition) fn profile() -> Value {
     json!({"id":ID,"argv":["wtn-asset","pq-handover","plan","BIN_DIR"],
-        "verified":["stage|read","BIN_DIR","PRIVATE_DIR","POLICY_ROOT","FOUNDER_ROOT","POOL_ROOT","LATEST_ROOT","IMAGES","CHECKPOINT"],
+        "verified":["read","BIN_DIR","PRIVATE_DIR","POLICY_ROOT","FOUNDER_ROOT","POOL_ROOT","LATEST_ROOT","IMAGES","CHECKPOINT"],
         "stdin":["proof stdin","proposal","LF"],"proposal":["first_appointments","approvals","incoming","holders","latest"],
         "first_appointments":INITIAL,"approvals":["original_policy","founder","pool"],"incoming":ROLES,
         "holders":BENEFICIARIES,"trust":["update","role_order","transfer","checkpoint"],
         "candidate":["policy_root","founder_root","pool_root","latest_root","artifact","checkpoint"],
         "challenge":["op","nonce","opened","expires"],"seconds":PERIOD,"order":ROLES_BOUND,
-        "messages":["role","base64"],"reply":"16 LF terminated signature lists then EOF",
+        "messages":["role","base64"],"reply":"15 historical lists and 1 fresh ML-DSA-87 list, LF then EOF",
         "subject_sha256":["id","role","checkpoint","null except challenge for external_latest"],
         "message":["id","chain","genesis","policy","trust_sha256","scope"],
         "read_reuse":"first 15 archived proofs plus fresh external_latest","external_latest_quorum":"n>=3, 3t>2n",

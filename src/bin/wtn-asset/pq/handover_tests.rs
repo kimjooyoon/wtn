@@ -40,6 +40,9 @@ mod custody_tests;
 #[path = "first_tests.rs"]
 mod first_tests;
 
+#[path = "succession_tests.rs"]
+mod succession_tests;
+
 type Lists = Vec<Vec<(usize, String)>>;
 struct Response<'a, F> {
     fill: RefCell<Option<F>>,
@@ -77,7 +80,7 @@ fn response(q: &Value, previous: Option<&Lists>) -> Lists {
         let (epoch, role) = slot(i);
         let data = STANDARD.decode(req[1].as_str().unwrap()).unwrap();
         let v: Value = serde_json::from_slice(&data).unwrap();
-        assert_eq!(v[0], "wtn.native.pq-handover.1");
+        assert_eq!(v[0], "wtn.native.pq-handover.2");
         assert_eq!(v[1], CHAIN);
         assert_eq!(v[2], GENESIS);
         assert_eq!(v[3], POLICY);
@@ -90,12 +93,12 @@ fn response(q: &Value, previous: Option<&Lists>) -> Lists {
             _ => 1,
         };
         all.push(
-            keys(epoch, role, i != 0)
+            keys(epoch, role, true)
                 .into_iter()
                 .take(count)
                 .enumerate()
                 .map(|(j, key)| {
-                    let mut sig = vec![0; if i == 0 { SIGNATURE } else { 4627 }];
+                    let mut sig = vec![0; 4627];
                     assert_eq!(key.sign(&data, &mut sig).unwrap(), sig.len());
                     (j, STANDARD.encode(sig))
                 })
@@ -117,6 +120,8 @@ fn encode(rows: &Lists) -> Vec<u8> {
 
 struct Setup {
     input: Value,
+    retirement: Value,
+    mandate: String,
     old: [String; 3],
     bin: Temp,
     dir: Temp,
@@ -128,7 +133,9 @@ impl Setup {
         let bin = Temp::new(&format!("{label}-images"));
         let (_, image) = images(&bin);
         let dir = Temp::new(label);
-        let mut case = Self { input, old, bin, dir, pins: vec![] };
+        let retirement = succession_tests::trust();
+        let mandate = succession_tests::authority(&old, &retirement, &input, &image);
+        let mut case = Self { input, old, bin, dir, pins: vec![], retirement, mandate };
         let view = case.plan().unwrap();
         assert_eq!(view["candidate"][4], image);
         assert_eq!(view["candidate"][5], pin(&view["statement"]));
@@ -137,14 +144,18 @@ impl Setup {
         case.pins = view["candidate"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().into()).collect();
         case
     }
+    fn prefix(&self) -> String {
+        format!("{}\n{}\n", self.retirement, self.input)
+    }
     fn plan(&self) -> Result<Value> {
-        let input = format!("{}\n", self.input);
+        let input = self.prefix();
         let mut out = vec![];
         let args = ["plan".into(), self.bin.0.clone().into_os_string()];
         let result = handover::frames(
             &mut input.as_bytes(),
             &mut out,
             &args,
+            Some(&self.mandate),
             |_| Ok(Origin(self.old.clone())),
             |_| unreachable!(),
         );
@@ -155,13 +166,14 @@ impl Setup {
         let mut args = vec![op.into(), self.bin.0.clone().into_os_string(), self.dir.0.clone().into_os_string()];
         args.extend_from_slice(&self.pins);
         let prompt = RefCell::new(vec![]);
-        let data = format!("{}\n", self.input);
+        let data = self.prefix();
         let rest = Response { fill: RefCell::new(Some(reply)), prompt: &prompt, bytes: Cursor::default() };
         let mut input = BufReader::new(data.as_bytes().chain(rest));
         let s = handover::frames(
             &mut input,
             Prompt(&prompt),
             &args,
+            Some(&self.mandate),
             |_| Ok(Origin(self.old.clone())),
             |_| Ok((floor::observe::now().unwrap(), age)),
         )?;
@@ -181,7 +193,7 @@ fn handover_binds_six_appointments_two_holders_original_roster_and_all_pins() {
         s.pins[i] = saved;
     }
     s.old.swap(0, 1);
-    assert_eq!(s.run("stage", 0, |_| panic!()), Err("pq_handover_pins"));
+    assert_eq!(s.run("stage", 0, |_| panic!()), Err("pq_succession_pin"));
     s.old.swap(0, 1);
     let good = s.input.clone();
     for i in 0..13 {

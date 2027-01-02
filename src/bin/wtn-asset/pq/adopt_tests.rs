@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn adoption_requires_live_recovery_quorum_and_is_not_a_read() {
+fn historic_adoption_review_requires_live_recovery_quorum() {
     let dir = Temp::new("adopt_images");
     let floor = Temp::new("adopt_floor");
     let (bytes, pin) = images(&dir);
@@ -54,7 +54,7 @@ fn adoption_requires_live_recovery_quorum_and_is_not_a_read() {
 }
 
 #[test]
-fn competing_first_adoptions_commit_once_and_restart_as_read_only() {
+fn competing_legacy_adoptions_cannot_initialize_a_floor() {
     let dir = Temp::new("adopt_race_images");
     let floor = Temp::new("adopt_race_floor");
     let (bytes, pin) = images(&dir);
@@ -77,14 +77,9 @@ fn competing_first_adoptions_commit_once_and_restart_as_read_only() {
         let peer = s.spawn(adopt);
         [adopt(), peer.join().unwrap()]
     });
-    assert_eq!(results.iter().filter(|p| p.is_ok()).count(), 1);
-    assert!(results.contains(&Err("pq_floor_exists")));
-    let success: Value = serde_json::from_str(results.iter().find_map(|r| r.as_ref().ok()).unwrap()).unwrap();
-    assert_eq!(success["local_write"], true);
-    assert_eq!(success["authority"], json!([]));
-    assert_eq!(success["activation"], false);
-    assert_eq!(success["finality"]["action"]["purpose"], "recovery");
-    assert_eq!(fs::read_dir(&floor.0).unwrap().count(), 1);
+    assert_eq!(results, [Err("pq_floor_missing"), Err("pq_floor_missing")]);
+    assert_eq!(fs::read_dir(&floor.0).unwrap().count(), 0);
+    case.archived(&floor);
     let saved = fs::read(floor.file()).unwrap();
     assert_eq!(saved, canonical(c).unwrap());
     case.call("read", &floor).unwrap();
@@ -93,10 +88,13 @@ fn competing_first_adoptions_commit_once_and_restart_as_read_only() {
         let req = if adopt { req.adopt().unwrap() } else { req };
         let frame = answer(&case, &req, Purpose::Release, t, t + 30);
         let r = req.frames(frame.as_slice(), &floor.0, || Ok((t, 0)), |_| Ok(Origin(keys.clone())));
+        let row: Value = serde_json::from_str(&r.unwrap()).unwrap();
+        assert_eq!(row["local_write"], false);
+        assert_eq!(row["activation"], false);
+        assert_eq!(row["authority"], json!([]));
         if adopt {
-            assert_eq!(r, Err("pq_floor_exists"))
-        } else {
-            assert_eq!(serde_json::from_str::<Value>(&r.unwrap()).unwrap()["local_write"], false)
+            assert_eq!(row["finality"]["action"]["purpose"], "recovery");
+            assert_eq!(row["basis"], "historical_challenged_floor");
         }
         assert_eq!(fs::read(floor.file()).unwrap(), saved);
     }
